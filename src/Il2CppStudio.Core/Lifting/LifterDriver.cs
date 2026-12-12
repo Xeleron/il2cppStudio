@@ -105,7 +105,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var calls = new CallDispatcher(sym, emitter, regs, sink, loc, helperEmitter, helpers)
             {
                 InConstructor = method.IsConstructor && !method.IsStatic,
-                RecoverInterfaceInvokePairs = !isIteratorMoveNext,
+                IsIteratorMoveNext = isIteratorMoveNext,
                 CurrentMethodIndex = methodIndex,
                 InlinedImport = callVa => InlinedMap().GetValueOrDefault(callVa, -1),
                 // The resolver call comes *before* the native call it feeds, so the map has to be built here first:

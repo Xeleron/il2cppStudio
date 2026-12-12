@@ -21,7 +21,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     /// <summary>True while lifting an instance constructor (calls on `this` then prefer base constructors under ICF).</summary>
     public bool InConstructor { get; init; }
 
-    internal bool RecoverInterfaceInvokePairs { get; init; }
+    internal bool IsIteratorMoveNext { get; init; }
 
     /// <summary>
     /// Maps the address of an indirect native call to the metadata method holding the <c>[DllImport]</c> declaration
@@ -41,7 +41,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     internal int TryEmitInterfaceInvokePair(EmitContext ctx, BlockGraph graph, NativeBlock block, int index)
     {
         var call = graph.Instructions[index];
-        if (!RecoverInterfaceInvokePairs || ArgumentLocations.Abi != NativeAbi.Win64
+        if (IsIteratorMoveNext || ArgumentLocations.Abi != NativeAbi.Win64
             || call is not { FlowControl: FlowControl.Call, Op0Kind: OpKind.NearBranch64 }
             || helperMap?.IsInterfaceInvokeDataLookup(call.NearBranchTarget) != true)
             return -1;
@@ -99,6 +99,79 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         if (!emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, args)) return -1;
         Elided++;
         return indirect;
+    }
+
+    internal int TryEmitDelegateAllocation(EmitContext ctx, BlockGraph graph, NativeBlock block, int index)
+    {
+        var call = graph.Instructions[index];
+        if (IsIteratorMoveNext || ArgumentLocations.Abi != NativeAbi.Win64
+            || call is not { FlowControl: FlowControl.Call, Op0Kind: OpKind.NearBranch64 }
+            || helperMap?.IsProvenObjectAllocator(call.NearBranchTarget) != true
+            || regs.Get(Register.RCX) is not NativeExpr
+            || DelegateAllocationPair.Match(graph.Instructions, graph.Elided, block.Start, block.End, index,
+                va => graph.BlockAt(va) is { IsTrap: true }) is not { } pair
+            || !sym.TryGetUsage(pair.MethodInfo, out var usage) || usage.Kind != Registration.MetadataUsageKind.MethodDef)
+            return -1;
+
+        var constructor = ResolveThunkChain(graph.Instructions[pair.Constructor].NearBranchTarget);
+        var candidates = sym.Map.CandidatesAt(constructor);
+        if (candidates.Count == 0 || !candidates.All(c => CallEmitter.IsDelegateConstructor(emitter.Stubs.GetMethodDef(c.MethodIndex))))
+            return -1;
+
+        var receiver = regs.Get(pair.TargetReceiver);
+        if (receiver is not (ArgExpr or LocalExpr) || receiver.Kind != ValueKind.Ref
+            || emitter.Stubs.GetMethodDef(usage.Index) is not { IsStatic: false, GenericParameters.Count: 0 }
+            || !ReceiverMatches(receiver, sym.Metadata.Methods[usage.Index].DeclaringType)
+            || emitter.Stubs.MethodRefFor(emitter.Module, usage.Index) is not { } method)
+            return -1;
+
+        var consumerReceiver = regs.Get(pair.ConsumerReceiver);
+        if (consumerReceiver.Kind != ValueKind.Ref) return -1;
+        var consumers = sym.Map.CandidatesAt(ResolveThunkChain(pair.Consumer))
+            .Where(c => c.MethodSpecIndex < 0
+                && sym.Metadata.Methods[c.MethodIndex].ParameterCount == 1
+                && ReceiverMatches(consumerReceiver, sym.Metadata.Methods[c.MethodIndex].DeclaringType))
+            .DistinctBy(c => c.MethodIndex).Take(2).ToList();
+        if (consumers.Count != 1) return -1;
+        var consume = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
+            consumers[0].MethodIndex, -1);
+        if (consume.IsStatic || consume.HasReturnBuffer || consume.Parameters is not [var delegateType]
+            || delegateType is not (TypeDefOrRefSignature or GenericInstanceTypeSignature)
+            || ContainsGenericParameter(delegateType))
+            return -1;
+
+        var delegateDef = emitter.Mem.TypeDefOf(delegateType);
+        if (delegateDef < 0) return -1;
+        var defined = sym.Metadata.TypeDefinitions[delegateDef];
+        var invokeMethods = Enumerable.Range(defined.MethodStart, defined.MethodCount)
+            .Where(i => emitter.Stubs.GetMethodDef(i) is { IsStatic: false, Name.Value: "Invoke", DeclaringType.BaseType.FullName: "System.MulticastDelegate" })
+            .Take(2).ToArray();
+        if (invokeMethods.Length != 1 || emitter.Stubs.GetMethodDef(candidates[0].MethodIndex)?.Signature is not { } ctorSignature)
+            return -1;
+
+        var invoke = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
+            invokeMethods[0], -1, classArgsOverride: (delegateType as GenericInstanceTypeSignature)?.TypeArguments.ToArray());
+        var target = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module, usage.Index, -1);
+        var comparer = SignatureComparer.Default;
+        if (!comparer.Equals(invoke.ReturnType, target.ReturnType) || !invoke.Parameters.SequenceEqual(target.Parameters, comparer)
+            || ContainsGenericParameter(target.ReturnType) || target.Parameters.Any(ContainsGenericParameter))
+            return -1;
+
+        receiver.Emit(ctx);
+        ctx.IL.Add(CilOpCodes.Ldftn, method);
+        ctx.IL.Add(CilOpCodes.Newobj, new MemberReference(delegateType.ToTypeDefOrRef(), ".ctor", ctorSignature));
+        var local = regs.NewLocal(delegateType);
+        ctx.IL.Add(CilOpCodes.Stloc, local);
+        regs.ClobberVolatiles(CallEmitter.Volatile);
+        regs.Set(pair.SavedDelegate, new LocalExpr(local));
+        Elided++;
+        return pair.Constructor;
+
+        bool ReceiverMatches(Expr value, int declaringType)
+        {
+            var actual = emitter.Mem.TypeDefOf(value.Type);
+            return actual == declaringType || emitter.Mem.IsStrictDerivedFrom(actual, declaringType);
+        }
     }
 
     /// <summary>Fuses a MethodInfo lookup consumed immediately by a delegate constructor in the same block.</summary>

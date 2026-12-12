@@ -248,6 +248,50 @@ public sealed class SharedIrPassesTests
     }
 
     [Fact]
+    public void Win64ObjectAllocatorRequiresTheHeaderInitialization()
+    {
+        var code = Convert.FromHexString(
+            "48895C2418574883EC30488BD9E80102030448837B6000740DF68335010000087404488B5B40F68335010000208B8BF8"
+            + "000000755D33D2E80102030433D2488BF8488918488D48104889500881BBF800000080000000448B83F80000007328"
+            + "4903C04C8BC04C2BC14983C00749C1E803483BC84C0F47C24D85C0743A49C1E003E800000000EB2F4983C0F0"
+            + "E800000000EB2448837B0800740D488BD3E800000000488BF8EB18BA01000000E800000000488BF8488918"
+            + "F048FF0500000000F6833601000002741E488D442440488BCF4C8D4C24484889442420488D1500000000"
+            + "E800000000F6050000000080740B488BD3488BCFE800000000488BCBE800000000488B5C2450488BC74883C4305FC3");
+
+        Assert.True(RuntimeHelperMap.IsWin64ObjectAllocation(code));
+        Assert.False(RuntimeHelperMap.IsWin64ObjectAllocation(code.AsSpan(0, code.Length - 1)));
+        code[0x43] = 0x10; // first header store would use a different class register
+        Assert.False(RuntimeHelperMap.IsWin64ObjectAllocation(code));
+    }
+
+    [Theory]
+    [InlineData("488BD6", true, true)] // the consumer reads the saved allocation
+    [InlineData("488BD3", true, false)] // the consumer reads the target object
+    [InlineData("488BD6", false, false)] // the branch has an unproven successor
+    public void Win64DelegateAllocationPairRequiresTheSameObjectAtTheConsumer(string consumerArgument, bool trap, bool matches)
+    {
+        var code = Convert.FromHexString(
+            "488B0D10000000E800000000488BF04533C94C8B0520000000488BD3488BC8E800000000"
+            + "4885FF74104533C0" + consumerArgument + "488BCFE800000000");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length)
+        {
+            decoder.Decode(out var instruction);
+            instructions.Add(instruction);
+        }
+
+        var site = DelegateAllocationPair.Match(instructions, new HashSet<int>(), 0, instructions.Count, 1, _ => trap);
+        Assert.Equal(matches, site.HasValue);
+        if (site is { } pair)
+        {
+            Assert.Equal(Register.RSI, pair.SavedDelegate);
+            Assert.Equal(Register.RBX, pair.TargetReceiver);
+            Assert.Equal(Register.RDI, pair.ConsumerReceiver);
+        }
+    }
+
+    [Fact]
     public void Win64StackProbe_RequiresTheRegisterAndStackRestore()
     {
         var code = Convert.FromHexString(

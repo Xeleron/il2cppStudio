@@ -19,6 +19,7 @@ public sealed class RuntimeHelperMap
     private readonly Dictionary<ulong, RuntimeHelperInfo> _byVa = [];
     private readonly Dictionary<ulong, int> _interfaceTailArities = [];
     private readonly HashSet<ulong> _interfaceInvokeDataLookups = [];
+    private readonly HashSet<ulong> _provenObjectAllocators = [];
     public IReadOnlyCollection<RuntimeHelperInfo> Helpers => _byVa.Values;
 
     /// <summary>Raw call-site statistics of every non-metadata call target (for diagnostics).</summary>
@@ -32,6 +33,8 @@ public sealed class RuntimeHelperMap
     internal int InterfaceTailArity(ulong va) => _interfaceTailArities.GetValueOrDefault(va, -1);
 
     internal bool IsInterfaceInvokeDataLookup(ulong va) => _interfaceInvokeDataLookups.Contains(va);
+
+    internal bool IsProvenObjectAllocator(ulong va) => _provenObjectAllocators.Contains(va);
 
     /// <summary>Call targets that are exported il2cpp_* API functions, by name (used to label native calls).</summary>
     public Dictionary<ulong, string> ExportNames { get; } = [];
@@ -65,6 +68,9 @@ public sealed class RuntimeHelperMap
             if (abi == NativeAbi.Win64 && vtableOff == 0x138 && s.Sites >= 2
                 && IsInterfaceInvokeDataLookup(reader.SliceMemory(impl, 0x89).Span))
                 map._interfaceInvokeDataLookups.Add(va);
+            if (abi == NativeAbi.Win64 && vtableOff == 0x138 && s.Sites >= 2
+                && IsWin64ObjectAllocation(reader.SliceMemory(impl, Win64ObjectAllocation.Length).Span))
+                map._provenObjectAllocators.Add(va);
 
             if (anchors.TryGetValue(impl, out var a) || anchors.TryGetValue(va, out a))
                 map.Add(va, a.Kind, $"thunk chain reaches {a.Api} (impl 0x{impl - reader.ImageBase:X})", s.Sites);
@@ -179,6 +185,30 @@ public sealed class RuntimeHelperMap
     }
 
     private void Add(ulong va, RuntimeHelperKind kind, string evidence, int sites) => _byVa[va] = new RuntimeHelperInfo(va, kind, evidence, sites);
+
+    // The allocation paths use the class's instance size, initialize its object header,
+    // and join at the return of the new object. Only relative call and global operands vary.
+    private static readonly byte[] Win64ObjectAllocation = Convert.FromHexString(
+        "48895C2418574883EC30488BD9E80000000048837B6000740DF68335010000087404488B5B40F68335010000208B8BF8"
+        + "000000755D33D2E80000000033D2488BF8488918488D48104889500881BBF800000080000000448B83F80000007328"
+        + "4903C04C8BC04C2BC14983C00749C1E803483BC84C0F47C24D85C0743A49C1E003E800000000EB2F4983C0F0"
+        + "E800000000EB2448837B0800740D488BD3E800000000488BF8EB18BA01000000E800000000488BF8488918"
+        + "F048FF0500000000F6833601000002741E488D442440488BCF4C8D4C24484889442420488D1500000000"
+        + "E800000000F6050000000080740B488BD3488BCFE800000000488BCBE800000000488B5C2450488BC74883C4305FC3");
+
+    internal static bool IsWin64ObjectAllocation(ReadOnlySpan<byte> code)
+    {
+        if (code.Length < Win64ObjectAllocation.Length) return false;
+        ReadOnlySpan<int> displacements = [0xE, 0x38, 0x81, 0x8C, 0x9D, 0xAC, 0xBA, 0xDC, 0xE1, 0xE7, 0xF5, 0xFD];
+        var start = 0;
+        foreach (var displacement in displacements)
+        {
+            if (!code[start..displacement].SequenceEqual(Win64ObjectAllocation.AsSpan(start, displacement - start)))
+                return false;
+            start = displacement + sizeof(int);
+        }
+        return code[start..Win64ObjectAllocation.Length].SequenceEqual(Win64ObjectAllocation.AsSpan(start));
+    }
 
     internal static bool IsInterfaceInvokeDataLookup(ReadOnlySpan<byte> code)
     {
