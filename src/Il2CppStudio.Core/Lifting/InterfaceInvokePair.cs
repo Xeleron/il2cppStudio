@@ -1,4 +1,7 @@
+using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
+using Il2CppStudio.Core.Analysis;
 
 namespace Il2CppStudio.Core.Lifting;
 
@@ -6,6 +9,31 @@ namespace Il2CppStudio.Core.Lifting;
 internal static class InterfaceInvokePair
 {
     private enum Value { Unknown, Saved, InvokeData, MethodPointer, MethodInfo }
+
+    /// <summary>Proves the exact interface instantiation and slot are present on the receiver's native class.</summary>
+    internal static bool HasRegisteredSlot(NativeSymbolizer sym, CallEmitter emitter, TypeSignature receiver,
+        TypeSignature interfaceType, int slot)
+    {
+        if (receiver is not TypeDefOrRefSignature { IsValueType: false } concrete) return false;
+        var td = emitter.Mem.TypeDefOf(receiver);
+        var comparer = SignatureComparer.Default;
+        if ((uint)td >= (uint)sym.Metadata.TypeDefinitions.Length
+            || !comparer.Equals(emitter.Stubs.TypeRefFor(emitter.Module, td), concrete.Type))
+            return false;
+
+        var owner = sym.Metadata.TypeDefinitions[td];
+        if (owner.GenericContainerIndex >= 0 || owner.InterfaceOffsetsStart < 0
+            || owner.InterfaceOffsetsStart > sym.Metadata.InterfaceOffsets.Length - owner.InterfaceOffsetsCount)
+            return false;
+        for (var i = 0; i < owner.InterfaceOffsetsCount; i++)
+        {
+            var entry = sym.Metadata.InterfaceOffsets[owner.InterfaceOffsetsStart + i];
+            if (entry.Offset >= 0 && entry.Offset < owner.VtableCount - slot
+                && comparer.Equals(emitter.Stubs.ToSig(emitter.Module, entry.InterfaceTypeIndex), interfaceType))
+                return true;
+        }
+        return false;
+    }
 
     internal static int FindCall(IReadOnlyList<Instruction> instructions, IReadOnlySet<int> elided,
         int start, int end, int arity, Span<Register> sources)
@@ -68,4 +96,17 @@ internal static class InterfaceInvokePair
 
     private static bool IsVolatile(Register register) =>
         register is Register.RAX or Register.RCX or Register.RDX or Register.R8 or Register.R9 or Register.R10 or Register.R11;
+}
+
+/// <summary>Retains the interface dispatch even if the concrete type has a same-named member.</summary>
+internal sealed class InterfaceCastExpr(Expr receiver, TypeSignature interfaceType) : Expr
+{
+    public override ValueKind Kind => ValueKind.Ref;
+    public override TypeSignature Type => interfaceType;
+
+    public override void Emit(EmitContext ctx)
+    {
+        receiver.Emit(ctx);
+        ctx.IL.Add(CilOpCodes.Castclass, TypeToken(interfaceType));
+    }
 }

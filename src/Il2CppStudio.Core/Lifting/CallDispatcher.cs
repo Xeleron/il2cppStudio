@@ -55,7 +55,6 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
 
         var definition = sym.Metadata.TypeDefinitions[iface];
         if ((definition.Flags & (uint)System.Reflection.TypeAttributes.Interface) == 0
-            || emitter.Mem.TypeDefOf(receiverType) != iface
             || VTableResolver.Resolve(sym.Metadata, iface, (int)slot, sym.Registration, sym.Names) is not
                 { MethodIndex: >= 0 and var methodIndex, SpecIndex: < 0 })
             return -1;
@@ -70,7 +69,12 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             : null;
         var comparer = SignatureComparer.Default;
         if (definition.GenericContainerIndex >= 0
-            && (interfaceType is null || ContainsGenericParameter(interfaceType) || !comparer.Equals(interfaceType, receiverType)))
+            && (interfaceType is null || ContainsGenericParameter(interfaceType) || emitter.Mem.TypeDefOf(interfaceType) != iface))
+            return -1;
+        var dispatchType = (TypeSignature?)interfaceType ?? emitter.Stubs.TypeRefFor(emitter.Module, iface)?.ToTypeSignature(false);
+        if (dispatchType is null) return -1;
+        var castReceiver = !comparer.Equals(receiverType, dispatchType);
+        if (castReceiver && !InterfaceInvokePair.HasRegisteredSlot(sym, emitter, receiverType, dispatchType, (int)slot))
             return -1;
 
         Span<Register> sources = stackalloc Register[3];
@@ -96,7 +100,8 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             args[pos] = value;
         }
 
-        if (!emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, args)) return -1;
+        var dispatchReceiver = castReceiver ? new InterfaceCastExpr(receiver, dispatchType) : receiver;
+        if (!emitter.Emit(ctx, methodIndex, -1, dispatchReceiver, interfaceType, args)) return -1;
         Elided++;
         return indirect;
     }
