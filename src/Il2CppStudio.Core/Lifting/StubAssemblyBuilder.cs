@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using AsmResolver;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Builder;
@@ -48,7 +50,7 @@ public sealed class NativeIntrinsics
 /// </summary>
 public sealed class StubAssemblyBuilder
 {
-    /// <summary>The ECMA standard public key blob: the only well-formed key a stub can carry without the original key material.</summary>
+    private const ulong EcmaPublicKeyToken = 0x89E03419655C7AB7;
     private static readonly byte[] EcmaPublicKey =
         [0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0];
 
@@ -215,11 +217,8 @@ public sealed class StubAssemblyBuilder
         var corlib = MakeAssemblyRef(_md.Assemblies.FirstOrDefault(a => _md.GetString(a.NameIndex) == "mscorlib"), "mscorlib");
         var module = new ModuleDefinition(ImageName(imageIndex), corlib);
         var assembly = new AssemblyDefinition(asmName, new Version(Math.Max(0, asmDef.Major), Math.Max(0, asmDef.Minor), Math.Max(0, asmDef.Build), Math.Max(0, asmDef.Revision)));
-        // The Assembly table's PublicKey column must hold a complete key blob, but IL2CPP metadata only carries
-        // the 8-byte public key token. Writing that token there produced strong-named-looking stubs that every
-        // reader rejects (MSBuild: "Invalid assembly public key"), so generated projects could not build. Stubs
-        // are compile-time references only; carrying the ECMA standard key keeps the file valid for readers that
-        // insist on a well-formed blob without claiming the original (unrecoverable) signature.
+        // Keep the synthetic identity used by the lifter's resolution context. The exported project
+        // reference can take the original key after the stub's signatures have been resolved and written.
         if (asmDef.PublicKeyToken != 0)
         {
             assembly.PublicKey = EcmaPublicKey;
@@ -1365,6 +1364,23 @@ public sealed class StubAssemblyBuilder
         if (!ctx.AssemblyReferences.Contains(r)) ctx.AssemblyReferences.Add(r);
         _asmRefCache[(ctx, imageIndex)] = r;
         return r;
+    }
+
+    internal byte[]? GetVerifiedAssemblyPublicKey(int imageIndex)
+    {
+        var assembly = _md.Assemblies.FirstOrDefault(a => a.ImageIndex == imageIndex);
+        if (assembly.PublicKeyToken == 0) return null;
+        if (assembly.PublicKeyToken == EcmaPublicKeyToken) return EcmaPublicKey;
+
+        const int headerSize = 12;
+        var key = _md.GetAssemblyPublicKey(assembly.PublicKeyIndex);
+        if (key.Length <= headerSize || key[headerSize] != 0x06
+            || BinaryPrimitives.ReadUInt32LittleEndian(key[8..]) != key.Length - headerSize)
+            return null;
+
+        Span<byte> digest = stackalloc byte[SHA1.HashSizeInBytes];
+        SHA1.HashData(key, digest);
+        return BinaryPrimitives.ReadUInt64BigEndian(digest[^8..]) == assembly.PublicKeyToken ? key.ToArray() : null;
     }
 
     private static AssemblyReference MakeAssemblyRef(Il2CppAssemblyDefinition asm, string name)

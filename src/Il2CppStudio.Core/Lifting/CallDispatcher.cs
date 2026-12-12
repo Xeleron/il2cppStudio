@@ -178,17 +178,12 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             || ContainsGenericParameter(delegateType))
             return -1;
 
-        var delegateDef = emitter.Mem.TypeDefOf(delegateType);
-        if (delegateDef < 0) return -1;
-        var defined = sym.Metadata.TypeDefinitions[delegateDef];
-        var invokeMethods = Enumerable.Range(defined.MethodStart, defined.MethodCount)
-            .Where(i => emitter.Stubs.GetMethodDef(i) is { IsStatic: false, Name.Value: "Invoke", DeclaringType.BaseType.FullName: "System.MulticastDelegate" })
-            .Take(2).ToArray();
-        if (invokeMethods.Length != 1 || emitter.Stubs.GetMethodDef(candidates[0].MethodIndex)?.Signature is not { } ctorSignature)
+        var invokeMethod = DelegateInvokeMethod(delegateType);
+        if (invokeMethod < 0 || emitter.Stubs.GetMethodDef(candidates[0].MethodIndex)?.Signature is not { } ctorSignature)
             return -1;
 
         var invoke = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
-            invokeMethods[0], -1, classArgsOverride: (delegateType as GenericInstanceTypeSignature)?.TypeArguments.ToArray());
+            invokeMethod, -1, classArgsOverride: (delegateType as GenericInstanceTypeSignature)?.TypeArguments.ToArray());
         var target = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module, usage.Index, -1);
         var comparer = SignatureComparer.Default;
         if (!comparer.Equals(invoke.ReturnType, target.ReturnType) || !invoke.Parameters.SequenceEqual(target.Parameters, comparer)
@@ -210,6 +205,136 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             var actual = emitter.Mem.TypeDefOf(value.Type);
             return actual == declaringType || emitter.Mem.IsStrictDerivedFrom(actual, declaringType);
         }
+    }
+
+    private int DelegateInvokeMethod(TypeSignature type)
+    {
+        var typeIndex = emitter.Mem.TypeDefOf(type);
+        if ((uint)typeIndex >= (uint)sym.Metadata.TypeDefinitions.Length) return -1;
+
+        var definition = sym.Metadata.TypeDefinitions[typeIndex];
+        var invoke = -1;
+        for (var index = definition.MethodStart; index < definition.MethodStart + definition.MethodCount; index++)
+        {
+            var method = sym.Metadata.Methods[index];
+            if (sym.Metadata.GetString(method.NameIndex) != "Invoke"
+                || emitter.Stubs.GetMethodDef(index) is not
+                    { IsStatic: false, DeclaringType.BaseType.FullName: "System.MulticastDelegate" })
+                continue;
+            if (invoke >= 0) return -1;
+            invoke = index;
+        }
+        return invoke;
+    }
+
+    internal bool TryEmitDelegateInvocation(EmitContext ctx, in Instruction ins, Func<Register, long, Expr?> memoryBase,
+        bool resultUsed = false, TypeSignature? tailReturnType = null)
+    {
+        if (IsIteratorMoveNext || ArgumentLocations.Abi != NativeAbi.Win64
+            || regs.Get(Register.RCX) is not FieldExpr methodCode || !IsDelegateField(methodCode, "method_code")
+            || methodCode.Instance is not ((ArgExpr or LocalExpr or FieldExpr) and { Type: { } receiverType })
+            || !HasScopedDelegateArguments(receiverType))
+            return false;
+
+        var receiver = methodCode.Instance;
+        var target = ins.Op0Kind switch
+        {
+            OpKind.Register => regs.Get(ins.Op0Register),
+            OpKind.Memory when !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None
+                && memoryBase(ins.MemoryBase, (long)ins.MemoryDisplacement64) is { } instance =>
+                emitter.Mem.Load(instance, null, 1, (long)ins.MemoryDisplacement64, sizeof(long)),
+            _ => null,
+        };
+        if (target is not FieldExpr invokePointer || !IsDelegateField(invokePointer, "invoke_impl")
+            || !RegisterTracker.AreStructurallyEqual(invokePointer.Instance, receiver))
+            return false;
+
+        var methodIndex = DelegateInvokeMethod(receiverType);
+        if (methodIndex < 0) return false;
+        var generic = receiverType as GenericInstanceTypeSignature;
+        var definition = sym.Metadata.Methods[methodIndex];
+        var container = sym.Metadata.TypeDefinitions[definition.DeclaringType].GenericContainerIndex;
+        if (definition.GenericContainerIndex >= 0 || definition.ParameterCount > 2
+            || container >= 0 && (generic is null || (uint)container >= (uint)sym.Metadata.GenericContainers.Length
+                || generic.TypeArguments.Count != sym.Metadata.GenericContainers[container].TypeArgc))
+            return false;
+        var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
+            methodIndex, -1, classArgsOverride: generic?.TypeArguments.ToArray());
+        var returnKind = Expr.KindOf(shape.ReturnType);
+        if (shape.HasReturnBuffer || shape.ReturnType is ByReferenceTypeSignature
+            || returnKind is not (ValueKind.Void or ValueKind.Ref or ValueKind.I4 or ValueKind.I8)
+            || resultUsed && returnKind == ValueKind.Void
+            || tailReturnType is not null && !SignatureComparer.Default.Equals(tailReturnType, shape.ReturnType)
+            || ArgumentLocations.ReadHelperArg(regs, shape.FirstParameterPosition + shape.Parameters.Count) is not FieldExpr methodInfo
+            || !IsDelegateField(methodInfo, "method")
+            || !RegisterTracker.AreStructurallyEqual(methodInfo.Instance, receiver))
+            return false;
+
+        var args = new Expr[shape.Parameters.Count];
+        for (var i = 0; i < args.Length; i++)
+        {
+            var parameter = shape.Parameters[i];
+            if (parameter is ByReferenceTypeSignature
+                || Expr.KindOf(parameter) is not (ValueKind.Ref or ValueKind.I4 or ValueKind.I8))
+                return false;
+            var value = ArgumentLocations.ReadHelperArg(regs, shape.FirstParameterPosition + i);
+            if (!SignatureComparer.Default.Equals(value.Type, parameter)
+                && !(value is ConstExpr literal && (parameter.ElementType switch
+                {
+                    ElementType.Boolean => literal.Value is 0 or 1,
+                    ElementType.I4 => literal.Kind == ValueKind.I4 || literal.Value is >= int.MinValue and <= int.MaxValue,
+                    _ => false,
+                })))
+                return false;
+            args[i] = value;
+        }
+
+        return emitter.Emit(ctx, methodIndex, -1, receiver, generic, args);
+
+        static bool IsDelegateField(FieldExpr field, string name) =>
+            field.Field.Name == name && field.Field.DeclaringType?.FullName == "System.Delegate";
+    }
+
+    private bool HasScopedDelegateArguments(TypeSignature type)
+    {
+        if (!ContainsGenericParameter(type)) return true;
+        if (type is not GenericInstanceTypeSignature generic || emitter.Stubs.GetMethodDef(CurrentMethodIndex) is not { } caller)
+            return false;
+        foreach (var argument in generic.TypeArguments)
+        {
+            if (!ContainsGenericParameter(argument)) continue;
+            if (argument is not GenericParameterSignature parameter) return false;
+            var scope = parameter.ParameterType == GenericParameterType.Type ? caller.DeclaringType?.GenericParameters : caller.GenericParameters;
+            if (scope is null || (uint)parameter.Index >= (uint)scope.Count || !scope[parameter.Index].HasReferenceTypeConstraint)
+                return false;
+        }
+        return true;
+    }
+
+    internal bool TryEmitRgctxTailCall(EmitContext ctx, in Instruction ins, TypeSignature returnType)
+    {
+        if (IsIteratorMoveNext || ArgumentLocations.Abi != NativeAbi.Win64
+            || regs.Get(ins.Op0Register) is not MarkerExpr { Marker: MarkerKind.MethodPointer,
+                Base: MarkerExpr { Usage: { Kind: Registration.MetadataUsageKind.MethodRef, Index: var specIndex } } methodInfo }
+            || !ReferenceEquals(regs.Get(Register.RDX), methodInfo)
+            || (uint)specIndex >= (uint)sym.Registration.MethodSpecs.Count)
+            return false;
+
+        var methodIndex = sym.Registration.MethodSpecs[specIndex].MethodDefinitionIndex;
+        if ((uint)methodIndex >= (uint)sym.Metadata.Methods.Length) return false;
+        var method = sym.Metadata.Methods[methodIndex];
+        var receiver = regs.Get(Register.RCX);
+        if (method.ParameterCount != 0 || method.GenericContainerIndex >= 0
+            || receiver is not ((ArgExpr or LocalExpr or FieldExpr) and { Type: GenericInstanceTypeSignature generic })
+            || generic.IsValueType || emitter.Mem.TypeDefOf(generic) != method.DeclaringType)
+            return false;
+
+        // The target and hidden argument are the pointer and metadata from the same RGCTX entry.
+        // The receiver supplies the class instantiation in the calling method's generic scope.
+        var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
+            methodIndex, specIndex, classArgsOverride: generic.TypeArguments.ToArray());
+        return !shape.IsStatic && !shape.HasReturnBuffer && SignatureComparer.Default.Equals(returnType, shape.ReturnType)
+            && emitter.Emit(ctx, methodIndex, specIndex, receiver, generic, []);
     }
 
     /// <summary>Fuses a MethodInfo lookup consumed immediately by a delegate constructor in the same block.</summary>
@@ -328,12 +453,15 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                     }
                     // This address aliases several members and the proposed instance argument is zero.
                     // Keep the call opaque when the static field proof fails.
-                    return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind);
+                    return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call);
                 }
                 if (emitter.Emit(ctx, s.MethodIndex, s.MethodSpecIndex, null)) return false;
             }
-            return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind);
+            return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call);
         }
+
+        if (ins.FlowControl == FlowControl.IndirectCall
+            && TryEmitDelegateInvocation(ctx, ins, memoryBase, resultUsed: returnValueUsed == true)) return false;
 
         if (ins.Op0Kind == OpKind.Memory && !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None)
         {
@@ -433,9 +561,10 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         return impl != target && sym.Map.SymbolAt(impl) is not null ? impl : target;
     }
 
-    private bool HandleUnknown(EmitContext ctx, ulong target, ulong ip, bool resultNullTested, ValueKind? tailFloatKind)
+    private bool HandleUnknown(EmitContext ctx, ulong target, ulong ip, bool resultNullTested, ValueKind? tailFloatKind, bool isCall)
     {
-        if (helperMap?.InterfaceTailArity(target) is >= 0 and var arity && TryEmitInterfaceTailCall(ctx, arity))
+        if (helperMap?.InterfaceTailArity(target) is >= 0 and var arity
+            && (arity < 2 || isCall && !IsIteratorMoveNext) && TryEmitInterfaceTailCall(ctx, arity))
             return false;
         if (helperMap is not null
             && helperMap.KindOf(target) is Runtime.RuntimeHelperKind.IfaceSlotTailCall or Runtime.RuntimeHelperKind.VirtSlotCall
@@ -605,6 +734,31 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         if (shape.IsStatic || shape.HasReturnBuffer || shape.ReturnType is ByReferenceTypeSignature or GenericParameterSignature)
             return false;
         if (arity == 0) return emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, null);
+
+        if (arity == 2)
+        {
+            if (shape.ReturnType.ElementType != ElementType.Void
+                || shape.Parameters[1].ElementType != ElementType.Boolean
+                || shape.Parameters[0] is ByReferenceTypeSignature || ContainsGenericParameter(shape.Parameters[0])
+                || Expr.KindOf(shape.Parameters[0]) is not (ValueKind.Ref or ValueKind.I4 or ValueKind.I8)
+                || !ArgumentLocations.TryReadHelperArg(regs, 3, out var first)
+                || !SignatureComparer.Default.Equals(first.Type, shape.Parameters[0]))
+                return false;
+
+            var second = regs.GetSlot(regs.SlotKey(4 * sizeof(long)));
+            if (second is not ConstExpr { Value: 0 or 1, FromFloatBits: false }
+                && second?.Type?.ElementType != ElementType.Boolean)
+                return false;
+
+            var dispatchType = (TypeSignature?)interfaceType ?? emitter.Stubs.TypeRefFor(emitter.Module, iface.Index)?.ToTypeSignature(false);
+            if (dispatchType is null || receiver.Type is not { } receiverType) return false;
+            if (!SignatureComparer.Default.Equals(receiverType, dispatchType))
+            {
+                if (!InterfaceInvokePair.HasRegisteredSlot(sym, emitter, receiverType, dispatchType, (int)slot)) return false;
+                receiver = new InterfaceCastExpr(receiver, dispatchType);
+            }
+            return emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, [first, second!]);
+        }
 
         if (shape.ReturnType.ElementType != AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Void
             || shape.Parameters[0] is ByReferenceTypeSignature or GenericParameterSignature

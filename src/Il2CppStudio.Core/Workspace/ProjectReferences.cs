@@ -394,7 +394,8 @@ public static class ProjectReferences
         var image = ws.Stubs.FindImage(dep.ImageName);
         if (image >= 0 && ws.Decompiler.GetStubImage(image) is { } bytes)
         {
-            WriteAtomic(target, referencesDir, ReferencePublicizer.Publicize(bytes, SkipPublicizingFor(ws.Model, dep.Name)));
+            var key = ws.Stubs.GetVerifiedAssemblyPublicKey(image);
+            WriteAtomic(target, referencesDir, ReferencePublicizer.Publicize(bytes, SkipPublicizingFor(ws.Model, dep.Name), key));
             return target;
         }
         return File.Exists(target) ? target : null;

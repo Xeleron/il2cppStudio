@@ -7,6 +7,7 @@ namespace Il2CppStudio.Core.Lifting;
 /// <summary>Emits the CIL return for a native <c>ret</c>: RAX / XMM0 / the hidden return-buffer local, or void.</summary>
 public sealed class ReturnEmitter(MethodShape shape, RegisterTracker regs, EntryState entry, MemoryResolver? mem = null)
 {
+    internal TypeSignature ReturnType => shape.ReturnType;
     internal ValueKind? ScalarFloatKind => MethodShape.IsFloat(shape.ReturnType) ? Expr.KindOf(shape.ReturnType) : null;
 
     public void Emit(EmitContext ctx)

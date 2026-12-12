@@ -379,6 +379,24 @@ public sealed class GlobalMetadata : IDisposable
         return s;
     }
 
+    /// <summary>Assembly public keys are length-prefixed ECMA-335 blobs in the identifier heap.</summary>
+    internal ReadOnlySpan<byte> GetAssemblyPublicKey(int index)
+    {
+        var heap = GetSectionBytes("string").Span;
+        if (index <= 0 || index >= heap.Length) return [];
+
+        var blob = heap[index..];
+        var first = blob[0];
+        var (length, prefix) = first switch
+        {
+            < 0x80 => ((int)first, 1),
+            < 0xC0 when blob.Length >= 2 => (((first & 0x3F) << 8) | blob[1], 2),
+            < 0xE0 when blob.Length >= 4 => (((first & 0x1F) << 24) | (blob[1] << 16) | (blob[2] << 8) | blob[3], 4),
+            _ => (0, 0),
+        };
+        return length > 0 && length <= blob.Length - prefix ? blob.Slice(prefix, length) : [];
+    }
+
     /// <summary>A C# string literal used by game code (ldstr).</summary>
     public string GetStringLiteral(int index)
     {

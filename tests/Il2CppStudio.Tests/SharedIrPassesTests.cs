@@ -156,14 +156,16 @@ public sealed class SharedIrPassesTests
     }
 
     [Theory]
-    [InlineData("498BE9", "4C8B4008", "488BD5", 1)]
-    [InlineData("0F1F00", "488B5008", "4C8B00", 0)]
-    [InlineData("498BEA", "4C8B4008", "488BD5", -1)]
-    public void Win64InterfaceTail_RequiresTheForwardedArgumentToComeFromR9(
-        string captureArgument, string loadMethodInfo, string bindArgument, int expectedArity)
+    [InlineData("", "498BE9", "4C8B4008", "488BD5", 1)]
+    [InlineData("", "0F1F00", "488B5008", "4C8B00", 0)]
+    [InlineData("", "498BEA", "4C8B4008", "488BD5", -1)]
+    [InlineData("574883EC20498BF8", "498BE9", "4C8B4808", "488BD5440FB6442450", 2)]
+    [InlineData("574883EC20498BF8", "498BE9", "4C8B4808", "488BD5440FB6442448", -1)]
+    public void Win64InterfaceTail_RequiresForwardingFromTheIncomingArgumentLocations(
+        string frame, string captureArgument, string loadMethodInfo, string bindArgument, int expectedArity)
     {
         var code = Convert.FromHexString(
-            captureArgument
+            frame + captureArgument
             + "450FB7982E010000" // movzx r11d, word ptr [r8+12Eh]
             + "4D8B90B0000000"   // mov r10, [r8+0B0h]
             + "48C1E004"         // shl rax, 4

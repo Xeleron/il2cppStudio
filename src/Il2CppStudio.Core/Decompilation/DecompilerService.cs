@@ -1,5 +1,8 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Reflection;
 using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using ICSharpCode.Decompiler;
@@ -100,6 +103,7 @@ public sealed class DecompilerService : IDisposable
             // Both passes are idempotent and run again in the hygiene stage below.
             Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model);
             Transforms.CompileFixups.UnwrapRefArgumentsToValueParameters(tree, compilation);
+            Transforms.CallBindingRepair.RestorePublicBooleanForwarders(tree, HasPublicBooleanForwarder);
             // Identity reinterpretations of already-long values drop here, while the
             // resolution annotations the gate reads are still on the original nodes.
             Transforms.NativeEscapeSanitizer.DropIdentityReinterprets(tree);
@@ -211,6 +215,7 @@ public sealed class DecompilerService : IDisposable
         // so the temp is materialized again on the tree that is about to be printed.
         Transforms.CompileFixups.MaterializeRefArguments(tree);
         Transforms.CompileFixups.DropHiddenStateMachineCalls(tree);
+        if (annotate) Transforms.CallBindingRepair.RestoreDelegateReceivers(tree);
         var writer = new StringWriter();
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.InsertParenthesesVisitor { InsertParenthesesForReadability = true });
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.CSharpOutputVisitor(
@@ -1042,6 +1047,49 @@ public sealed class DecompilerService : IDisposable
     private static string AsmResolverName(ITypeDefinition type) => type.DeclaringTypeDefinition is { } outer
         ? AsmResolverName(outer) + "/" + type.Name
         : type.Namespace.Length == 0 ? type.Name : type.Namespace + "." + type.Name;
+
+    private bool HasPublicBooleanForwarder(IMethod method)
+    {
+        if (method.DeclaringTypeDefinition is not { TypeParameterCount: 0 } type
+            || method.ParentModule?.AssemblyName is not { } name || !BclReferenceProvider.IsBclAssembly(name)
+            || LoadBcl(name) is not { } file
+            || TypeMapFor(file).GetValueOrDefault(type.ReflectionName) is not { IsNil: false } handle)
+            return false;
+
+        var metadata = file.Metadata;
+        var methods = metadata.GetTypeDefinition(handle).GetMethods();
+        var target = default(MethodDefinitionHandle);
+        foreach (var candidate in methods)
+        {
+            var definition = metadata.GetMethodDefinition(candidate);
+            if ((definition.Attributes & MethodAttributes.MemberAccessMask) != MethodAttributes.Family
+                || !metadata.StringComparer.Equals(definition.Name, method.Name)
+                || !metadata.GetBlobBytes(definition.Signature).AsSpan().SequenceEqual((ReadOnlySpan<byte>)[0x20, 1, 0x01, 0x02]))
+                continue;
+            if (!target.IsNil) return false;
+            target = candidate;
+        }
+        if (target.IsNil) return false;
+
+        foreach (var candidate in methods)
+        {
+            var definition = metadata.GetMethodDefinition(candidate);
+            var access = definition.Attributes;
+            if ((access & MethodAttributes.MemberAccessMask) != MethodAttributes.Public
+                || (access & (MethodAttributes.Virtual | MethodAttributes.Final)) == MethodAttributes.Virtual
+                || definition.RelativeVirtualAddress == 0
+                || !metadata.StringComparer.Equals(definition.Name, method.Name)
+                || !metadata.GetBlobBytes(definition.Signature).AsSpan().SequenceEqual((ReadOnlySpan<byte>)[0x20, 0, 0x01]))
+                continue;
+
+            // Only a wrapper that performs precisely ldarg.0; ldc.i4.1; callvirt target; ret is equivalent.
+            var body = file.Reader.GetMethodBody(definition.RelativeVirtualAddress).GetILContent().AsSpan();
+            if (body is [0x02, 0x17, 0x6F, _, _, _, _, 0x2A]
+                && BinaryPrimitives.ReadInt32LittleEndian(body[3..]) == MetadataTokens.GetToken(target))
+                return true;
+        }
+        return false;
+    }
 
     private (ReflectionDisassembler, StringWriter) NewDisassembler(MetadataFile file, CancellationToken ct = default)
     {

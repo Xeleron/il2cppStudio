@@ -28,13 +28,20 @@ public static class FactoryCallSites
             var index = declIndex + 1;
             Statement? Next() => index < siblings.Count ? siblings[index++] : null;
             Expression? receiver = null;
+            var capturedLocal = false;
             var cursor = Next();
             while (cursor is ExpressionStatement { Expression: AssignmentExpression { Left: MemberReferenceExpression { Target: IdentifierExpression id } m } a }
                    && id.Identifier == v.Name)
             {
                 var param = m.MemberName.StartsWith("<>3__", StringComparison.Ordinal) ? m.MemberName[5..] : m.MemberName;
                 if (m.MemberName is StateMachineInfo.StateField) { }
-                else if (m.MemberName is StateMachineInfo.ThisField && a.Right is ThisReferenceExpression) { receiver = a.Right; }
+                else if (m.MemberName is StateMachineInfo.ThisField
+                    && (a.Right is ThisReferenceExpression
+                        || a.Right is IdentifierExpression && a.Right.Annotation<ILVariableResolveResult>() is not null))
+                {
+                    receiver = a.Right;
+                    capturedLocal = receiver is IdentifierExpression;
+                }
                 else if (m.MemberName is StateMachineInfo.ThisField) break;
                 else if (parameters.Contains(param)) args[param] = a.Right;
                 else break;
@@ -83,6 +90,14 @@ public static class FactoryCallSites
                 && !block.Descendants.OfType<AssignmentExpression>().Any(a => a.Left is IdentifierExpression l && l.Identifier == orphan.Identifier))
                 uses.Add(orphan);
             if (uses.Count != 1) continue;
+            // A local can hold a different value when the iterator eventually gets used. An
+            // immediately yielded machine uses the receiver captured in its setup above.
+            if (capturedLocal && (cursor is not YieldReturnStatement yield || yield.Expression != uses[0]
+                || oce.Arguments.Count != 1 || oce.Arguments.Single() is not PrimitiveExpression { Value: 0 }
+                || setup.Any(s => s is ExpressionStatement { Expression: AssignmentExpression
+                    { Left: MemberReferenceExpression { MemberName: StateMachineInfo.StateField }, Right: not PrimitiveExpression { Value: 0 } } })
+                || args.Values.Any(a => a is not (IdentifierExpression or PrimitiveExpression or NullReferenceExpression))))
+                continue;
 
             Expression target = receiver is null or ThisReferenceExpression
                 ? new IdentifierExpression(factory.Name)

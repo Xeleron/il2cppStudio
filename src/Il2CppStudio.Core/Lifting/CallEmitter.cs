@@ -341,9 +341,11 @@ public sealed class CallEmitter(
         ModuleDefinition module, int methodIndex, int specIndex)
     {
         if (shape.IsStatic || thisValue is null) return false;
-        var baseMr = target as MemberReference ?? (target as MethodSpecification)?.Method as MemberReference;
-        if (baseMr?.Parent is not TypeSpecification { Signature: GenericInstanceTypeSignature targetGen }) return false;
-
+        var baseMethod = target is MethodSpecification methodSpec ? methodSpec.Method : target;
+        if (baseMethod?.Signature is not MethodSignature signature) return false;
+        var targetGen = baseMethod.DeclaringType is TypeSpecification { Signature: GenericInstanceTypeSignature instantiation }
+            ? instantiation
+            : null;
         var declTd = md.Methods[methodIndex].DeclaringType;
         var recvType = thisValue switch
         {
@@ -356,7 +358,7 @@ public sealed class CallEmitter(
         GenericInstanceTypeSignature? matchingRecvGen = null;
         if (recvType is GenericInstanceTypeSignature gi && mem.TypeDefOf(gi) == declTd)
             matchingRecvGen = gi;
-        else
+        else if (targetGen is not null)
         {
             var curTd = mem.TypeDefOf(recvType);
             for (var hop = 0; hop < 16 && (uint)curTd < (uint)md.TypeDefinitions.Length; hop++)
@@ -374,13 +376,23 @@ public sealed class CallEmitter(
             }
         }
 
-        if (matchingRecvGen is null
-            || (HasOpenGenericParam(matchingRecvGen) && thisValue is not (ArgExpr { Parameter.Index: -1 } or NewObjExpr))
+        if (matchingRecvGen is null) return false;
+        if (targetGen is null)
+        {
+            // A bare generic owner carries no class arguments. A receiver of that exact closed type
+            // provides the arguments without importing its definition's parameters into the caller.
+            var container = md.TypeDefinitions[declTd].GenericContainerIndex;
+            if ((uint)container >= (uint)md.GenericContainers.Length
+                || matchingRecvGen.TypeArguments.Count != md.GenericContainers[container].TypeArgc
+                || HasOpenGenericParam(matchingRecvGen))
+                return false;
+        }
+        else if ((HasOpenGenericParam(matchingRecvGen) && thisValue is not (ArgExpr { Parameter.Index: -1 } or NewObjExpr))
             || matchingRecvGen.TypeArguments.Count != targetGen.TypeArguments.Count
             || SignatureComparer.Default.Equals(targetGen, matchingRecvGen))
             return false;
 
-        var rebound = new MemberReference(new TypeSpecification(matchingRecvGen), baseMr.Name, baseMr.Signature as MemberSignature);
+        var rebound = new MemberReference(new TypeSpecification(matchingRecvGen), baseMethod.Name, signature);
         target = target is MethodSpecification ms
             ? new MethodSpecification(rebound, ms.Signature)
             : rebound;

@@ -573,7 +573,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             var refUniform = KeepHomeSlotsEnabled
                 && vals.Any(v => v.Kind == ValueKind.Ref)
                 && vals.All(v => v.Kind == ValueKind.Ref || v is ConstExpr { Value: 0 })
-                && vals.Where(v => v is not ConstExpr).Select(v => v.Type).Distinct(SignatureComparer.Default).Count() <= 1;
+                && vals.Where(v => v is not ConstExpr).Select(v => v.Type!).Distinct(SignatureComparer.Default).Count() <= 1;
             if (ArgumentLocations.Abi != NativeAbi.Win32 && (!allDone || !(scalarUniform || refUniform)))
                 continue;
 

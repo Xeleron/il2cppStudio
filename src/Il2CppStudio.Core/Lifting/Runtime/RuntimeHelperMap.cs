@@ -730,20 +730,64 @@ public sealed class RuntimeHelperMap
             return -1;
 
         // The helper installs MethodInfo in the argument register after the last forwarded value.
-        // A nullary helper puts it directly in RDX. A one-argument helper moves it to R8.
         if (IsMethodInfoLoad(body[lastRdx], Register.RDX)) return 0;
         var lastR8 = Array.FindLastIndex(body, tail - 1, ins => Writes(ins, Register.R8));
-        if (lastR8 < 0 || !IsMethodInfoLoad(body[lastR8], Register.R8)
-            || body[lastRdx] is not { Op1Kind: OpKind.Register, Op1Register: var saved }
+        if (lastR8 < 0 || body[lastRdx] is not { Op1Kind: OpKind.Register, Op1Register: var saved }
             || saved is not (Register.RBX or Register.RBP or Register.RDI or Register.RSI or >= Register.R12 and <= Register.R15))
             return -1;
 
         var capture = Array.FindLastIndex(body, lastRdx - 1, ins => Writes(ins, saved));
-        return capture >= 0
-            && body[capture] is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op0Register: var dst,
-                Op1Kind: OpKind.Register, Op1Register: Register.R9 } && dst == saved
-            && !body.Take(capture).Any(ins => ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall || Writes(ins, Register.R9))
-            ? 1 : -1;
+        if (capture < 0 || body[capture] is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op0Register: var dst,
+                Op1Kind: OpKind.Register, Op1Register: Register.R9 } || dst != saved
+            || body.Take(capture).Any(ins => ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall || Writes(ins, Register.R9)))
+            return -1;
+        if (IsMethodInfoLoad(body[lastR8], Register.R8)) return 1;
+
+        // A two-argument wrapper can forward its fifth incoming argument as a byte to R8D, and
+        // install MethodInfo in R9. Prove the stack load addresses the incoming argument home.
+        var lastR9 = Array.FindLastIndex(body, tail - 1, ins => Writes(ins, Register.R9));
+        var lastRcx = Array.FindLastIndex(body, tail - 1, ins => Writes(ins, Register.RCX));
+        if (lastR9 < 0 || !IsMethodInfoLoad(body[lastR9], Register.R9)
+            || lastRcx < 1 || body[lastRcx] is not { Mnemonic: Mnemonic.Mov, Op0Register: Register.RCX,
+                Op1Kind: OpKind.Register, Op1Register: var savedReceiver }
+            || savedReceiver == saved
+            || savedReceiver is not (Register.RBX or Register.RBP or Register.RDI or Register.RSI or >= Register.R12 and <= Register.R15)
+            || body[lastR8] is not { Mnemonic: Mnemonic.Movzx, Op0Register: Register.R8D, Op1Kind: OpKind.Memory,
+                MemoryBase: Register.RSP, MemoryIndex: Register.None, MemorySize: MemorySize.UInt8 }
+            || body[tail] is not { Mnemonic: Mnemonic.Jmp, Op0Kind: OpKind.Memory, MemoryBase: Register.RAX,
+                MemoryIndex: Register.None, MemoryDisplacement64: 0 })
+            return -1;
+
+        var receiverCapture = Array.FindLastIndex(body, lastRcx - 1, ins => Writes(ins, savedReceiver));
+        var firstBind = Math.Min(Math.Min(lastR8, lastR9), Math.Min(lastRcx, lastRdx));
+        if (receiverCapture < 0 || body[receiverCapture] is not { Mnemonic: Mnemonic.Mov,
+                Op1Kind: OpKind.Register, Op1Register: Register.R8 }
+            || body.Take(receiverCapture).Any(ins => ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall || Writes(ins, Register.R8))
+            || body.Any(ins => ins.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
+                && ins.NearBranchTarget > body[firstBind].IP && ins.NearBranchTarget <= body[tail].IP))
+            return -1;
+
+        const int fifthArgument = 0x28; // return address and four Win64 register homes
+        var frameSize = 0L;
+        var inPrologue = true;
+        for (var i = 0; i < lastR8; i++)
+        {
+            var ins = body[i];
+            if (ins.FlowControl != FlowControl.Next) inPrologue = false;
+            if (inPrologue && ins is { Mnemonic: Mnemonic.Push, Op0Kind: OpKind.Register }) frameSize += 8;
+            else if (inPrologue && ins is { Mnemonic: Mnemonic.Sub, Op0Register: Register.RSP,
+                Op1Kind: OpKind.Immediate8to64 or OpKind.Immediate32to64 } && (long)ins.GetImmediate(1) > 0)
+                frameSize += (long)ins.GetImmediate(1);
+            else if (ins.FlowControl == FlowControl.Call) continue; // the slow lookup returns at the same stack depth
+            else if (Writes(ins, Register.RSP)) return -1;
+
+            foreach (var use in factory.GetInfo(ins).GetUsedMemory())
+                if (use.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite
+                    && (use.Base != Register.RSP || use.Index != Register.None
+                        || (long)use.Displacement - frameSize + use.MemorySize.GetSize() > fifthArgument))
+                    return -1;
+        }
+        return (long)body[lastR8].MemoryDisplacement64 == frameSize + fifthArgument ? 2 : -1;
     }
 
     private static bool IsMethodInfoLoad(in Instruction ins, Register dest) =>

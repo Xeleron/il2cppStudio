@@ -643,8 +643,16 @@ public sealed class BlockGraph
             && !_indexOfVa.ContainsKey(ins.NearBranchTarget))
         || (ins.FlowControl == FlowControl.IndirectBranch
             && !JumpTables.ContainsKey(i)
-            && ins.Op0Kind == OpKind.Memory
-            && ins.MemoryIndex == Register.None);
+            && (ins.Op0Kind == OpKind.Memory && ins.MemoryIndex == Register.None || IsRegisterTailCandidate(i)));
+
+    // A register jump in an epilogue may forward the incoming arguments without first reading them
+    // explicitly. Preserve those values for the dispatcher, which still has to prove the call target.
+    internal bool IsRegisterTailCandidate(int index) =>
+        ArgumentLocations.Abi == NativeAbi.Win64 && index > 0 && !JumpTables.ContainsKey(index)
+        && Instructions[index] is { FlowControl: FlowControl.IndirectBranch, Op0Kind: OpKind.Register }
+        && Instructions[index - 1] is { Mnemonic: Mnemonic.Add, Op0Register: Register.RSP,
+            Op1Kind: OpKind.Immediate8to64 or OpKind.Immediate32to64 } restore
+        && (long)restore.GetImmediate(1) > 0;
 
     private void RecordInstructionRegisters(int i, in Instruction ins, InstructionInfo info, bool zeroIdiom)
     {

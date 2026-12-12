@@ -1,3 +1,4 @@
+using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 
 namespace Il2CppStudio.Core.Decompilation.Coroutines;
@@ -215,7 +216,13 @@ public static class YieldRewriter
         foreach (var node in body.Descendants.Where(n => n is IdentifierExpression or MemberReferenceExpression { Target: ThisReferenceExpression }).ToList())
         {
             var name = node is IdentifierExpression id ? id.Identifier : ((MemberReferenceExpression)node).MemberName;
-            if (name == StateMachineInfo.ThisField) node.ReplaceWith(new ThisReferenceExpression());
+            if (name == StateMachineInfo.ThisField)
+            {
+                // A captured receiver stored in a nested iterator can give a temporary the same
+                // name as the outer state machine's receiver field. Its binding is still a local.
+                if (node is IdentifierExpression && node.Annotation<ILVariableResolveResult>() is not null) continue;
+                node.ReplaceWith(new ThisReferenceExpression());
+            }
             else if (info.HoistedLocals.TryGetValue(name, out var local)) node.ReplaceWith(new IdentifierExpression(local.Name));
             else if (name.StartsWith("<>3__", StringComparison.Ordinal) && parameters.Contains(name[5..])) node.ReplaceWith(new IdentifierExpression(name[5..]));
             else if (node is MemberReferenceExpression && parameters.Contains(name)) node.ReplaceWith(new IdentifierExpression(name));

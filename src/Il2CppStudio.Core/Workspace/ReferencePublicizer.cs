@@ -13,9 +13,19 @@ namespace Il2CppStudio.Core.Workspace;
 /// </summary>
 public static class ReferencePublicizer
 {
-    public static byte[] Publicize(byte[] image, ISet<string>? skipTypeFullNames = null)
+    public static byte[] Publicize(byte[] image, ISet<string>? skipTypeFullNames = null) =>
+        Publicize(image, skipTypeFullNames, null);
+
+    internal static byte[] Publicize(byte[] image, ISet<string>? skipTypeFullNames, byte[]? publicKey)
     {
         var module = ModuleDefinition.FromBytes(image);
+        // The compiler must see the same identity as the AssemblyRefs in other libraries. The
+        // key carries that identity in a compile-only reference without a strong-name signature.
+        if (publicKey is not null && module.Assembly is { } assembly)
+        {
+            assembly.PublicKey = publicKey;
+            assembly.HasPublicKey = true;
+        }
         // A reference assembly is only ever read for signatures, so its method bodies can go. They have to go before
         // the helper type below: a lifted body calls that type, and a body whose declaring type was removed from the
         // module cannot be serialized (AsmResolver: "Member … was not imported into the module").

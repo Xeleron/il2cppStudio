@@ -1,3 +1,4 @@
+using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Resolver;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.IL;
@@ -9,6 +10,37 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 /// <summary>Preserves the managed call target recorded by ILSpy when shorthand can change C# overload resolution.</summary>
 internal static class CallBindingRepair
 {
+    public static void RestorePublicBooleanForwarders(SyntaxTree tree, Func<IMethod, bool> hasForwarder)
+    {
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (call.Parent is not ExpressionStatement
+                || call.Target is not MemberReferenceExpression { TypeArguments.Count: 0 } target
+                || call.Annotations.OfType<CallInstruction>().FirstOrDefault() is not
+                    { OpCode: OpCode.CallVirt, Method: { Accessibility: Accessibility.Protected, Parameters.Count: 1 } method }
+                || method.Name != target.MemberName
+                || !method.Parameters[0].Type.IsKnownType(KnownTypeCode.Boolean)
+                || !method.ReturnType.IsKnownType(KnownTypeCode.Void)
+                || !method.DeclaringType.Equals(target.Target.Annotation<ResolveResult>()?.Type)
+                || call.Arguments.Count != 1)
+                continue;
+
+            var caller = (call.GetParent<TypeDeclaration>()?.GetSymbol() as ITypeDefinition)
+                ?? (call.GetParent<MethodDeclaration>()?.GetSymbol() as IMethod)?.DeclaringTypeDefinition;
+            if (caller is null || caller.Equals(method.DeclaringType)
+                || caller.GetAllBaseTypes().Any(t => t.Equals(method.DeclaringType)))
+                continue;
+
+            var argument = call.Arguments.Single();
+            var value = argument is NamedArgumentExpression named ? named.Expression : argument;
+            if (value is not PrimitiveExpression { Value: true } || !hasForwarder(method)) continue;
+            argument.Remove();
+            call.RemoveAnnotations<ResolveResult>();
+            call.RemoveAnnotations<CallInstruction>();
+            target.RemoveAnnotations<ResolveResult>();
+        }
+    }
+
     public static void RestoreByRefValueConversions(SyntaxTree tree)
     {
         foreach (var declaration in AstWalk.Collect<VariableDeclarationStatement>(tree))
@@ -29,6 +61,25 @@ internal static class CallBindingRepair
                 var cast = new CastExpression(declaration.Type.Clone(), direction.Expression.Detach());
                 cast.AddAnnotation(instruction);
                 local.Initializer = cast;
+            }
+        }
+    }
+
+    public static void RestoreDelegateReceivers(SyntaxTree tree)
+    {
+        var typeBuilder = new TypeSystemAstBuilder { AlwaysUseGlobal = true };
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (call.Target is MemberReferenceExpression { MemberName: "Invoke",
+                    Target: UnaryOperatorExpression { Operator: UnaryOperatorType.NullConditional } conditional }
+                && conditional.Expression.Annotation<MethodGroupResolveResult>() is not null
+                && call.Annotations.OfType<CallInstruction>().FirstOrDefault() is
+                    { OpCode: OpCode.CallVirt, Method: { Name: "Invoke", DeclaringType: { Kind: TypeKind.Delegate } delegateType } })
+            {
+                // Inlining a delegate local can leave a method group as the receiver of ?.Invoke.
+                // Preserve the typed delegate conversion that made the receiver a value in IL.
+                var conversion = new ObjectCreateExpression(typeBuilder.ConvertType(delegateType), conditional.Expression.Detach());
+                conditional.Expression = conversion;
             }
         }
     }

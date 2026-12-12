@@ -156,6 +156,11 @@ public sealed class BlockLifter(
                     if (EmitTailCall(ctx, ins)) return true;
                     returns.Emit(ctx);
                     return true;
+                case FlowControl.IndirectBranch when graph.IsRegisterTailCandidate(i) && regs.RspDelta == 0
+                    && (calls.TryEmitDelegateInvocation(ctx, ins, (r, _) => regs.Get(r), tailReturnType: returns.ReturnType)
+                        || calls.TryEmitRgctxTailCall(ctx, ins, returns.ReturnType)):
+                    returns.Emit(ctx);
+                    return true;
                 case FlowControl.Interrupt:
                     continue;   // int3 padding / after noreturn calls
             }
@@ -238,6 +243,9 @@ public sealed class BlockLifter(
 
     private bool EmitTailCall(EmitContext ctx, in Instruction ins)
     {
+        if (ins.FlowControl == FlowControl.IndirectBranch
+            && calls.TryEmitDelegateInvocation(ctx, ins, (r, _) => regs.Get(r), tailReturnType: returns.ReturnType))
+            return false;
         if (ArgumentLocations.Abi != NativeAbi.Win32)
             return calls.Handle(ctx, ins, (r, _) => regs.Get(r), tailFloatKind: returns.ScalarFloatKind);
         regs.RspDelta -= 4;

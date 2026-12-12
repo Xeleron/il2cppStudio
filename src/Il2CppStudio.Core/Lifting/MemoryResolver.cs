@@ -199,10 +199,13 @@ public sealed class MemoryResolver
     /// </summary>
     private IFieldDescriptor? FieldRefForLoadedBase(ResolvedField f, TypeSignature? ownerSig)
     {
-        if (ownerSig is GenericInstanceTypeSignature generic && HasConcreteFieldLayout(generic))
-            return FieldRef(f, ownerSig);
         if (_md.Version.Major < 21) return FieldRef(f, ownerSig);
         var field = FieldRef(f);
+        if (ownerSig is GenericInstanceTypeSignature generic
+            && (HasConcreteFieldLayout(generic)
+                || field?.Signature is { FieldType: var fieldType } && ContainsGenericTypeParam(fieldType)
+                    && !ContainsGenericTypeParam(generic) && f.DeclaringTypeDef == TypeDefOf(generic)))
+            return FieldRef(f, ownerSig);
         if (field?.Signature is FieldSignature signature && ContainsGenericTypeParam(signature.FieldType)
             && TypeDefOf(ownerSig) != f.DeclaringTypeDef
             && DeclaringSignature(f.DeclaringTypeDef, ownerSig) is GenericInstanceTypeSignature declaring)
@@ -759,6 +762,9 @@ public sealed class MemoryResolver
         {
             switch (m.Marker)
             {
+                case MarkerKind.MethodInfo when disp == 0 && index is null && size == _ptr
+                    && m.Base is MarkerExpr { Marker: MarkerKind.RgctxData }:
+                    return new MarkerExpr(MarkerKind.MethodPointer, m.Index, $"*({m.Describe()})", m, m.Usage);
                 case MarkerKind.MethodInfo when index is null && size == _ptr && (disp == MethodInfoKlassOffset || (_ptr == 8 && disp is 0x18 or 0x20)):
                 {
                     var declTd = m.Usage is { Kind: MetadataUsageKind.MethodRef } mu && (uint)mu.Index < (uint)_reg.MethodSpecs.Count
@@ -1032,7 +1038,7 @@ public sealed class MemoryResolver
                 _reg.TryGetType(e.Index, out var rc) ? _names.ResolveTypeDefIndex(rc) : -1,
                 $"rgctx_class[{slot}]", usage: new MetadataUsage(0, MetadataUsageKind.TypeInfo, e.Index)),
             Il2CppRgctxDataType.Method => new MarkerExpr(MarkerKind.MethodInfo, e.Index,
-                $"rgctx_method[{slot}]", usage: new MetadataUsage(0, MetadataUsageKind.MethodRef, e.Index)),
+                $"rgctx_method[{slot}]", m, new MetadataUsage(0, MetadataUsageKind.MethodRef, e.Index)),
             _ => null,
         };
     }

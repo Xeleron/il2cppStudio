@@ -1,9 +1,14 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text;
+using AsmResolver.PE.DotNet.Metadata.Tables;
+using AsmResolver.PE.DotNet.StrongName;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
+using Il2CppStudio.Core.IO;
+using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Registration;
 using Il2CppStudio.Core.Workspace;
@@ -74,6 +79,43 @@ public sealed class PreV24MetadataTests
         {
             if (File.Exists(tmp)) File.Delete(tmp);
         }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Export_reference_uses_the_metadata_public_key_only_when_its_token_matches(bool matchingToken)
+    {
+        using var rsa = RSA.Create(1024);
+        var key = new StrongNamePublicKey(rsa.ExportParameters(false)).CreatePublicKeyBlob(AssemblyHashAlgorithm.Sha1);
+        var token = SHA1.HashData(key)[^8..];
+        Array.Reverse(token);
+        if (!matchingToken) token[0] ^= 1;
+        var metadata = BuildSyntheticMetadata(new MetadataVersion(23), out _, publicKey: key,
+            publicKeyToken: BinaryPrimitives.ReadUInt64LittleEndian(token));
+        var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+        using var md = GlobalMetadata.Load(VirtualFileBuffer.FromArray("global-metadata.dat", metadata), sink);
+        var model = MetadataModel.Build(md, sink);
+        var stubs = new StubAssemblyBuilder(md, model, null, new TypeNameService(md, model, null), sink);
+
+        var stub = stubs.GetModule(1);
+        var image = Assert.IsType<byte[]>(stubs.Write(stub));
+        var verifiedKey = stubs.GetVerifiedAssemblyPublicKey(1);
+        var compileReference = ReferencePublicizer.Publicize(image, null, verifiedKey);
+        var assembly = Assert.IsAssignableFrom<AsmResolver.DotNet.AssemblyDefinition>(
+            AsmResolver.DotNet.ModuleDefinition.FromBytes(compileReference).Assembly);
+        if (matchingToken)
+        {
+            Assert.Equal(key, assembly.PublicKey);
+            Assert.Equal(token, assembly.GetPublicKeyToken());
+        }
+        else
+        {
+            Assert.Null(verifiedKey);
+            Assert.Equal("B77A5C561934E089", Convert.ToHexString(assembly.GetPublicKeyToken()!));
+        }
+        var reference = Assert.Single(stubs.GetModule(0).Module.AssemblyReferences, r => r.Name == "mscorlib");
+        Assert.Equal(token, reference.GetPublicKeyToken());
     }
 
     [Theory]
@@ -413,7 +455,8 @@ public sealed class PreV24MetadataTests
 
     // ------------------------------------------------------------------ synthetic fixtures
 
-    private static byte[] BuildSyntheticMetadata(MetadataVersion v, out string expectedLiteral, uint rawMethodToken = 0x06000001u)
+    private static byte[] BuildSyntheticMetadata(MetadataVersion v, out string expectedLiteral,
+        uint rawMethodToken = 0x06000001u, byte[]? publicKey = null, ulong publicKeyToken = 0)
     {
         expectedLiteral = "pre_v24_ok";
 
@@ -439,6 +482,15 @@ public sealed class PreV24MetadataTests
         var sPropScore = AddStr("Score");
         var sEventHit = AddStr("OnHit");
         var sObj = AddStr("Dummy");
+        var publicKeyIndex = 0;
+        if (publicKey is not null)
+        {
+            publicKeyIndex = (int)strStream.Position;
+            Assert.InRange(publicKey.Length, 0x80, 0x3FFF);
+            strStream.WriteByte((byte)(0x80 | (publicKey.Length >> 8)));
+            strStream.WriteByte((byte)publicKey.Length);
+            strStream.Write(publicKey);
+        }
         var stringTable = strStream.ToArray();
 
         var litData = Encoding.UTF8.GetBytes(expectedLiteral);
@@ -519,7 +571,8 @@ public sealed class PreV24MetadataTests
         var asmSize = Il2CppAssemblyDefinition.SizeOf(v);
         var asmBytes = new byte[asmSize * 2];
         WriteAssembly(asmBytes.AsSpan(0, asmSize), v, imageIdx: 0, refStart: 0, refCount: v.HasReferencedAssemblies ? 1 : 0, nameIdx: sGameAsm, cultureIdx: sEmpty);
-        WriteAssembly(asmBytes.AsSpan(asmSize, asmSize), v, imageIdx: 1, refStart: 0, refCount: 0, nameIdx: sMscorlib, cultureIdx: sEmpty);
+        WriteAssembly(asmBytes.AsSpan(asmSize, asmSize), v, imageIdx: 1, refStart: 0, refCount: 0, nameIdx: sMscorlib,
+            cultureIdx: sEmpty, publicKeyIndex, publicKeyToken);
         sections["assemblies"] = asmBytes;
 
         if (v.HasReferencedAssemblies)
@@ -639,7 +692,8 @@ public sealed class PreV24MetadataTests
         Assert.Equal(dst.Length, pos);
     }
 
-    private static void WriteAssembly(Span<byte> dst, MetadataVersion v, int imageIdx, int refStart, int refCount, int nameIdx, int cultureIdx)
+    private static void WriteAssembly(Span<byte> dst, MetadataVersion v, int imageIdx, int refStart, int refCount,
+        int nameIdx, int cultureIdx, int publicKeyIndex = 0, ulong publicKeyToken = 0)
     {
         var pos = 0;
         W32(dst, ref pos, imageIdx);
@@ -647,8 +701,10 @@ public sealed class PreV24MetadataTests
         if (v.HasReferencedAssemblies) { W32(dst, ref pos, refStart); W32(dst, ref pos, refCount); }
         W32(dst, ref pos, nameIdx); W32(dst, ref pos, cultureIdx);
         if (v.HasHashValueIndex) W32(dst, ref pos, 0);
-        for (var i = 0; i < 8; i++) W32(dst, ref pos, 0);
-        pos += 8; // publicKeyToken
+        W32(dst, ref pos, publicKeyIndex);
+        for (var i = 0; i < 7; i++) W32(dst, ref pos, 0);
+        BinaryPrimitives.WriteUInt64LittleEndian(dst[pos..], publicKeyToken);
+        pos += 8;
         Assert.Equal(dst.Length, pos);
     }
 
