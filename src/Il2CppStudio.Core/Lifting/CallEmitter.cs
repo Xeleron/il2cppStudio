@@ -198,6 +198,8 @@ public sealed class CallEmitter(
         }
         if (shape.DeclaringIsValueType)
         {
+            if (mem.RecoverStructMemory && mem.ResolveThisFieldAddress(value, declSig) is { } fieldAddress)
+                value = fieldAddress;
             // A by-ref carrier and its first field share an address. Preserve the field's type for the instance call.
             if (mem.RecoverStructMemory && value is (ArgExpr or LocalExpr)
                 && value.Type is ByReferenceTypeSignature { BaseType: { IsValueType: true } carrier }
