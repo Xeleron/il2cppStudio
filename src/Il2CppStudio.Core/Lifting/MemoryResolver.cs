@@ -579,6 +579,36 @@ public sealed class MemoryResolver
         }
     }
 
+    /// <summary>Matches a value-type receiver address to a field of the enclosing struct's reported layout.</summary>
+    internal AddressExpr? ResolveThisFieldAddress(Expr receiver, TypeSignature expectedType)
+    {
+        var (instance, offset) = receiver switch
+        {
+            AddressExpr { Target: ThisStructExpr self } => (self, 0L),
+            BinaryExpr
+            {
+                Op.Code: CilCode.Add, Kind: ValueKind.I8,
+                Left: AddressExpr { Target: ThisStructExpr self },
+                Right: ConstExpr { Value: > 0 and var displacement },
+            } => (self, displacement),
+            _ => (null, 0L),
+        };
+        if (instance?.Type is not TypeDefOrRefSignature { IsValueType: true } owner
+            || SignatureComparer.Default.Equals(owner, expectedType))
+            return null;
+
+        var td = TypeDefOf(owner);
+        if (td < 0 || _md.TypeDefinitions[td].IsEnum) return null;
+        var (fields, needsNaturalLayout) = DeclaredFields(td);
+        if (needsNaturalLayout) return null;
+        var field = fields.FirstOrDefault(f => !f.IsStatic && f.Offset == offset);
+        if (field == default || !SignatureComparer.Default.Equals(FieldType(field, owner), expectedType)
+            || FieldRef(field, owner) is not { } member)
+            return null;
+
+        return new AddressExpr(new FieldExpr(instance, member, expectedType));
+    }
+
     /// <summary>Address of an instance field at <c>baseExpr + disp</c> when <paramref name="baseExpr"/> is an object reference.</summary>
     public AddressExpr? ResolveFieldAddress(Expr baseExpr, long disp)
     {

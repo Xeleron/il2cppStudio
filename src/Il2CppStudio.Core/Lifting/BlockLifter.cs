@@ -71,6 +71,16 @@ public sealed class BlockLifter(
             {
                 case FlowControl.Call or FlowControl.IndirectCall:
                 {
+                    if (calls.TryEmitDelegateAllocation(ctx, graph, block, i) is var delegateConstructor && delegateConstructor > i)
+                    {
+                        i = delegateConstructor;
+                        continue;
+                    }
+                    if (calls.TryEmitInterfaceInvokePair(ctx, graph, block, i) is var indirect && indirect > i)
+                    {
+                        i = indirect;
+                        continue;
+                    }
                     if (calls.TryEmitInterfaceDelegate(ctx, graph, block, i) is var constructor && constructor > i)
                     {
                         i = constructor;

@@ -15,6 +15,9 @@ public sealed class StructSlotTable(RegisterTracker regs)
     public bool TryFind(long key, out CilLocalVariable local, out long fieldOffset) =>
         TryFind(key, out local, out fieldOffset, out _);
 
+    internal bool Overlaps(long key, int size) =>
+        _slots.Any(slot => slot.Key < key + size && key < slot.Key + Math.Max(1, slot.Value.Size));
+
     public bool TryFind(long key, out CilLocalVariable local, out long fieldOffset, out bool isMutableLvalue)
     {
         foreach (var (k, v) in _slots)

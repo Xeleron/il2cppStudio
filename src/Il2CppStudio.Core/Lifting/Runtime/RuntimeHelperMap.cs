@@ -18,6 +18,8 @@ public sealed class RuntimeHelperMap
 {
     private readonly Dictionary<ulong, RuntimeHelperInfo> _byVa = [];
     private readonly Dictionary<ulong, int> _interfaceTailArities = [];
+    private readonly HashSet<ulong> _interfaceInvokeDataLookups = [];
+    private readonly HashSet<ulong> _provenObjectAllocators = [];
     public IReadOnlyCollection<RuntimeHelperInfo> Helpers => _byVa.Values;
 
     /// <summary>Raw call-site statistics of every non-metadata call target (for diagnostics).</summary>
@@ -29,6 +31,10 @@ public sealed class RuntimeHelperMap
     public RuntimeHelperKind KindOf(ulong va) => _byVa.TryGetValue(va, out var h) ? h.Kind : RuntimeHelperKind.Unknown;
 
     internal int InterfaceTailArity(ulong va) => _interfaceTailArities.GetValueOrDefault(va, -1);
+
+    internal bool IsInterfaceInvokeDataLookup(ulong va) => _interfaceInvokeDataLookups.Contains(va);
+
+    internal bool IsProvenObjectAllocator(ulong va) => _provenObjectAllocators.Contains(va);
 
     /// <summary>Call targets that are exported il2cpp_* API functions, by name (used to label native calls).</summary>
     public Dictionary<ulong, string> ExportNames { get; } = [];
@@ -59,6 +65,13 @@ public sealed class RuntimeHelperMap
         foreach (var (va, s) in stats)
         {
             var impl = RuntimeHelperAnchors.ResolveImplementation(reader, va);
+            if (abi == NativeAbi.Win64 && vtableOff == 0x138 && s.Sites >= 2
+                && IsInterfaceInvokeDataLookup(reader.SliceMemory(impl, 0x89).Span))
+                map._interfaceInvokeDataLookups.Add(va);
+            if (abi == NativeAbi.Win64 && vtableOff == 0x138 && s.Sites >= 2
+                && IsWin64ObjectAllocation(reader.SliceMemory(impl, Win64ObjectAllocation.Length).Span))
+                map._provenObjectAllocators.Add(va);
+
             if (anchors.TryGetValue(impl, out var a) || anchors.TryGetValue(va, out a))
                 map.Add(va, a.Kind, $"thunk chain reaches {a.Api} (impl 0x{impl - reader.ImageBase:X})", s.Sites);
             else if (abi == NativeAbi.Win64 && vtableOff == 0x138 && s.Sites >= 2
@@ -172,6 +185,60 @@ public sealed class RuntimeHelperMap
     }
 
     private void Add(ulong va, RuntimeHelperKind kind, string evidence, int sites) => _byVa[va] = new RuntimeHelperInfo(va, kind, evidence, sites);
+
+    // The allocation paths use the class's instance size, initialize its object header,
+    // and join at the return of the new object. Only relative call and global operands vary.
+    private static readonly byte[] Win64ObjectAllocation = Convert.FromHexString(
+        "48895C2418574883EC30488BD9E80000000048837B6000740DF68335010000087404488B5B40F68335010000208B8BF8"
+        + "000000755D33D2E80000000033D2488BF8488918488D48104889500881BBF800000080000000448B83F80000007328"
+        + "4903C04C8BC04C2BC14983C00749C1E803483BC84C0F47C24D85C0743A49C1E003E800000000EB2F4983C0F0"
+        + "E800000000EB2448837B0800740D488BD3E800000000488BF8EB18BA01000000E800000000488BF8488918"
+        + "F048FF0500000000F6833601000002741E488D442440488BCF4C8D4C24484889442420488D1500000000"
+        + "E800000000F6050000000080740B488BD3488BCFE800000000488BCBE800000000488B5C2450488BC74883C4305FC3");
+
+    internal static bool IsWin64ObjectAllocation(ReadOnlySpan<byte> code)
+    {
+        if (code.Length < Win64ObjectAllocation.Length) return false;
+        ReadOnlySpan<int> displacements = [0xE, 0x38, 0x81, 0x8C, 0x9D, 0xAC, 0xBA, 0xDC, 0xE1, 0xE7, 0xF5, 0xFD];
+        var start = 0;
+        foreach (var displacement in displacements)
+        {
+            if (!code[start..displacement].SequenceEqual(Win64ObjectAllocation.AsSpan(start, displacement - start)))
+                return false;
+            start = displacement + sizeof(int);
+        }
+        return code[start..Win64ObjectAllocation.Length].SequenceEqual(Win64ObjectAllocation.AsSpan(start));
+    }
+
+    internal static bool IsInterfaceInvokeDataLookup(ReadOnlySpan<byte> code)
+    {
+        // (object, interface, uint16 slot). Both successful paths leave the invoke-data
+        // pointer in RAX. The fallback reads its MethodInfo for class initialization.
+        // Match the whole wrapper, with only the four relative call operands variable.
+        ReadOnlySpan<byte> classLookup = [
+            0x48, 0x89, 0x5C, 0x24, 8, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18,
+            0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x39, 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0xCF,
+            0x41, 0x0F, 0xB7, 0xF0, 0x48, 0x8B, 0xEA, 0xE8];
+        ReadOnlySpan<byte> objectLookup = [
+            0x48, 0x85, 0xC0, 0x75, 0x36, 0xF6, 0x87, 0x36, 1, 0, 0, 0x10, 0x74, 0x42,
+            0x48, 0x39, 0x43, 0x10, 0x74, 0x3C, 0x44, 0x0F, 0xB7, 0xC6, 0x48, 0x8B, 0xD5, 0x48, 0x8B, 0xCB, 0xE8];
+        ReadOnlySpan<byte> initializeClass = [
+            0x48, 0x8B, 0xD8, 0x48, 0x85, 0xC0, 0x74, 0x25, 0x48, 0x8B, 0x48, 8, 0x48, 0x8B, 0x49, 0x20, 0xE8];
+        ReadOnlySpan<byte> returnOrThrow = [
+            0x48, 0x8B, 0xC3, 0x48, 0x8B, 0x5C, 0x24, 0x30, 0x48, 0x8B, 0x6C, 0x24, 0x38, 0x48, 0x8B,
+            0x74, 0x24, 0x40, 0x48, 0x83, 0xC4, 0x20, 0x5F, 0xC3, 0x44, 0x0F, 0xB7, 0xC6, 0x48, 0x8B,
+            0xD5, 0x48, 0x8B, 0xCF, 0xE8];
+
+        var objectOffset = classLookup.Length + sizeof(int);
+        var initOffset = objectOffset + objectLookup.Length + sizeof(int);
+        var returnOffset = initOffset + initializeClass.Length + sizeof(int);
+        var trapOffset = returnOffset + returnOrThrow.Length + sizeof(int);
+        return code.Length > trapOffset && code.StartsWith(classLookup)
+            && code[objectOffset..].StartsWith(objectLookup)
+            && code[initOffset..].StartsWith(initializeClass)
+            && code[returnOffset..].StartsWith(returnOrThrow)
+            && code[trapOffset] == 0xCC;
+    }
 
     internal static bool IsInterfaceMethodInfoLookup(ReadOnlySpan<byte> code)
     {

@@ -44,7 +44,8 @@ public sealed class CallEmitter(
         Emit(ctx, methodIndex, specIndex, explicitThis, null, null);
 
     internal bool Emit(EmitContext ctx, int methodIndex, int specIndex, Expr? explicitThis,
-        GenericInstanceTypeSignature? interfaceType, Expr? forwardedArgument)
+        GenericInstanceTypeSignature? interfaceType, IReadOnlyList<Expr>? forwardedArguments,
+        StackAddrPlaceholder? explicitReturnBuffer = null)
     {
         if (methodIndex < 0 && specIndex >= 0 && specIndex < reg.MethodSpecs.Count) methodIndex = reg.MethodSpecs[specIndex].MethodDefinitionIndex;
         if ((uint)methodIndex >= (uint)md.Methods.Length) return false;
@@ -60,7 +61,7 @@ public sealed class CallEmitter(
             ArgumentLocations.Abi == NativeAbi.SysV ? shape.SysVLayout(mem) : null,
             ArgumentLocations.Abi == NativeAbi.Win32 ? shape.Win32Layout(mem) : null);
 
-        var retPtr = shape.HasReturnBuffer ? ArgumentLocations.Read(regs, 0, false) : null;
+        var retPtr = shape.HasReturnBuffer ? explicitReturnBuffer ?? ArgumentLocations.Read(regs, 0, false) : null;
         var thisValue = shape.IsStatic ? null : explicitThis ?? ArgumentLocations.Read(regs, shape.ThisPosition, false);
 
         if (interfaceType is null && RebindReceiverGeneric(ref target, ref shape, thisValue, md, reg, stubs, mem, module, methodIndex, specIndex))
@@ -69,7 +70,7 @@ public sealed class CallEmitter(
             ArgumentLocations.Layout(shape.FloatLayout(mem),
                 ArgumentLocations.Abi == NativeAbi.SysV ? shape.SysVLayout(mem) : null,
                 ArgumentLocations.Abi == NativeAbi.Win32 ? shape.Win32Layout(mem) : null);
-            retPtr = shape.HasReturnBuffer ? ArgumentLocations.Read(regs, 0, false) : null;
+            retPtr = shape.HasReturnBuffer ? explicitReturnBuffer ?? ArgumentLocations.Read(regs, 0, false) : null;
             thisValue = shape.IsStatic ? null : explicitThis ?? ArgumentLocations.Read(regs, shape.ThisPosition, false);
         }
 
@@ -116,7 +117,7 @@ public sealed class CallEmitter(
 
         if (thisValue is not null) EmitThis(ctx, shape, target, thisValue);
         for (var i = 0; i < shape.Parameters.Count; i++)
-            EmitParameter(ctx, shape.Parameters[i], shape.FirstParameterPosition + i, i == 0 ? forwardedArgument : null);
+            EmitParameter(ctx, shape.Parameters[i], shape.FirstParameterPosition + i, forwardedArguments?[i]);
 
         var isBaseCall = explicitThis is null
             && thisValue is ArgExpr { Parameter.Index: -1 }
@@ -198,6 +199,8 @@ public sealed class CallEmitter(
         }
         if (shape.DeclaringIsValueType)
         {
+            if (mem.RecoverStructMemory && mem.ResolveThisFieldAddress(value, declSig) is { } fieldAddress)
+                value = fieldAddress;
             // A by-ref carrier and its first field share an address. Preserve the field's type for the instance call.
             if (mem.RecoverStructMemory && value is (ArgExpr or LocalExpr)
                 && value.Type is ByReferenceTypeSignature { BaseType: { IsValueType: true } carrier }
