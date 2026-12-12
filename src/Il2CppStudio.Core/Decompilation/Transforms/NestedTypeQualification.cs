@@ -190,11 +190,29 @@ public static class AmbiguousTypeQualification
             if (candidates.Count <= 1) continue;
             var resolved = simple.Annotation<TypeResolveResult>()?.Type?.GetDefinition()
                 ?? (simple.Parent as TypeReferenceExpression)?.Annotation<TypeResolveResult>()?.Type?.GetDefinition();
+            string? resolvedFullName = resolved?.FullName;
             if (resolved is null && simple.Parent is TypeReferenceExpression tre
                 && tre.Parent is MemberReferenceExpression mr && mr.Target == tre)
+            {
                 resolved = mr.Annotation<MemberResolveResult>()?.Member?.DeclaringTypeDefinition;
-            if (resolved is null || resolved.DeclaringTypeDefinition is not null) continue;
-            if (QualificationSegments(resolved.FullName, name, candidates, enclosing) is not { } segments) continue;
+                resolvedFullName = resolved?.FullName;
+                if (resolvedFullName is null)
+                {
+                    // Synthesized member references carry no annotation: if exactly one
+                    // candidate in scope declares the accessed member, it is the only
+                    // possible target of the access.
+                    var declaring = sameName
+                        .Where(t => scope.Contains(t.Namespace)
+                            && (t.Fields.Any(f => f.Name == mr.MemberName)
+                                || t.Properties.Any(p => p.Name == mr.MemberName)
+                                || t.Events.Any(e => e.Name == mr.MemberName)
+                                || t.Methods.Any(m => m.Name == mr.MemberName)))
+                        .ToList();
+                    if (declaring.Count == 1) resolvedFullName = declaring[0].FullName;
+                }
+            }
+            if (resolvedFullName is null || resolved?.DeclaringTypeDefinition is not null) continue;
+            if (QualificationSegments(resolvedFullName, name, candidates, enclosing) is not { } segments) continue;
 
             AstType qualified = new SimpleType(segments[0]);
             for (var i = 1; i < segments.Length; i++)
