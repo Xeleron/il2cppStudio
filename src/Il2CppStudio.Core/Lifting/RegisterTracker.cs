@@ -841,8 +841,57 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             return true;
         }
 
+        // Rule E: a single reference local joins with integral spills — the same register
+        // carried a reference on one path and an integer on another. The reference local is
+        // the unified value; integral predecessors are spliced through the standard phi
+        // conversion, which reinterprets their bits as the reference type (the register
+        // held exactly those bits). Outside iterator bodies, as for Rule D. Excluded when
+        // the reference type still contains generic parameters: downstream uses may
+        // require the parameter type itself, which a reinterpreted integral predecessor
+        // cannot supply (it would surface as an object-typed argument there).
+        if (KeepHomeSlotsEnabled && refLocals.Count == 1
+            && !ContainsGenericParameter(refLocals[0].VariableType)
+            && distinctLocals.All(l => Expr.KindOf(l.VariableType) is ValueKind.Ref or ValueKind.I4 or ValueKind.I8)
+            && allRecs.All(rec => rec.Local == refLocals[0] || rec.Value is LocalExpr || rec.Value is ConstExpr { Value: 0 })
+            && predSpills.All(x => _exitSlotRecords.ContainsKey(x.Pred)))
+        {
+            var unifiedLocal = refLocals[0];
+            foreach (var (pred, recs) in predSpills)
+            {
+                if (recs is null) continue;
+                var srcCtx = _exitSlotRecords[pred].Ctx;
+                for (var i = 0; i < recs.Count; i++)
+                {
+                    var rec = recs[i];
+                    if (rec.Local == unifiedLocal) continue;
+                    var tempBody = new CilMethodBody();
+                    var tempCtx = new EmitContext(tempBody.Instructions, srcCtx.Module, srcCtx.Intrinsics)
+                    {
+                        Log = srcCtx.Log,
+                        InfoLog = srcCtx.InfoLog,
+                    };
+                    JoinPhiHelpers.EmitPhiValue(tempCtx, new LocalExpr(rec.Local), unifiedLocal.VariableType);
+                    tempBody.Instructions.Add(CilOpCodes.Stloc, unifiedLocal);
+                    InsertAfter(rec.Instructions, rec.Stloc ?? rec.Anchor, [.. tempBody.Instructions]);
+                    recs[i] = rec with { Local = unifiedLocal };
+                }
+            }
+            unified = unifiedLocal;
+            return true;
+        }
+
         return false;
     }
+
+    private static bool ContainsGenericParameter(TypeSignature? type) => type switch
+    {
+        GenericParameterSignature => true,
+        GenericInstanceTypeSignature generic => generic.TypeArguments.Any(ContainsGenericParameter),
+        SzArrayTypeSignature array => ContainsGenericParameter(array.BaseType),
+        ByReferenceTypeSignature byRef => ContainsGenericParameter(byRef.BaseType),
+        PointerTypeSignature pointer => ContainsGenericParameter(pointer.BaseType),
+        _ => false,
+    };
 
     private CilLocalVariable ChooseUnifiedI4Local(List<CilLocalVariable> distinctLocals, IEnumerable<SpillRecord> records) =>
         JoinPhiHelpers.ChooseUnifiedI4Local(distinctLocals, records.Select(rec => (rec.Local, rec.Value)), Mem);
