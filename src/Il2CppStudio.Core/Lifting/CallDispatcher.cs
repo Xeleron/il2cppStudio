@@ -4,6 +4,7 @@ using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Diagnostics;
+using ElementType = AsmResolver.PE.DotNet.Metadata.Tables.ElementType;
 
 namespace Il2CppStudio.Core.Lifting;
 
@@ -77,33 +78,65 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         if (castReceiver && !InterfaceInvokePair.HasRegisteredSlot(sym, emitter, receiverType, dispatchType, (int)slot))
             return -1;
 
-        Span<Register> sources = stackalloc Register[3];
-        var indirect = InterfaceInvokePair.FindCall(graph.Instructions, graph.Elided, index + 1, block.End, method.ParameterCount, sources);
-        if (indirect < 0 || !RegisterTracker.AreStructurallyEqual(receiver, regs.Get(sources[0]))) return -1;
-
         var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
             methodIndex, -1, classArgsOverride: interfaceType?.TypeArguments.ToArray());
-        if (shape.HasReturnBuffer || shape.ReturnType is ByReferenceTypeSignature
-            || ContainsGenericParameter(shape.ReturnType)
-            || Expr.KindOf(shape.ReturnType) is not (ValueKind.Void or ValueKind.Ref or ValueKind.I4 or ValueKind.I8))
+        if (shape.ReturnType is ByReferenceTypeSignature || ContainsGenericParameter(shape.ReturnType)
+            || !shape.HasReturnBuffer && Expr.KindOf(shape.ReturnType) is not (ValueKind.Void or ValueKind.Ref or ValueKind.I4 or ValueKind.I8))
             return -1;
+
+        Span<InterfaceInvokePair.ArgumentSource> sources = stackalloc InterfaceInvokePair.ArgumentSource[3];
+        var indirect = InterfaceInvokePair.FindCall(graph.Instructions, graph.Elided, index + 1, block.End,
+            method.ParameterCount, shape.HasReturnBuffer, sources, out var bufferAddress);
+        if (indirect < 0 || !RegisterTracker.AreStructurallyEqual(receiver, regs.Get(sources[0].SavedRegister))) return -1;
+
+        var returnBuffer = ResolveInterfaceReturnBuffer(bufferAddress, shape.ReturnType);
+        if (shape.HasReturnBuffer && returnBuffer is null) return -1;
 
         var args = new Expr[shape.Parameters.Count];
         for (var pos = 0; pos < args.Length; pos++)
         {
             var parameter = shape.Parameters[pos];
-            var value = regs.Get(sources[pos + 1]);
             if (parameter is ByReferenceTypeSignature || ContainsGenericParameter(parameter)
-                || Expr.KindOf(parameter) is not (ValueKind.Ref or ValueKind.I4 or ValueKind.I8)
-                || value is not (ArgExpr or LocalExpr) || !comparer.Equals(value.Type, parameter))
+                || Expr.KindOf(parameter) is not (ValueKind.Ref or ValueKind.I4 or ValueKind.I8))
                 return -1;
+            var source = sources[pos + 1];
+            var value = source.SavedRegister != Register.None ? regs.Get(source.SavedRegister) : null;
+            if (value is not (ArgExpr or LocalExpr) || !comparer.Equals(value.Type, parameter))
+                value = InterfaceLiteralArgument(source, parameter);
+            if (value is null) return -1;
             args[pos] = value;
         }
 
         var dispatchReceiver = castReceiver ? new InterfaceCastExpr(receiver, dispatchType) : receiver;
-        if (!emitter.Emit(ctx, methodIndex, -1, dispatchReceiver, interfaceType, args)) return -1;
+        if (!emitter.Emit(ctx, methodIndex, -1, dispatchReceiver, interfaceType, args, returnBuffer)) return -1;
         Elided++;
         return indirect;
+    }
+
+    private static ConstExpr? InterfaceLiteralArgument(InterfaceInvokePair.ArgumentSource source, TypeSignature parameter)
+    {
+        if (source.KnownBytes > 0 && parameter.ElementType == ElementType.Boolean && source.Bits <= 1
+            || source.KnownBytes == 4 && parameter.ElementType is (ElementType.I4 or ElementType.U4))
+            return new ConstExpr(unchecked((int)source.Bits), ValueKind.I4);
+        return null;
+    }
+
+    private StackAddrPlaceholder? ResolveInterfaceReturnBuffer(InterfaceInvokePair.StackAddress? address, TypeSignature type)
+    {
+        if (address is not { } native || type is not TypeDefOrRefSignature { IsValueType: true } valueType) return null;
+        var typeDef = emitter.Mem.TypeDefOf(type);
+        if (typeDef < 0 || !SignatureComparer.Default.Equals(emitter.Stubs.TypeRefFor(emitter.Module, typeDef), valueType.Type))
+            return null;
+
+        var size = sym.Registration.GetValueTypeSize(typeDef);
+        if (size <= 0) return null;
+        long? key = native.Base == Register.RSP ? regs.SlotKey(native.Displacement)
+            : regs.Get(native.Base) is StackAddrPlaceholder frame ? frame.Key + native.Displacement
+            : null;
+        if (key is not { } offset || offset < regs.SlotKey(4 * sizeof(long)) || offset > -size
+            || emitter.Slots.Overlaps(offset, size))
+            return null;
+        return new StackAddrPlaceholder(offset);
     }
 
     internal int TryEmitDelegateAllocation(EmitContext ctx, BlockGraph graph, NativeBlock block, int index)

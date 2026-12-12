@@ -236,14 +236,73 @@ public sealed class SharedIrPassesTests
             instructions.Add(instruction);
         }
 
-        Span<Register> sources = stackalloc Register[3];
-        var call = InterfaceInvokePair.FindCall(instructions, new HashSet<int>(), 0, instructions.Count, arity, sources);
+        Span<InterfaceInvokePair.ArgumentSource> sources = stackalloc InterfaceInvokePair.ArgumentSource[3];
+        var call = InterfaceInvokePair.FindCall(instructions, new HashSet<int>(), 0, instructions.Count, arity, false, sources, out _);
         Assert.Equal(matches ? instructions.Count - 1 : -1, call);
         if (matches)
         {
-            Assert.Equal(Register.RBX, sources[0]);
-            if (arity == 1) Assert.Equal(Register.RSI, sources[1]);
-            Assert.Equal(-1, InterfaceInvokePair.FindCall(instructions, new HashSet<int>(), 0, call, arity, sources));
+            Assert.Equal(Register.RBX, sources[0].SavedRegister);
+            if (arity == 1) Assert.Equal(Register.RSI, sources[1].SavedRegister);
+            Assert.Equal(-1, InterfaceInvokePair.FindCall(instructions, new HashSet<int>(), 0, call, arity, false, sources, out _));
+        }
+    }
+
+    [Theory]
+    [InlineData("4C8B08488D4DB74C8B4008488BD341FFD1", 0, Register.RBP, -0x49)]
+    [InlineData("4C8B10488D4C24304C8B48084C8BC6488BD341FFD2", 1, Register.RSP, 0x30)]
+    [InlineData("4C8B08488D4C8DB74C8B4008488BD341FFD1", 0, Register.None, 0)]
+    [InlineData("4C8B08488D4DB7488B5008488BCB41FFD1", 0, Register.None, 0)]
+    [InlineData("4C8B10488D4C24304C8B48084C8BC6488BD341FFD2", 2, Register.None, 0)]
+    public void Win64InterfaceInvokePair_ProvesTheStackReturnBuffer(string hex, int arity, Register @base, long displacement)
+    {
+        var code = Convert.FromHexString(hex);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length)
+        {
+            decoder.Decode(out var instruction);
+            instructions.Add(instruction);
+        }
+
+        Span<InterfaceInvokePair.ArgumentSource> sources = stackalloc InterfaceInvokePair.ArgumentSource[3];
+        var call = InterfaceInvokePair.FindCall(instructions, new HashSet<int>(), 0, instructions.Count, arity, true, sources, out var buffer);
+        if (@base == Register.None)
+        {
+            Assert.Equal(-1, call);
+            Assert.Null(buffer);
+            return;
+        }
+
+        Assert.Equal(instructions.Count - 1, call);
+        Assert.Equal(new InterfaceInvokePair.StackAddress(@base, displacement), buffer);
+        Assert.Equal(Register.RBX, sources[0].SavedRegister);
+        if (arity == 1) Assert.Equal(Register.RSI, sources[1].SavedRegister);
+    }
+
+    [Theory]
+    [InlineData("41B001", 1, 1)] // mov r8b, 1
+    [InlineData("41B8FFFFFFFF", 4, uint.MaxValue)] // mov r8d, -1
+    [InlineData("41B201", 0, 0)] // mov r10b, 1 overwrites part of the call target
+    [InlineData("B501", 0, 0)] // mov ch, 1 is not a low-byte write
+    public void Win64InterfaceInvokePair_KeepsTheWidthOfLiteralArguments(string instruction, int width, uint bits)
+    {
+        var code = Convert.FromHexString("4C8B104C8B4808" + instruction + "488BD7488BCB41FFD2");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            instructions.Add(ins);
+        }
+
+        Span<InterfaceInvokePair.ArgumentSource> sources = stackalloc InterfaceInvokePair.ArgumentSource[3];
+        var call = InterfaceInvokePair.FindCall(instructions, new HashSet<int>(), 0, instructions.Count, 2, false, sources, out _);
+        Assert.Equal(width == 0 ? -1 : instructions.Count - 1, call);
+        if (width > 0)
+        {
+            Assert.Equal(Register.RBX, sources[0].SavedRegister);
+            Assert.Equal(Register.RDI, sources[1].SavedRegister);
+            Assert.Equal(new InterfaceInvokePair.ArgumentSource(Register.None, bits, width), sources[2]);
         }
     }
 
