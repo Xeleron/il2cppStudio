@@ -44,7 +44,7 @@ public sealed class CallEmitter(
         Emit(ctx, methodIndex, specIndex, explicitThis, null, null);
 
     internal bool Emit(EmitContext ctx, int methodIndex, int specIndex, Expr? explicitThis,
-        GenericInstanceTypeSignature? interfaceType, Expr? forwardedArgument)
+        GenericInstanceTypeSignature? interfaceType, IReadOnlyList<Expr>? forwardedArguments)
     {
         if (methodIndex < 0 && specIndex >= 0 && specIndex < reg.MethodSpecs.Count) methodIndex = reg.MethodSpecs[specIndex].MethodDefinitionIndex;
         if ((uint)methodIndex >= (uint)md.Methods.Length) return false;
@@ -116,7 +116,7 @@ public sealed class CallEmitter(
 
         if (thisValue is not null) EmitThis(ctx, shape, target, thisValue);
         for (var i = 0; i < shape.Parameters.Count; i++)
-            EmitParameter(ctx, shape.Parameters[i], shape.FirstParameterPosition + i, i == 0 ? forwardedArgument : null);
+            EmitParameter(ctx, shape.Parameters[i], shape.FirstParameterPosition + i, forwardedArguments?[i]);
 
         var isBaseCall = explicitThis is null
             && thisValue is ArgExpr { Parameter.Index: -1 }

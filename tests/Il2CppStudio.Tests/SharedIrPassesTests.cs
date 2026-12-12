@@ -203,6 +203,51 @@ public sealed class SharedIrPassesTests
     }
 
     [Fact]
+    public void Win64InterfaceInvokeDataLookup_ReturnsTheRecord()
+    {
+        var code = Convert.FromHexString(
+            "48895C240848896C24104889742418574883EC20488B39488BD9488BCF410FB7F0488BEAE801020304"
+            + "4885C07536F6873601000010744248394310743C440FB7C6488BD5488BCBE811121314"
+            + "488BD84885C07425488B4808488B4920E821222324"
+            + "488BC3488B5C2430488B6C2438488B7424404883C4205FC3440FB7C6488BD5488BCFE831323334CC");
+
+        Assert.True(RuntimeHelperMap.IsInterfaceInvokeDataLookup(code));
+        Assert.False(RuntimeHelperMap.IsInterfaceInvokeDataLookup(code.AsSpan(0, code.Length - 1)));
+        code[0x63] = 0x03; // mov rax, [rbx] would return the code pointer instead of the record
+        Assert.False(RuntimeHelperMap.IsInterfaceInvokeDataLookup(code));
+    }
+
+    [Theory]
+    [InlineData("488BD0488B02488B5208488BCBFFD0", 0, true)] // move record, load code and metadata, call register
+    [InlineData("4C8B4008488BD6488BCBFF10", 1, true)] // call [rax], metadata follows one argument
+    [InlineData("4C8B4008488BD6488BCBFF10", 0, false)] // metadata is in the wrong argument
+    [InlineData("488BD0488B4208488B5208488BCBFFD0", 0, false)] // branch through metadata instead of code
+    [InlineData("488BD0488B02488B5108488BCBFFD0", 0, false)] // metadata from a different base
+    [InlineData("488910488B5008488BCBFF10", 0, false)] // intervening memory store
+    [InlineData("488BD8488B5008488BCFFF13", 0, false)] // leaves the record in a nonvolatile register
+    public void Win64InterfaceInvokePair_ProvesBothFieldsAndTheirConsumers(string hex, int arity, bool matches)
+    {
+        var code = Convert.FromHexString(hex);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length)
+        {
+            decoder.Decode(out var instruction);
+            instructions.Add(instruction);
+        }
+
+        Span<Register> sources = stackalloc Register[3];
+        var call = InterfaceInvokePair.FindCall(instructions, new HashSet<int>(), 0, instructions.Count, arity, sources);
+        Assert.Equal(matches ? instructions.Count - 1 : -1, call);
+        if (matches)
+        {
+            Assert.Equal(Register.RBX, sources[0]);
+            if (arity == 1) Assert.Equal(Register.RSI, sources[1]);
+            Assert.Equal(-1, InterfaceInvokePair.FindCall(instructions, new HashSet<int>(), 0, call, arity, sources));
+        }
+    }
+
+    [Fact]
     public void Win64StackProbe_RequiresTheRegisterAndStackRestore()
     {
         var code = Convert.FromHexString(

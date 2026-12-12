@@ -21,6 +21,8 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     /// <summary>True while lifting an instance constructor (calls on `this` then prefer base constructors under ICF).</summary>
     public bool InConstructor { get; init; }
 
+    internal bool RecoverInterfaceInvokePairs { get; init; }
+
     /// <summary>
     /// Maps the address of an indirect native call to the metadata method holding the <c>[DllImport]</c> declaration
     /// whose marshalling stub was inlined there, or -1.
@@ -35,6 +37,69 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
 
     /// <summary>Metadata index of the calling method currently being lifted, or -1.</summary>
     public int CurrentMethodIndex { get; init; } = -1;
+
+    internal int TryEmitInterfaceInvokePair(EmitContext ctx, BlockGraph graph, NativeBlock block, int index)
+    {
+        var call = graph.Instructions[index];
+        if (!RecoverInterfaceInvokePairs || ArgumentLocations.Abi != NativeAbi.Win64
+            || call is not { FlowControl: FlowControl.Call, Op0Kind: OpKind.NearBranch64 }
+            || helperMap?.IsInterfaceInvokeDataLookup(call.NearBranchTarget) != true)
+            return -1;
+
+        var receiver = regs.Get(Register.RCX);
+        if (receiver is not (ArgExpr or LocalExpr) || receiver is not { Kind: ValueKind.Ref, Type: { } receiverType }
+            || regs.Get(Register.RDX) is not MarkerExpr { Marker: MarkerKind.TypeInfo, Index: var iface } marker
+            || regs.Get(Register.R8) is not ConstExpr { Value: >= 0 and <= ushort.MaxValue and var slot }
+            || (uint)iface >= (uint)sym.Metadata.TypeDefinitions.Length)
+            return -1;
+
+        var definition = sym.Metadata.TypeDefinitions[iface];
+        if ((definition.Flags & (uint)System.Reflection.TypeAttributes.Interface) == 0
+            || emitter.Mem.TypeDefOf(receiverType) != iface
+            || VTableResolver.Resolve(sym.Metadata, iface, (int)slot, sym.Registration, sym.Names) is not
+                { MethodIndex: >= 0 and var methodIndex, SpecIndex: < 0 })
+            return -1;
+
+        var method = sym.Metadata.Methods[methodIndex];
+        if (method.DeclaringType != iface || method.GenericContainerIndex >= 0 || method.ParameterCount > 2
+            || emitter.Stubs.GetMethodDef(methodIndex) is not { IsPublic: true, IsVirtual: true, IsStatic: false })
+            return -1;
+
+        var interfaceType = marker.Usage is { Kind: Registration.MetadataUsageKind.TypeInfo } usage
+            ? emitter.Stubs.ToSig(emitter.Module, usage.Index) as GenericInstanceTypeSignature
+            : null;
+        var comparer = SignatureComparer.Default;
+        if (definition.GenericContainerIndex >= 0
+            && (interfaceType is null || ContainsGenericParameter(interfaceType) || !comparer.Equals(interfaceType, receiverType)))
+            return -1;
+
+        Span<Register> sources = stackalloc Register[3];
+        var indirect = InterfaceInvokePair.FindCall(graph.Instructions, graph.Elided, index + 1, block.End, method.ParameterCount, sources);
+        if (indirect < 0 || !RegisterTracker.AreStructurallyEqual(receiver, regs.Get(sources[0]))) return -1;
+
+        var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
+            methodIndex, -1, classArgsOverride: interfaceType?.TypeArguments.ToArray());
+        if (shape.HasReturnBuffer || shape.ReturnType is ByReferenceTypeSignature
+            || ContainsGenericParameter(shape.ReturnType)
+            || Expr.KindOf(shape.ReturnType) is not (ValueKind.Void or ValueKind.Ref or ValueKind.I4 or ValueKind.I8))
+            return -1;
+
+        var args = new Expr[shape.Parameters.Count];
+        for (var pos = 0; pos < args.Length; pos++)
+        {
+            var parameter = shape.Parameters[pos];
+            var value = regs.Get(sources[pos + 1]);
+            if (parameter is ByReferenceTypeSignature || ContainsGenericParameter(parameter)
+                || Expr.KindOf(parameter) is not (ValueKind.Ref or ValueKind.I4 or ValueKind.I8)
+                || value is not (ArgExpr or LocalExpr) || !comparer.Equals(value.Type, parameter))
+                return -1;
+            args[pos] = value;
+        }
+
+        if (!emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, args)) return -1;
+        Elided++;
+        return indirect;
+    }
 
     /// <summary>Fuses a MethodInfo lookup consumed immediately by a delegate constructor in the same block.</summary>
     internal int TryEmitInterfaceDelegate(EmitContext ctx, BlockGraph graph, NativeBlock block, int index)
@@ -441,7 +506,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             ValueKind.I4 or ValueKind.I8 => value.Kind is ValueKind.I4 or ValueKind.I8,
             _ => false,
         };
-        return matchesArgument && emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, value);
+        return matchesArgument && emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, [value]);
     }
 
     /// <summary>
