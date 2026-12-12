@@ -564,7 +564,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     private bool HandleUnknown(EmitContext ctx, ulong target, ulong ip, bool resultNullTested, ValueKind? tailFloatKind, bool isCall)
     {
         if (helperMap?.InterfaceTailArity(target) is >= 0 and var arity
-            && (arity < 2 || isCall && !IsIteratorMoveNext) && TryEmitInterfaceTailCall(ctx, arity))
+            && (arity < 2 || isCall && (!IsIteratorMoveNext || arity == 2)) && TryEmitInterfaceTailCall(ctx, arity))
             return false;
         if (helperMap is not null
             && helperMap.KindOf(target) is Runtime.RuntimeHelperKind.IfaceSlotTailCall or Runtime.RuntimeHelperKind.VirtSlotCall
@@ -705,9 +705,29 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         return false;
     }
 
+    // A slot index can be materialized directly as a constant, or as constant arithmetic on a
+    // zeroed register (`lea ecx, [r12+5]` with r12 tracked as 0); both are the same proven constant.
+    internal static bool TryConstSlot(Expr expr, out long slot)
+    {
+        switch (expr)
+        {
+            case ConstExpr c when c.Value is >= 0 and <= ushort.MaxValue:
+                slot = c.Value;
+                return true;
+            case BinaryExpr b when b.Op.Code == CilCode.Add
+                && TryConstSlot(b.Left, out var left) && TryConstSlot(b.Right, out var right)
+                && left + right is >= 0 and <= ushort.MaxValue:
+                slot = left + right;
+                return true;
+            default:
+                slot = 0;
+                return false;
+        }
+    }
+
     private bool TryEmitInterfaceTailCall(EmitContext ctx, int arity)
     {
-        if (ArgumentLocations.ReadHelperArg(regs, 0) is not ConstExpr { Value: >= 0 and <= ushort.MaxValue and var slot }
+        if (!TryConstSlot(ArgumentLocations.ReadHelperArg(regs, 0), out var slot)
             || ArgumentLocations.ReadHelperArg(regs, 1) is not MarkerExpr { Marker: MarkerKind.TypeInfo } iface
             || (uint)iface.Index >= (uint)sym.Metadata.TypeDefinitions.Length
             || (sym.Metadata.TypeDefinitions[iface.Index].Flags & (uint)System.Reflection.TypeAttributes.Interface) == 0)
@@ -748,6 +768,11 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             var second = regs.GetSlot(regs.SlotKey(4 * sizeof(long)));
             if (second is not ConstExpr { Value: 0 or 1, FromFloatBits: false }
                 && second?.Type?.ElementType != ElementType.Boolean)
+                return false;
+            // Iterator bodies lift without home-slot carry-over, so only a constant second
+            // argument (whose proof does not depend on slot state at a join) is trusted there.
+            if (IsIteratorMoveNext && (second is not ConstExpr { Value: 0 or 1, FromFloatBits: false }
+                || first is MarkerExpr or NativeExpr || receiver is MarkerExpr))
                 return false;
 
             var dispatchType = (TypeSignature?)interfaceType ?? emitter.Stubs.TypeRefFor(emitter.Module, iface.Index)?.ToTypeSignature(false);

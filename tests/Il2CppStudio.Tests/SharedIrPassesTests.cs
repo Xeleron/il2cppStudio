@@ -187,6 +187,43 @@ public sealed class SharedIrPassesTests
     }
 
     [Theory]
+    [InlineData(5, true, 5)]
+    [InlineData(0, true, 0)]
+    [InlineData(-1, false, 0)]
+    [InlineData(70000, false, 0)]
+    public void ConstSlot_AcceptsPlainConstantsInSlotRange(int value, bool expectedOk, int expectedSlot)
+    {
+        Assert.Equal(expectedOk, CallDispatcher.TryConstSlot(new ConstExpr(value, ValueKind.I4), out var slot));
+        Assert.Equal(expectedSlot, slot);
+    }
+
+    [Fact]
+    public void ConstSlot_FoldsConstantAdditionFromLeaZeroBase()
+    {
+        var lea = new BinaryExpr(CilOpCodes.Add, new ConstExpr(0, ValueKind.I4), new ConstExpr(5, ValueKind.I4), ValueKind.I4);
+        Assert.True(CallDispatcher.TryConstSlot(lea, out var slot));
+        Assert.Equal(5, slot);
+
+        var nested = new BinaryExpr(CilOpCodes.Add,
+            new BinaryExpr(CilOpCodes.Add, new ConstExpr(0, ValueKind.I4), new ConstExpr(2, ValueKind.I4), ValueKind.I4),
+            new ConstExpr(3, ValueKind.I4), ValueKind.I4);
+        Assert.True(CallDispatcher.TryConstSlot(nested, out slot));
+        Assert.Equal(5, slot);
+    }
+
+    [Fact]
+    public void ConstSlot_RejectsNonAdditionOrNonConstantOperands()
+    {
+        foreach (var op in new[] { CilOpCodes.Sub, CilOpCodes.Mul })
+        {
+            var expr = new BinaryExpr(op, new ConstExpr(0, ValueKind.I4), new ConstExpr(5, ValueKind.I4), ValueKind.I4);
+            Assert.False(CallDispatcher.TryConstSlot(expr, out _));
+        }
+        var withFloat = new BinaryExpr(CilOpCodes.Add, new ConstExpr(0, ValueKind.I4), new FloatExpr(1f, true), ValueKind.I4);
+        Assert.False(CallDispatcher.TryConstSlot(withFloat, out _));
+    }
+
+    [Theory]
     [InlineData("08", "08", true)]
     [InlineData("00", "08", false)]
     [InlineData("08", "00", false)]
