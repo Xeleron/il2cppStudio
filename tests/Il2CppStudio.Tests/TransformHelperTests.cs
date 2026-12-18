@@ -177,6 +177,7 @@ public sealed class TransformHelperTests
 
             Assert.True(ExplicitIndexerRestorer.Apply(property, "Proto.IFoo", "Item", typeSystem));
             var indexer = Assert.Single(tree.Descendants.OfType<IndexerDeclaration>());
+            Assert.Equal("Proto.IFoo.Item", indexer.Annotation<IProperty>()?.Name);
             Assert.Empty(tree.Descendants.OfType<PropertyDeclaration>());
             var parameter = Assert.Single(indexer.Parameters);
             Assert.Equal("index", parameter.Name);
@@ -218,6 +219,7 @@ public sealed class TransformHelperTests
             var tree = new SyntaxTree { Members = { new NamespaceDeclaration("Proto") { Members = { type } } } };
 
             Assert.True(ExplicitIndexerRestorer.Apply(indexer, "Proto.IFoo", "Item", typeSystem));
+            Assert.Equal("Proto.IFoo.Item", indexer.Annotation<IProperty>()?.Name);
             var parameter = Assert.Single(indexer.Parameters);
             Assert.Equal("index", parameter.Name);
             Assert.Equal("int", parameter.Type.ToString());
@@ -341,6 +343,27 @@ public sealed class TransformHelperTests
 
         // Condition `t` is the only use, so TryFold accepts when there is a single leaf.
         Assert.True(TempFolder.TryFold([decl], innerIf.Condition, block));
+    }
+
+    [Fact]
+    public void TempFolder_DeclinesRefLocalDeclaration()
+    {
+        // Hoisting a ref-local initializer into a ref argument would print `ref ref`.
+        var refType = new ComposedType { BaseType = new SimpleType("Bounds"), HasRefSpecifier = true };
+        var decl = new VariableDeclarationStatement(refType, "total",
+            new DirectionExpression(FieldDirection.Ref,
+                new MemberReferenceExpression(new IdentifierExpression("info"), "bounds")));
+        var call = new InvocationExpression(new IdentifierExpression("Contains"),
+            new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("total")));
+        var innerIf = new IfElseStatement(call, new BlockStatement());
+        var block = new BlockStatement { decl, innerIf };
+        var method = new MethodDeclaration { Name = "Run", ReturnType = new PrimitiveType("void"), Body = block };
+        var tree = new SyntaxTree { Members = { new TypeDeclaration { Name = "T", ClassType = ClassType.Class, Members = { method } } } };
+
+        Assert.False(TempFolder.TryFold([decl], innerIf.Condition, block));
+        var output = Render(tree);
+        Assert.Contains("ref Bounds total = ref info.bounds;", output);
+        Assert.DoesNotContain("ref ref", output);
     }
 
     [Fact]
@@ -494,6 +517,27 @@ public sealed class TransformHelperTests
         Assert.Contains("while (!", output);
         Assert.DoesNotContain("float limit", output);
         Assert.Contains("20f", output);
+    }
+
+    [Fact]
+    public void WhileConditionRestorer_DoesNotInlineIntoShadowingLambdaParameter()
+    {
+        var lambda = new LambdaExpression
+        {
+            Parameters = { new ParameterDeclaration { Type = new PrimitiveType("bool"), Name = "value" } },
+            Body = new ConditionalExpression(
+                new IdentifierExpression("value"), new PrimitiveExpression(1), new PrimitiveExpression(0)),
+        };
+        var block = new BlockStatement();
+        block.Statements.Add(new VariableDeclarationStatement(new PrimitiveType("int"), "value", new PrimitiveExpression(1)));
+        block.Statements.Add(new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Register"), lambda)));
+        var tree = Tree(block);
+
+        WhileConditionRestorer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("value ? 1 : 0", output);
+        Assert.DoesNotContain("1 ? 1 : 0", output);
     }
 
     [Fact]

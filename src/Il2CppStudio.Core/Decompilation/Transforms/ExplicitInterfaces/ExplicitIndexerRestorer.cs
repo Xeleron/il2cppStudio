@@ -20,6 +20,7 @@ internal static class ExplicitIndexerRestorer
             ReturnType = builder.ConvertType(metadata.ReturnType),
             PrivateImplementationType = ExplicitMemberNames.QualifiedType(iface),
         };
+        indexer.AddAnnotation(metadata);
         foreach (var parameter in metadata.Parameters)
             indexer.Parameters.Add(new ParameterDeclaration { Type = builder.ConvertType(parameter.Type), Name = parameter.Name });
         var getter = property.Getter;
@@ -49,6 +50,7 @@ internal static class ExplicitIndexerRestorer
         if (metadata is null || metadata.Parameters.Count == 0) return false;
 
         var builder = new TypeSystemAstBuilder();
+        indexer.AddAnnotation(metadata);
         foreach (var parameter in metadata.Parameters)
             indexer.Parameters.Add(new ParameterDeclaration { Type = builder.ConvertType(parameter.Type), Name = parameter.Name });
         return true;

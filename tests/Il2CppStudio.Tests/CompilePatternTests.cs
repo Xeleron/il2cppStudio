@@ -233,14 +233,119 @@ public sealed class CompilePatternTests
         var stmt = new ExpressionStatement(instInv);
         Assert.True(CompilePatterns.TryRemapInaccessibleBinding(instInv, instMr, instanceSet, td));
         Assert.Equal("self.Value = v;", stmt.ToString().Trim());
+
+        // A named setter argument must not survive as `self.Flag = value: true;`.
+        var flagSet = td.GetMethods(m => m.Name == "set_Flag_Injected").Single();
+        var flagMr = new MemberReferenceExpression(new IdentifierExpression("BindingFixture"), "set_Flag_Injected");
+        var flagInv = new InvocationExpression(flagMr, new IdentifierExpression("self"),
+            new NamedArgumentExpression("value", new PrimitiveExpression(true)));
+        var flagStmt = new ExpressionStatement(flagInv);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(flagInv, flagMr, flagSet, td));
+        Assert.Equal("self.Flag = true;", flagStmt.ToString().Trim());
+
+        // A pointer-like injected setter value must not be assigned to an object-typed property.
+        var targetSet = td.GetMethods(m => m.Name == "set_Target_Injected").Single();
+        var targetMr = new MemberReferenceExpression(new IdentifierExpression("BindingFixture"), "set_Target_Injected");
+        var targetInv = new InvocationExpression(targetMr, new IdentifierExpression("self"), new IdentifierExpression("ptr"));
+        var targetStmt = new ExpressionStatement(targetInv);
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(targetInv, targetMr, targetSet, td));
+        Assert.Contains("set_Target_Injected", targetStmt.ToString());
+
+        // A Unity-object pointer argument unwraps to the object when the property type matches.
+        var targetFixtureSet = td.GetMethods(m => m.Name == "set_TargetFixture_Injected").Single();
+        var obj = new IdentifierExpression("obj");
+        var cachedPtr = new MemberReferenceExpression(obj, "m_CachedPtr");
+        var tfMr = new MemberReferenceExpression(new IdentifierExpression("BindingFixture"), "set_TargetFixture_Injected");
+        var tfInv = new InvocationExpression(tfMr, new IdentifierExpression("self"), cachedPtr);
+        var tfStmt = new ExpressionStatement(tfInv);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(tfInv, tfMr, targetFixtureSet, td));
+        Assert.Equal("self.TargetFixture = obj;", tfStmt.ToString().Trim());
+    }
+
+    [Fact]
+    public void TryRemapInaccessibleBindingUnmarshalsUnityObjectPointerSetter()
+    {
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(UnityEngine.UnmarshalBindingFixture).Assembly.Location);
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(
+            pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(pe, resolver);
+        var td = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(UnityEngine.UnmarshalBindingFixture));
+        var setter = td.GetMethods(m => m.Name == "set_mesh_Injected").Single();
+        var mr = new MemberReferenceExpression(new IdentifierExpression(nameof(UnityEngine.UnmarshalBindingFixture)), "set_mesh_Injected");
+        var inv = new InvocationExpression(mr, new IdentifierExpression("self"), new IdentifierExpression("ptr"));
+        var stmt = new ExpressionStatement(inv);
+
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(inv, mr, setter, td));
+        var text = stmt.ToString().Trim().Replace("> (", ">(");
+        Assert.Contains("self.mesh = UnityEngine.Bindings.Unmarshal.UnmarshalUnityObject<", text);
+        Assert.EndsWith(">(ptr);", text);
+    }
+
+    [Fact]
+    public void RepairMemberReferences_RewritesObsoleteEnumFieldToCast()
+    {
+        using var pe = new PEFile(typeof(ObsoleteEnumFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new DecompilerTypeSystem(pe, resolver);
+        var td = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(ObsoleteEnumFixture));
+        var raw = td.GetFields(f => f.Name == "Raw").Single();
+        var mr = new MemberReferenceExpression(new IdentifierExpression(nameof(ObsoleteEnumFixture)), "Raw");
+        mr.AddAnnotation(new MemberResolveResult(null, raw));
+        var stmt = new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("mode"), mr));
+        var tree = Tree(stmt);
+
+        PatternBclRepair.RepairMemberReferences([mr], null);
+
+        var output = Render(tree);
+        Assert.Contains("ObsoleteEnumFixture)0", output);
+        Assert.DoesNotContain("ObsoleteEnumFixture.Raw", output);
+    }
+
+    [Fact]
+    public void RepairMemberReferences_RemapsBindingInStandaloneMethod()
+    {
+        using var pe = new PEFile(typeof(UnityEngine.UnmarshalBindingFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var contents = compilation.MainModule.TypeDefinitions.Single(type => type.Name == nameof(UnityEngine.UnmarshalBindingFixture));
+        var setter = contents.GetMethods(method => method.Name == "set_mesh_Injected").Single();
+        var target = new MemberReferenceExpression(new IdentifierExpression(contents.Name), setter.Name);
+        target.AddAnnotation(new MemberResolveResult(null, setter));
+        var invocation = new InvocationExpression(target, new IdentifierExpression("self"), new IdentifierExpression("handle"));
+        var method = new MethodDeclaration { Name = "ApplyBinding", Body = new BlockStatement() };
+        method.Body.Statements.Add(new ExpressionStatement(invocation));
+        var foreignMethod = compilation.FindType(KnownTypeCode.Object).GetMethods(candidate => candidate.Name == "ToString").Single();
+        method.AddAnnotation(new MemberResolveResult(null, foreignMethod));
+
+        PatternBclRepair.RepairMemberReferences([target], null);
+
+        Assert.Contains("self.mesh = UnityEngine.Bindings.Unmarshal.UnmarshalUnityObject<", method.ToString());
+    }
+
+    private enum ObsoleteEnumFixture
+    {
+        [Obsolete("do not use", true)]
+        Raw = 0,
+        Mono = 1,
     }
 
     private sealed class BindingFixture
     {
         public int Value { get; set; }
+        public bool Flag { get; set; }
+        public object? Target { get; set; }
+        public TargetFixture? TargetFixture { get; set; }
         private static IntPtr get_Value_Injected(IntPtr self) => self;
         private static void set_Value_Injected(IntPtr self, ref int value) { }
+        private static void set_Flag_Injected(ref BindingFixture self, bool value) { self.Flag = value; }
+        private static void set_Target_Injected(ref BindingFixture self, IntPtr value) { }
+        private static void set_TargetFixture_Injected(ref BindingFixture self, IntPtr value) { }
         private void SetValue(ref int value) => Value = value;
+    }
+
+    private sealed class TargetFixture
+    {
+        public IntPtr m_CachedPtr;
     }
 
     /// <summary>A class with no metadata behind it, for the receiver type the pattern pass has to look members up on.</summary>

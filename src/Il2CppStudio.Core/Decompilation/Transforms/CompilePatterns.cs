@@ -414,19 +414,67 @@ internal static class CompilePatterns
             if (args.Count > 0 && IsPointerLike(args[0].Annotation<ResolveResult>()?.Type))
                 return false;
         }
+        static Expression PeekArgument(Expression e) => e switch
+        {
+            NamedArgumentExpression named => PeekArgument(named.Expression),
+            DirectionExpression dir => PeekArgument(dir.Expression),
+            _ => e,
+        };
+        static Expression UnwrapArgument(Expression e) => e switch
+        {
+            NamedArgumentExpression named => UnwrapArgument(named.Expression),
+            DirectionExpression dir => UnwrapArgument(dir.Expression),
+            _ => e.Detach(),
+        };
+        static bool IsOutArgument(Expression e) => e switch
+        {
+            NamedArgumentExpression named => IsOutArgument(named.Expression),
+            DirectionExpression dir => dir.FieldDirection == FieldDirection.Out,
+            _ => false,
+        };
+        static bool CanUnwrapCachedPtr(Expression e, IType propType) =>
+            e is MemberReferenceExpression { MemberName: "m_CachedPtr", Target: not null }
+            && propType.Kind is TypeKind.Class or TypeKind.Interface or TypeKind.Delegate;
+        static Expression UnwrapCachedPtr(Expression e)
+        {
+            if (e is MemberReferenceExpression { MemberName: "m_CachedPtr", Target: { } target })
+                return target.Detach();
+            return e;
+        }
+        static bool IsUnityReference(IType t) =>
+            t.Kind is TypeKind.Class or TypeKind.Interface or TypeKind.Delegate
+            && (t.Namespace == "UnityEngine" || t.Namespace.StartsWith("UnityEngine.", StringComparison.Ordinal));
+        static InvocationExpression UnmarshalUnityObject(Expression value, IType propType)
+        {
+            var builder = new TypeSystemAstBuilder();
+            var typeRef = new TypeReferenceExpression(
+                new MemberType(new MemberType(new SimpleType("UnityEngine"), "Bindings"), "Unmarshal"));
+            var member = new MemberReferenceExpression(typeRef, "UnmarshalUnityObject");
+            member.TypeArguments.Add(builder.ConvertType(propType));
+            return new InvocationExpression(member, value);
+        }
+        static Expression? SetterValue(Expression argument, bool pointerSetter, IType propType)
+        {
+            var raw = PeekArgument(argument);
+            if (!pointerSetter) return UnwrapArgument(argument);
+            if (CanUnwrapCachedPtr(raw, propType)) return UnwrapCachedPtr(UnwrapArgument(argument));
+            return IsUnityReference(propType) ? UnmarshalUnityObject(UnwrapArgument(argument), propType) : null;
+        }
         if (isSet && prop.CanSet && prop.Setter?.Accessibility == Accessibility.Public)
         {
+            var pointerSetter = member is IMethod setter && setter.Parameters.Count > 0
+                && IsPointerLike(setter.Parameters[^1].Type) && !IsPointerLike(prop.ReturnType);
             if (member.IsStatic && args.Count == 2)
             {
-                if (args[1] is DirectionExpression { FieldDirection: FieldDirection.Out }) return false;
-                var val = args[1] is DirectionExpression dir ? dir.Expression.Detach() : args[1].Detach();
-                parentInv.ReplaceWith(new AssignmentExpression(new MemberReferenceExpression(args[0].Detach(), prop.Name), val));
+                if (IsOutArgument(args[1])) return false;
+                if (SetterValue(args[1], pointerSetter, prop.ReturnType) is not { } val) return false;
+                parentInv.ReplaceWith(new AssignmentExpression(new MemberReferenceExpression(UnwrapArgument(args[0]), prop.Name), val));
                 return true;
             }
             if (!member.IsStatic && args.Count == 1)
             {
-                if (args[0] is DirectionExpression { FieldDirection: FieldDirection.Out }) return false;
-                var val = args[0] is DirectionExpression dir ? dir.Expression.Detach() : args[0].Detach();
+                if (IsOutArgument(args[0])) return false;
+                if (SetterValue(args[0], pointerSetter, prop.ReturnType) is not { } val) return false;
                 parentInv.ReplaceWith(new AssignmentExpression(new MemberReferenceExpression(mr.Target.Detach(), prop.Name), val));
                 return true;
             }
@@ -437,7 +485,7 @@ internal static class CompilePatterns
                 return false;
             if (member.IsStatic && args.Count == 1)
             {
-                parentInv.ReplaceWith(new MemberReferenceExpression(args[0].Detach(), prop.Name));
+                parentInv.ReplaceWith(new MemberReferenceExpression(UnwrapArgument(args[0]), prop.Name));
                 return true;
             }
             if (!member.IsStatic && args.Count == 0)
