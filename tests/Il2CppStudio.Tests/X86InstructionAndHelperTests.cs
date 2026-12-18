@@ -5,6 +5,7 @@ using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
 using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Lifting.Runtime;
+using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Tests;
 
@@ -151,6 +152,39 @@ public sealed class X86InstructionAndHelperTests
             0x5F, 0x5E, 0x5D, 0xC3,                   // pop edi; pop esi; pop ebp; ret
             0xCC);                                    // int3
         Assert.True(RuntimeHelperMap.IsWin32CastClassInstructions(castClass));
+    }
+
+    [Fact]
+    public void OperandReader_InternalCallCacheGlobal_BecomesMethodPointerMarker()
+    {
+        var mod = new ModuleDefinition("X86Test", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var body = new CilMethodBody();
+        var regs = new RegisterTracker(body, mod.CorLibTypeFactory);
+        var ops = new OperandReader(regs, new StructSlotTable(regs), null!, null!, mod.CorLibTypeFactory)
+        {
+            InternalCallCache = new Dictionary<ulong, int> { [0x1234] = 42 },
+        };
+        var expr = ops.ReadGlobal(0x1234, MemorySize.UInt64);
+        var marker = Assert.IsType<MarkerExpr>(expr);
+        Assert.Equal(MarkerKind.MethodPointer, marker.Marker);
+        Assert.Equal(42, marker.Index);
+        Assert.Equal(MetadataUsageKind.MethodDef, marker.Usage?.Kind);
+    }
+
+    [Fact]
+    public void OperandReader_SubRegisterOfValueTypeThis_IsPointerBitsNotStructValue()
+    {
+        var h = new MiniX86Harness();
+        var structDef = new TypeDefinition("Test", "S",
+            AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Public
+            | AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Sealed
+            | AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.BeforeFieldInit);
+        var sig = new TypeDefOrRefSignature(structDef, isValueType: true);
+        h.Regs.Set(Register.RCX, new AddressExpr(new ThisStructExpr(sig)));
+        var ins = Decode32(0x8B, 0xC9)[0]; // mov ecx, ecx
+        var value = h.Ops.Read(ins, 1);
+        var conv = Assert.IsType<ConvExpr>(value);
+        Assert.IsType<AddressExpr>(conv.Operand);
     }
 
     [Fact]

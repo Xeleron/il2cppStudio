@@ -394,23 +394,39 @@ public sealed class CallEmitter(
     // when the formal type uses them once each, in declaration order.
     private bool RebindStaticOwner(ref IMethodDescriptor target, ref MethodShape shape, int methodIndex, int specIndex)
     {
-        if (!shape.IsStatic || shape.Parameters is not [GenericInstanceTypeSignature formal]
-            || target is MethodSpecification || target.Signature is not MethodSignature signature
-            || target.DeclaringType is not ITypeDefOrRef declaring || declaring is TypeSpecification || formal.TypeArguments.Count == 0) return false;
-        var td = md.Methods[methodIndex].DeclaringType;
-        var container = md.TypeDefinitions[td].GenericContainerIndex;
-        if ((uint)container >= (uint)md.GenericContainers.Length || md.GenericContainers[container].TypeArgc != formal.TypeArguments.Count)
-            return false;
-        for (var i = 0; i < formal.TypeArguments.Count; i++)
-            if (formal.TypeArguments[i] is not GenericParameterSignature { ParameterType: GenericParameterType.Type } param || param.Index != i)
-                return false;
-        var value = ArgumentLocations.Read(regs, shape.FirstParameterPosition, false);
-        if (value.Type is not GenericInstanceTypeSignature actual || !SignatureComparer.Default.Equals(formal.GenericType, actual.GenericType)
-            || HasOpenGenericParam(actual) || actual.TypeArguments.Count != formal.TypeArguments.Count) return false;
-        var owner = new GenericInstanceTypeSignature(declaring, shape.DeclaringIsValueType, actual.TypeArguments);
-        target = new MemberReference(new TypeSpecification(owner), target.Name, signature);
-        shape = MethodShape.Create(md, reg, stubs, mem, module, methodIndex, specIndex, classArgsOverride: [.. actual.TypeArguments]);
-        return true;
+        if (!shape.IsStatic || target is MethodSpecification || target.Signature is not MethodSignature signature) return false;
+        var declaring = target.DeclaringType switch
+        {
+            TypeSpecification { Signature: GenericInstanceTypeSignature gi } => gi.GenericType,
+            ITypeDefOrRef declType and not TypeSpecification => declType,
+            _ => null,
+        };
+        if (declaring is null) return false;
+        var declTd = md.Methods[methodIndex].DeclaringType;
+        var container = md.TypeDefinitions[declTd].GenericContainerIndex;
+        if ((uint)container >= (uint)md.GenericContainers.Length) return false;
+        var arity = md.GenericContainers[container].TypeArgc;
+        if (arity == 0) return false;
+        var def = md.Methods[methodIndex];
+        for (var p = 0; p < def.ParameterCount; p++)
+        {
+            var formal = stubs.ToSig(module, md.Parameters[def.ParameterStart + p].TypeIndex);
+            if (formal is not GenericInstanceTypeSignature formalGi || formalGi.TypeArguments.Count != arity) continue;
+            var usesClassParams = true;
+            for (var i = 0; i < arity; i++)
+                if (formalGi.TypeArguments[i] is not GenericParameterSignature { ParameterType: GenericParameterType.Type } gp || gp.Index != i)
+                { usesClassParams = false; break; }
+            if (!usesClassParams) continue;
+            var value = ArgumentLocations.Read(regs, shape.FirstParameterPosition + p, false);
+            if (value.Type is not GenericInstanceTypeSignature actual
+                || !SignatureComparer.Default.Equals(formalGi.GenericType, actual.GenericType)
+                || HasOpenGenericParam(actual) || actual.TypeArguments.Count != arity) continue;
+            var owner = new GenericInstanceTypeSignature(declaring, shape.DeclaringIsValueType, actual.TypeArguments);
+            target = new MemberReference(new TypeSpecification(owner), target.Name, signature);
+            shape = MethodShape.Create(md, reg, stubs, mem, module, methodIndex, specIndex, classArgsOverride: [.. actual.TypeArguments]);
+            return true;
+        }
+        return false;
     }
 
     internal static bool RebindReceiverGeneric(
@@ -437,20 +453,24 @@ public sealed class CallEmitter(
         GenericInstanceTypeSignature? matchingRecvGen = null;
         if (recvType is GenericInstanceTypeSignature gi && mem.TypeDefOf(gi) == declTd)
             matchingRecvGen = gi;
-        else if (targetGen is not null)
+        else
         {
             var curTd = mem.TypeDefOf(recvType);
+            var currentSig = recvType;
             for (var hop = 0; hop < 16 && (uint)curTd < (uint)md.TypeDefinitions.Length; hop++)
             {
                 var parentIdx = md.TypeDefinitions[curTd].ParentIndex;
                 if (parentIdx < 0 || !reg.TryGetType(parentIdx, out var parentRec)) break;
                 var parentSig = stubs.ToSig(module, parentRec);
+                if (currentSig is GenericInstanceTypeSignature currentGi)
+                    parentSig = parentSig.InstantiateGenericTypes(GenericContext.FromType(currentGi));
                 if (parentSig is GenericInstanceTypeSignature pGi && mem.TypeDefOf(pGi) == declTd)
                 {
                     matchingRecvGen = pGi;
                     break;
                 }
                 curTd = mem.TypeDefOf(parentSig);
+                currentSig = parentSig;
                 if (curTd == declTd) break;
             }
         }

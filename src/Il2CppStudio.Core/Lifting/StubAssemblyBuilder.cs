@@ -288,6 +288,10 @@ public sealed class StubAssemblyBuilder
 
         // Pass 2: base types, interfaces, members.
         for (var t = start; t < end; t++) PopulateType(module, t, attrTargets);
+        // Accessibility is a declaration property of the stub itself: a public/protected member whose
+        // signature names a private nested type would be CS0050/CS0052 after ILSpy prints it. Widen
+        // here so the decompilation tree never has to recover it from printed C# type names.
+        WidenExposedSignatureTypes(module);
         // Pass 2b: a struct that hosts another byref-like struct may be populated before its inner type is marked.
         for (var changed = true; changed; )
         {
@@ -315,6 +319,143 @@ public sealed class StubAssemblyBuilder
         AttachCustomAttributes(module, imageIndex, attrTargets);
         NormalizeOptionalParameters(module);
         return stub;
+    }
+
+    /// <summary>
+    /// Widens nested types that are named by an exposed member signature, base type or interface.
+    /// Matches the C# accessibility rule (CS0050/CS0052/CS0060) before ILSpy builds the tree.
+    /// </summary>
+    internal static void WidenExposedSignatureTypes(ModuleDefinition module)
+    {
+        var nested = new Dictionary<string, List<TypeDefinition>>(StringComparer.Ordinal);
+        var all = new List<TypeDefinition>();
+        void Collect(TypeDefinition td)
+        {
+            all.Add(td);
+            if (td.DeclaringType is not null)
+            {
+                if (!nested.TryGetValue(td.Name?.Value ?? "", out var list))
+                    nested[td.Name?.Value ?? ""] = list = [];
+                list.Add(td);
+            }
+            foreach (var child in td.NestedTypes) Collect(child);
+        }
+        foreach (var td in module.TopLevelTypes) Collect(td);
+        if (nested.Count == 0) return;
+
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        void AddRef(ITypeDefOrRef? type)
+        {
+            switch (type)
+            {
+                case null:
+                    return;
+                case TypeDefinition def:
+                    if (def.Name?.Value is { Length: > 0 } n) used.Add(n);
+                    if (def.DeclaringType?.Name?.Value is { Length: > 0 } pn) used.Add(pn);
+                    return;
+                case TypeReference reference:
+                    if (reference.Name?.Value is { Length: > 0 } rn) used.Add(rn);
+                    if (reference.DeclaringType?.Name?.Value is { Length: > 0 } rpn) used.Add(rpn);
+                    return;
+                case TypeSpecification spec:
+                    AddSig(spec.Signature);
+                    return;
+            }
+        }
+        void AddSig(TypeSignature? sig)
+        {
+            switch (sig)
+            {
+                case null:
+                    return;
+                case TypeDefOrRefSignature t:
+                    AddRef(t.Type);
+                    return;
+                case GenericInstanceTypeSignature g:
+                    AddRef(g.GenericType);
+                    foreach (var arg in g.TypeArguments) AddSig(arg);
+                    return;
+                case SzArrayTypeSignature a:
+                    AddSig(a.BaseType);
+                    return;
+                case ArrayTypeSignature a:
+                    AddSig(a.BaseType);
+                    return;
+                case ByReferenceTypeSignature b:
+                    AddSig(b.BaseType);
+                    return;
+                case PointerTypeSignature p:
+                    AddSig(p.BaseType);
+                    return;
+                case PinnedTypeSignature p:
+                    AddSig(p.BaseType);
+                    return;
+            }
+        }
+
+        static bool ExposedMethod(MethodAttributes attrs) => (attrs & MethodAttributes.MemberAccessMask)
+            is MethodAttributes.Public or MethodAttributes.Family or MethodAttributes.FamilyOrAssembly;
+        static bool ExposedField(FieldAttributes attrs) => (attrs & FieldAttributes.FieldAccessMask)
+            is FieldAttributes.Public or FieldAttributes.Family or FieldAttributes.FamilyOrAssembly;
+        static bool ExposedType(TypeAttributes attrs)
+        {
+            var vis = attrs & TypeAttributes.VisibilityMask;
+            if (vis == TypeAttributes.Public) return true;
+            if (vis == TypeAttributes.NestedPublic) return true;
+            if (vis == TypeAttributes.NestedFamily) return true;
+            if (vis == TypeAttributes.NestedFamilyOrAssembly) return true;
+            return false;
+        }
+
+        foreach (var td in all)
+        {
+            if (td.BaseType is not null) AddRef(td.BaseType);
+            foreach (var iface in td.Interfaces) AddRef(iface.Interface);
+            foreach (var field in td.Fields)
+                if (ExposedField(field.Attributes)) AddSig(field.Signature?.FieldType);
+            foreach (var method in td.Methods)
+            {
+                if (!ExposedMethod(method.Attributes)) continue;
+                AddSig(method.Signature?.ReturnType);
+                if (method.Signature is not null)
+                    foreach (var pt in method.Signature.ParameterTypes) AddSig(pt);
+            }
+            foreach (var ev in td.Events)
+                if (ev.Semantics.Any(s => s.Method is { } em && ExposedMethod(em.Attributes))) AddRef(ev.EventType);
+        }
+
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var td in all)
+            {
+                if (td.DeclaringType is not null && !ExposedType(td.Attributes)) continue;
+                if (td.BaseType is not null) AddRef(td.BaseType);
+                foreach (var iface in td.Interfaces) AddRef(iface.Interface);
+            }
+            foreach (var name in used.ToList())
+            {
+                if (!nested.TryGetValue(name, out var candidates)) continue;
+                foreach (var td in candidates)
+                {
+                    if ((td.Attributes & TypeAttributes.VisibilityMask) == TypeAttributes.NestedPublic) continue;
+                    if (name.StartsWith('_') || name.StartsWith('<')) continue;
+                    var vis = td.Attributes & TypeAttributes.VisibilityMask;
+                    if (vis is TypeAttributes.Public or TypeAttributes.NestedPublic) continue;
+                    td.Attributes = (td.Attributes & ~TypeAttributes.VisibilityMask) | TypeAttributes.NestedPublic;
+                    changed = true;
+                    for (var parent = td.DeclaringType; parent is not null && parent.DeclaringType is not null; parent = parent.DeclaringType)
+                    {
+                        if ((parent.Attributes & TypeAttributes.VisibilityMask) == TypeAttributes.NestedPublic) continue;
+                        parent.Attributes = (parent.Attributes & ~TypeAttributes.VisibilityMask) | TypeAttributes.NestedPublic;
+                        used.Add(parent.Name?.Value ?? "");
+                        changed = true;
+                    }
+                }
+            }
+        }
     }
 
     private int _systemEnumTypeDef = -2;
@@ -681,7 +822,7 @@ public sealed class StubAssemblyBuilder
         var sig = isStatic ? MethodSignature.CreateStatic(ret, genericCount, paramTypes) : MethodSignature.CreateInstance(ret, genericCount, paramTypes);
         var method = new MethodDefinition(ExplicitImplKeywordName(_md.GetString(md.NameIndex)), attrs, sig)
         {
-            ImplAttributes = (MethodImplAttributes)md.IFlags & ~(MethodImplAttributes.InternalCall | MethodImplAttributes.Runtime),
+            ImplAttributes = (MethodImplAttributes)md.IFlags & ~MethodImplAttributes.Runtime,
         };
         // C# inherits generic constraints for overrides and explicit interface implementations; repeating them
         // on the reconstruction is CS0460, so only non-override methods keep metadata constraints.
@@ -733,7 +874,7 @@ public sealed class StubAssemblyBuilder
             && (ReferencesPrivateGeneratedType(sig.ReturnType) || sig.ParameterTypes.Any(ReferencesPrivateGeneratedType)))
             method.Attributes = (method.Attributes & ~MethodAttributes.MemberAccessMask) | MethodAttributes.Private;
         if (md.Token != 0) attrTargets.Add((md.Token, method));
-        if (!method.IsAbstract) SetPlaceholderBody(method);
+        if (!method.IsAbstract && (method.ImplAttributes & MethodImplAttributes.InternalCall) == 0) SetPlaceholderBody(method);
         return method;
     }
 

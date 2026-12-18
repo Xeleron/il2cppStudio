@@ -14,6 +14,9 @@ namespace Il2CppStudio.Core.Lifting;
 /// </summary>
 public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, MemoryResolver mem, NativeSymbolizer sym, CorLibTypeFactory corlib)
 {
+    /// <summary>Resolved icall cache globals for the current method: VA → metadata method index.</summary>
+    public IReadOnlyDictionary<ulong, int>? InternalCallCache { get; init; }
+
     public Expr Read(in Instruction ins, int operand)
     {
         switch (ins.GetOpKind(operand))
@@ -30,7 +33,12 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                     // A struct returned in a register is tracked as the address of the buffer it was stored in; its
                     // sub-registers hold the value's bytes, never the pointer.
                     if (isSubRegister && inner is AddressExpr { Target: { Kind: ValueKind.Struct } addrTarget })
+                    {
+                        // A value-type `this` is an address, not a returned-struct buffer: reading a
+                        // sub-register yields the low bits of the pointer, never the struct value.
+                        if (addrTarget is ThisStructExpr) return new ConvExpr(v, corlib.Int32);
                         inner = addrTarget;
+                    }
                     if (inner.Kind == ValueKind.Struct && inner.Type is not null && mem.TypeDefOf(inner.Type) is var std and >= 0)
                     {
                         if (mem.StructField(inner, std, 0, desiredSize: width) is { Type: not null } f0
@@ -253,6 +261,9 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
     /// <summary>Runtime metadata global (string literal, TypeInfo, MethodInfo…) or a constant from read-only data.</summary>
     public Expr ReadGlobal(ulong va, MemorySize size)
     {
+        if (InternalCallCache is { } icallCache && icallCache.TryGetValue(va, out var icallMethod))
+            return new MarkerExpr(MarkerKind.MethodPointer, icallMethod, $"icall_{icallMethod}",
+                usage: new MetadataUsage(0, MetadataUsageKind.MethodDef, icallMethod));
         var reader = sym.Registration.Reader;
         if (sym.TryGetUsage(va, out var u)) return UsageValue(u);
         // Position-independent code (ELF/Clang): `mov rax, [rip+GOT]; mov rsi, [rax]`. The GOT slot holds the address

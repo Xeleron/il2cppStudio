@@ -150,6 +150,9 @@ public sealed class BlockLifter(
                         ctx.IL.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Br, labels[0]);
                     return true;
                 }
+                case FlowControl.IndirectBranch when calls.TryEmitInternalCallTail(ctx, ins, returns.ReturnType):
+                    returns.Emit(ctx);
+                    return true;
                 case FlowControl.IndirectBranch when ins.Op0Kind == OpKind.Memory && ins.MemoryIndex == Register.None
                     || ins.Op0Kind == OpKind.Register && regs.Get(ins.Op0Register) is MarkerExpr { Marker: MarkerKind.VTableEntry }:
                     // Tail call through a vtable / function pointer (jmp [rax+398h]); jump tables use jmp reg / [base+index*8].

@@ -27,6 +27,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
 {
     private readonly Dictionary<string, int> _typeIndex = MemoryResolver.BuildTypeIndex(sym.Model);
     private readonly Runtime.PInvokeStubIndex _pinvokeIndex = new(sym);
+    private readonly Lazy<InternalCallSignatures> _internalCallSignatures = new(() => new InternalCallSignatures(sym));
 
     public bool SupportsParallelLifting => true;
 
@@ -69,6 +70,15 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         }
         if (method is null || va == 0 || method.IsAbstract) return new(methodIndex, false, 0, 0, 0, 0, 0, "no native code");
         var loc = (ulong ip) => new DiagnosticLocation { Rva = ip - sym.Registration.Reader.ImageBase, MethodName = sym.MethodName(methodIndex) };
+        // An internal-call declaration has no managed body: the native body is the runtime's resolver wrapper,
+        // not source logic. Keep the declaration (StubAssemblyBuilder retains MethodImplOptions.InternalCall).
+        if (donorSpec < 0 && (md.Methods[methodIndex].IFlags & 0x1000) != 0)
+        {
+            stub.MarkLifted(methodIndex);
+            sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.LiftCompleted,
+                "Internal call declaration", loc(va));
+            return new(methodIndex, true, 0, 0, 0, 0, 0, null);
+        }
         // A [DllImport] method has no managed body: IL2CPP compiles it to a marshalling stub that caches the resolved
         // function pointer, and the PInvokeArguments it builds are the declaration the source had. Recovering them
         // replaces the lifted marshalling plumbing with the attribute itself, which is both the readable form and the
@@ -87,6 +97,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         try
         {
             var fn = disasm.Disassemble(va);
+            var icallScan = helpers is null ? null : InternalCallScan.Scan(fn.Instructions, sym, helpers, _internalCallSignatures.Value);
             var body = new CilMethodBody { InitializeLocals = true };
             var notes = new List<string>();
             if (fn.FailedVa != 0)
@@ -109,7 +120,10 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             {
                 RecoverStructMemory = abi == NativeAbi.Win64 && !isIteratorMoveNext,
             };
-            var ops = new OperandReader(regs, slots, mem, sym, f);
+            var ops = new OperandReader(regs, slots, mem, sym, f)
+            {
+                InternalCallCache = icallScan?.CacheGlobals,
+            };
             var writer = new OperandWriter(regs, slots, mem);
             var arith = new InstructionTranslators(regs, ops, writer, f, new ScalarIdioms(regs, ops, writer, f, sym.Registration.Reader, mem));
             var branch = new BranchTranslator(regs, ops, arith);
@@ -131,6 +145,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 InConstructor = method.IsConstructor && !method.IsStatic,
                 IsIteratorMoveNext = isIteratorMoveNext,
                 CurrentMethodIndex = methodIndex,
+                InternalCalls = helpers is null ? null : _internalCallSignatures.Value,
                 InlinedImport = callVa => InlinedMap().GetValueOrDefault(callVa, -1),
                 // The resolver call comes *before* the native call it feeds, so the map has to be built here first:
                 // reaching the resolver is what proves this body has an inlined copy whose pointer is now unread.
@@ -154,8 +169,9 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     && (Expr.KindOf(shape.ReturnType) == ValueKind.I8 || (Expr.KindOf(shape.ReturnType) == ValueKind.Struct && mem.ValueSize(shape.ReturnType) == 8))
                     ? new[] { Register.RAX, Register.RDX }
                 : null;
-            var graph = new BlockGraph(fn.Instructions, sym.Registration, helpers is null ? null : helpers.KindOf, returnReg, ins => CallRegisters(ins, stub.Module, mem), returnRegs, IsManagedCallTarget,
-                elideColdGuards: method.Name != ".ctor");
+            var graph = new BlockGraph(fn.Instructions, sym.Registration, helpers is null ? null : helpers.KindOf, returnReg, ins => CallRegisters(ins, stub.Module, mem, icallScan), returnRegs, IsManagedCallTarget,
+                elideColdGuards: method.Name != ".ctor",
+                preElided: icallScan?.PreElided, preElidedGuards: icallScan?.ElidedGuards ?? 0);
             var entry = new EntryState(method, shape, regs, mem);
             var returns = new ReturnEmitter(shape, regs, entry, mem);
             var loads = new LoadMaterializer(graph, regs, branch);
@@ -368,9 +384,15 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
 
     private static Register[] AllCallArgs => ArgumentLocations.AllArgRegisters(ArgumentLocations.Abi);
 
-    private Register[] CallRegisters(in Instruction ins, AsmResolver.DotNet.ModuleDefinition module, MemoryResolver mem)
+    private Register[] CallRegisters(in Instruction ins, AsmResolver.DotNet.ModuleDefinition module, MemoryResolver mem, InternalCallScan? icallScan)
     {
-        if (ins.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)) return AllCallArgs;
+        if (ins.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32))
+        {
+            if (abi == NativeAbi.Win64 && icallScan is not null && icallScan.CacheCalls.TryGetValue(ins.IP, out var methodIndex)
+                && (sym.Metadata.Methods[methodIndex].IFlags & 0x1000) != 0)
+                return WindowsCallRegisters(MethodShape.Create(sym.Metadata, sym.Registration, stubs, mem, module, methodIndex, -1), mem, hasMethodInfo: false);
+            return AllCallArgs;
+        }
         var target = ins.NearBranchTarget;
         if (sym.Map.SymbolAt(target) is { } s)
         {
@@ -389,22 +411,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                             if (sl.Reg != Register.None) regs.Add(sl.Reg);
                     return [.. regs];
                 }
-                else
-                {
-                    var regs = new List<Register>();
-                    for (var p = 0; p < sh.FirstParameterPosition; p++)
-                        if (ArgumentLocations.IntRegister(p) is var r && r != Register.None) regs.Add(r);
-                    for (var i = 0; i < sh.Parameters.Count; i++)
-                    {
-                        var pos = sh.FirstParameterPosition + i;
-                        var isFloat = sh.Parameters[i] is not AsmResolver.DotNet.Signatures.ByReferenceTypeSignature
-                            && !MethodShape.PassedByPointer(sh.Parameters[i], mem) && MethodShape.IsFloat(sh.Parameters[i]);
-                        var r = isFloat ? ArgumentLocations.FloatRegister(pos) : ArgumentLocations.IntRegister(pos);
-                        if (r != Register.None) regs.Add(r);
-                    }
-                    if (ArgumentLocations.IntRegister(sh.FirstParameterPosition + sh.Parameters.Count) is var mr && mr != Register.None) regs.Add(mr);
-                    return [.. regs];
-                }
+                return WindowsCallRegisters(sh, mem, hasMethodInfo: true);
             }
         }
         if (helpers is not null)
@@ -415,7 +422,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             {
                 case Runtime.RuntimeHelperKind.Win64StackProbe:
                     return [Register.RAX];
-                case Runtime.RuntimeHelperKind.MetadataInit or Runtime.RuntimeHelperKind.ClassInit or Runtime.RuntimeHelperKind.ObjectNew
+                case Runtime.RuntimeHelperKind.MetadataInit or Runtime.RuntimeHelperKind.ClassInit or Runtime.RuntimeHelperKind.ObjectNew or Runtime.RuntimeHelperKind.ResolveInternalCall
                     or Runtime.RuntimeHelperKind.Raise or Runtime.RuntimeHelperKind.ThrowHelper or Runtime.RuntimeHelperKind.ExceptionFactory
                     or Runtime.RuntimeHelperKind.ScopeCleanup:
                     return [ArgumentLocations.IntArg(0)];
@@ -447,6 +454,25 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             }
         }
         return AllCallArgs;
+    }
+
+    private static Register[] WindowsCallRegisters(MethodShape shape, MemoryResolver mem, bool hasMethodInfo)
+    {
+        var regs = new List<Register>();
+        for (var position = 0; position < shape.FirstParameterPosition; position++)
+            if (ArgumentLocations.IntRegister(position) is var reg && reg != Register.None) regs.Add(reg);
+        for (var index = 0; index < shape.Parameters.Count; index++)
+        {
+            var parameter = shape.Parameters[index];
+            var position = shape.FirstParameterPosition + index;
+            var isFloat = parameter is not AsmResolver.DotNet.Signatures.ByReferenceTypeSignature
+                && !MethodShape.PassedByPointer(parameter, mem) && MethodShape.IsFloat(parameter);
+            var reg = isFloat ? ArgumentLocations.FloatRegister(position) : ArgumentLocations.IntRegister(position);
+            if (reg != Register.None) regs.Add(reg);
+        }
+        if (hasMethodInfo && ArgumentLocations.IntRegister(shape.FirstParameterPosition + shape.Parameters.Count) is var methodInfo
+            && methodInfo != Register.None) regs.Add(methodInfo);
+        return [.. regs];
     }
 
     /// <summary>

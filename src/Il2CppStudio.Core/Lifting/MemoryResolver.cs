@@ -292,7 +292,17 @@ public sealed class MemoryResolver
                 if (!isStatic) needsNaturalLayout = true;
                 continue;
             }
-            if (!isStatic && def.IsValueType) off -= ObjectHeaderSize;
+            if (!isStatic && def.IsValueType)
+            {
+                off -= ObjectHeaderSize;
+                // Open generic value types can report 0 for every field offset; after removing the
+                // object header that is negative, so the table is unusable and needs natural layout.
+                if (off < 0)
+                {
+                    needsNaturalLayout = true;
+                    continue;
+                }
+            }
             fields.Add(new ResolvedField(fi, typeDef, off, fd.TypeIndex, isStatic));
         }
         // An open generic definition can report an unusable table: zero for every instance field. Duplicate offsets
@@ -505,7 +515,7 @@ public sealed class MemoryResolver
     }
 
     /// <summary>Field of a value type that starts at <paramref name="offset"/>, descending into nested structs.</summary>
-    public Expr? StructField(Expr structValue, int typeDef, long offset, int depth = 0, int desiredSize = 0, ValueKind? desiredKind = null)
+    public Expr? StructField(Expr structValue, int typeDef, long offset, int depth = 0, int desiredSize = 0, ValueKind? desiredKind = null, bool stopAtExactField = false)
     {
         if (depth > 6) return null;
         if ((uint)typeDef < (uint)_md.TypeDefinitions.Length && _md.TypeDefinitions[typeDef].IsEnum) return null;
@@ -525,9 +535,9 @@ public sealed class MemoryResolver
                 }
                 // Offset 0 of a nested struct: prefer the innermost scalar unless caller asked for the whole nested struct size.
                 var inner = TypeDefOf(ft);
-                return inner >= 0 && _md.TypeDefinitions[inner].IsValueType && Expr.KindOf(ft) == ValueKind.Struct
+                return !stopAtExactField && inner >= 0 && _md.TypeDefinitions[inner].IsValueType && Expr.KindOf(ft) == ValueKind.Struct
                     && (desiredSize == 0 || desiredSize < size)
-                    ? StructField(fe, inner, 0, depth + 1, desiredSize, desiredKind) ?? fe
+                    ? StructField(fe, inner, 0, depth + 1, desiredSize, desiredKind, stopAtExactField) ?? fe
                     : fe;
             }
             if (offset > f.Offset && offset < f.Offset + size && FieldRef(f, structValue.Type) is { } nr)
@@ -535,7 +545,7 @@ public sealed class MemoryResolver
                 if (Expr.KindOf(ft) == ValueKind.Struct)
                 {
                     var inner = TypeDefOf(ft);
-                    if (inner >= 0) return StructField(new FieldExpr(structValue, nr, ft), inner, offset - f.Offset, depth + 1, desiredSize, desiredKind);
+                    if (inner >= 0) return StructField(new FieldExpr(structValue, nr, ft), inner, offset - f.Offset, depth + 1, desiredSize, desiredKind, stopAtExactField);
                 }
                 if (Expr.KindOf(ft) is ValueKind.I4 or ValueKind.I8)
                 {
@@ -547,9 +557,9 @@ public sealed class MemoryResolver
         if (firstExact is { } exact)
         {
             var inner = TypeDefOf(exact.Type);
-            return inner >= 0 && _md.TypeDefinitions[inner].IsValueType && Expr.KindOf(exact.Type) == ValueKind.Struct
+            return !stopAtExactField && inner >= 0 && _md.TypeDefinitions[inner].IsValueType && Expr.KindOf(exact.Type) == ValueKind.Struct
                 && (desiredSize == 0 || desiredSize < exact.Size)
-                ? StructField(exact.Field, inner, 0, depth + 1, desiredSize, desiredKind) ?? exact.Field
+                ? StructField(exact.Field, inner, 0, depth + 1, desiredSize, desiredKind, stopAtExactField) ?? exact.Field
                 : exact.Field;
         }
         return null;
@@ -712,7 +722,7 @@ public sealed class MemoryResolver
             var oft = FieldType(of, baseExpr.Type);
             var outer = new FieldExpr(baseExpr, ofr, oft);
             var otd = TypeDefOf(oft);
-            if (otd >= 0 && StructField(outer, otd, disp - of.Offset) is { } inner) return new AddressExpr(inner);
+            if (otd >= 0 && StructField(outer, otd, disp - of.Offset, stopAtExactField: true) is { } inner) return new AddressExpr(inner);
         }
         return null;
     }
@@ -846,7 +856,7 @@ public sealed class MemoryResolver
                         ? _md.Methods[_reg.MethodSpecs[mu.Index].MethodDefinitionIndex].DeclaringType
                         : (uint)m.Index < (uint)_md.Methods.Length ? _md.Methods[m.Index].DeclaringType : -1;
                     return (uint)declTd < (uint)_md.TypeDefinitions.Length
-                        ? new MarkerExpr(MarkerKind.TypeInfo, declTd, $"{_names.TypeDefName(declTd, true)}_Class")
+                        ? new MarkerExpr(MarkerKind.TypeInfo, declTd, $"{_names.TypeDefName(declTd, true)}_Class") { Origin = m }
                         : null;
                 }
                 case MarkerKind.MethodInfo when index is null && size == _ptr && disp == MethodInfoRgctxOffset:
@@ -868,7 +878,8 @@ public sealed class MemoryResolver
                 case MarkerKind.TypeInfo when disp == StaticFieldsOffset && index is null:
                     return new MarkerExpr(MarkerKind.StaticFields, m.Index, $"{_names.TypeDefName(m.Index, true)}.static_fields", usage: m.Usage);
                 case MarkerKind.TypeInfo when disp == RgctxDataOffset && index is null && size == _ptr:
-                    return new MarkerExpr(MarkerKind.RgctxData, m.Index, $"{_names.TypeDefName(m.Index, true)}.rgctx_data", usage: m.Usage);
+                    return new MarkerExpr(MarkerKind.RgctxData, m.Index, $"{_names.TypeDefName(m.Index, true)}.rgctx_data", usage: m.Usage)
+                        { Origin = m.Origin ?? (m.Marker == MarkerKind.MethodInfo ? m : null) };
                 case MarkerKind.TypeInfo when index is null && ((size == 1 && disp >= 0x70 && disp <= 0x180) || (size == 4 && disp is 0x70 or 0x74 or 0xE4 or 0xE8 or 0xEC)):
                     return new MarkerExpr(MarkerKind.InitFlag, m.Index, $"{_names.TypeDefName(m.Index, true)}.initialized");
                 case MarkerKind.RgctxData when index is null && disp >= 0 && disp % _ptr == 0:
@@ -896,7 +907,8 @@ public sealed class MemoryResolver
                 case MarkerKind.Klass when _md.Version.Major < 21 && disp == StaticFieldsOffset && index is null:
                     return new MarkerExpr(MarkerKind.StaticFields, m.Index, $"{_names.TypeDefName(m.Index, true)}.static_fields", usage: m.Usage);
                 case MarkerKind.Klass when _md.Version.Major < 21 && disp == RgctxDataOffset && index is null && size == _ptr:
-                    return new MarkerExpr(MarkerKind.RgctxData, m.Index, $"{_names.TypeDefName(m.Index, true)}.rgctx_data", usage: m.Usage);
+                    return new MarkerExpr(MarkerKind.RgctxData, m.Index, $"{_names.TypeDefName(m.Index, true)}.rgctx_data", usage: m.Usage)
+                        { Origin = m.Origin ?? (m.Marker == MarkerKind.MethodInfo ? m : null) };
                 case MarkerKind.Klass when index is null && disp == ElementClassOffset && size == _ptr:
                     // Il2CppClass::element_class - read by the array-store covariance check before stelem.ref.
                     return new MarkerExpr(MarkerKind.ElementClass, m.Index, $"{m.Describe()}.element_class", m.Base);
@@ -1124,22 +1136,35 @@ public sealed class MemoryResolver
         if ((uint)slot >= (uint)entries.Count) return null;
         var e = entries[slot];
         if (e.Index < 0) return null;
-        if (m.Base is MarkerExpr { Usage: { Kind: MetadataUsageKind.MethodRef } usage })
+        var origin = m.Origin ?? m.Base as MarkerExpr;
+        if (e.Kind == Il2CppRgctxDataType.Method)
         {
             // The RGCTX method slot is the instantiation's own MethodInfo: keep it
-            // structured so the call emitter can read the exact spec from it. The
-            // entry's index is the shared template; the concrete instantiation is
-            // the base MethodInfo marker's spec.
-            if (e.Kind == Il2CppRgctxDataType.Method)
-                return new MarkerExpr(MarkerKind.MethodInfo, usage.Index,
-                    $"rgctx_method[{slot}]", m, new MetadataUsage(0, MetadataUsageKind.MethodRef, usage.Index));
+            // structured so the call emitter can read the exact spec from it.
+            if (m.Base is MarkerExpr { Usage: { Kind: MetadataUsageKind.MethodRef } baseUsage })
+                return new MarkerExpr(MarkerKind.MethodInfo, baseUsage.Index,
+                    $"rgctx_method[{slot}]", m, new MetadataUsage(0, MetadataUsageKind.MethodRef, baseUsage.Index))
+                    { Origin = origin };
+            var originUsage = FindMethodRefUsage(m);
+            if (originUsage is { Kind: MetadataUsageKind.MethodRef } originMethodUsage
+                && OriginSuppliesMethodInstantiation(e.Index, originMethodUsage.Index))
+                return new MarkerExpr(MarkerKind.MethodInfo, originMethodUsage.Index,
+                    $"rgctx_method[{slot}]", m, new MetadataUsage(0, MetadataUsageKind.MethodRef, originMethodUsage.Index))
+                    { Origin = origin };
+            return new MarkerExpr(MarkerKind.MethodInfo, e.Index,
+                $"rgctx_method[{slot}]", m, new MetadataUsage(0, MetadataUsageKind.MethodRef, e.Index))
+                { Origin = origin };
+        }
+        var usage = FindMethodRefUsage(m);
+        if (usage is { Kind: MetadataUsageKind.MethodRef } methodUsage)
+        {
             // The token supplies the slot template. A MethodRef supplies the
             // concrete arguments at this call site, so inflate before exposing
             // a class marker to the allocator or cast helpers.
             if (e.Kind is not (Il2CppRgctxDataType.Type or Il2CppRgctxDataType.Class or Il2CppRgctxDataType.Array)
                 || !_reg.TryGetType(e.Index, out var type))
                 return null;
-            var spec = _reg.MethodSpecs[usage.Index];
+            var spec = _reg.MethodSpecs[methodUsage.Index];
             var classArgs = ReadInstantiation(spec.ClassInstIndex);
             var methodArgs = ReadInstantiation(spec.MethodInstIndex);
             // A canonical object instantiation does not identify the concrete
@@ -1154,20 +1179,54 @@ public sealed class MemoryResolver
             return new MarkerExpr(isType ? MarkerKind.Il2CppType : MarkerKind.TypeInfo, TypeDefOf(closed),
                 $"rgctx_{(isType ? "type" : "class")}[{slot}]", usage: new MetadataUsage(0,
                     isType ? MetadataUsageKind.Il2CppType : MetadataUsageKind.TypeInfo, e.Index))
-                { ResolvedType = closed };
+                { ResolvedType = closed, Origin = m.Origin };
         }
         return e.Kind switch
         {
             Il2CppRgctxDataType.Type => new MarkerExpr(MarkerKind.Il2CppType,
                 _reg.TryGetType(e.Index, out var rt) ? _names.ResolveTypeDefIndex(rt) : -1,
-                $"rgctx_type[{slot}]", usage: new MetadataUsage(0, MetadataUsageKind.Il2CppType, e.Index)),
+                $"rgctx_type[{slot}]", usage: new MetadataUsage(0, MetadataUsageKind.Il2CppType, e.Index))
+                { Origin = origin },
             Il2CppRgctxDataType.Class or Il2CppRgctxDataType.Array => new MarkerExpr(MarkerKind.TypeInfo,
                 _reg.TryGetType(e.Index, out var rc) ? _names.ResolveTypeDefIndex(rc) : -1,
-                $"rgctx_class[{slot}]", usage: new MetadataUsage(0, MetadataUsageKind.TypeInfo, e.Index)),
-            Il2CppRgctxDataType.Method => new MarkerExpr(MarkerKind.MethodInfo, e.Index,
-                $"rgctx_method[{slot}]", m, new MetadataUsage(0, MetadataUsageKind.MethodRef, e.Index)),
+                $"rgctx_class[{slot}]", usage: new MetadataUsage(0, MetadataUsageKind.TypeInfo, e.Index))
+                { Origin = origin },
             _ => null,
         };
+
+        bool OriginSuppliesMethodInstantiation(int targetIndex, int originIndex)
+        {
+            if ((uint)targetIndex >= (uint)_reg.MethodSpecs.Count
+                || (uint)originIndex >= (uint)_reg.MethodSpecs.Count) return false;
+            var targetSpec = _reg.MethodSpecs[targetIndex];
+            var originSpec = _reg.MethodSpecs[originIndex];
+            if ((uint)targetSpec.MethodDefinitionIndex >= (uint)_md.Methods.Length
+                || (uint)originSpec.MethodDefinitionIndex >= (uint)_md.Methods.Length) return false;
+            var targetDef = _md.Methods[targetSpec.MethodDefinitionIndex];
+            var originDef = _md.Methods[originSpec.MethodDefinitionIndex];
+            if (_md.GetString(targetDef.NameIndex) != _md.GetString(originDef.NameIndex)) return false;
+            var container = targetDef.GenericContainerIndex;
+            if ((uint)container >= (uint)_md.GenericContainers.Length) return false;
+            var methodArity = _md.GenericContainers[container].TypeArgc;
+            if (methodArity <= 0) return false;
+            var classArgs = ReadInstantiation(originSpec.ClassInstIndex);
+            if (classArgs is null || classArgs.TypeArguments.Count != methodArity) return false;
+            return classArgs.TypeArguments.All(t => !IsErasedArgument(t) && !CallEmitter.HasOpenGenericParam(t));
+        }
+
+        static MetadataUsage? FindMethodRefUsage(MarkerExpr marker)
+        {
+            for (Expr? cursor = marker; cursor is not null; cursor = cursor switch
+            {
+                MarkerExpr mm => mm.Origin ?? mm.Base,
+                _ => null,
+            })
+            {
+                if (cursor is MarkerExpr { Usage: { Kind: MetadataUsageKind.MethodRef } methodRef })
+                    return methodRef;
+            }
+            return null;
+        }
 
         GenericInstanceMethodSignature? ReadInstantiation(int index) =>
             (uint)index < (uint)_reg.GenericInstVas.Count

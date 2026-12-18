@@ -39,6 +39,9 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     /// <summary>Metadata index of the calling method currently being lifted, or -1.</summary>
     public int CurrentMethodIndex { get; init; } = -1;
 
+    /// <summary>Signature resolver for il2cpp_resolve_icall strings, when the helper map is available.</summary>
+    internal InternalCallSignatures? InternalCalls { get; init; }
+
     internal int TryEmitInterfaceInvokePair(EmitContext ctx, BlockGraph graph, NativeBlock block, int index)
     {
         var call = graph.Instructions[index];
@@ -463,6 +466,9 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         if (ins.FlowControl == FlowControl.IndirectCall
             && TryEmitDelegateInvocation(ctx, ins, memoryBase, resultUsed: returnValueUsed == true)) return false;
 
+        if (ins.Op0Kind == OpKind.Register && TryEmitCachedInternalCall(ctx, regs.Get(ins.Op0Register)))
+            return false;
+
         if (ins.Op0Kind == OpKind.Memory && !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None)
         {
             var baseExpr = memoryBase(ins.MemoryBase, ArgumentLocations.PointerSize == 4 && ins.MemoryDisplacement64 > int.MaxValue
@@ -526,6 +532,8 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         // the cached store and the native call) and the recovered declaration is then the call the source had.
         if (InlinedImport?.Invoke(ins.IP) is >= 0 and var importMethod && emitter.Emit(ctx, importMethod, -1, null))
             return false;
+
+        if (TryEmitTypedInterfaceDispatch(ctx)) return false;
 
         EmitNative(ctx, $"indirect@{ins.IP - sym.Registration.Reader.ImageBase:X}", tailFloatKind);
         return false;
@@ -639,7 +647,19 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                 && sym.Registration.Reader.ReadCString(address) is { } signature
                 && signature.Contains("::", StringComparison.Ordinal)
                 && signature.All(c => c is >= ' ' and <= '~'))
+            {
+                if (InternalCalls?.Resolve(signature) is >= 0 and var resolved
+                    && (uint)resolved < (uint)sym.Metadata.Methods.Length)
+                {
+                    // Keep the resolver call as a fallback when the following indirect/tail call
+                    // cannot consume the marker (generic container, current method, shape mismatch).
+                    EmitNative(ctx, $"{resolver}(\"{signature}\")", tailFloatKind, address);
+                    regs.Set(Register.RAX, new MarkerExpr(MarkerKind.MethodPointer, resolved, $"icall_{resolved}",
+                        usage: new Registration.MetadataUsage(0, Registration.MetadataUsageKind.MethodDef, resolved)));
+                    return false;
+                }
                 EmitNative(ctx, $"{resolver}(\"{signature}\")", tailFloatKind, address);
+            }
             else
                 EmitNative(ctx, resolver, tailFloatKind);
             return false;
@@ -715,7 +735,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             regs.Set(Register.RAX, a0Keep);
             return false;
         }
-        if (TryEmitLabeledRgctxCall(ctx)) return false;
+        if (TryEmitLabeledRgctxCall(ctx, target)) return false;
         name ??= helperMap?.KindOf(target) == Runtime.RuntimeHelperKind.MemZeroThunk
             ? "memzero" : $"sub_{target - sym.Registration.Reader.ImageBase:X}";
         Report(DiagnosticCodes.UnresolvedCall, $"Call to {name} (no metadata method; runtime helper or inlined-function thunk).", ip);
@@ -823,16 +843,209 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     }
 
     /// <summary>
-    /// Emits a metadata-labeled generic thunk call (the shared-generic dispatch helpers whose
-    /// MethodInfo argument identifies the instantiation) as the real method call. The marker must sit
-    /// exactly after receiver and parameters, so the remaining register arguments line up with the
-    /// resolved shape; anything else keeps the opaque native call.
+    /// Recovers a typed interface dispatch whose native target is indirect: the receiver's static
+    /// metadata type is an interface and exactly one public instance member accepts the argument
+    /// list. Emitting the managed call here keeps the decompilation side from having to recognise
+    /// the <c>indirect@</c> placeholder and re-derive the binding from printed C# types.
     /// </summary>
-    private bool TryEmitLabeledRgctxCall(EmitContext ctx)
+    internal bool TryEmitTypedInterfaceDispatch(EmitContext ctx)
     {
         if (ArgumentLocations.Abi != NativeAbi.Win64) return false;
-        Registration.MetadataUsage usage = default;
-        var markerPos = -1;
+        if (!ArgumentLocations.TryReadHelperArg(regs, 0, out var rawReceiver)) return false;
+        while (rawReceiver is ConvExpr conv) rawReceiver = conv.Operand;
+        if (rawReceiver is AddressExpr { Target.Kind: ValueKind.Ref } address) rawReceiver = address.Target;
+        var receiver = rawReceiver;
+        var receiverType = receiver is AddressExpr { Target: var target } ? target.Type : receiver.Type;
+        if (receiverType is ByReferenceTypeSignature recvByRef) receiverType = recvByRef.BaseType;
+        if (receiverType is null) return false;
+        var ifaceTd = emitter.Mem.TypeDefOf(receiverType);
+        if ((uint)ifaceTd >= (uint)sym.Metadata.TypeDefinitions.Length
+            || (sym.Metadata.TypeDefinitions[ifaceTd].Flags & (uint)System.Reflection.TypeAttributes.Interface) == 0)
+            return false;
+
+        var args = new List<Expr>(3);
+        for (var pos = 1; pos <= 3; pos++)
+        {
+            if (!ArgumentLocations.TryReadHelperArg(regs, pos, out var arg)) break;
+            if (arg is MarkerExpr or NativeExpr) break;
+            args.Add(arg);
+        }
+        if (args.Count == 0) return false;
+
+        var ifaceArgs = (receiverType as GenericInstanceTypeSignature)?.TypeArguments.ToArray();
+        var lim = Math.Min(args.Count, 3);
+        for (var count = lim; count >= 1; count--)
+        {
+            if (FindUniqueInterfaceMethod(ifaceTd, ifaceArgs, args, count) is not { } candidate) continue;
+            var emitInterface = receiverType as GenericInstanceTypeSignature;
+            if (!emitter.Emit(ctx, candidate, -1, receiver, emitInterface, args.GetRange(0, count))) continue;
+            return true;
+        }
+        return false;
+    }
+
+    internal int? FindUniqueInterfaceMethod(int ifaceTd, TypeSignature[]? ifaceArgs, IReadOnlyList<Expr> args, int count)
+    {
+        var def = sym.Metadata.TypeDefinitions[ifaceTd];
+        int? found = null;
+        var best = 0;
+        var ties = 0;
+        for (var i = 0; i < def.MethodCount; i++)
+        {
+            var methodIndex = def.MethodStart + i;
+            var method = sym.Metadata.Methods[methodIndex];
+            if ((method.Flags & 0x0010) != 0 || (method.Flags & 0x0007) != 0x0006
+                || method.GenericContainerIndex >= 0 || method.ParameterCount != count)
+                continue;
+            if (sym.Metadata.GetString(method.NameIndex) == ".ctor") continue;
+            MethodShape shape;
+            try
+            {
+                shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
+                    methodIndex, -1, classArgsOverride: ifaceArgs);
+            }
+            catch (Exception) { continue; /* malformed metadata method shape: leave the placeholder visible */ }
+            if (shape.IsStatic || shape.HasReturnBuffer || shape.Parameters.Count != count) continue;
+            var fit = 0;
+            for (var p = 0; p < count; p++)
+            {
+                var score = ScoreInterfaceArgument(shape.Parameters[p], args[p]);
+                if (score == 0) { fit = 0; break; }
+                fit = fit == 0 ? score : Math.Min(fit, score);
+            }
+            if (fit == 0) continue;
+            if (fit > best) { best = fit; found = methodIndex; ties = 1; }
+            else if (fit == best) ties++;
+        }
+        return ties == 1 ? found : null;
+    }
+
+    private int ScoreInterfaceArgument(TypeSignature parameter, Expr arg)
+    {
+        if (parameter is ByReferenceTypeSignature pByRef)
+        {
+            var argIsByRef = arg is AddressExpr || arg.Type is ByReferenceTypeSignature;
+            if (!argIsByRef) return 0;
+            parameter = pByRef.BaseType;
+        }
+        var parameterKind = Expr.KindOf(parameter);
+        if (parameterKind is ValueKind.Void or ValueKind.Struct || ContainsGenericParameter(parameter)) return 0;
+        var argType = arg is AddressExpr { Target: var at } ? at.Type : arg.Type;
+        if (argType is ByReferenceTypeSignature aByRef) argType = aByRef.BaseType;
+        if (argType is not null)
+        {
+            if (SignatureComparer.Default.Equals(argType, parameter)) return 3;
+            if (parameter.ElementType == ElementType.Object) return 1;
+            var argTd = emitter.Mem.TypeDefOf(argType);
+            var paramTd = emitter.Mem.TypeDefOf(parameter);
+            if (argTd >= 0 && paramTd >= 0
+                && (emitter.Mem.IsStrictDerivedFrom(argTd, paramTd) || ImplementsInterface(argTd, paramTd)))
+                return 2;
+            if (arg is ConstExpr { Value: 0 } && parameterKind == ValueKind.Ref) return 2;
+            return 0;
+        }
+        if (arg is ConstExpr c)
+        {
+            if (c.Value == 0 && parameterKind == ValueKind.Ref) return 2;
+            if (c.Value is >= 0 and <= 1 && parameter.ElementType == ElementType.Boolean) return 2;
+            if (parameterKind is ValueKind.I4 or ValueKind.I8 && arg.Kind is ValueKind.I4 or ValueKind.I8) return 2;
+            return 0;
+        }
+        if (parameter.ElementType == ElementType.Boolean && arg.Kind == ValueKind.I4) return 2;
+        return parameterKind == arg.Kind || parameterKind is ValueKind.Ref or ValueKind.I4 or ValueKind.I8
+            && arg.Kind == parameterKind ? 2 : 0;
+    }
+
+    private bool ImplementsInterface(int typeDef, int interfaceDef)
+    {
+        var queue = new Queue<int>();
+        var seen = new HashSet<int>();
+        queue.Enqueue(typeDef);
+        for (var hops = 0; hops < 64 && queue.Count > 0; hops++)
+        {
+            var cur = queue.Dequeue();
+            if (cur == interfaceDef) return true;
+            if (!seen.Add(cur) || (uint)cur >= (uint)sym.Metadata.TypeDefinitions.Length) continue;
+            var def = sym.Metadata.TypeDefinitions[cur];
+            for (var i = 0; i < def.InterfacesCount; i++)
+                if (TypeDefOfTypeIndex(sym.Metadata.Interfaces[def.InterfacesStart + i]) is var itd and >= 0)
+                    queue.Enqueue(itd);
+            if (TypeDefOfTypeIndex(def.ParentIndex) is var ptd and >= 0) queue.Enqueue(ptd);
+        }
+        return false;
+    }
+
+    private int TypeDefOfTypeIndex(int typeIndex)
+    {
+        if (typeIndex < 0) return -1;
+        if (!sym.Registration.TryGetType(typeIndex, out var type)) return -1;
+        return sym.Names.ResolveTypeDefIndex(type);
+    }
+
+    internal static bool TryReadCachedInternalCallMarker(Expr? target, int methodCount, int currentMethodIndex, out int methodIndex)
+    {
+        methodIndex = -1;
+        if (target is not MarkerExpr
+            {
+                Marker: MarkerKind.MethodPointer,
+                Usage: { Kind: Registration.MetadataUsageKind.MethodDef, Index: var index }
+            })
+            return false;
+        if ((uint)index >= (uint)methodCount || index == currentMethodIndex) return false;
+        methodIndex = index;
+        return true;
+    }
+
+    private bool TryEmitCachedInternalCall(EmitContext ctx, Expr target)
+    {
+        if (!TryReadCachedInternalCallMarker(target, sym.Metadata.Methods.Length, CurrentMethodIndex, out var methodIndex))
+            return false;
+        var method = sym.Metadata.Methods[methodIndex];
+        if (method.GenericContainerIndex >= 0) return false;
+        var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
+            methodIndex, -1);
+        if (ContainsGenericParameter(shape.ReturnType) || shape.Parameters.Any(ContainsGenericParameter))
+            return false;
+        if (!emitter.Emit(ctx, methodIndex, -1, null)) return false;
+        Elided++;
+        return true;
+    }
+
+    internal bool TryEmitInternalCallTail(EmitContext ctx, in Instruction ins, TypeSignature returnType)
+    {
+        if (ArgumentLocations.Abi != NativeAbi.Win64 || ins.Op0Kind != OpKind.Register) return false;
+        if (!TryReadCachedInternalCallMarker(regs.Get(ins.Op0Register), sym.Metadata.Methods.Length, CurrentMethodIndex, out var methodIndex))
+            return false;
+        var method = sym.Metadata.Methods[methodIndex];
+        if (method.GenericContainerIndex >= 0) return false;
+        var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
+            methodIndex, -1);
+        if (ContainsGenericParameter(shape.ReturnType) || shape.Parameters.Any(ContainsGenericParameter)
+            || !SignatureComparer.Default.Equals(shape.ReturnType, returnType))
+            return false;
+        if (!emitter.Emit(ctx, methodIndex, -1, null)) return false;
+        Elided++;
+        return true;
+    }
+
+    /// <summary>
+    /// Finds the structured MethodInfo marker that identifies a shared-generic target and the
+    /// register layout it arrived in (the Win64 interface-dispatch helper puts the MethodInfo
+    /// first, the interface TypeInfo second and the receiver third).
+    /// </summary>
+    internal static bool TryFindLabeledMarker(RegisterTracker regs, Runtime.RuntimeHelperMap? helperMap, ulong target,
+        out Registration.MetadataUsage usage, out int markerPos, out MarkerExpr? interfaceMarker, out bool interfaceTailLayout) =>
+        TryFindLabeledMarker(regs, helperMap?.KindOf(target) ?? Runtime.RuntimeHelperKind.Unknown,
+            out usage, out markerPos, out interfaceMarker, out interfaceTailLayout);
+
+    internal static bool TryFindLabeledMarker(RegisterTracker regs, Runtime.RuntimeHelperKind targetKind,
+        out Registration.MetadataUsage usage, out int markerPos, out MarkerExpr? interfaceMarker, out bool interfaceTailLayout)
+    {
+        usage = default;
+        markerPos = -1;
+        interfaceMarker = null;
+        interfaceTailLayout = false;
+        if (ArgumentLocations.Abi != NativeAbi.Win64) return false;
         for (var i = 0; i < 4; i++)
         {
             if (ArgumentLocations.TryReadHelperArg(regs, i, out var arg)
@@ -844,7 +1057,36 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                 break;
             }
         }
+        if (markerPos < 0 && targetKind == Runtime.RuntimeHelperKind.IfaceSlotTailCall
+            && ArgumentLocations.TryReadHelperArg(regs, 1, out var mappedArg)
+            && mappedArg is MarkerExpr { Marker: MarkerKind.TypeInfo, Origin: MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { } originUsage } }
+            && originUsage.Kind is Registration.MetadataUsageKind.MethodDef or Registration.MetadataUsageKind.MethodRef)
+        {
+            usage = originUsage;
+            markerPos = 0;
+        }
         if (markerPos < 0) return false;
+        if (ArgumentLocations.TryReadHelperArg(regs, 1, out var ifaceArg)
+            && ifaceArg is MarkerExpr { Marker: MarkerKind.TypeInfo } ifaceMarker)
+            interfaceMarker = ifaceMarker;
+        interfaceTailLayout = markerPos == 0
+            && targetKind == Runtime.RuntimeHelperKind.IfaceSlotTailCall
+            && interfaceMarker is not null
+            && ArgumentLocations.TryReadHelperArg(regs, 2, out var dispatchReceiver)
+            && dispatchReceiver is not (ConstExpr or FloatExpr);
+        return true;
+    }
+
+    /// <summary>
+    /// Emits a metadata-labeled generic thunk call (the shared-generic dispatch helpers whose
+    /// MethodInfo argument identifies the instantiation) as the real method call. The marker must sit
+    /// exactly after receiver and parameters, so the remaining register arguments line up with the
+    /// resolved shape; anything else keeps the opaque native call.
+    /// </summary>
+    internal bool TryEmitLabeledRgctxCall(EmitContext ctx, ulong target)
+    {
+        if (!TryFindLabeledMarker(regs, helperMap, target, out var usage, out var markerPos, out var interfaceMarker, out var interfaceTailLayout))
+            return false;
         int methodIndex, specIndex;
         if (usage.Kind == Registration.MetadataUsageKind.MethodDef)
         {
@@ -865,20 +1107,64 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         // An open instantiation (type argument is an enclosing generic parameter) cannot be bound
         // by inference at the emitted call site; keep the opaque native call there.
         if (ContainsGenericParameter(shape.ReturnType) || shape.Parameters.Any(ContainsGenericParameter)) return false;
-        if (markerPos != (shape.IsStatic ? 0 : 1) + shape.Parameters.Count) return false;
+        // The generic interface-dispatch helper takes the MethodInfo marker first, the interface TypeInfo
+        // second and the receiver third; the helper itself has no parameter registers to forward.
+        var interfaceDispatchLayout = interfaceTailLayout && !shape.IsStatic && shape.Parameters.Count == 0;
+        if (!interfaceDispatchLayout && markerPos != (shape.IsStatic ? 0 : 1) + shape.Parameters.Count) return false;
         if (shape.Parameters.Any(p => Expr.KindOf(p) is ValueKind.R4 or ValueKind.R8)) return false;
         Expr? receiver = null;
+        GenericInstanceTypeSignature? emitInterface = null;
         if (!shape.IsStatic)
         {
-            if (!ArgumentLocations.TryReadHelperArg(regs, 0, out var recvArg)) return false;
+            var recvPos = interfaceDispatchLayout ? 2 : 0;
+            if (!ArgumentLocations.TryReadHelperArg(regs, recvPos, out var recvArg)) return false;
             receiver = DeriveLabeledReceiver(recvArg);
             if (receiver is null) return false;
             var recvType = receiver is AddressExpr { Target: var recvTarget } ? recvTarget.Type : receiver.Type;
             if (recvType is ByReferenceTypeSignature recvByRef) recvType = recvByRef.BaseType;
-            if (emitter.Mem.TypeDefOf(recvType) != sym.Metadata.Methods[methodIndex].DeclaringType)
-                return false;
+            var recvDef = emitter.Mem.TypeDefOf(recvType);
+            var declDef = sym.Metadata.Methods[methodIndex].DeclaringType;
+            if (recvDef != declDef && !emitter.Mem.IsStrictDerivedFrom(recvDef, declDef))
+            {
+                // Shared generic code inlined the thunk's receiver already cast to the dispatched
+                // interface; resolve slot 0 of that interface and emit its call on the interface receiver.
+                if (!interfaceDispatchLayout || interfaceMarker is null || recvType is null) return false;
+                var ifaceType = interfaceMarker.ResolvedType;
+                if (ifaceType is null && interfaceMarker.Usage is { Kind: Registration.MetadataUsageKind.TypeInfo } iu)
+                    ifaceType = emitter.Stubs.ToSig(emitter.Module, iu.Index);
+                if (ifaceType is null) return false;
+                var ifaceDef = emitter.Mem.TypeDefOf(ifaceType);
+                if ((uint)ifaceDef >= (uint)sym.Metadata.TypeDefinitions.Length
+                    || (sym.Metadata.TypeDefinitions[ifaceDef].Flags & (uint)System.Reflection.TypeAttributes.Interface) == 0)
+                    return false;
+                var ifaceDefRec = sym.Metadata.TypeDefinitions[ifaceDef];
+                var slot = VTableResolver.Resolve(sym.Metadata, ifaceDef, 0, sym.Registration, sym.Names);
+                var ifaceMethod = slot?.MethodIndex ?? (ifaceDefRec.MethodCount > 0 ? ifaceDefRec.MethodStart : -1);
+                var ifaceSpec = slot?.SpecIndex ?? -1;
+                if ((uint)ifaceMethod >= (uint)sym.Metadata.Methods.Length) return false;
+                var ifaceArgs = (ifaceType as GenericInstanceTypeSignature)?.TypeArguments.ToArray();
+                var ifaceShape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
+                    ifaceMethod, ifaceSpec, classArgsOverride: ifaceArgs);
+                var comparer = SignatureComparer.Default;
+                if (ifaceShape.IsStatic || ifaceShape.HasReturnBuffer
+                    || ifaceShape.Parameters.Count != shape.Parameters.Count
+                    || !ifaceShape.Parameters.SequenceEqual(shape.Parameters, comparer)
+                    || !comparer.Equals(ifaceShape.ReturnType, shape.ReturnType)
+                    || ContainsGenericParameter(ifaceShape.ReturnType)
+                    || ifaceShape.Parameters.Any(ContainsGenericParameter)
+                    || !(comparer.Equals(recvType, ifaceType) || recvDef == ifaceDef
+                        || emitter.Mem.IsStrictDerivedFrom(recvDef, ifaceDef)))
+                    return false;
+                if (!comparer.Equals(recvType, ifaceType)) receiver = new InterfaceCastExpr(receiver, ifaceType);
+                methodIndex = ifaceMethod;
+                specIndex = ifaceSpec;
+                emitInterface = ifaceType as GenericInstanceTypeSignature;
+            }
+            else if (shape.DeclaringIsValueType
+                && receiver is LocalExpr or ArgExpr or FieldExpr or StaticFieldExpr or ArrayElementExpr)
+                receiver = new AddressExpr(receiver);
         }
-        if (!emitter.Emit(ctx, methodIndex, specIndex, receiver)) return false;
+        if (!emitter.Emit(ctx, methodIndex, specIndex, receiver, emitInterface, null)) return false;
         Elided++;
         return true;
     }
