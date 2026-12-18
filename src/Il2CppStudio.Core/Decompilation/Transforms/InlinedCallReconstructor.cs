@@ -1772,6 +1772,21 @@ public static class InlinedCallReconstructor
             }
             if (argExpr is UnaryOperatorExpression { Operator: UnaryOperatorType.Minus or UnaryOperatorType.Plus, Expression: PrimitiveExpression })
                 return param.TypeFullName is "System.Single" or "System.Double" or "System.Int32" or "System.Int64";
+            if (ExpressionTypeFullName(argExpr) is { } inferred)
+            {
+                if (string.Equals(inferred, param.TypeFullName, StringComparison.Ordinal)) return true;
+                if (param.TypeFullName is "System.Single" or "System.Double"
+                    && inferred is "System.Int32" or "System.Single" or "System.Double" or "System.Int64") return true;
+                if (param.TypeFullName == "System.Object") return true;
+                // A Unity vector/struct value cannot bind to a numeric template parameter; keep
+                // rejecting that mistyped shape while other symbol-only expressions stay permissive.
+                if (inferred.StartsWith("UnityEngine.", StringComparison.Ordinal)
+                    && param.TypeFullName is "System.Single" or "System.Double" or "System.Int32" or "System.Int64"
+                        or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
+                        or "System.UInt32" or "System.UInt64"
+                        or "float" or "double" or "int" or "long" or "byte" or "sbyte" or "short" or "ushort" or "uint" or "ulong")
+                    return false;
+            }
             // A narrowing conversion cannot be inferred just from the shape of an expression that lost its type.
             return param.TypeFullName is not ("System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16");
         }
@@ -1976,17 +1991,21 @@ public static class InlinedCallReconstructor
                     ?? cast.Annotation<ConversionResolveResult>()?.Type.FullName;
             // A member access whose own symbol is missing (the decompiler does not resolve every cross-type
             // access) can still be typed through its receiver's symbol.
-            if (expr is MemberReferenceExpression mre && mre.Target.GetSymbol() is { } receiverSymbol)
+            if (expr is MemberReferenceExpression mre)
             {
-                var receiverType = receiverSymbol switch
+                var receiverType = mre.Target.GetSymbol() switch
                 {
+                    IType type => type,
                     IMember { ReturnType: { } rt } => rt,
                     IVariable { Type: { } vt } => vt,
-                    _ => null,
+                    _ => mre.Target.Annotation<TypeResolveResult>()?.Type,
                 };
                 if (receiverType is not null
-                    && (receiverType.GetDefinition()?.GetMembers(m => m.Name == mre.MemberName).FirstOrDefault() ?? receiverType.GetMembers(m => m.Name == mre.MemberName).FirstOrDefault()) is { } member)
+                    && receiverType.GetMembers(m => m.Name == mre.MemberName).FirstOrDefault() is { } member)
                     return member.ReturnType.FullName;
+                if (mre.Target is IdentifierExpression { Identifier: var typeName }
+                    && KnownUnityStaticTypeNames.TryGetValue(typeName, out var unityType))
+                    return unityType;
             }
             if (expr.GetSymbol() is IMember m) return m.ReturnType.FullName;
             if (expr.GetSymbol() is IVariable variable) return variable.Type.FullName;
@@ -2003,6 +2022,17 @@ public static class InlinedCallReconstructor
 
     /// <summary>Type each outlined expression was left with, so a later pass cannot widen it (see the guard above).</summary>
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<AstNode, string> OutlinedType = new();
+
+    private static readonly Dictionary<string, string> KnownUnityStaticTypeNames = new(StringComparer.Ordinal)
+    {
+        ["Vector2"] = "UnityEngine.Vector2",
+        ["Vector3"] = "UnityEngine.Vector3",
+        ["Vector4"] = "UnityEngine.Vector4",
+        ["Quaternion"] = "UnityEngine.Quaternion",
+        ["Color"] = "UnityEngine.Color",
+        ["Color32"] = "UnityEngine.Color32",
+        ["Matrix4x4"] = "UnityEngine.Matrix4x4",
+    };
 
     private static Expression? BuildCallOrPropertyExpr(
         CalleeTemplate tmpl,

@@ -16,6 +16,7 @@ internal static class ErasedCollectionRepairs
         public List<AssignmentExpression> Assignments { get; } = [];
         public List<VariableDeclarationStatement> Declarations { get; } = [];
         public List<ReturnStatement> Returns { get; } = [];
+        public List<InvocationExpression> Invocations { get; } = [];
     }
 
     private sealed class IntegralScan
@@ -38,6 +39,7 @@ internal static class ErasedCollectionRepairs
                 case AssignmentExpression assignment: scan.Assignments.Add(assignment); break;
                 case VariableDeclarationStatement declaration: scan.Declarations.Add(declaration); break;
                 case ReturnStatement ret: scan.Returns.Add(ret); break;
+                case InvocationExpression invocation: scan.Invocations.Add(invocation); break;
             }
         });
         return scan;
@@ -67,6 +69,149 @@ internal static class ErasedCollectionRepairs
         var scan = ScanNodes(tree);
         FixDictionaryMembers(scan.Members);
         CastIncompatibleCollections(scan.Assignments, scan.Declarations, scan.Returns);
+        NarrowErasedPackableLists(scan.Invocations);
+    }
+
+    /// <summary>
+    /// A MemoryPack-generated <c>Deserialize</c> method declares one <c>List&lt;T&gt;</c> local per
+    /// serialized list field, in field order. Shared generic code erased some locals to
+    /// <c>List&lt;object&gt;</c>, which does not satisfy <c>ListFormatter.DeserializePackable&lt;T&gt;</c>'s
+    /// constraint (CS0311). The erased locals are the contiguous suffix of the field sequence: the
+    /// typed locals before them cover the preceding fields. Recover each suffix element from that
+    /// order and retarget its declaration and default initializer.
+    /// </summary>
+    private static void NarrowErasedPackableLists(List<InvocationExpression> invocations)
+    {
+        var byMethod = new Dictionary<MethodDeclaration, List<InvocationExpression>>();
+        foreach (var inv in invocations)
+        {
+            if (inv.Target is not MemberReferenceExpression { MemberName: "DeserializePackable" }) continue;
+            var method = inv.GetParent<MethodDeclaration>();
+            if (method?.Body is null || method.Body.IsNull) continue;
+            if (!byMethod.TryGetValue(method, out var calls)) byMethod[method] = calls = [];
+            calls.Add(inv);
+        }
+        foreach (var (method, calls) in byMethod)
+        {
+            var declarations = method.Body.Descendants.OfType<VariableDeclarationStatement>()
+                .Where(d => d.Variables.Count == 1).ToList();
+            static bool IsListType(AstType type, string? elementName = null) => type switch
+            {
+                SimpleType st when st.Identifier == "List" && st.TypeArguments.Count == 1 =>
+                    elementName is null || st.TypeArguments.First().ToString() == elementName,
+                MemberType mt when mt.MemberName == "List" && mt.TypeArguments.Count == 1 =>
+                    elementName is null || mt.TypeArguments.First().ToString() == elementName,
+                _ => false,
+            };
+            static AstType? ListElement(AstType type) => type switch
+            {
+                SimpleType st when st.Identifier == "List" && st.TypeArguments.Count == 1 => st.TypeArguments.First(),
+                MemberType mt when mt.MemberName == "List" && mt.TypeArguments.Count == 1 => mt.TypeArguments.First(),
+                _ => null,
+            };
+            var erasedCalls = new List<(InvocationExpression Call, string Name)>();
+            foreach (var call in calls)
+            {
+                foreach (var arg in call.Arguments)
+                {
+                    if (arg is not DirectionExpression { FieldDirection: FieldDirection.Ref, Expression: IdentifierExpression id }) continue;
+                    var decl = declarations.FirstOrDefault(d => d.Variables.Single().Name == id.Identifier);
+                    if (decl is null || !IsListType(decl.Type, "object")) continue;
+                    erasedCalls.Add((call, id.Identifier));
+                    break;
+                }
+            }
+            if (erasedCalls.Count == 0) continue;
+
+            var fieldTypes = new List<AstType>();
+            foreach (var stmt in method.Body.Statements)
+            {
+                if (stmt is not VariableDeclarationStatement { Variables.Count: 1 } top) continue;
+                if (ListElement(top.Type) is { } element && !IsObjectElementAst(element))
+                    fieldTypes.Add(element.Clone());
+            }
+            if (fieldTypes.Count == 0)
+            {
+                var typeDecl = method.GetParent<TypeDeclaration>();
+                if (typeDecl is not null)
+                {
+                    foreach (var field in typeDecl.Members.OfType<FieldDeclaration>())
+                        if (ListElement(field.ReturnType) is { } element)
+                            fieldTypes.Add(element.Clone());
+                }
+            }
+            if (fieldTypes.Count < erasedCalls.Count) continue;
+
+            // The method declares each serialized list field again in every branch, so the
+            // declaration series is periodic with the field list as its period.
+            var period = fieldTypes.Count;
+            for (var p = 1; p <= fieldTypes.Count / 2; p++)
+            {
+                var repeats = true;
+                for (var i = p; i < fieldTypes.Count; i++)
+                {
+                    if (fieldTypes[i].ToString() == fieldTypes[i % p].ToString()) continue;
+                    repeats = false;
+                    break;
+                }
+                if (repeats) { period = p; break; }
+            }
+            var prefix = fieldTypes.Take(period).ToList();
+            if (prefix.Count < erasedCalls.Count) continue;
+            var suffix = prefix.Skip(prefix.Count - erasedCalls.Count).ToList();
+            if (suffix.Any(t => !IsConcreteListElementType(t)))
+                continue;
+
+            static bool IsObjectElementAst(AstType type) => type.ToString() is "object" or "System.Object";
+
+            var replacements = new List<(VariableDeclarationStatement Decl, AstType Element)>();
+            var valid = true;
+            for (var i = 0; i < erasedCalls.Count; i++)
+            {
+                var name = erasedCalls[i].Name;
+                var decl = declarations.FirstOrDefault(d => d.Variables.Single().Name == name);
+                var variable = decl?.Variables.Single();
+                if (decl is null || variable is null || !IsListType(decl.Type, "object")
+                    || variable.Initializer is not DefaultValueExpression defaultInit
+                    || !IsListType(defaultInit.Type, "object"))
+                {
+                    valid = false;
+                    break;
+                }
+                var useCount = method.Body.Descendants.OfType<IdentifierExpression>()
+                    .Count(id => id.Identifier == name);
+                var refUseCount = erasedCalls.Count(e => e.Name == name);
+                if (useCount != refUseCount)
+                {
+                    valid = false;
+                    break;
+                }
+                replacements.Add((decl, suffix[i]));
+            }
+            if (!valid) continue;
+            foreach (var (decl, element) in replacements)
+            {
+                AstType NewList()
+                {
+                    var list = new SimpleType("List");
+                    list.TypeArguments.Add(element.Clone());
+                    return list;
+                }
+                decl.Type = NewList();
+                var variable = decl.Variables.Single();
+                variable.Initializer = new DefaultValueExpression(NewList());
+            }
+        }
+
+        static bool IsConcreteListElementType(AstType type)
+        {
+            var text = type.ToString();
+            if (text is "object" or "System.Object") return false;
+            var bare = type is SimpleType { TypeArguments.Count: 0 } st ? st.Identifier
+                : type is PrimitiveType pt ? pt.Keyword : text;
+            return bare is not ("bool" or "byte" or "sbyte" or "short" or "ushort" or "int" or "uint"
+                or "long" or "ulong" or "float" or "double" or "decimal" or "char" or "string" or "nint" or "nuint");
+        }
     }
 
     /// <summary>

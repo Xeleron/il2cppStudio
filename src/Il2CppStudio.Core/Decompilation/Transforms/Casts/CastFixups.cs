@@ -591,6 +591,21 @@ internal static class CastFixups
         foreach (var cast in AstWalk.Collect<CastExpression>(tree))
         {
             if (cast.Parent is null) continue;
+            if (cast.Type is ComposedType) continue;
+            if (UnwrapParens(cast.Expression) is not UnaryOperatorExpression { Operator: UnaryOperatorType.AddressOf, Expression: var addressInner })
+                continue;
+            var innerType = addressInner.Annotation<ResolveResult>()?.Type
+                ?? addressInner.Annotation<LocalResolveResult>()?.Type;
+            var castType = cast.Type.Annotation<TypeResolveResult>()?.Type;
+            var matches = castType is not null && innerType is not null
+                && (castType.Equals(innerType) || castType.FullName == innerType.FullName
+                    || castType.GetDefinition()?.Equals(innerType.GetDefinition()) == true);
+            if (!matches) continue;
+            cast.ReplaceWith(addressInner.Detach());
+        }
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree))
+        {
+            if (cast.Parent is null) continue;
             if (cast.Type is not ComposedType { PointerRank: 1, ArraySpecifiers.Count: 0 } pointer) continue;
             if (cast.Annotations.OfType<CallInstruction>().Any(call => call.Method is { IsOperator: true, Name: "op_Implicit" or "op_Explicit" })) continue;
             // Only the dereferenced-member shape is invalid: a bare cast to a pointer is a legal

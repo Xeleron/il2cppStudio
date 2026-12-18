@@ -1,4 +1,6 @@
+using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
@@ -51,11 +53,28 @@ public static class ExplicitInterfaceFlattening
                 var member = implementations[0];
                 var declared = type.BaseTypes.Any(b => SameType(b, ExplicitImplementation(member)!));
                 if (!declared) continue;    // an interface this type does not list: leave the qualified form alone
+                if (member is IndexerDeclaration indexer && HidesInheritedIndexer(indexer)) continue;
                 SetExplicitImplementation(member, null);
                 member.Modifiers |= Modifiers.Public;
                 implicitNames.Add(name);
             }
         }
+    }
+
+    private static bool HidesInheritedIndexer(IndexerDeclaration indexer)
+    {
+        var implementation = indexer.Annotation<IProperty>() ?? indexer.GetSymbol() as IProperty;
+        if (implementation?.DeclaringType is not { } owner)
+            return false;
+        var indexTypes = implementation.Parameters.Select(parameter => parameter.Type).ToArray();
+        for (var baseType = owner.DirectBaseTypes.FirstOrDefault(type => type.Kind == TypeKind.Class); baseType is not null;
+             baseType = baseType.DirectBaseTypes.FirstOrDefault(type => type.Kind == TypeKind.Class))
+        {
+            if (baseType.GetProperties(property => property.IsIndexer && property.Accessibility == Accessibility.Public,
+                    GetMemberOptions.IgnoreInheritedMembers)
+                .Any(property => property.Parameters.Select(parameter => parameter.Type).SequenceEqual(indexTypes))) return true;
+        }
+        return false;
     }
 
     private static AstType? ExplicitImplementation(EntityDeclaration member) => member switch

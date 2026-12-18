@@ -849,6 +849,54 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
         Assert.Equal(2, output.Split("return values.Length;").Length - 1);
     }
 
+    [Fact]
+    public void InlinedCallReconstructor_RejectsVectorArgumentForFloatTemplate()
+    {
+        var tree = new SyntaxTree();
+        var td = new TypeDeclaration { Name = "WrapGrid", ClassType = ClassType.Class };
+        td.Members.Add(new FieldDeclaration
+        {
+            ReturnType = new PrimitiveType("float"),
+            Variables = { new VariableInitializer("itemSizeAdjust") },
+        });
+        td.Members.Add(new MethodDeclaration
+        {
+            Name = "GetSize",
+            Modifiers = Modifiers.Private,
+            ReturnType = new PrimitiveType("float"),
+            Parameters = { new ParameterDeclaration { Type = new PrimitiveType("float"), Name = "value" } },
+            Body = new BlockStatement
+            {
+                new ReturnStatement(new BinaryOperatorExpression(
+                    new IdentifierExpression("value"), BinaryOperatorType.Multiply, new IdentifierExpression("itemSizeAdjust"))),
+            },
+        });
+        td.Members.Add(new MethodDeclaration
+        {
+            Name = "Update",
+            Modifiers = Modifiers.Public,
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(new SimpleType("Vector3"), "value", new DefaultValueExpression(new SimpleType("Vector3"))),
+                new ExpressionStatement(new AssignmentExpression(
+                    new IdentifierExpression("value"),
+                    new BinaryOperatorExpression(
+                        new MemberReferenceExpression(new IdentifierExpression("Vector3"), "one"),
+                        BinaryOperatorType.Multiply,
+                        new IdentifierExpression("itemSizeAdjust")))),
+            },
+        });
+        tree.Members.Add(td);
+
+        Assert.False(InlinedCallReconstructor.Apply(tree));
+        var sw = new StringWriter();
+        tree.AcceptVisitor(new CSharpOutputVisitor(sw, FormattingOptionsFactory.CreateAllman()));
+        var output = sw.ToString();
+        Assert.Contains("Vector3.one * itemSizeAdjust", output);
+        Assert.DoesNotContain("GetSize(Vector3.one)", output);
+    }
+
     [Theory]
     [InlineData("num2", false)]
     [InlineData("callerIndex", false)]

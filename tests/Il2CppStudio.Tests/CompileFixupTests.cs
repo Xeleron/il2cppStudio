@@ -10,6 +10,7 @@ using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Decompilation;
 using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Decompilation.Transforms.Casts;
+using Il2CppStudio.Core.Decompilation.Transforms.Reinterprets;
 
 namespace Il2CppStudio.Tests;
 
@@ -340,6 +341,62 @@ public sealed class CompileFixupTests
         Assert.DoesNotContain("CopyBlockUnaligned", output);
         Assert.Contains("long z1 = 0L;", output);
         Assert.Contains("int o1 = 1;", output);
+    }
+
+    [Fact]
+    public void ApplyLateCleanups_UnwrapsOnlySingleArgumentReadOnlyRefHelper()
+    {
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("int"), "wrapped",
+                new InvocationExpression(new IdentifierExpression("ILSpyHelper_AsRefReadOnly"), new IdentifierExpression("value"))),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "other",
+                new InvocationExpression(new IdentifierExpression("ILSpyHelper_AsRefReadOnly"), new PrimitiveExpression(1), new PrimitiveExpression(2))));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("int wrapped = value;", output);
+        Assert.Contains("int other = ILSpyHelper_AsRefReadOnly(1, 2);", output);
+    }
+
+    [Theory]
+    [InlineData(typeof(ExplicitList), true)]
+    [InlineData(typeof(ExplicitOnly), false)]
+    public void ExplicitInterfaceFlattening_PreservesIndexerThatWouldHideBase(Type fixture, bool staysExplicit)
+    {
+        using var pe = new PEFile(fixture.Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var fixtureType = compilation.FindType(new FullTypeName(fixture.FullName!));
+        var implementation = fixtureType.GetDefinition()!.Properties.Single(property => property.IsExplicitInterfaceImplementation);
+        var indexer = new IndexerDeclaration
+        {
+            ReturnType = new PrimitiveType("object"),
+            PrivateImplementationType = new SimpleType(nameof(IExplicitIndexer)),
+        };
+        indexer.AddAnnotation(implementation);
+        var tree = new SyntaxTree();
+        tree.Members.Add(new TypeDeclaration { Name = fixture.Name, ClassType = ClassType.Class,
+            BaseTypes = { new SimpleType(nameof(IExplicitIndexer)) }, Members = { indexer } });
+
+        ExplicitInterfaceFlattening.Apply(tree);
+
+        Assert.Equal(staysExplicit, !indexer.PrivateImplementationType.IsNull);
+    }
+
+    private interface IExplicitIndexer
+    {
+        object this[int index] { get; }
+    }
+
+    private sealed class ExplicitList : List<string>, IExplicitIndexer
+    {
+        object IExplicitIndexer.this[int index] => base[index];
+    }
+
+    private sealed class ExplicitOnly : IExplicitIndexer
+    {
+        object IExplicitIndexer.this[int index] => index;
     }
 
     [Fact]
@@ -2009,6 +2066,750 @@ public sealed class CompileFixupTests
         Assert.Contains("List<string>>)pool_", output);
     }
 
+    [Fact]
+    public void NarrowErasedPackableLists_RetargetsErasedSuffixFromSerializedFieldOrder()
+    {
+        AstType ListOf(AstType element)
+        {
+            var list = new SimpleType("List");
+            list.TypeArguments.Add(element);
+            return list;
+        }
+        Expression DefaultOf(AstType type) => new DefaultValueExpression(type.Clone());
+        var method = new MethodDeclaration
+        {
+            Name = "Deserialize",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(ListOf(new SimpleType("Alpha")), "list", DefaultOf(ListOf(new SimpleType("Alpha")))),
+                new VariableDeclarationStatement(ListOf(new SimpleType("Beta")), "list2", DefaultOf(ListOf(new SimpleType("Beta")))),
+                new VariableDeclarationStatement(ListOf(new SimpleType("Alpha")), "branch", DefaultOf(ListOf(new SimpleType("Alpha")))),
+                new VariableDeclarationStatement(ListOf(new SimpleType("Beta")), "branch2", DefaultOf(ListOf(new SimpleType("Beta")))),
+                new VariableDeclarationStatement(ListOf(new PrimitiveType("object")), "value4", DefaultOf(ListOf(new PrimitiveType("object")))),
+                new ExpressionStatement(new InvocationExpression(
+                    new MemberReferenceExpression(new IdentifierExpression("ListFormatter"), "DeserializePackable"),
+                    new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("reader")),
+                    new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("value4")))),
+            },
+        };
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        ErasedCollectionRepairs.ApplyEarly(tree);
+
+        var output = Render(tree);
+        Assert.Contains("List<Beta> value4 = default(List<Beta>);", output);
+        Assert.DoesNotContain("List<object> value4", output);
+    }
+
+    [Fact]
+    public void RepairErasedArguments_UnwrapsErasedObjectForGenericPointerFieldReceiver()
+    {
+        using var pe = new PEFile(typeof(ErasedGenericPointerFieldFixture<>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var holderType = CollectionType(nameof(ErasedGenericPointerFieldFixture<>), new PrimitiveType("int"));
+        var listDef = compilation.FindType(new TopLevelTypeName("System.Collections.Generic", "List", 1)).GetDefinition()!;
+        var erasedFieldType = new ParameterizedType(listDef, [compilation.FindType(KnownTypeCode.Object)]);
+        var staleMember = new MemberReferenceExpression(new IdentifierExpression("holder"), "items");
+        staleMember.AddAnnotation(new ResolveResult(erasedFieldType));
+        var body = new BlockStatement
+        {
+            new VariableDeclarationStatement(holderType, "holder", new NullReferenceExpression()),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "value", new PrimitiveExpression(1)),
+            new ExpressionStatement(new InvocationExpression(
+                new PointerReferenceExpression
+                {
+                    Target = staleMember,
+                    MemberName = "Add",
+                },
+                new CastExpression(new PrimitiveType("object"), new IdentifierExpression("value")))),
+        };
+        var method = new MethodDeclaration { Name = "Run", ReturnType = new PrimitiveType("void"), Body = body };
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(new NamespaceDeclaration("Il2CppStudio.Tests") { Members = { type } });
+
+        CompileFixups.RepairErasedArguments(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("items->Add((int)value)", output);
+        Assert.DoesNotContain("(object)value", output);
+    }
+
+    [Fact]
+    public void RepairErasedArguments_UnwrapsErasedArgumentsAndNullForStaticGenericMap()
+    {
+        using var pe = new PEFile(typeof(ErasedGenericStaticMapFixture<,>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var mapType = CollectionType(nameof(ErasedGenericStaticMapFixture<,>), new PrimitiveType("int"), new PrimitiveType("int"));
+        var target = new MemberReferenceExpression(new TypeReferenceExpression(mapType), "TryAdd");
+        var call = new InvocationExpression(target,
+            Named("item", new CastExpression(new PrimitiveType("object"), new NullReferenceExpression())),
+            Named("key", new CastExpression(new PrimitiveType("object"), new IdentifierExpression("key"))));
+        var method = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(new PrimitiveType("int"), "key", new PrimitiveExpression(1)),
+                new ExpressionStatement(call),
+            },
+        };
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(new NamespaceDeclaration("Il2CppStudio.Tests") { Members = { type } });
+
+        CompileFixups.RepairErasedArguments(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("TryAdd(item: default(int), key: (int)key)", output);
+        Assert.DoesNotContain("(object)key", output);
+    }
+
+    [Theory]
+    [InlineData("!0")]
+    [InlineData("_0")]
+    public void RepairErasedArguments_KeepsArrayOfLeakedPlaceholderInsideReinterpret(string placeholder)
+    {
+        using var pe = new PEFile(typeof(GenericPointerList<>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var def = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(GenericPointerList<>));
+        var receiverType = new ParameterizedType(def, new[] { compilation.FindType(KnownTypeCode.Int32) });
+        var receiver = new IdentifierExpression("helper");
+        receiver.AddAnnotation(new ResolveResult(receiverType));
+
+        var arrayType = new ComposedType { BaseType = new SimpleType(placeholder), ArraySpecifiers = { new ArraySpecifier() } };
+        var wrapperTarget = new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret");
+        wrapperTarget.TypeArguments.Add(arrayType);
+        var wrapper = new InvocationExpression(wrapperTarget,
+            Invoke("Asm", new PrimitiveExpression("*(V_46 + 0x10)")));
+        var call = new InvocationExpression(new MemberReferenceExpression(receiver, "Sort"));
+        call.Arguments.Add(wrapper);
+        call.Arguments.Add(new PrimitiveExpression(0));
+        call.Arguments.Add(new PrimitiveExpression(1));
+        var tree = Tree(new ExpressionStatement(call));
+
+        CompileFixups.RepairErasedArguments(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains($"Reinterpret<{placeholder}[]>", output);
+        Assert.DoesNotContain("(int)NativeIntrinsics.Asm", output);
+
+        CompileFixups.Apply(tree, AstWalk.ScanFlags(tree), null, compilation);
+        var finalOutput = Render(tree);
+        Assert.Contains("Reinterpret<object[]>", finalOutput);
+        Assert.DoesNotContain("Reinterpret<object>(", finalOutput);
+        Assert.DoesNotContain($"({placeholder})NativeIntrinsics.Asm", finalOutput);
+    }
+
+    [Fact]
+    public void RepairErasedArguments_UnwrapsLeakedPlaceholderReinterpretWrapper()
+    {
+        using var pe = new PEFile(typeof(ErasedGenericPointerFieldFixture<>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var holderType = CollectionType(nameof(ErasedGenericPointerFieldFixture<>), new PrimitiveType("int"));
+        var wrapper = new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret");
+        wrapper.TypeArguments.Add(new SimpleType("!0"));
+        var body = new BlockStatement
+        {
+            new VariableDeclarationStatement(holderType, "holder", new NullReferenceExpression()),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "value", new PrimitiveExpression(1)),
+            new ExpressionStatement(new InvocationExpression(
+                new PointerReferenceExpression
+                {
+                    Target = new MemberReferenceExpression(new IdentifierExpression("holder"), "items"),
+                    MemberName = "Add",
+                },
+                new InvocationExpression(wrapper, new IdentifierExpression("value")))),
+        };
+        var method = new MethodDeclaration { Name = "Run", ReturnType = new PrimitiveType("void"), Body = body };
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(new NamespaceDeclaration("Il2CppStudio.Tests") { Members = { type } });
+
+        CompileFixups.RepairErasedArguments(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("items->Add((int)value)", output);
+        Assert.DoesNotContain("Reinterpret", output);
+    }
+
+    [Fact]
+    public void RepairErasedArguments_UnwrapsErasedObjectForGenericInParameterReceiver()
+    {
+        using var pe = new PEFile(typeof(ErasedGenericInListHolder<>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var holderType = CollectionType(nameof(ErasedGenericInListHolder<>), new PrimitiveType("int"));
+        var body = new BlockStatement
+        {
+            new VariableDeclarationStatement(holderType, "holder", new NullReferenceExpression()),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "value", new PrimitiveExpression(1)),
+            new ExpressionStatement(new InvocationExpression(
+                new PointerReferenceExpression
+                {
+                    Target = new MemberReferenceExpression(new IdentifierExpression("holder"), "items"),
+                    MemberName = "Add",
+                },
+                new CastExpression(new PrimitiveType("object"), new IdentifierExpression("value")))),
+        };
+        var method = new MethodDeclaration { Name = "Run", ReturnType = new PrimitiveType("void"), Body = body };
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(new NamespaceDeclaration("Il2CppStudio.Tests") { Members = { type } });
+
+        CompileFixups.RepairErasedArguments(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("items->Add((int)value)", output);
+        Assert.DoesNotContain("(object)value", output);
+    }
+
+    [Fact]
+    public void RepairErasedArguments_ExtractsSingleFieldStructForErasedGenericArgument()
+    {
+        using var pe = new PEFile(typeof(ErasedBoxedStructCallFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        AstType Dotted(string value)
+        {
+            AstType type = new SimpleType("Il2CppStudio");
+            foreach (var part in value.Split('.')) type = new MemberType { Target = type, MemberName = part };
+            return type;
+        }
+        var infoType = Dotted("Tests.ErasedBoxedStructCallFixture.IdInfo");
+        var target = new MemberReferenceExpression(
+            new TypeReferenceExpression(new SimpleType(nameof(ErasedBoxedStructCallFixture))), "Convert");
+        target.TypeArguments.Add(new PrimitiveType("int"));
+        var call = new InvocationExpression(target, new CastExpression(new PrimitiveType("object"), new IdentifierExpression("info")));
+        var method = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("long"),
+            Body = new BlockStatement { Statements = { new ExpressionStatement(call) } },
+        };
+        method.Parameters.Add(new ParameterDeclaration { Type = infoType, Name = "info" });
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(new NamespaceDeclaration("Il2CppStudio.Tests") { Members = { type } });
+
+        CompileFixups.RepairErasedArguments(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("Convert<int>(info.Id)", output);
+        Assert.DoesNotContain("(object)info", output);
+    }
+
+    [Fact]
+    public void RepairErasedArguments_ExtractsLeadingFieldForBoxedMultiFieldStruct()
+    {
+        using var pe = new PEFile(typeof(ErasedBoxedStructCallFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        AstType Dotted(string value)
+        {
+            AstType type = new SimpleType("Il2CppStudio");
+            foreach (var part in value.Split('.')) type = new MemberType { Target = type, MemberName = part };
+            return type;
+        }
+        var infoType = Dotted("Tests.ErasedBoxedStructCallFixture.MultiFieldInfo");
+        var target = new MemberReferenceExpression(
+            new TypeReferenceExpression(new SimpleType(nameof(ErasedBoxedStructCallFixture))), "Convert");
+        target.TypeArguments.Add(new PrimitiveType("int"));
+        var call = new InvocationExpression(target, new CastExpression(new PrimitiveType("object"), new IdentifierExpression("info")));
+        var method = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("long"),
+            Body = new BlockStatement { Statements = { new ExpressionStatement(call) } },
+        };
+        method.Parameters.Add(new ParameterDeclaration { Type = infoType, Name = "info" });
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(new NamespaceDeclaration("Il2CppStudio.Tests") { Members = { type } });
+
+        CompileFixups.RepairErasedArguments(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("Convert<int>(info.Value)", output);
+        Assert.DoesNotContain("(object)info", output);
+    }
+
+    [Fact]
+    public void CompileFixups_MaterializesDefaultRefMemberTargetForRefArgument()
+    {
+        var defaultRef = new DefaultValueExpression(new ComposedType
+        {
+            HasRefSpecifier = true,
+            BaseType = new SimpleType("RefDefaultState"),
+        });
+        var member = new MemberReferenceExpression(defaultRef, "Field");
+        var call = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("Helper"), "Take"),
+            new DirectionExpression(FieldDirection.Ref, member));
+        var tree = Tree(new ExpressionStatement(call));
+
+        CompileFixups.RepairDefaultRefValueTargets(tree);
+
+        var output = Render(tree);
+        Assert.Contains("RefDefaultState __defaultRef1 = default(RefDefaultState);", output);
+        Assert.Contains("ref __defaultRef1.Field", output);
+        Assert.DoesNotContain("default(ref", output);
+    }
+
+    [Fact]
+    public void ReinterpretFixups_ReplacesRefLikeReinterpretWithDefault()
+    {
+        var spanType = CollectionType("ReadOnlySpan", new PrimitiveType("byte"));
+        var target = new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret");
+        target.TypeArguments.Add(spanType.Clone());
+        var copyTarget = new MemberReferenceExpression(
+            new InvocationExpression(target, new IdentifierExpression("readOnlySpan")), "CopyTo");
+        var call = new InvocationExpression(copyTarget, new IdentifierExpression("destination"));
+        var tree = Tree(new ExpressionStatement(call));
+
+        ReinterpretFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("default(ReadOnlySpan<byte>).CopyTo(destination)", output);
+        Assert.DoesNotContain("Reinterpret<ReadOnlySpan<byte>>", output);
+    }
+
+    [Fact]
+    public void ReinterpretFixups_ReplacesRefLikeMemberAccessWithDefault()
+    {
+        var spanType = CollectionType("ReadOnlySpan", new PrimitiveType("char"));
+        var segments = new TypeDeclaration { Name = "SpanSegments", ClassType = ClassType.Struct };
+        segments.Members.Add(new PropertyDeclaration
+        {
+            Name = "First",
+            ReturnType = spanType.Clone(),
+            Getter = new Accessor { Body = new BlockStatement { new ReturnStatement(new IdentifierExpression("m_First")) } },
+        });
+        var target = new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret");
+        target.TypeArguments.Add(new PrimitiveType("IntPtr"));
+        var call = new InvocationExpression(target, new MemberReferenceExpression(new IdentifierExpression("spanSegments"), "First"));
+        var method = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(new SimpleType("SpanSegments"), "spanSegments", new DefaultValueExpression(new SimpleType("SpanSegments"))),
+                new ExpressionStatement(call),
+            },
+        };
+        var owner = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        owner.Members.Add(method);
+        var tree = new SyntaxTree();
+        tree.Members.Add(segments);
+        tree.Members.Add(owner);
+
+        ReinterpretFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("default(IntPtr)", output);
+        Assert.DoesNotContain("Reinterpret<IntPtr>(spanSegments.First)", output);
+    }
+
+    [Fact]
+    public void SharedGenericRecovery_ReplacesViolatedExplicitMethodTypeArguments()
+    {
+        using var pe = new PEFile(typeof(RecoveryComponentApi).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        AstType Dotted(string value)
+        {
+            AstType type = new SimpleType("Il2CppStudio");
+            foreach (var part in value.Split('.')) type = new MemberType { Target = type, MemberName = part };
+            return type;
+        }
+        InvocationExpression Call(string typeArg)
+        {
+            var target = new MemberReferenceExpression(
+                new TypeReferenceExpression(new SimpleType(nameof(RecoveryComponentApi))), "Register");
+            target.TypeArguments.Add(Dotted(typeArg));
+            return new InvocationExpression(target);
+        }
+        var nodeInterface = new SimpleType("IRecoveryNode");
+        nodeInterface.TypeArguments.Add(new PrimitiveType("object"));
+        var nodeTarget = new MemberReferenceExpression(
+            new TypeReferenceExpression(new SimpleType(nameof(RecoveryNodeApi))), "Register");
+        nodeTarget.TypeArguments.Add(nodeInterface);
+        var body = new BlockStatement
+        {
+            new ExpressionStatement(Call("Tests.RecoveryComponentBase")),
+            new ExpressionStatement(Call("object")),
+            new ExpressionStatement(new InvocationExpression(nodeTarget)),
+        };
+        var method = new MethodDeclaration { Name = "Run", ReturnType = new PrimitiveType("void"), Body = body };
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(new NamespaceDeclaration("Il2CppStudio.Tests") { Members = { type } });
+
+        SharedGenericRecovery.Apply(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("Register<global::Il2CppStudio.Tests.RecoveryComponentImpl>()", output);
+        Assert.Contains("Register<global::Il2CppStudio.Tests.RecoveryNodeImpl>()", output);
+        Assert.DoesNotContain("Register<global::Il2CppStudio.Tests.RecoveryComponentBase>", output);
+        Assert.DoesNotContain("Register<object>", output);
+        Assert.DoesNotContain("IRecoveryNode<object>", output);
+    }
+
+    [Fact]
+    public void SharedGenericRecovery_ReplacesEachViolatedTypeArgumentIndependently()
+    {
+        using var pe = new PEFile(typeof(RecoveryDualHolder<,>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        AstType Dotted(string value)
+        {
+            AstType type = new SimpleType("Il2CppStudio");
+            foreach (var part in value.Split('.')) type = new MemberType { Target = type, MemberName = part };
+            return type;
+        }
+        var holderType = new SimpleType("RecoveryDualHolder");
+        holderType.TypeArguments.Add(Dotted("Tests.IRecoveryBehaviour"));
+        holderType.TypeArguments.Add(Dotted("Tests.IRecoverySecondBehaviour"));
+        var body = new BlockStatement
+        {
+            new VariableDeclarationStatement(Dotted("Tests.RecoveryBehaviourImpl"), "first", new NullReferenceExpression()),
+            new VariableDeclarationStatement(Dotted("Tests.RecoverySecondImpl"), "second", new NullReferenceExpression()),
+            new VariableDeclarationStatement(holderType, "holder", new NullReferenceExpression()),
+        };
+        var method = new MethodDeclaration { Name = "Run", ReturnType = new PrimitiveType("void"), Body = body };
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(new NamespaceDeclaration("Il2CppStudio.Tests") { Members = { type } });
+
+        SharedGenericRecovery.Apply(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("RecoveryDualHolder<", output);
+        Assert.Contains("RecoveryBehaviourImpl", output);
+        Assert.Contains("RecoverySecondImpl", output);
+        Assert.DoesNotContain("IRecoveryBehaviour", output);
+        Assert.DoesNotContain("IRecoverySecondBehaviour", output);
+    }
+
+    [Fact]
+    public void SharedGenericRecovery_ReplacesInterfaceConstraintArgumentWithConcreteImplementation()
+    {
+        using var pe = new PEFile(typeof(RecoveryConstrainedHolder<>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var constrainedType = CollectionType(nameof(RecoveryConstrainedHolder<>), new SimpleType(nameof(IRecoveryBehaviour)));
+        var creation = new ObjectCreateExpression(constrainedType, new PrimitiveExpression(0));
+        var cast = new CastExpression(new SimpleType(nameof(RecoveryBehaviourImpl)),
+            new CastExpression(new PrimitiveType("object"), new IdentifierExpression("value")));
+        var method = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(constrainedType.Clone(), "holder", creation),
+                new ExpressionStatement(cast),
+            },
+        };
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(new NamespaceDeclaration("Il2CppStudio.Tests") { Members = { type } });
+
+        SharedGenericRecovery.Apply(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("RecoveryBehaviourImpl", output);
+        Assert.DoesNotContain("RecoveryConstrainedHolder<IRecoveryBehaviour>", output);
+        Assert.Contains("RecoveryConstrainedHolder<", output);
+    }
+
+    [Fact]
+    public void RetargetStructPointerCasts_UnwrapsAddressOfStructCast()
+    {
+        using var pe = new PEFile(typeof(AddressOfValue).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var structType = compilation.FindType(new FullTypeName("Il2CppStudio.Tests.AddressOfValue"));
+        var local = new IdentifierExpression("value");
+        local.AddAnnotation(new ResolveResult(structType));
+        var castType = new SimpleType(nameof(AddressOfValue));
+        castType.AddAnnotation(new TypeResolveResult(structType));
+        var cast = new CastExpression(castType,
+            new UnaryOperatorExpression(UnaryOperatorType.AddressOf, local));
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("int"), "x", new PrimitiveExpression(0)),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("x"), AssignmentOperatorType.Assign, cast)));
+
+        CastFixups.RetargetStructPointerCasts(tree);
+
+        var output = Render(tree);
+        Assert.Contains("x = value;", output);
+        Assert.DoesNotContain("&value", output);
+    }
+
+    [Fact]
+    public void MaterializeRefArguments_CollapsesNestedDirectionOnAssignableChain()
+    {
+        // An inlined ref-local initializer nested inside the argument direction is still assignable.
+        var call = Invoke("Mutate", new DirectionExpression(FieldDirection.Ref,
+            new DirectionExpression(FieldDirection.Ref,
+                new MemberReferenceExpression(new IdentifierExpression("state"), "Value"))));
+        var tree = Tree(new ExpressionStatement(call));
+
+        CompileFixups.MaterializeRefArguments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Helper.Mutate(ref state.Value)", output);
+        Assert.DoesNotContain("ref ref", output);
+        Assert.DoesNotContain("__ref", output);
+    }
+
+    [Fact]
+    public void MaterializeRefArguments_CopiesMemberChainOfReadonlyVariables()
+    {
+        var tree = Tree();
+        var method = tree.Descendants.OfType<MethodDeclaration>().Single();
+        method.Parameters.Add(new ParameterDeclaration
+        {
+            Type = new SimpleType("Shape"),
+            Name = "value",
+            ParameterModifier = ReferenceKind.In,
+        });
+        var memberChain = new MemberReferenceExpression(
+            new MemberReferenceExpression(new IdentifierExpression("value"), "Inner"), "Field");
+        method.Body!.Statements.Add(new ExpressionStatement(
+            Invoke("Mutate", new DirectionExpression(FieldDirection.Ref, memberChain))));
+        var loopCall = Invoke("Mutate", new DirectionExpression(FieldDirection.Ref,
+            new MemberReferenceExpression(new IdentifierExpression("item"), "Field")));
+        method.Body.Statements.Add(new ForeachStatement
+        {
+            VariableType = new SimpleType("var"),
+            VariableDesignation = new SingleVariableDesignation { Identifier = "item" },
+            InExpression = new IdentifierExpression("items"),
+            EmbeddedStatement = new BlockStatement { new ExpressionStatement(loopCall) },
+        });
+
+        CompileFixups.MaterializeRefArguments(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("ref value.Inner.Field", output);
+        Assert.DoesNotContain("ref item.Field", output);
+        Assert.Contains("var __ref", output);
+        Assert.Contains(" = value.Inner.Field;", output);
+        Assert.Contains(" = item.Field;", output);
+        Assert.Equal(2, output.Split("Helper.Mutate(ref __ref").Length - 1);
+    }
+
+    [Fact]
+    public void MaterializeRefArguments_LeavesLegalReferenceRootsAndCopiesValueRoots()
+    {
+        using var pe = new PEFile(typeof(ReadonlyRefBox).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var boxType = compilation.FindType(new FullTypeName("Il2CppStudio.Tests.ReadonlyRefBox"));
+        var shapeType = compilation.FindType(new FullTypeName("Il2CppStudio.Tests.ReadonlyRefShape"));
+        var arrayType = new ArrayType(compilation, compilation.FindType(KnownTypeCode.Int32));
+
+        var tree = Tree();
+        var method = tree.Descendants.OfType<MethodDeclaration>().Single();
+        var boxAst = new SimpleType(nameof(ReadonlyRefBox));
+        boxAst.AddAnnotation(new TypeResolveResult(boxType));
+        var shapeAst = new SimpleType(nameof(ReadonlyRefShape));
+        shapeAst.AddAnnotation(new TypeResolveResult(shapeType));
+        var arrayAst = new ComposedType { BaseType = new PrimitiveType("int"), ArraySpecifiers = { new ArraySpecifier() } };
+        arrayAst.AddAnnotation(new TypeResolveResult(arrayType));
+        method.Parameters.Add(new ParameterDeclaration { Type = boxAst, Name = "box", ParameterModifier = ReferenceKind.In });
+        method.Parameters.Add(new ParameterDeclaration { Type = shapeAst, Name = "shape", ParameterModifier = ReferenceKind.In });
+        method.Parameters.Add(new ParameterDeclaration { Type = arrayAst, Name = "array", ParameterModifier = ReferenceKind.In });
+        method.Body!.Statements.Add(new ExpressionStatement(Invoke("Mutate", new DirectionExpression(FieldDirection.Ref,
+            new MemberReferenceExpression(new IdentifierExpression("box"), "Field")))));
+        method.Body.Statements.Add(new ExpressionStatement(Invoke("Mutate", new DirectionExpression(FieldDirection.Ref,
+            new IndexerExpression(new IdentifierExpression("array"), new PrimitiveExpression(0))))));
+        method.Body.Statements.Add(new ExpressionStatement(Invoke("Mutate", new DirectionExpression(FieldDirection.Ref,
+            new MemberReferenceExpression(new IdentifierExpression("shape"), "Field")))));
+        var itemAst = new SimpleType(nameof(ReadonlyRefBox));
+        itemAst.AddAnnotation(new TypeResolveResult(boxType));
+        method.Body.Statements.Add(new ForeachStatement
+        {
+            VariableType = itemAst,
+            VariableDesignation = new SingleVariableDesignation { Identifier = "item" },
+            InExpression = new IdentifierExpression("boxes"),
+            EmbeddedStatement = new BlockStatement { new ExpressionStatement(Invoke("Mutate", new DirectionExpression(FieldDirection.Ref,
+                new MemberReferenceExpression(new IdentifierExpression("item"), "Field")))) },
+        });
+
+        CompileFixups.MaterializeRefArguments(tree, compilation: compilation);
+
+        var output = Render(tree);
+        Assert.Contains("Helper.Mutate(ref box.Field)", output);
+        Assert.Contains("Helper.Mutate(ref array[0])", output);
+        Assert.Contains("Helper.Mutate(ref item.Field)", output);
+        Assert.Contains(" = shape.Field;", output);
+        Assert.DoesNotContain(" = box.Field;", output);
+        Assert.DoesNotContain(" = array[0];", output);
+        Assert.DoesNotContain(" = item.Field;", output);
+        Assert.Equal(1, output.Split("Helper.Mutate(ref __ref").Length - 1);
+    }
+
+    [Fact]
+    public void MaterializeRefArguments_ResolvesNearestReadonlyScope()
+    {
+        var tree = Tree(
+            new VariableDeclarationStatement(new ComposedType
+            {
+                HasRefSpecifier = true,
+                HasReadOnlySpecifier = true,
+                BaseType = new SimpleType("Shape"),
+            }, "shape", new IdentifierExpression("source")),
+            new BlockStatement
+            {
+                new VariableDeclarationStatement(new SimpleType("Shape"), "shape", new ObjectCreateExpression(new SimpleType("Shape"))),
+                new ExpressionStatement(Invoke("Mutate", new DirectionExpression(FieldDirection.Ref,
+                    new MemberReferenceExpression(new IdentifierExpression("shape"), "Field")))),
+            });
+
+        CompileFixups.MaterializeRefArguments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Helper.Mutate(ref shape.Field)", output);
+        Assert.DoesNotContain("__ref", output);
+
+        var beforeDeclaration = Tree(
+            new ExpressionStatement(Invoke("Mutate", new DirectionExpression(FieldDirection.Ref,
+                new MemberReferenceExpression(new IdentifierExpression("shape"), "Field")))),
+            new VariableDeclarationStatement(new ComposedType
+            {
+                HasRefSpecifier = true,
+                HasReadOnlySpecifier = true,
+                BaseType = new SimpleType("Shape"),
+            }, "shape", new IdentifierExpression("source")));
+
+        CompileFixups.MaterializeRefArguments(beforeDeclaration);
+
+        var beforeOutput = Render(beforeDeclaration);
+        Assert.Contains("Helper.Mutate(ref shape.Field)", beforeOutput);
+        Assert.DoesNotContain("__ref", beforeOutput);
+    }
+
+    [Fact]
+    public void TypeFromPrinted_ResolvesGlobalPrefixedMemberType()
+    {
+        using var pe = new PEFile(typeof(object).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var system = new MemberType { Target = new SimpleType("global"), MemberName = "System" };
+        var collections = new MemberType { Target = system, MemberName = "Collections" };
+        var generic = new MemberType { Target = collections, MemberName = "Generic" };
+        var list = new MemberType { Target = generic, MemberName = "List" };
+        list.TypeArguments.Add(new PrimitiveType("object"));
+
+        var resolved = CompileFixups.TypeFromPrinted(list, compilation, "");
+
+        Assert.NotNull(resolved);
+        Assert.Equal("System.Collections.Generic.List", resolved!.GetDefinition()?.FullName);
+        Assert.Single(resolved.TypeArguments);
+        Assert.True(resolved.TypeArguments[0].IsKnownType(KnownTypeCode.Object));
+    }
+
+    [Fact]
+    public void SinkRefAssignTargetLocals_GivesRefTypeToSunkDeclaration()
+    {
+        var decl = new VariableDeclarationStatement(new SimpleType("var"), "x",
+            new DefaultValueExpression(new SimpleType("int")));
+        var assign = new AssignmentExpression(new IdentifierExpression("x"), AssignmentOperatorType.Assign,
+            new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("target")));
+        var tree = Tree(decl, new ExpressionStatement(assign),
+            new ExpressionStatement(Invoke("Use", new IdentifierExpression("x"))));
+
+        CompileFixups.SinkRefAssignTargetLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("\tref var x = ref target;", output);
+        Assert.DoesNotContain("\tvar x = ref target;", output);
+    }
+
+    [Fact]
+    public void RepairErasedArguments_SkipsDummyShapeAndUsesPrintedConcreteArgument()
+    {
+        using var pe = new PEFile(typeof(ErasedArgumentsFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var fixture = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(ErasedArgumentsFixture));
+        var recycle = fixture.GetMethods(m => m.Name == nameof(ErasedArgumentsFixture.Recycle)).Single();
+        var listDef = compilation.FindType(new TopLevelTypeName("System.Collections.Generic", "List", 1)).GetDefinition()!;
+        var dummy = new ParameterizedType(listDef, [ICSharpCode.Decompiler.TypeSystem.Implementation.DummyTypeParameter.GetClassTypeParameter(0)]);
+        var dummyPool = new ParameterizedType(listDef, [dummy]);
+
+        var target = new MemberReferenceExpression(new IdentifierExpression(nameof(ErasedArgumentsFixture)), "Recycle");
+        target.TypeArguments.Add(new PrimitiveType("object"));
+        target.AddAnnotation(new MemberResolveResult(null, recycle));
+
+        var printedLeaf = CollectionType("List", new PrimitiveType("object"));
+        printedLeaf.AddAnnotation(new TypeResolveResult(dummy));
+        var printedPool = CollectionType("List", printedLeaf);
+        var poolId = new IdentifierExpression("pool_");
+        poolId.AddAnnotation(new ResolveResult(dummyPool));
+        var pool = new CastExpression(printedPool, poolId);
+        pool.AddAnnotation(new ResolveResult(dummyPool));
+        var value = new IdentifierExpression("value");
+        value.AddAnnotation(new ResolveResult(compilation.FindType(KnownTypeCode.Object)));
+        var call = new InvocationExpression(target, pool, value);
+        var tree = Tree(new ExpressionStatement(call));
+        tree.Members.Add(new UsingDeclaration("System.Collections.Generic"));
+
+        CompileFixups.RepairErasedArguments(tree, compilation);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("<>", output);
+        Assert.Contains("Recycle<System.Collections.Generic.List<object>>", output);
+        Assert.Contains("(System.Collections.Generic.List<System.Collections.Generic.List<object>>)pool_", output);
+        Assert.Contains("(System.Collections.Generic.List<object>)value", output);
+    }
+
+    [Fact]
+    public void RepairErasedArguments_CastsObjectArgumentForConcretePoolCall()
+    {
+        using var pe = new PEFile(typeof(ErasedArgumentsFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var fixture = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(ErasedArgumentsFixture));
+        var recycle = fixture.GetMethods(m => m.Name == nameof(ErasedArgumentsFixture.Recycle)).Single();
+        var listDef = compilation.FindType(new TopLevelTypeName("System.Collections.Generic", "List", 1)).GetDefinition()!;
+        var innerList = new ParameterizedType(listDef, [compilation.FindType(KnownTypeCode.Object)]);
+        var poolType = new ParameterizedType(listDef, [innerList]);
+
+        var target = new MemberReferenceExpression(new IdentifierExpression(nameof(ErasedArgumentsFixture)), "Recycle");
+        target.TypeArguments.Add(new PrimitiveType("object"));
+        target.AddAnnotation(new MemberResolveResult(null, recycle));
+
+        var printedPool = CollectionType("List", CollectionType("List", new PrimitiveType("object")));
+        var poolId = new IdentifierExpression("pool_");
+        poolId.AddAnnotation(new ResolveResult(poolType));
+        var pool = new CastExpression(printedPool, poolId);
+        pool.AddAnnotation(new ResolveResult(poolType));
+        var value = new IdentifierExpression("value");
+        value.AddAnnotation(new ResolveResult(compilation.FindType(KnownTypeCode.Object)));
+        var call = new InvocationExpression(target, pool, value);
+        var tree = Tree(new ExpressionStatement(call));
+        tree.Members.Add(new UsingDeclaration("System.Collections.Generic"));
+
+        CompileFixups.RepairErasedArguments(tree, compilation);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("<>", output);
+        Assert.Contains("(System.Collections.Generic.List<System.Collections.Generic.List<object>>)pool_", output);
+        Assert.Contains("(System.Collections.Generic.List<object>)value", output);
+    }
+
     private static AstType CollectionType(string name, params AstType[] arguments)
     {
         var type = new SimpleType(name);
@@ -2107,4 +2908,122 @@ public sealed class CompileFixupTests
 internal sealed class ErasedPointerFieldFixture
 {
     public List<int> items = null!;
+}
+
+internal sealed class ErasedGenericPointerFieldFixture<T>
+{
+    public List<T> items = null!;
+}
+
+internal static class ErasedGenericStaticMapFixture<TKey, TValue>
+{
+    public static bool TryAdd(TKey key, in TValue item) => true;
+}
+
+internal struct ErasedGenericInListFixture<T>
+{
+    public void Add(in T value) { }
+}
+
+internal sealed class ErasedGenericInListHolder<T>
+{
+    public ErasedGenericInListFixture<T> items;
+}
+
+internal sealed class ErasedBoxedStructCallFixture
+{
+    public struct IdInfo
+    {
+        public int Id;
+    }
+
+    public struct MultiFieldInfo
+    {
+        public int Value;
+        public float Duration;
+    }
+
+    public static long Convert<T>(T value) where T : struct => 0;
+}
+
+internal interface IRecoveryBehaviour
+{
+}
+
+internal abstract class RecoveryBehaviourBase : IRecoveryBehaviour
+{
+}
+
+internal sealed class RecoveryBehaviourImpl : RecoveryBehaviourBase
+{
+    public RecoveryBehaviourImpl() { }
+}
+
+internal sealed class RecoveryConstrainedHolder<T> where T : class, IRecoveryBehaviour, new()
+{
+    public RecoveryConstrainedHolder(int handle) { }
+}
+
+internal interface IRecoverySecondBehaviour
+{
+}
+
+internal sealed class RecoverySecondImpl : IRecoverySecondBehaviour
+{
+    public RecoverySecondImpl() { }
+}
+
+internal sealed class RecoveryDualHolder<TFirst, TSecond>
+    where TFirst : class, IRecoveryBehaviour, new()
+    where TSecond : class, IRecoverySecondBehaviour, new()
+{
+    public RecoveryDualHolder(int handle) { }
+}
+
+internal abstract class RecoveryComponentBase
+{
+}
+
+internal sealed class RecoveryComponentImpl : RecoveryComponentBase
+{
+    public RecoveryComponentImpl() { }
+}
+
+internal static class RecoveryComponentApi
+{
+    public static void Register<T>() where T : RecoveryComponentBase, new() { }
+}
+
+internal interface IRecoveryNode<T>
+{
+}
+
+internal sealed class RecoveryNodeImpl : IRecoveryNode<RecoveryNodeImpl>
+{
+    public RecoveryNodeImpl() { }
+}
+
+internal static class RecoveryNodeApi
+{
+    public static void Register<T>() where T : IRecoveryNode<T>, new() { }
+}
+
+internal struct AddressOfValue
+{
+    public int Value;
+}
+
+internal struct RefDefaultState
+{
+    public int Field;
+}
+
+internal sealed class ReadonlyRefBox
+{
+    public int Field;
+}
+
+internal struct ReadonlyRefShape
+{
+    public int Field;
 }

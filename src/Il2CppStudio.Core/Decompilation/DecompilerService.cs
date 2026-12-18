@@ -273,7 +273,7 @@ public sealed class DecompilerService : IDisposable
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.Apply")) Transforms.CompileFixups.Apply(tree, in flags, IsVisibleInReference, compilation, _model);
             // A `value:` label can only come from a property setter the lifter resolved the call through (CS1739).
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.DropUnmatchedArgumentLabels")) Transforms.CompileFixups.DropUnmatchedArgumentLabels(tree);
-            if (Transforms.PassSwitch.IsEnabled("SharedGenericRecovery.Apply")) Transforms.SharedGenericRecovery.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("SharedGenericRecovery.Apply")) Transforms.SharedGenericRecovery.Apply(tree, compilation);
             if (Transforms.PassSwitch.IsEnabled("LocalTypeNarrowing.Apply")) Transforms.LocalTypeNarrowing.Apply(tree);
             if (Transforms.PassSwitch.IsEnabled("NestedTypeQualification.Apply")) Transforms.NestedTypeQualification.Apply(tree);
             if (Transforms.PassSwitch.IsEnabled("KeywordNestedTypeQualification.Apply")) Transforms.KeywordNestedTypeQualification.Apply(tree);

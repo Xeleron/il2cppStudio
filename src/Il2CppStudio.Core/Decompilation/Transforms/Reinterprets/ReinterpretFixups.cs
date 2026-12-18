@@ -27,6 +27,9 @@ internal static class ReinterpretFixups
         RewriteByRefReinterprets(tree);
     }
 
+    /// <summary>Runs only the by-ref-like type-argument repair after pointer receiver lowering has minted new reinterpret calls.</summary>
+    public static void FixByRefLikeTypeArguments(SyntaxTree tree) => FixRefLikeReinterprets(tree);
+
     public static void FoldEnums(SyntaxTree tree) => FoldReinterpretEnums(tree);
 
     public static void FoldZeroes(SyntaxTree tree) => FoldZeroReinterpretArguments(tree);
@@ -281,13 +284,16 @@ internal static class ReinterpretFixups
                 || f.ReturnType.Kind == TypeKind.Struct && IsRefLikeDefinition(f.ReturnType.GetDefinition(), depth + 1)));
     }
 
-    private static bool IsRefLikeType(AstType t) => t switch
+    private static bool IsRefLikeType(AstType t)
     {
-        MemberType mt => mt.MemberName is "ByReference" or "Span" or "ReadOnlySpan",
-        SimpleType st => st.Identifier is "ByReference" or "Span" or "ReadOnlySpan",
-        ComposedType ct => IsRefLikeType(ct.BaseType),
-        _ => false,
-    };
+        if (t is ComposedType ct) return IsRefLikeType(ct.BaseType);
+        var text = t.ToString();
+        var genericStart = text.IndexOf('<');
+        if (genericStart >= 0) text = text[..genericStart];
+        var dot = text.LastIndexOf('.');
+        if (dot >= 0) text = text[(dot + 1)..];
+        return text is "ByReference" or "Span" or "ReadOnlySpan";
+    }
 
     /// <summary>True for a type that is a by-ref-like struct in the source itself (<c>System.ByReference&lt;T&gt;</c>).</summary>
     private static bool IsRefLikeAstType(AstType t) => IsRefLikeType(t);
@@ -333,28 +339,63 @@ internal static class ReinterpretFixups
         return false;
     }
 
-    /// <summary>The type a simple identifier was declared with, when its declaration is in the same syntax tree.</summary>
+    /// <summary>The type a simple identifier or member access was declared with, when its declaration is in the same syntax tree.</summary>
     private static AstType? DeclaredTypeOf(Expression e)
     {
-        if (UnwrapParens(e) is not IdentifierExpression id) return null;
-        for (var n = id.Parent; n is not (null or SyntaxTree); n = n.Parent)
+        e = UnwrapParens(e);
+        if (e is ThisReferenceExpression)
         {
-            if (n is BlockStatement block)
-                foreach (var decl in block.Statements.OfType<VariableDeclarationStatement>())
-                    if (decl.Variables.Any(v => v.Name == id.Identifier))
-                        return (decl.Type as ComposedType)?.BaseType ?? decl.Type;
-            if (n is not EntityDeclaration owner) continue;
-            var ps = owner switch
+            var owner = e.GetParent<TypeDeclaration>();
+            return owner is null ? null : new SimpleType(owner.Name);
+        }
+        if (e is IdentifierExpression id)
+        {
+            for (var n = id.Parent; n is not (null or SyntaxTree); n = n.Parent)
             {
-                MethodDeclaration m => m.Parameters,
-                DelegateDeclaration d => d.Parameters,
-                _ => null,
-            };
-            if (ps is not null)
-                foreach (var p in ps)
-                    if (p.Name == id.Identifier) return (p.Type as ComposedType)?.BaseType ?? p.Type;
-            break;
+                if (n is BlockStatement block)
+                    foreach (var decl in block.Statements.OfType<VariableDeclarationStatement>())
+                        if (decl.Variables.Any(v => v.Name == id.Identifier))
+                            return (decl.Type as ComposedType)?.BaseType ?? decl.Type;
+                if (n is not EntityDeclaration owner) continue;
+                var ps = owner switch
+                {
+                    MethodDeclaration m => m.Parameters,
+                    DelegateDeclaration d => d.Parameters,
+                    _ => null,
+                };
+                if (ps is not null)
+                    foreach (var p in ps)
+                        if (p.Name == id.Identifier) return (p.Type as ComposedType)?.BaseType ?? p.Type;
+                break;
+            }
+            return null;
+        }
+        if (e is MemberReferenceExpression mr)
+        {
+            var targetType = DeclaredTypeOf(mr.Target);
+            if (targetType is null) return null;
+            var typeName = SimpleTypeName(targetType);
+            if (typeName is null) return null;
+            var tree = mr.GetParent<SyntaxTree>();
+            if (tree is null) return null;
+            var decl = tree.Descendants.OfType<TypeDeclaration>().FirstOrDefault(t => t.Name == typeName);
+            if (decl is null) return null;
+            foreach (var member in decl.Members)
+            {
+                if (member is PropertyDeclaration prop && prop.Name == mr.MemberName)
+                    return (prop.ReturnType as ComposedType)?.BaseType ?? prop.ReturnType;
+                if (member is FieldDeclaration field && field.Variables.Any(v => v.Name == mr.MemberName))
+                    return (field.ReturnType as ComposedType)?.BaseType ?? field.ReturnType;
+            }
         }
         return null;
     }
+
+    private static string? SimpleTypeName(AstType type) => type switch
+    {
+        SimpleType simple => simple.Identifier,
+        MemberType member => member.MemberName,
+        ComposedType composed => SimpleTypeName(composed.BaseType),
+        _ => null,
+    };
 }
