@@ -305,9 +305,13 @@ public sealed class SharedIrPassesTests
         Assert.False(RuntimeHelperMap.IsWin64MemZeroThunk(reader, imageBase + 0x100, imageBase + 0x180));
     }
 
-    private sealed class TestCodeBinaryImage(ulong imageBase, byte[] data) : IBinaryImage
+    private sealed class TestCodeBinaryImage(ulong imageBase, byte[] data, bool withWritableData = false) : IBinaryImage
     {
-        private readonly List<BinarySection> _sections = [new(".text", 0, (ulong)data.Length, 0, (uint)data.Length, IsExecutable: true, IsWritable: false, IsReadable: true)];
+        private readonly List<BinarySection> _sections =
+        [
+            new(".text", 0, (ulong)data.Length, 0, (uint)data.Length, IsExecutable: true, IsWritable: false, IsReadable: true),
+            .. (withWritableData ? new[] { new BinarySection(".data", 0x100, 0x50000, 0, 0, IsExecutable: false, IsWritable: true, IsReadable: true) } : []),
+        ];
         public string Path => "memzero.dll";
         public BinaryFormat Format => BinaryFormat.PE;
         public CpuArchitecture Architecture => CpuArchitecture.X64;
@@ -318,6 +322,48 @@ public sealed class SharedIrPassesTests
         public bool TryRvaToFileOffset(ulong rva, out long fileOffset) => SectionMath.TryRvaToOffset(_sections, rva, out fileOffset);
         public bool TryFileOffsetToRva(long fileOffset, out ulong rva) => SectionMath.TryOffsetToRva(_sections, fileOffset, out rva);
         public void Dispose() { }
+    }
+
+    [Theory]
+    [InlineData("exact", true)]
+    [InlineData("wrong-bit-mask", false)]
+    [InlineData("non-image-base", false)]
+    [InlineData("live-result", false)]
+    [InlineData("live-flags", false)]
+    [InlineData("non-runtime-data", false)]
+    public void BlockGraph_ElidesOnlyOwnedInlineCardMarking(string variant, bool elides)
+    {
+        const ulong imageBase = 0x1000;
+        var code = Convert.FromHexString(
+            (variant == "non-image-base" ? "488D3DFAFFFFFF" : "488D3DF9FFFFFF")
+            + "48894310833DEE00000000743E4C8D431049C1E80C4181E0FFFF1F00418BD048C1EA064183E0"
+            + (variant == "wrong-bit-mask" ? "1F" : "3F")
+            + "0F0D8CD70002000090488B84D700020000488BC84C0FABC1F0480FB18CD70002000075E5"
+            + (variant switch { "live-result" => "488BC2C3", "live-flags" => "0F94C033C0C3", _ => "33C0C3" }));
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < imageBase + (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            instructions.Add(ins);
+        }
+
+        using var img = new TestCodeBinaryImage(imageBase, code, withWritableData: variant != "non-runtime-data");
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg);
+            Assert.Equal(elides ? 1 : 0, graph.ElidedGuards);
+            Assert.DoesNotContain(1, graph.Elided);
+            Assert.Equal(elides, graph.Elided.Contains(instructions.FindIndex(ins => ins.Mnemonic == Mnemonic.Cmpxchg)));
+            if (elides) Assert.Single(graph.Blocks);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
     }
 
     [Fact]
@@ -557,6 +603,144 @@ public sealed class SharedIrPassesTests
         var code = Convert.FromHexString("40534883EC20498BD8498BC0" + exchange + "480F45D8E8E6FFFFFF488BC34883C4205BC3");
 
         Assert.Equal(matches ? 0x1000UL : (ulong?)null, RuntimeHelperMap.ReferenceCompareExchangeBarrier(code, 0x1000));
+    }
+
+    [Fact]
+    public void InternalCallSignatures_SplitParameters_HandlesNestedGenericsAndReferences()
+    {
+        var parts = InternalCallSignatures.SplitParameters(
+            "System.Collections.Generic.List<int>, ref UnityEngine.Vector3, System.Func<int, string>");
+        Assert.Equal(3, parts.Count);
+        Assert.Equal("System.Collections.Generic.List<int>", parts[0]);
+        Assert.Equal("ref UnityEngine.Vector3", parts[1]);
+        Assert.Equal("System.Func<int, string>", parts[2]);
+        Assert.Empty(InternalCallSignatures.SplitParameters("void"));
+        Assert.Empty(InternalCallSignatures.SplitParameters(""));
+    }
+
+    [Fact]
+    public void BlockGraph_RegisterTailCandidate_AllowsCalleeSavedRestoresBeforeJmp()
+    {
+        var code = Convert.FromHexString("4883C4205BFFE0"); // add rsp,20h; pop rbx; jmp rax
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            instructions.Add(ins);
+        }
+        using var img = new TestCodeBinaryImage(0x1000, code);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg);
+            Assert.True(graph.IsRegisterTailCandidate(instructions.Count - 1));
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Fact]
+    public void BlockGraph_PreElidedInstructionsAndGuardsAreRecorded()
+    {
+        var code = Convert.FromHexString("90C3"); // nop; ret
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            instructions.Add(ins);
+        }
+        using var img = new TestCodeBinaryImage(0x1000, code);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var graph = new BlockGraph(instructions, reg, preElided: new HashSet<int> { 0 }, preElidedGuards: 1);
+        Assert.Contains(0, graph.Elided);
+        Assert.Equal(1, graph.ElidedGuards);
+    }
+
+    [Fact]
+    public void BlockGraph_SharesCallRegisterEffectsBetweenBlockAndInstructionLiveness()
+    {
+        var code = Convert.FromHexString("9031D2E810000000C3");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length) instructions.Add(decoder.Decode());
+        using var img = new TestCodeBinaryImage(0x1000, code);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var callReads = 0;
+        var graph = new BlockGraph(instructions, reg, returnReg: Register.RAX, callReads: _ =>
+        {
+            callReads++;
+            return [Register.RCX];
+        });
+        var block = graph.Blocks[0];
+
+        Assert.Equal(1, callReads);
+        Assert.Contains(Register.RCX, block.Use);
+        Assert.DoesNotContain(Register.RDX, block.Use);
+        Assert.True(graph.IsLiveAfter(block, 0, Register.RCX));
+        Assert.False(graph.IsLiveAfter(block, 0, Register.RDX));
+    }
+
+    [Fact]
+    public void BlockGraph_TracksLogicalIndexAfterJumpTableSetupIsElided()
+    {
+        const ulong imageBase = 0x1000;
+        const int tableOffset = 25;
+        var code = Convert.FromHexString("83F901771390488D150C0000004863048A4801D0FFE0C3C3C3FDFFFFFFFEFFFFFF");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < imageBase + tableOffset) instructions.Add(decoder.Decode());
+        using var img = new TestCodeBinaryImage(imageBase, code);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var graph = new BlockGraph(instructions, reg, returnReg: Register.None);
+        var jumpTable = Assert.Single(graph.JumpTables).Value;
+        var block = Assert.IsType<NativeBlock>(graph.BlockAt(imageBase + 5));
+
+        Assert.Equal(new[] { imageBase + 22, imageBase + 23 }, jumpTable.Targets);
+        Assert.Contains(Register.RCX, block.Use);
+        Assert.True(graph.IsLiveAfter(block, block.Start, Register.RCX));
+        Assert.False(graph.IsLiveAfter(block, block.Start, Register.RAX));
+        Assert.False(graph.IsLiveAfter(block, block.Start, Register.RDX));
+    }
+
+    [Fact]
+    public void LiftedBodyRepair_AnchorsEveryDanglingLabelInstance()
+    {
+        var body = new CilMethodBody();
+        var first = new CilInstructionLabel();
+        var second = new CilInstructionLabel();
+        body.Instructions.Add(CilOpCodes.Br, first);
+        body.Instructions.Add(CilOpCodes.Br, second);
+
+        Assert.Equal(2, LiftedBodyRepair.AnchorDanglingLabels(body));
+        Assert.NotNull(first.Instruction);
+        Assert.NotNull(second.Instruction);
+        Assert.Same(first.Instruction, second.Instruction);
+        Assert.Contains(first.Instruction!, body.Instructions);
+        body.VerifyLabels();
+    }
+
+    [Fact]
+    public void LiftedBodyRepair_AnchorsDanglingSwitchLabels()
+    {
+        var body = new CilMethodBody();
+        var target = body.Instructions.Add(CilOpCodes.Nop);
+        var valid = new CilInstructionLabel { Instruction = target };
+        var dangling = new CilInstructionLabel();
+        var cases = new List<ICilLabel> { valid, dangling };
+        body.Instructions.Add(CilOpCodes.Switch, cases);
+        body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(1, LiftedBodyRepair.AnchorDanglingLabels(body));
+        Assert.Same(valid.Instruction, target);
+        Assert.NotNull(dangling.Instruction);
+        Assert.Contains(dangling.Instruction!, body.Instructions);
+        body.VerifyLabels();
     }
 
     [Fact]

@@ -59,6 +59,9 @@ public static class IcfResolver
 {
     private enum RetCategory { Unknown, Void, Float, IntOrRef, Struct }
 
+    internal static bool IsBaseOverrideCaller(uint methodFlags) =>
+        (methodFlags & 0x0040) != 0 && (methodFlags & 0x0100) == 0;
+
     public static NativeSymbol Choose(
         IReadOnlyList<NativeSymbol> candidates,
         int receiverTypeDef,
@@ -88,6 +91,35 @@ public static class IcfResolver
         var dominantNs = DominantStringKey(foldedStats?.CallerNamespaceCounts, foldedStats?.SiteCount ?? 0);
         var dominantFloatMask = DominantKey(foldedStats?.ObservedFloatArgMaskCounts, foldedStats?.SiteCount ?? 0, -1);
         var dominantArgCount = DominantKey(foldedStats?.ObservedArgCountCounts, foldedStats?.SiteCount ?? 0, -1);
+
+        // A virtual override calling its base implementation through a folded address still
+        // carries its own vtable slot. Resolve that slot on the receiver's nearest base to get
+        // the base override the call must bind to; a nearer unrelated virtual on the path has
+        // a different slot and must not win by inheritance depth alone.
+        int? expectedBaseOverride = null;
+        if (context.CallerTypeDef >= 0 && context.CallerTypeDef == receiverTypeDef
+            && (uint)context.CallerMethodIndex < (uint)md.Methods.Length)
+        {
+            var callerDef = md.Methods[context.CallerMethodIndex];
+            if (IsBaseOverrideCaller(callerDef.Flags)
+                && callerDef.Slot != ushort.MaxValue && callerDef.DeclaringType == context.CallerTypeDef)
+            {
+                foreach (var baseType in callerChain.Skip(1))
+                {
+                    if (VTableResolver.Resolve(md, baseType, callerDef.Slot, reg, names) is not { } resolved) continue;
+                    var methodIndex = resolved.MethodIndex >= 0
+                        ? resolved.MethodIndex
+                        : resolved.SpecIndex >= 0 && (uint)resolved.SpecIndex < (uint)reg.MethodSpecs.Count
+                            ? reg.MethodSpecs[resolved.SpecIndex].MethodDefinitionIndex : -1;
+                    if (methodIndex >= 0 && (uint)methodIndex < (uint)md.Methods.Length
+                        && md.Methods[methodIndex].DeclaringType != context.CallerTypeDef)
+                    {
+                        expectedBaseOverride = methodIndex;
+                        break;
+                    }
+                }
+            }
+        }
 
         NativeSymbol? best = null;
         var bestRank = int.MaxValue;
@@ -162,6 +194,9 @@ public static class IcfResolver
                 rank = Math.Clamp(rank + combinedSignal / 4, -800, 850);
             else
                 rank += combinedSignal;
+
+            if (expectedBaseOverride is { } expectedBase && depth >= 0 && c.MethodIndex == expectedBase)
+                rank -= 1000;
 
             // The first call on a freshly allocated object is its constructor chain.
             if (receiverIsNewObject) rank += mname == ".ctor" ? -10_000 : 0;

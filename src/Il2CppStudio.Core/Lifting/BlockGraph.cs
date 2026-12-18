@@ -49,7 +49,8 @@ public sealed class BlockGraph
 
     public BlockGraph(IReadOnlyList<Instruction> instructions, Il2CppRegistration reg, Func<ulong, Runtime.RuntimeHelperKind>? helperKind = null,
         Register returnReg = Register.RAX, Func<Instruction, Register[]>? callReads = null, Register[]? returnRegs = null,
-        Func<ulong, bool>? isManagedCall = null, bool elideColdGuards = true)
+        Func<ulong, bool>? isManagedCall = null, bool elideColdGuards = true,
+        IReadOnlySet<int>? preElided = null, int preElidedGuards = 0)
     {
         Instructions = instructions;
         _helperKind = helperKind ?? (_ => Runtime.RuntimeHelperKind.Unknown);
@@ -58,10 +59,27 @@ public sealed class BlockGraph
         _returnRegs = returnRegs ?? (returnReg == Register.None ? [] : [returnReg]);
         _callReads = callReads ?? (_ => CallArgs);
         for (var i = 0; i < instructions.Count; i++) _indexOfVa[instructions[i].IP] = i;
+        if (preElided is { Count: > 0 })
+        {
+            Elided.UnionWith(preElided);
+            ElidedGuards += preElidedGuards;
+        }
         FindMetadataInitGuards(reg);
         ElideInlineClassInitGuards();
         FindInterfaceOffsetLoops(reg.Ptr);
         FindJumpTables(reg);
+        BuildFlowAndLiveness();
+        if (ArgumentLocations.Abi == NativeAbi.Win64 && InlineWriteBarrier.Elide(this, reg.Reader) is > 0 and var barriers)
+        {
+            ElidedGuards += barriers;
+            Blocks.Clear();
+            _blockAt.Clear();
+            BuildFlowAndLiveness();
+        }
+    }
+
+    private void BuildFlowAndLiveness()
+    {
         BuildBlocks();
         MarkTraps();
         if (_elideColdGuards)
@@ -784,49 +802,66 @@ public sealed class BlockGraph
 
     // A register jump in an epilogue may forward the incoming arguments without first reading them
     // explicitly. Preserve those values for the dispatcher, which still has to prove the call target.
-    internal bool IsRegisterTailCandidate(int index) =>
-        ArgumentLocations.Abi == NativeAbi.Win64 && index > 0 && !JumpTables.ContainsKey(index)
-        && Instructions[index] is { FlowControl: FlowControl.IndirectBranch, Op0Kind: OpKind.Register }
-        && Instructions[index - 1] is { Mnemonic: Mnemonic.Add, Op0Register: Register.RSP,
-            Op1Kind: OpKind.Immediate8to64 or OpKind.Immediate32to64 } restore
-        && (long)restore.GetImmediate(1) > 0;
+    internal bool IsRegisterTailCandidate(int index)
+    {
+        if (ArgumentLocations.Abi != NativeAbi.Win64 || index <= 0 || JumpTables.ContainsKey(index)
+            || Instructions[index] is not { FlowControl: FlowControl.IndirectBranch, Op0Kind: OpKind.Register })
+            return false;
+        // Epilogues can restore callee-saved registers before the frame adjustment:
+        // add rsp,20h; pop rbx; jmp rax (or pop rbx; add rsp,20h; jmp rax).
+        var k = index - 1;
+        for (var pops = 0; k >= 0 && pops < 8; k--, pops++)
+        {
+            var ins = Instructions[k];
+            if (ins is { Mnemonic: Mnemonic.Pop, Op0Kind: OpKind.Register }
+                && IsCalleeSavedRegister(ins.Op0Register))
+                continue;
+            if (ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+                && IsCalleeSavedRegister(ins.Op0Register)
+                && BlockGraph.Normalize(ins.MemoryBase) == Register.RSP
+                && ins.MemoryIndex == Register.None)
+                continue;
+            return ins is { Mnemonic: Mnemonic.Add, Op0Register: Register.RSP,
+                    Op1Kind: OpKind.Immediate8to64 or OpKind.Immediate32to64 } restore
+                && (long)restore.GetImmediate(1) > 0;
+        }
+        return false;
 
-    private void RecordInstructionRegisters(int i, in Instruction ins, InstructionInfo info, bool zeroIdiom)
+        static bool IsCalleeSavedRegister(Register r) => BlockGraph.Normalize(r) is
+            Register.RBX or Register.RBP or Register.RSI or Register.RDI
+            or (>= Register.R12 and <= Register.R15);
+    }
+
+    private void RecordInstructionRegisters(int index, in Instruction ins, InstructionInfo info, NativeBlock block)
     {
         _reads ??= new Register[Instructions.Count][];
         _writes ??= new Register[Instructions.Count][];
+        var zeroIdiom = ins.Mnemonic is Mnemonic.Xor or Mnemonic.Xorps or Mnemonic.Pxor or Mnemonic.Xorpd or Mnemonic.Sbb
+            && ins.OpCount == 2 && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op0Register == ins.Op1Register;
+        var jumpTable = ins.FlowControl == FlowControl.IndirectBranch ? JumpTables.GetValueOrDefault(index) : null;
         var reads = new List<Register>();
         var writes = new List<Register>();
         foreach (var u in info.GetUsedRegisters())
         {
             var r = Normalize(u.Register);
             if (!IsTracked(r)) continue;
-            if (!zeroIdiom && u.Access is OpAccess.Read or OpAccess.ReadWrite or OpAccess.CondRead or OpAccess.ReadCondWrite) reads.Add(r);
+            if (jumpTable is null && !zeroIdiom && u.Access is OpAccess.Read or OpAccess.ReadWrite or OpAccess.CondRead or OpAccess.ReadCondWrite)
+                reads.Add(r);
             if (u.Access is OpAccess.Write or OpAccess.ReadWrite) writes.Add(r);
         }
-        if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall || IsTailCall(i, ins))
+        if (jumpTable is not null) reads.Add(jumpTable.IndexRegister);
+        if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall || (jumpTable is null && IsTailCall(index, ins)))
         {
             reads.AddRange(_callReads(ins));
             if (CallKind(ins) != Runtime.RuntimeHelperKind.Win64StackProbe)
                 writes.AddRange(CallClobbers);
         }
         if (ins.FlowControl == FlowControl.Return) reads.AddRange(_returnRegs);
-        if (ins.FlowControl == FlowControl.IndirectBranch && JumpTables.TryGetValue(i, out var jt))
-        {
-            if (ins.Op0Kind == OpKind.Register)
-            {
-                var jmpTargetReg = Normalize(ins.Op0Register);
-                reads.RemoveAll(r => r == jmpTargetReg);
-            }
-            else if (ins.Op0Kind == OpKind.Memory && ins.MemoryIndex != Register.None)
-            {
-                var jmpIdxReg = Normalize(ins.MemoryIndex);
-                reads.RemoveAll(r => r == jmpIdxReg);
-            }
-            if (!reads.Contains(jt.IndexRegister)) reads.Add(jt.IndexRegister);
-        }
-        _reads[i] = [.. reads];
-        _writes[i] = [.. writes];
+        foreach (var register in reads)
+            if (!block.Def.Contains(register)) block.Use.Add(register);
+        block.Def.UnionWith(writes);
+        _reads[index] = [.. reads];
+        _writes[index] = [.. writes];
     }
 
     /// <summary>
@@ -866,37 +901,7 @@ public sealed class BlockGraph
             {
                 if (Elided.Contains(i)) continue;
                 var ins = Instructions[i];
-                var info = factory.GetInfo(ins);
-                var zeroIdiom = ins.Mnemonic is Mnemonic.Xor or Mnemonic.Xorps or Mnemonic.Pxor or Mnemonic.Xorpd or Mnemonic.Sbb
-                    && ins.OpCount == 2 && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op0Register == ins.Op1Register;
-                X64JumpTable? jt = null;
-                var isJumpTable = ins.FlowControl == FlowControl.IndirectBranch && JumpTables.TryGetValue(i, out jt);
-                foreach (var u in info.GetUsedRegisters())
-                {
-                    var r = isJumpTable ? Register.None : Normalize(u.Register);
-                    if (!IsTracked(r)) continue;
-                    var reads = u.Access is OpAccess.Read or OpAccess.ReadWrite or OpAccess.CondRead or OpAccess.ReadCondWrite;
-                    if (reads && !zeroIdiom && !b.Def.Contains(r)) b.Use.Add(r);
-                }
-                if (isJumpTable && !b.Def.Contains(jt!.IndexRegister))
-                    b.Use.Add(jt.IndexRegister);
-                foreach (var u in info.GetUsedRegisters())
-                {
-                    var r = Normalize(u.Register);
-                    if (IsTracked(r) && u.Access is OpAccess.Write or OpAccess.ReadWrite) b.Def.Add(r);
-                }
-                if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall || IsTailCall(i, ins))
-                {
-                    foreach (var r in _callReads(ins))
-                        if (!b.Def.Contains(r)) b.Use.Add(r);
-                    if (CallKind(ins) != Runtime.RuntimeHelperKind.Win64StackProbe)
-                        foreach (var r in CallClobbers)
-                            b.Def.Add(r);
-                }
-                if (ins.FlowControl == FlowControl.Return)
-                    foreach (var rr in _returnRegs)
-                        if (!b.Def.Contains(rr)) b.Use.Add(rr);
-                RecordInstructionRegisters(i, ins, info, zeroIdiom);
+                RecordInstructionRegisters(i, ins, factory.GetInfo(ins), b);
             }
         }
 
