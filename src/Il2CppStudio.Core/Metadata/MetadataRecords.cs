@@ -32,7 +32,7 @@ public readonly struct SerializedIndexSizes
         InvokerTableIndex = 4, AdjustorThunkIndex = 4,
     };
 
-    public static int GetIndexSize(int count) => count <= byte.MaxValue ? 1 : count <= ushort.MaxValue ? 2 : 4;
+    public static int GetIndexSize(int count) => count <= 0 ? 4 : count <= byte.MaxValue ? 1 : count <= ushort.MaxValue ? 2 : 4;
 
     public static int ReadIndex(ref SpanReader r, int size) => size switch
     {

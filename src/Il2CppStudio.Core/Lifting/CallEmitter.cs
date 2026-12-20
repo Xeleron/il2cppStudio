@@ -155,6 +155,7 @@ public sealed class CallEmitter(
         }
 
         if (thisValue is not null) EmitThis(ctx, shape, target, thisValue);
+        var argumentStart = ctx.IL.Count;
         for (var i = 0; i < shape.Parameters.Count; i++)
             EmitParameter(ctx, shape.Parameters[i], shape.FirstParameterPosition + i, forwardedArguments?[i], exactRgctxSignature);
 
@@ -166,7 +167,8 @@ public sealed class CallEmitter(
             && ((md.Methods[methodIndex].Flags & 0x0040) != 0 || target.Name == ".ctor")
             && mem.IsStrictDerivedFrom(CurrentTypeDef, md.Methods[methodIndex].DeclaringType);
         var useCallvirt = !shape.IsStatic && !shape.DeclaringIsValueType && !isBaseCall;
-        ctx.IL.Add(useCallvirt ? CilOpCodes.Callvirt : CilOpCodes.Call, target);
+        if (!shape.IsStatic || !RvaArrayInitializer.TryEmit(ctx, target, argumentStart))
+            ctx.IL.Add(useCallvirt ? CilOpCodes.Callvirt : CilOpCodes.Call, target);
         regs.ClobberVolatiles(Volatile);
         StoreResult(ctx, shape, retPtr);
         return true;

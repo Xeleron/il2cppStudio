@@ -239,9 +239,10 @@ public sealed class ConstExpr(long value, ValueKind kind, bool fromFloatBits = f
     public override string Describe() => $"0x{value:X}";
 }
 
-public sealed class FloatExpr(double value, bool single) : Expr
+public sealed class FloatExpr(double value, bool single, bool fullXmmZero = false) : Expr
 {
     public double Value => value;
+    public bool FullXmmZero => fullXmmZero;
     public override ValueKind Kind => single ? ValueKind.R4 : ValueKind.R8;
     public override void Emit(EmitContext ctx)
     {

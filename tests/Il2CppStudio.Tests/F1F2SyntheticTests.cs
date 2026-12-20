@@ -223,6 +223,60 @@ public sealed class F1F2SyntheticTests
     }
 
     [Fact]
+    public void RelatedMethodSpec_RequiresWrapperAndUniqueClosedSpec()
+    {
+        var module = new ModuleDefinition("RelatedSpec", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var typeArg = new GenericParameterSignature(GenericParameterType.Type, 0);
+        Il2CppTypeDefinition[] types =
+        [
+            new() { GenericContainerIndex = 0 },
+            new() { GenericContainerIndex = 1 },
+        ];
+        Il2CppGenericContainer[] containers =
+        [
+            new(0, 1, 0, 0),
+            new(1, 1, 0, 0),
+        ];
+        Il2CppMethodDefinition[] methods =
+        [
+            new() { NameIndex = 0, DeclaringType = 0, ParameterCount = 1 },
+            new() { NameIndex = 0, DeclaringType = 1, ParameterCount = 1 },
+        ];
+        // 0: open template, 1: concrete origin wrapper argument, 2: concrete candidate, 3: other argument.
+        GenericInstanceMethodSignature? Read(int index) => index switch
+        {
+            0 => new GenericInstanceMethodSignature([typeArg]),
+            1 or 2 => new GenericInstanceMethodSignature([corlib.String]),
+            3 => new GenericInstanceMethodSignature([corlib.Int32]),
+            _ => null,
+        };
+        static string Name(int _) => "Run";
+        var template = new Il2CppMethodSpecRecord(0, 0, -1);
+        var origin = new Il2CppMethodSpecRecord(1, 1, -1);
+        var candidate = new Il2CppMethodSpecRecord(0, 2, -1);
+        var other = new Il2CppMethodSpecRecord(0, 3, -1);
+        bool wraps(int originType, int targetType, TypeSignature[] args) =>
+            originType == 1 && targetType == 0 && args.Length == 1 && args[0] is not GenericParameterSignature;
+
+        Assert.Equal(2, MemoryResolver.CloseRelatedMethodSpec(
+            [template, origin, candidate, other], methods, types, containers, Name, Read, wraps, 0, 1));
+        // Missing wrapper: origin does not expose the target declaring type with its class arguments.
+        Assert.Equal(-1, MemoryResolver.CloseRelatedMethodSpec(
+            [template, origin, candidate], methods, types, containers, Name, Read, (_, _, _) => false, 0, 1));
+        // No closed spec in the registration table.
+        Assert.Equal(-1, MemoryResolver.CloseRelatedMethodSpec(
+            [template, origin, other], methods, types, containers, Name, Read, wraps, 0, 1));
+        // Ambiguous: two distinct specs match the same closed instantiation.
+        Assert.Equal(-1, MemoryResolver.CloseRelatedMethodSpec(
+            [template, origin, candidate, candidate], methods, types, containers, Name, Read, wraps, 0, 1));
+        // Template must actually be open; a concrete template is not a shared-body template.
+        var concreteTemplate = new Il2CppMethodSpecRecord(0, 2, -1);
+        Assert.Equal(-1, MemoryResolver.CloseRelatedMethodSpec(
+            [concreteTemplate, origin, candidate], methods, types, containers, Name, Read, wraps, 0, 1));
+    }
+
+    [Fact]
     public void InternalCallScan_UnresolvedSignatureKeepsResolverAndElisionInactive()
     {
         var buf = IcallSequence();

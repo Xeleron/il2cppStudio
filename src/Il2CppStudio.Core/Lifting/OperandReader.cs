@@ -17,6 +17,32 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
     /// <summary>Resolved icall cache globals for the current method: VA → metadata method index.</summary>
     public IReadOnlyDictionary<ulong, int>? InternalCallCache { get; init; }
 
+    internal Expr ReadMoveSource(EmitContext ctx, in Instruction ins)
+    {
+        if (ArgumentLocations.Abi != NativeAbi.Win64 || ins.Op0Kind != OpKind.Register || !ins.Op0Register.IsXMM()
+            || ins.Op1Kind != OpKind.Memory || ins.MemorySize.GetSize() != 16
+            || ins.Mnemonic is not (Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movapd or Mnemonic.Movupd
+                or Mnemonic.Movdqa or Mnemonic.Movdqu)
+            || !ins.MemoryBase.IsGPR64() || ins.MemoryIndex != Register.None || ins.MemoryDisplacement64 != 0
+            || ins.SegmentPrefix != Register.None
+            || regs.Get(ins.MemoryBase) is not AddressExpr { Target: ArgExpr argument }
+            || mem.TryProjectPackedArgument(argument) is not { } fields)
+            return Read(ins, 1);
+
+        return new PackedLanesExpr([
+            new PackedLane(0, 8, Snapshot(fields.First, corlib.Int64)),
+            new PackedLane(8, 4, Snapshot(fields.Second, corlib.Int32)),
+        ]);
+
+        LocalExpr Snapshot(FieldExpr field, TypeSignature type)
+        {
+            var local = regs.NewLocal(type);
+            Expr.EmitAs(ctx, field, type);
+            ctx.IL.Add(CilOpCodes.Stloc, local);
+            return new LocalExpr(local);
+        }
+    }
+
     public Expr Read(in Instruction ins, int operand)
     {
         switch (ins.GetOpKind(operand))
@@ -26,9 +52,14 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 var r = ins.GetOpRegister(operand);
                 var v = regs.Get(r);
                 if (operand == 1 && r.IsXMM() && ins.Op0Kind == OpKind.Register && ins.Op0Register.IsGPR()
-                    && ins.Mnemonic is Mnemonic.Movd or Mnemonic.Movq
-                    && ReadRefLikeScalarLane(v, ins.Mnemonic == Mnemonic.Movd ? 4 : 8) is { } lane)
-                    return lane;
+                    && ins.Mnemonic is Mnemonic.Movd or Mnemonic.Movq)
+                {
+                    var laneWidth = ins.Mnemonic == Mnemonic.Movd ? 4 : 8;
+                    if (v is PackedLanesExpr packed)
+                        return packed.TryReadLane0(laneWidth, corlib) ?? new NativeExpr(ins.ToString(), laneWidth == 4 ? ValueKind.I4 : ValueKind.I8);
+                    if (ReadRefLikeScalarLane(v, laneWidth) is { } lane)
+                        return lane;
+                }
                 if ((r.IsGPR8() || r.IsGPR16() || r.IsGPR32()) && r is not (Register.AH or Register.BH or Register.CH or Register.DH))
                 {
                     var width = r.GetSize();
@@ -136,6 +167,8 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 return field;
             return new StructChunkExpr(holder, (int)offset, size);
         }
+        if (size == 16 && !scalarFloat && TryReadPackedLanes(key, size) is { } packedLanes)
+            return packedLanes;
         if (regs.GetSlot(key) is { } direct
             && (size == ArgumentLocations.PointerSize || !RegisterTracker.IsPointerSlotValue(direct)))
         {
@@ -220,6 +253,47 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         source.Type is not null && mem.TypeDefOf(source.Type) is var td and >= 0
             ? (mem.Load(source, null, 1, offset, desiredSize) ?? mem.StructField(source, td, offset, desiredSize: desiredSize))
             : null;
+
+    private PackedLanesExpr? TryReadPackedLanes(long key, int size)
+    {
+        if (regs.GetSlot(key) is not { } first) return null;
+        if (first is PackedLanesExpr existing)
+            return existing.TotalSize == size ? existing : null;
+        if (first is PackedFloat4Expr or VectorConstExpr or Const128Expr or StructChunkExpr or LocalExpr { Kind: ValueKind.Struct })
+            return null;
+
+        var firstWidth = regs.GetSlotWidth(key);
+        if (firstWidth <= 0 || firstWidth >= size) return null;
+
+        var parts = new List<PackedLane> { new(0, firstWidth, first) };
+        for (var inner = 1; inner < firstWidth; inner++)
+            if (regs.GetSlot(key + inner) is not null) return null;
+
+        var off = firstWidth;
+        while (off < size)
+        {
+            if (regs.GetSlot(key + off) is { } partVal)
+            {
+                if (partVal is PackedLanesExpr) return null;
+                var partWidth = regs.GetSlotWidth(key + off);
+                if (partWidth <= 0 || off + partWidth > size) return null;
+                for (var inner = 1; inner < partWidth; inner++)
+                    if (regs.GetSlot(key + off + inner) is not null) return null;
+                parts.Add(new PackedLane(off, partWidth, partVal));
+                off += partWidth;
+            }
+            else
+            {
+                off++;
+            }
+        }
+
+        if (parts.Count >= 2)
+            return new PackedLanesExpr(parts, size);
+        if (firstWidth == ArgumentLocations.PointerSize && RegisterTracker.IsPointerSlotValue(first))
+            return new PackedLanesExpr(parts, size);
+        return null;
+    }
 
     private FieldExpr? ReadRefLikeScalarLane(Expr value, int width)
     {

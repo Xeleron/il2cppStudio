@@ -59,6 +59,239 @@ public sealed class TransformBacklogTests
     }
 
     [Fact]
+    public void IndirectInterfaceCallRecoveryTrimsTrailingPlaceholders()
+    {
+        using var pe = new PEFile(typeof(BacklogInterfaceSink).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var sinkDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(BacklogInterfaceSink));
+        var stringType = compilation.FindType(KnownTypeCode.String);
+        PrimitiveExpression Message()
+        {
+            var message = new PrimitiveExpression("hello");
+            message.AddAnnotation(new ResolveResult(stringType));
+            return message;
+        }
+
+        var nullTree = Tree(new ExpressionStatement(IndirectCallWithArguments("sink", sinkDef, Message(), new NullReferenceExpression())));
+        IndirectInterfaceCallRecovery.Apply(nullTree);
+        Assert.Contains("sink.Report(\"hello\");", Render(nullTree));
+
+        var asmPlaceholder = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Asm"),
+            new PrimitiveExpression("*(LocalExpr + 0x8)"));
+        var asmTree = Tree(new ExpressionStatement(IndirectCallWithArguments("sink", sinkDef, Message(), asmPlaceholder)));
+        IndirectInterfaceCallRecovery.Apply(asmTree);
+        Assert.Contains("sink.Report(\"hello\");", Render(asmTree));
+    }
+
+    [Fact]
+    public void IndirectInterfaceCallRecoveryDropsTrailingRealArgumentToFindShorterArity()
+    {
+        using var pe = new PEFile(typeof(BacklogInterfaceSink).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var sinkDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(BacklogInterfaceSink));
+        var stringType = compilation.FindType(KnownTypeCode.String);
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var message = new PrimitiveExpression("hello");
+        message.AddAnnotation(new ResolveResult(stringType));
+        var count = new PrimitiveExpression(42);
+        count.AddAnnotation(new ResolveResult(intType));
+
+        // No two-argument candidate exists, so the arity walk falls back to the unique one-argument method
+        // and drops the unmatched trailing argument (characterization of the current fallback).
+        var tree = Tree(new ExpressionStatement(IndirectCallWithArguments("sink", sinkDef, message, count)));
+        IndirectInterfaceCallRecovery.Apply(tree);
+        var output = Render(tree);
+        Assert.Contains("sink.Report(\"hello\");", output);
+        Assert.DoesNotContain("42", output);
+    }
+
+    [Fact]
+    public void IndirectInterfaceCallRecoveryFallsBackPastAmbiguousFullArity()
+    {
+        using var pe = new PEFile(typeof(BacklogArityFallbackSink).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var sinkDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(BacklogArityFallbackSink));
+        var stringType = compilation.FindType(KnownTypeCode.String);
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var message = new PrimitiveExpression("hello");
+        message.AddAnnotation(new ResolveResult(stringType));
+        var count = new PrimitiveExpression(42);
+        count.AddAnnotation(new ResolveResult(intType));
+
+        // Both two-argument candidates convert from string, so the full arity ties; the walk falls back to the
+        // unique one-argument method and drops the second argument (characterization of the current fallback).
+        var tree = Tree(new ExpressionStatement(IndirectCallWithArguments("sink", sinkDef, message, count)));
+        IndirectInterfaceCallRecovery.Apply(tree);
+        var output = Render(tree);
+        Assert.Contains("sink.Report(\"hello\");", output);
+        Assert.DoesNotContain("42", output);
+    }
+
+    [Fact]
+    public void IndirectInterfaceCallRecoveryLeavesConcreteReceiversAndNamedCallsUntouched()
+    {
+        using var pe = new PEFile(typeof(BacklogConcreteSink).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var concreteDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(BacklogConcreteSink));
+        var stringType = compilation.FindType(KnownTypeCode.String);
+
+        var indirectTree = Tree(new ExpressionStatement(IndirectCall("sink", concreteDef, stringType)));
+        IndirectInterfaceCallRecovery.Apply(indirectTree);
+        Assert.Contains("indirect@", Render(indirectTree));
+
+        var stringArg = new PrimitiveExpression("hello");
+        stringArg.AddAnnotation(new ResolveResult(stringType));
+        var namedTree = Tree(new ExpressionStatement(new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("sink"), "Report"), stringArg)));
+        var before = Render(namedTree);
+        IndirectInterfaceCallRecovery.Apply(namedTree);
+        Assert.Equal(before, Render(namedTree));
+    }
+
+    [Fact]
+    public void IndirectInterfaceCallRecoveryLeavesUnsupportedReturnAndPropertyContextsUntouched()
+    {
+        using var pe = new PEFile(typeof(BacklogValueSink).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var valueDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(BacklogValueSink));
+        var propertyDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(BacklogPropertySink));
+        var stringType = compilation.FindType(KnownTypeCode.String);
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var longType = compilation.FindType(KnownTypeCode.Int64);
+        PrimitiveExpression IntArg()
+        {
+            var argument = new PrimitiveExpression(7);
+            argument.AddAnnotation(new ResolveResult(intType));
+            return argument;
+        }
+
+        // A non-void method in statement position cannot be rewritten to a side-effect call.
+        var statementTree = Tree(new ExpressionStatement(IndirectCall("sink", valueDef, stringType)));
+        IndirectInterfaceCallRecovery.Apply(statementTree);
+        Assert.Contains("indirect@", Render(statementTree));
+
+        // A value-position rewrite requires the surrounding Reinterpret cast to name the exact return type.
+        var wrongCastCall = IndirectCall("sink", valueDef, stringType);
+        var wrongCast = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret", new PrimitiveType("long")),
+            wrongCastCall);
+        wrongCast.AddAnnotation(new ResolveResult(longType));
+        var wrongCastTree = Tree(new ExpressionStatement(wrongCast));
+        IndirectInterfaceCallRecovery.Apply(wrongCastTree);
+        Assert.Contains("indirect@", Render(wrongCastTree));
+
+        // Parameterless dispatch is never recovered, leaving property getters untouched.
+        var getterTree = Tree(new ExpressionStatement(IndirectCallWithArguments("sink", propertyDef)));
+        IndirectInterfaceCallRecovery.Apply(getterTree);
+        Assert.Contains("indirect@", Render(getterTree));
+
+        // A setter in value position cannot become an assignment expression.
+        var setterCall = IndirectCallWithArguments("sink", propertyDef, IntArg());
+        var setterCast = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret", new PrimitiveType("int")),
+            setterCall);
+        setterCast.AddAnnotation(new ResolveResult(intType));
+        var setterTree = Tree(new ExpressionStatement(setterCast));
+        IndirectInterfaceCallRecovery.Apply(setterTree);
+        Assert.Contains("indirect@", Render(setterTree));
+    }
+
+    [Fact]
+    public void IndirectInterfaceCallRecoveryRecoversValuePositionWithExactReturnCast()
+    {
+        using var pe = new PEFile(typeof(BacklogValueSink).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var valueDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(BacklogValueSink));
+        var stringType = compilation.FindType(KnownTypeCode.String);
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+
+        var cast = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret", new PrimitiveType("int")),
+            IndirectCall("sink", valueDef, stringType));
+        cast.AddAnnotation(new ResolveResult(intType));
+        var tree = Tree(new ExpressionStatement(cast));
+
+        IndirectInterfaceCallRecovery.Apply(tree);
+        var output = Render(tree);
+        Assert.Contains("sink.Compute(\"hello\");", output);
+        Assert.DoesNotContain("indirect@", output);
+    }
+
+    [Fact]
+    public void IndirectInterfaceCallRecoveryDropsPrecedingDispatchLookup()
+    {
+        using var pe = new PEFile(typeof(BacklogInterfaceSink).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var sinkDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(BacklogInterfaceSink));
+        var stringType = compilation.FindType(KnownTypeCode.String);
+
+        var lookup = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "CallNative"),
+            new PrimitiveExpression("sub_4365C0"),
+            new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret", new PrimitiveType("long")),
+                new IdentifierExpression("sink")));
+        var tree = Tree(
+            new ExpressionStatement(lookup),
+            new ExpressionStatement(IndirectCall("sink", sinkDef, stringType)));
+
+        IndirectInterfaceCallRecovery.Apply(tree);
+        var output = Render(tree);
+        Assert.Contains("sink.Report(\"hello\");", output);
+        Assert.DoesNotContain("sub_4365C0", output);
+        Assert.DoesNotContain("indirect@", output);
+    }
+
+    [Fact]
+    public void IndirectInterfaceCallRecoveryWritesStatementPropertySetter()
+    {
+        using var pe = new PEFile(typeof(BacklogPropertySink).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var propertyDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(BacklogPropertySink));
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var value = new PrimitiveExpression(7);
+        value.AddAnnotation(new ResolveResult(intType));
+
+        var tree = Tree(new ExpressionStatement(IndirectCallWithArguments("sink", propertyDef, value)));
+        IndirectInterfaceCallRecovery.Apply(tree);
+        var output = Render(tree);
+        Assert.Contains("sink.Value = 7;", output);
+        Assert.DoesNotContain("indirect@", output);
+    }
+
+    [Fact]
+    public void IndirectInterfaceCallRecoveryTrimsMultipleTrailingPlaceholders()
+    {
+        using var pe = new PEFile(typeof(BacklogInterfaceSink).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var sinkDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(BacklogInterfaceSink));
+        var stringType = compilation.FindType(KnownTypeCode.String);
+        var message = new PrimitiveExpression("hello");
+        message.AddAnnotation(new ResolveResult(stringType));
+        var asmPlaceholder = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Asm"),
+            new PrimitiveExpression("*(LocalExpr + 0x8)"));
+
+        var tree = Tree(new ExpressionStatement(IndirectCallWithArguments(
+            "sink", sinkDef, message, new PrimitiveExpression(0L), asmPlaceholder)));
+        IndirectInterfaceCallRecovery.Apply(tree);
+        var output = Render(tree);
+        Assert.Contains("sink.Report(\"hello\");", output);
+        Assert.DoesNotContain("indirect@", output);
+        Assert.DoesNotContain("Asm", output);
+    }
+
+    [Fact]
     public void InlinedGetterRestorerRenamesAFieldReadToMatchingPublicProperty()
     {
         using var pe = new PEFile(typeof(BacklogGetterSource).Assembly.Location);
@@ -185,16 +418,23 @@ public sealed class TransformBacklogTests
 
     private static InvocationExpression IndirectCall(string receiverName, ITypeDefinition receiverDef, IType stringType)
     {
+        var argument = new PrimitiveExpression("hello");
+        argument.AddAnnotation(new ResolveResult(stringType));
+        return IndirectCallWithArguments(receiverName, receiverDef, argument);
+    }
+
+    private static InvocationExpression IndirectCallWithArguments(string receiverName, ITypeDefinition receiverDef, params Expression[] callArgs)
+    {
         var receiver = new IdentifierExpression(receiverName);
         receiver.AddAnnotation(new ResolveResult(receiverDef));
         var reinterpret = new InvocationExpression(
             new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret", new PrimitiveType("long")),
             receiver);
-        var argument = new PrimitiveExpression("hello");
-        argument.AddAnnotation(new ResolveResult(stringType));
         var call = new InvocationExpression(
             new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "CallNative"),
-            new PrimitiveExpression("indirect@1234"), reinterpret, argument, new PrimitiveExpression(0L));
+            new PrimitiveExpression("indirect@1234"), reinterpret);
+        foreach (var argument in callArgs) call.Arguments.Add(argument);
+        call.Arguments.Add(new PrimitiveExpression(0L));
         return call;
     }
 
@@ -245,6 +485,28 @@ internal interface BacklogAmbiguousSink
 {
     void Report(IComparable value);
     void Report(IEnumerable<char> value);
+}
+
+internal interface BacklogArityFallbackSink
+{
+    void Report(string message);
+    void Report(IComparable value, int count);
+    void Report(IConvertible value, int count);
+}
+
+internal class BacklogConcreteSink
+{
+    public void Report(string message) { }
+}
+
+internal interface BacklogValueSink
+{
+    int Compute(string value);
+}
+
+internal interface BacklogPropertySink
+{
+    int Value { get; set; }
 }
 
 internal class BacklogGetterSource

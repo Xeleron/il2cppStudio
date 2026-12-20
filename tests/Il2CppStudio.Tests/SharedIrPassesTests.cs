@@ -641,6 +641,108 @@ public sealed class SharedIrPassesTests
         }
     }
 
+    private static List<Instruction> DecodeWin64(string hex)
+    {
+        var code = Convert.FromHexString(hex);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length)
+        {
+            decoder.Decode(out var instruction);
+            instructions.Add(instruction);
+        }
+        return instructions;
+    }
+
+    [Theory]
+    [InlineData("0F28DE", true)] // move the saved xmm6 into the argument register xmm3
+    [InlineData("0F28FE", false)] // xmm7 is not volatile
+    [InlineData("90", false)] // the float argument is left unproven
+    public void Win64InterfaceInvokePair_ValidatesFloatArgumentsInVolatileXmm(string floatMove, bool matches)
+    {
+        // record -> rdx; method pointer -> rax; metadata stacked at [rsp+20];
+        // rcx <- rbx, rdx <- rsi, r8 <- rdi, float xmm3 <- xmm6.
+        var instructions = DecodeWin64(
+            "488BD0488B02488B52084889542420488BCB488BD64C8BC7" + floatMove + "FFD0");
+        bool[] parameterIsFloat = [false, false, true];
+        Span<InterfaceInvokePair.ArgumentSource> sources = stackalloc InterfaceInvokePair.ArgumentSource[4];
+        var call = InterfaceInvokePair.FindCall(instructions, new HashSet<int>(), 0, instructions.Count,
+            3, false, parameterIsFloat, sources, out _);
+        Assert.Equal(matches ? instructions.Count - 1 : -1, call);
+        if (!matches) return;
+        Assert.Equal(Register.RBX, sources[0].SavedRegister);
+        Assert.Equal(Register.RSI, sources[1].SavedRegister);
+        Assert.Equal(Register.RDI, sources[2].SavedRegister);
+        Assert.Equal(Register.XMM6, sources[3].SavedRegister);
+    }
+
+    [Theory]
+    [InlineData("0F28D6", true)] // movaps xmm2, xmm6
+    [InlineData("0F28FE", false)] // writes xmm7 instead, leaving xmm2 unproven
+    public void Win64InterfaceInvokePair_ValidatesFloatArgumentWithReturnBuffer(string floatMove, bool matches)
+    {
+        // record method pointer -> r10; rcx receives the stack return buffer; r9 gets method info;
+        // rdx <- rbx receiver; xmm2 <- xmm6 float argument.
+        var instructions = DecodeWin64("4C8B10488D4C24304C8B4808488BD3" + floatMove + "41FFD2");
+        bool[] parameterIsFloat = [true];
+        Span<InterfaceInvokePair.ArgumentSource> sources = stackalloc InterfaceInvokePair.ArgumentSource[2];
+        var call = InterfaceInvokePair.FindCall(instructions, new HashSet<int>(), 0, instructions.Count,
+            1, true, parameterIsFloat, sources, out var buffer);
+        Assert.Equal(matches ? instructions.Count - 1 : -1, call);
+        if (!matches) return;
+        Assert.Equal(new InterfaceInvokePair.StackAddress(Register.RSP, 0x30), buffer);
+        Assert.Equal(Register.RBX, sources[0].SavedRegister);
+        Assert.Equal(Register.XMM6, sources[1].SavedRegister);
+    }
+
+    [Fact]
+    public void Win64InterfaceInvokePair_RejectsElidedInstructionsAndCallsOutsideTheScanWindow()
+    {
+        const string sequence = "4C8B4008488BD6488BCBFF10";
+        Span<InterfaceInvokePair.ArgumentSource> sources = stackalloc InterfaceInvokePair.ArgumentSource[2];
+
+        var instructions = DecodeWin64(sequence);
+        Assert.Equal(instructions.Count - 1,
+            InterfaceInvokePair.FindCall(instructions, new HashSet<int>(), 0, instructions.Count, 1, false, sources, out _));
+        Assert.Equal(-1,
+            InterfaceInvokePair.FindCall(instructions, new HashSet<int> { 2 }, 0, instructions.Count, 1, false, sources, out _));
+
+        var withinWindow = DecodeWin64(string.Concat(Enumerable.Repeat("90", 8)) + sequence);
+        Assert.Equal(withinWindow.Count - 1,
+            InterfaceInvokePair.FindCall(withinWindow, new HashSet<int>(), 0, withinWindow.Count, 1, false, sources, out _));
+
+        var outsideWindow = DecodeWin64(string.Concat(Enumerable.Repeat("90", 9)) + sequence);
+        Assert.Equal(-1,
+            InterfaceInvokePair.FindCall(outsideWindow, new HashSet<int>(), 0, outsideWindow.Count, 1, false, sources, out _));
+    }
+
+    [Fact]
+    public void Win64InterfaceInvokePair_ProvesStackedArgumentsAndStackedMethodInfo()
+    {
+        List<Instruction> Build(string methodInfoStore, string argumentStore) => DecodeWin64(
+            "488BD0488B02488B5208" + methodInfoStore + argumentStore + "488BCB488BD64C8BC74D8BCCFFD0");
+        Span<InterfaceInvokePair.ArgumentSource> sources = stackalloc InterfaceInvokePair.ArgumentSource[5];
+
+        // Arity 4: rcx <- rbx, rdx <- rsi, r8 <- rdi, r9 <- r12, fifth argument at [rsp+20] <- rbp,
+        // metadata for position 5 at [rsp+28].
+        var instructions = Build("4889542428", "48896C2420");
+        var call = InterfaceInvokePair.FindCall(instructions, new HashSet<int>(), 0, instructions.Count, 4, false, sources, out _);
+        Assert.Equal(instructions.Count - 1, call);
+        Assert.Equal(Register.RBX, sources[0].SavedRegister);
+        Assert.Equal(Register.RSI, sources[1].SavedRegister);
+        Assert.Equal(Register.RDI, sources[2].SavedRegister);
+        Assert.Equal(Register.R12, sources[3].SavedRegister);
+        Assert.Equal(Register.RBP, sources[4].SavedRegister);
+
+        // Metadata stored at the first stacked argument slot instead of the metadata slot.
+        instructions = Build("4889542420", "48896C2420");
+        Assert.Equal(-1, InterfaceInvokePair.FindCall(instructions, new HashSet<int>(), 0, instructions.Count, 4, false, sources, out _));
+
+        // The fifth argument is never stored.
+        instructions = Build("4889542428", "90");
+        Assert.Equal(-1, InterfaceInvokePair.FindCall(instructions, new HashSet<int>(), 0, instructions.Count, 4, false, sources, out _));
+    }
+
     [Fact]
     public void Win64ObjectAllocatorRequiresTheHeaderInitialization()
     {

@@ -52,6 +52,22 @@ public sealed class LoadMaterializer(BlockGraph graph, RegisterTracker regs, Bra
                 branch?.ReplaceExpr(e, matInts);
                 continue;
             }
+            if (e is PackedLanesExpr pl)
+            {
+                var matParts = new PackedLane[pl.Parts.Count];
+                for (var i = 0; i < pl.Parts.Count; i++)
+                {
+                    var part = pl.Parts[i];
+                    var matVal = RegisterTracker.IsStorable(part.Value)
+                        ? MaterializeScalar(ctx, part.Value, regs.TypeFor(part.Value))
+                        : part.Value;
+                    matParts[i] = new PackedLane(part.Offset, part.Width, matVal);
+                }
+                var matLanes = new PackedLanesExpr(matParts, pl.TotalSize);
+                regs.ReplaceAll(e, matLanes);
+                branch?.ReplaceExpr(e, matLanes);
+                continue;
+            }
             var local = regs.NewLocal(regs.TypeFor(e));
             Expr.EmitAs(ctx, e, local.VariableType);
             ctx.IL.Add(CilOpCodes.Stloc, local);
@@ -120,6 +136,7 @@ public sealed class LoadMaterializer(BlockGraph graph, RegisterTracker regs, Bra
         PackedFloatsExpr pf => ReadsMemory(pf.Lane0) || ReadsMemory(pf.Lane1),
         PackedFloat4Expr pf4 => ReadsMemory(pf4.Lane0) || ReadsMemory(pf4.Lane1) || ReadsMemory(pf4.Lane2) || ReadsMemory(pf4.Lane3),
         PackedIntsExpr pi => ReadsMemory(pi.Lo) || ReadsMemory(pi.Hi),
+        PackedLanesExpr pl => pl.Parts.Any(p => ReadsMemory(p.Value)),
         BinaryExpr b => ReadsMemory(b.Left) || ReadsMemory(b.Right),
         UnaryExpr u => ReadsMemory(u.Operand),
         ConvExpr c => ReadsMemory(c.Operand),

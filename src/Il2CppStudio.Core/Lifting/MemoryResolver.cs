@@ -139,6 +139,63 @@ public sealed class MemoryResolver
         return td >= 0 && StubAssemblyBuilder.IsByRefLikeType(_stubs.GetTypeDef(td)?.ToTypeSignature(true));
     }
 
+    internal (FieldExpr First, FieldExpr Second)? TryProjectPackedArgument(ArgExpr argument)
+    {
+        var type = argument.Type;
+        if (type is ByReferenceTypeSignature || !SignatureComparer.Default.Equals(type, argument.Parameter.ParameterType)
+            || SequentialRefLikeFields(argument, 16, [0, 8]) is not [var first, var second]
+            || second.Type.ElementType is not (ElementType.I4 or ElementType.U4))
+            return null;
+
+        if (first.Type.ElementType is not (ElementType.I or ElementType.U or ElementType.I8 or ElementType.U8))
+        {
+            if (SequentialRefLikeFields(first, 8, [0]) is not [var wrapped]
+                || wrapped.Type.ElementType is not (ElementType.I or ElementType.U or ElementType.I8 or ElementType.U8))
+                return null;
+            first = wrapped;
+        }
+        return (first, second);
+    }
+
+    private FieldExpr[]? SequentialRefLikeFields(Expr owner, int size, ReadOnlySpan<int> offsets)
+    {
+        if (owner.Type is not { IsValueType: true } ownerType || CallEmitter.HasOpenGenericParam(ownerType)
+            || TypeDefOf(ownerType) is not (var typeDef and >= 0) || _ptr != 8 || _md.Version.HasTypeInlineArrays)
+            return null;
+
+        const uint defaultClassSizeAndPacking = (1u << 10) | (1u << 11);
+        var def = _md.TypeDefinitions[typeDef];
+        var reportedSize = _reg.GetValueTypeSize(typeDef);
+        if (!def.IsValueType || !def.IsByRefLike || def.IsEnum || (def.Flags & 0x18) != 0x08
+            || (def.Bitfield & defaultClassSizeAndPacking) != defaultClassSizeAndPacking
+            || reportedSize != 0 && reportedSize != size
+            || def.FieldStart < 0 || def.FieldStart > _md.Fields.Length - def.FieldCount)
+            return null;
+        if (def.GenericContainerIndex >= 0 && (ownerType is not GenericInstanceTypeSignature generic
+            || (uint)def.GenericContainerIndex >= (uint)_md.GenericContainers.Length
+            || generic.TypeArguments.Count != _md.GenericContainers[def.GenericContainerIndex].TypeArgc))
+            return null;
+
+        var result = new FieldExpr[offsets.Length];
+        var instanceCount = 0;
+        for (var ordinal = 0; ordinal < def.FieldCount; ordinal++)
+        {
+            var fieldIndex = def.FieldStart + ordinal;
+            var fieldDef = _md.Fields[fieldIndex];
+            if (!_reg.TryGetType(fieldDef.TypeIndex, out var nativeType)) return null;
+            if ((nativeType.Attrs & 0x50) != 0) continue;
+            if (instanceCount >= offsets.Length) return null;
+            var offset = offsets[instanceCount];
+            var reportedOffset = _reg.GetFieldOffset(typeDef, ordinal);
+            if (reportedOffset > 0 && reportedOffset != ObjectHeaderSize + offset) return null;
+
+            var field = new ResolvedField(fieldIndex, typeDef, offset, fieldDef.TypeIndex, false);
+            if (FieldRef(field, ownerType) is not { } member) return null;
+            result[instanceCount++] = new FieldExpr(owner, member, FieldType(field, ownerType));
+        }
+        return instanceCount == offsets.Length ? result : null;
+    }
+
     private int DefinitionIndexOf(TypeSignature? sig)
     {
         if (sig is ByReferenceTypeSignature br) sig = br.BaseType;
@@ -247,12 +304,15 @@ public sealed class MemoryResolver
                 || field?.Signature is { FieldType: var fieldType } && ContainsGenericTypeParam(fieldType)
                     && !ContainsGenericTypeParam(generic) && f.DeclaringTypeDef == TypeDefOf(generic)))
             return FieldRef(f, ownerSig);
-        if (field?.Signature is FieldSignature signature && ContainsGenericTypeParam(signature.FieldType)
-            && TypeDefOf(ownerSig) != f.DeclaringTypeDef
+        if (field?.Signature is FieldSignature signature && TypeDefOf(ownerSig) != f.DeclaringTypeDef
             && DeclaringSignature(f.DeclaringTypeDef, ownerSig) is GenericInstanceTypeSignature declaring)
         {
             return new MemberReference(new TypeSpecification(declaring), field.Name, signature);
         }
+        if (field is not null && ownerSig is GenericInstanceTypeSignature own
+            && f.DeclaringTypeDef == TypeDefOf(own))
+            return new MemberReference(new TypeSpecification(own), field.Name,
+                new FieldSignature(_stubs.ToSig(_module, _md.Fields[f.FieldIndex].TypeIndex)));
         return field;
     }
 
@@ -1411,39 +1471,6 @@ public sealed class MemoryResolver
     /// </summary>
     private int CloseRelatedMethodSpec(int templateSpecIndex, int originSpecIndex)
     {
-        if (!IsOpenMethodSpec(templateSpecIndex)) return -1;
-        var template = _reg.MethodSpecs[templateSpecIndex];
-        var origin = _reg.MethodSpecs[originSpecIndex];
-        if ((uint)template.MethodDefinitionIndex >= (uint)_md.Methods.Length
-            || (uint)origin.MethodDefinitionIndex >= (uint)_md.Methods.Length)
-            return -1;
-        var templateDef = _md.Methods[template.MethodDefinitionIndex];
-        var originDef = _md.Methods[origin.MethodDefinitionIndex];
-        if (templateDef.DeclaringType == originDef.DeclaringType
-            || (uint)templateDef.DeclaringType >= (uint)_md.TypeDefinitions.Length
-            || (uint)originDef.DeclaringType >= (uint)_md.TypeDefinitions.Length)
-            return -1;
-        if (_md.GetString(templateDef.NameIndex) != _md.GetString(originDef.NameIndex)
-            || templateDef.ParameterCount != originDef.ParameterCount
-            || Arity(_md.TypeDefinitions[templateDef.DeclaringType].GenericContainerIndex)
-                != Arity(_md.TypeDefinitions[originDef.DeclaringType].GenericContainerIndex))
-            return -1;
-        var originClass = ReadInstantiation(origin.ClassInstIndex)?.TypeArguments.ToArray() ?? [];
-        var originMethod = ReadInstantiation(origin.MethodInstIndex)?.TypeArguments.ToArray() ?? [];
-        if (originClass.Any(IsErasedArgument) || originMethod.Any(IsErasedArgument)) return -1;
-        if (!DeclaringTypeWrapsInstantiation(originDef.DeclaringType, templateDef.DeclaringType, originClass))
-            return -1;
-        var templateClass = ReadInstantiation(template.ClassInstIndex)?.TypeArguments.ToArray() ?? [];
-        var templateMethod = ReadInstantiation(template.MethodInstIndex)?.TypeArguments.ToArray() ?? [];
-        if (templateClass.Length != originClass.Length || templateMethod.Length != originMethod.Length) return -1;
-        var context = new GenericContext(
-            new GenericInstanceMethodSignature(originClass),
-            new GenericInstanceMethodSignature(originMethod));
-        var closedClass = templateClass.Length == 0 ? [] : templateClass.Select(a => a.InstantiateGenericTypes(context)).ToArray();
-        var closedMethod = templateMethod.Length == 0 ? [] : templateMethod.Select(a => a.InstantiateGenericTypes(context)).ToArray();
-        if (closedClass.Any(IsErasedArgument) || closedClass.Any(CallEmitter.HasOpenGenericParam)
-            || closedMethod.Any(IsErasedArgument) || closedMethod.Any(CallEmitter.HasOpenGenericParam))
-            return -1;
         if (_methodSpecsByDef is null)
         {
             var map = new Dictionary<int, List<int>>();
@@ -1455,21 +1482,94 @@ public sealed class MemoryResolver
             }
             _methodSpecsByDef = map;
         }
-        if (!_methodSpecsByDef.TryGetValue(template.MethodDefinitionIndex, out var candidates)) return -1;
+        return CloseRelatedMethodSpec(_reg.MethodSpecs, _md.Methods, _md.TypeDefinitions, _md.GenericContainers,
+            _md.GetString, ReadInstantiation, DeclaringTypeWrapsInstantiation, templateSpecIndex, originSpecIndex,
+            def => _methodSpecsByDef.TryGetValue(def, out var list) ? list : null);
+    }
+
+    /// <summary>
+    /// Pure form of <see cref="CloseRelatedMethodSpec(int, int)"/> over explicit metadata tables and
+    /// instantiation/wrapper readers so wrapper, ambiguity, and missing-spec shapes are testable
+    /// without a synthetic registration image.
+    /// </summary>
+    internal static int CloseRelatedMethodSpec(
+        IReadOnlyList<Il2CppMethodSpecRecord> methodSpecs,
+        IReadOnlyList<Il2CppMethodDefinition> methods,
+        IReadOnlyList<Il2CppTypeDefinition> typeDefinitions,
+        IReadOnlyList<Il2CppGenericContainer> genericContainers,
+        Func<int, string> stringOf,
+        Func<int, GenericInstanceMethodSignature?> readInstantiation,
+        Func<int, int, TypeSignature[], bool> declaringTypeWraps,
+        int templateSpecIndex,
+        int originSpecIndex,
+        Func<int, IReadOnlyList<int>?>? candidatesForDefinition = null)
+    {
+        if ((uint)templateSpecIndex >= (uint)methodSpecs.Count
+            || (uint)originSpecIndex >= (uint)methodSpecs.Count)
+            return -1;
+        var template = methodSpecs[templateSpecIndex];
+        if (readInstantiation(template.ClassInstIndex)?.TypeArguments.Any(CallEmitter.HasOpenGenericParam) != true
+            && readInstantiation(template.MethodInstIndex)?.TypeArguments.Any(CallEmitter.HasOpenGenericParam) != true)
+            return -1;
+        var origin = methodSpecs[originSpecIndex];
+        if ((uint)template.MethodDefinitionIndex >= (uint)methods.Count
+            || (uint)origin.MethodDefinitionIndex >= (uint)methods.Count)
+            return -1;
+        var templateDef = methods[template.MethodDefinitionIndex];
+        var originDef = methods[origin.MethodDefinitionIndex];
+        if (templateDef.DeclaringType == originDef.DeclaringType
+            || (uint)templateDef.DeclaringType >= (uint)typeDefinitions.Count
+            || (uint)originDef.DeclaringType >= (uint)typeDefinitions.Count)
+            return -1;
+        if (stringOf(templateDef.NameIndex) != stringOf(originDef.NameIndex)
+            || templateDef.ParameterCount != originDef.ParameterCount
+            || Arity(typeDefinitions[templateDef.DeclaringType].GenericContainerIndex)
+                != Arity(typeDefinitions[originDef.DeclaringType].GenericContainerIndex))
+            return -1;
+        var originClass = readInstantiation(origin.ClassInstIndex)?.TypeArguments.ToArray() ?? [];
+        var originMethod = readInstantiation(origin.MethodInstIndex)?.TypeArguments.ToArray() ?? [];
+        if (originClass.Any(IsErasedArgument) || originMethod.Any(IsErasedArgument)) return -1;
+        if (!declaringTypeWraps(originDef.DeclaringType, templateDef.DeclaringType, originClass))
+            return -1;
+        var templateClass = readInstantiation(template.ClassInstIndex)?.TypeArguments.ToArray() ?? [];
+        var templateMethod = readInstantiation(template.MethodInstIndex)?.TypeArguments.ToArray() ?? [];
+        if (templateClass.Length != originClass.Length || templateMethod.Length != originMethod.Length) return -1;
+        var context = new GenericContext(
+            new GenericInstanceMethodSignature(originClass),
+            new GenericInstanceMethodSignature(originMethod));
+        var closedClass = templateClass.Length == 0 ? [] : templateClass.Select(a => a.InstantiateGenericTypes(context)).ToArray();
+        var closedMethod = templateMethod.Length == 0 ? [] : templateMethod.Select(a => a.InstantiateGenericTypes(context)).ToArray();
+        if (closedClass.Any(IsErasedArgument) || closedClass.Any(CallEmitter.HasOpenGenericParam)
+            || closedMethod.Any(IsErasedArgument) || closedMethod.Any(CallEmitter.HasOpenGenericParam))
+            return -1;
+        var candidates = candidatesForDefinition?.Invoke(template.MethodDefinitionIndex);
+        if (candidates is null)
+        {
+            var scanned = new List<int>();
+            for (var i = 0; i < methodSpecs.Count; i++)
+                if (methodSpecs[i].MethodDefinitionIndex == template.MethodDefinitionIndex) scanned.Add(i);
+            candidates = scanned;
+        }
+        var found = -1;
         foreach (var si in candidates)
         {
-            var spec = _reg.MethodSpecs[si];
-            var cls = ReadInstantiation(spec.ClassInstIndex)?.TypeArguments.ToArray() ?? [];
-            var mth = ReadInstantiation(spec.MethodInstIndex)?.TypeArguments.ToArray() ?? [];
+            var spec = methodSpecs[si];
+            var cls = readInstantiation(spec.ClassInstIndex)?.TypeArguments.ToArray() ?? [];
+            var mth = readInstantiation(spec.MethodInstIndex)?.TypeArguments.ToArray() ?? [];
             if (cls.Length != closedClass.Length || mth.Length != closedMethod.Length) continue;
             var match = true;
             for (var i = 0; i < cls.Length && match; i++)
                 if (!SignatureComparer.Default.Equals(cls[i], closedClass[i])) match = false;
             for (var i = 0; i < mth.Length && match; i++)
                 if (!SignatureComparer.Default.Equals(mth[i], closedMethod[i])) match = false;
-            if (match) return si;
+            if (!match) continue;
+            if (found >= 0) return -1; // ambiguous: refuse to guess between matching specs
+            found = si;
         }
-        return -1;
+        return found;
+
+        int Arity(int container) =>
+            (uint)container < (uint)genericContainers.Count ? genericContainers[container].TypeArgc : 0;
     }
 
     private GenericInstanceMethodSignature? ReadInstantiation(int index) =>

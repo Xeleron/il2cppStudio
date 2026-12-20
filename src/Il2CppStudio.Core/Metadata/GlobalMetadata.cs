@@ -688,28 +688,31 @@ public sealed class GlobalMetadata : IDisposable
 
     private delegate T CompactRowReader<out T>(ref SpanReader reader);
 
-    private SerializedIndexSizes DeriveIndexSizes(MetadataVersion version)
+    private SerializedIndexSizes DeriveIndexSizes(MetadataVersion version) => DeriveIndexSizes(Header, version);
+
+    internal static SerializedIndexSizes DeriveIndexSizes(MetadataHeader header, MetadataVersion version)
     {
         int Stride(string name, int fallback) =>
-            Header.TryGet(name, out var s) && s.Count > 0 ? s.Size / s.Count : fallback;
+            header.TryGet(name, out var s) && s.Count > 0 ? s.Size / s.Count : fallback;
+        static int Sane(int width) => width is >= 1 and <= 8 ? width : 4;
 
-        var typeIdx = Header["interfaces"].Count > 0 ? Stride("interfaces", 4)
-            : Header["fields"].Count > 0 ? Stride("fields", version.HasV112CompactMetadata ? 8 : 12) - (version.HasV112CompactMetadata ? 4 : 8)
-            : (!version.HasV112CompactMetadata && Header["parameters"].Count > 0) ? Stride("parameters", 12) - 8
-            : Header["genericParameterConstraints"].Count > 0 ? Stride("genericParameterConstraints", 4)
+        var typeIdx = header["interfaces"].Count > 0 ? Stride("interfaces", 4)
+            : header["fields"].Count > 0 ? Stride("fields", version.HasV112CompactMetadata ? 8 : 12) - (version.HasV112CompactMetadata ? 4 : 8)
+            : (!version.HasV112CompactMetadata && header["parameters"].Count > 0) ? Stride("parameters", 12) - 8
+            : header["genericParameterConstraints"].Count > 0 ? Stride("genericParameterConstraints", 4)
             : 4;
-        var tdIdx = SerializedIndexSizes.GetIndexSize(Header["typeDefinitions"].Count);
-        var gcIdx = SerializedIndexSizes.GetIndexSize(Header["genericContainers"].Count);
-        var paramIdx = SerializedIndexSizes.GetIndexSize(Header["parameters"].Count);
+        var tdIdx = SerializedIndexSizes.GetIndexSize(header["typeDefinitions"].Count);
+        var gcIdx = SerializedIndexSizes.GetIndexSize(header["genericContainers"].Count);
+        var paramIdx = SerializedIndexSizes.GetIndexSize(header["parameters"].Count);
 
-        var ifacesIdx = version.HasCompactV104Indices ? SerializedIndexSizes.GetIndexSize(Header["interfaceOffsets"].Count) : 4;
-        var eventIdx = version.HasCompactV104Indices ? SerializedIndexSizes.GetIndexSize(Header["events"].Count) : 4;
-        var propIdx = version.HasCompactV104Indices ? SerializedIndexSizes.GetIndexSize(Header["properties"].Count) : 4;
-        var nestedIdx = version.HasCompactV104Indices ? SerializedIndexSizes.GetIndexSize(Header["nestedTypes"].Count) : 4;
-        var methodIdx = version.HasCompactMethodIndex ? SerializedIndexSizes.GetIndexSize(Header["methods"].Count) : 4;
-        var gpIdx = version.HasCompactV106Indices ? SerializedIndexSizes.GetIndexSize(Header["genericParameters"].Count) : 4;
-        var fieldIdx = version.HasCompactV106Indices ? SerializedIndexSizes.GetIndexSize(Header["fields"].Count) : 4;
-        var defDataIdx = version.HasCompactV106Indices ? SerializedIndexSizes.GetIndexSize(Header["fieldAndParameterDefaultValueData"].Count) : 4;
+        var ifacesIdx = version.HasCompactV104Indices ? SerializedIndexSizes.GetIndexSize(header["interfaceOffsets"].Count) : 4;
+        var eventIdx = version.HasCompactV104Indices ? SerializedIndexSizes.GetIndexSize(header["events"].Count) : 4;
+        var propIdx = version.HasCompactV104Indices ? SerializedIndexSizes.GetIndexSize(header["properties"].Count) : 4;
+        var nestedIdx = version.HasCompactV104Indices ? SerializedIndexSizes.GetIndexSize(header["nestedTypes"].Count) : 4;
+        var methodIdx = version.HasCompactMethodIndex ? SerializedIndexSizes.GetIndexSize(header["methods"].Count) : 4;
+        var gpIdx = version.HasCompactV106Indices ? SerializedIndexSizes.GetIndexSize(header["genericParameters"].Count) : 4;
+        var fieldIdx = version.HasCompactV106Indices ? SerializedIndexSizes.GetIndexSize(header["fields"].Count) : 4;
+        var defDataIdx = version.HasCompactV106Indices ? SerializedIndexSizes.GetIndexSize(header["fieldAndParameterDefaultValueData"].Count) : 4;
 
         var gInstIdx = 4;
         var gmIdx = 4;
@@ -718,19 +721,28 @@ public sealed class GlobalMetadata : IDisposable
         var mpIdx = 4;
         if (version.HasV108EmbeddedGenerics)
         {
-            gInstIdx = Header["methodSpecsOnGenericType"].Count > 0 ? Stride("methodSpecsOnGenericType", methodIdx + 4) - methodIdx
-                : Header["genericMethodSpecsOnType"].Count > 0 ? Stride("genericMethodSpecsOnType", methodIdx + 4) - methodIdx
-                : Header["methodSpecs"].Count > 0 ? (Stride("methodSpecs", methodIdx + 8) - methodIdx) / 2
+            gInstIdx = header["methodSpecsOnGenericType"].Count > 0 ? Stride("methodSpecsOnGenericType", methodIdx + 4) - methodIdx
+                : header["genericMethodSpecsOnType"].Count > 0 ? Stride("genericMethodSpecsOnType", methodIdx + 4) - methodIdx
+                : header["methodSpecs"].Count > 0 ? (Stride("methodSpecs", methodIdx + 8) - methodIdx) / 2
                 : 4;
-            var gmCount = Header["methodSpecsOnGenericType"].Count + Header["genericMethodSpecsOnType"].Count + Header["methodSpecs"].Count;
+            var gmCount = header["methodSpecsOnGenericType"].Count + header["genericMethodSpecsOnType"].Count + header["methodSpecs"].Count;
             gmIdx = SerializedIndexSizes.GetIndexSize(gmCount);
-            invIdx = Header["invokerIndices"].Count > 0 ? Stride("invokerIndices", 4) : 4;
-            adjIdx = SerializedIndexSizes.GetIndexSize(Header["genericMethodFunctionsDefinitionsWithAdjustor"].Count);
-            mpIdx = Header["genericMethodFunctionsDefinitions"].Count > 0
+
+            var invoker = header["invokerIndices"];
+            invIdx = invoker.Count > 0 && invoker.Size > 0 ? invoker.Size / invoker.Count : 4;
+
+            // The method-pointer width comes from the plain table; the adjustor row adds the thunk index.
+            mpIdx = header["genericMethodFunctionsDefinitions"].Count > 0
                 ? Stride("genericMethodFunctionsDefinitions", gmIdx + invIdx + 4) - gmIdx - invIdx
-                : Header["genericMethodFunctionsDefinitionsWithAdjustor"].Count > 0
-                    ? Stride("genericMethodFunctionsDefinitionsWithAdjustor", gmIdx + invIdx + adjIdx + 4) - gmIdx - invIdx - adjIdx
-                    : 4;
+                : 4;
+            adjIdx = header["genericMethodFunctionsDefinitionsWithAdjustor"].Count > 0
+                ? Stride("genericMethodFunctionsDefinitionsWithAdjustor", gmIdx + invIdx + mpIdx + 4) - gmIdx - invIdx - mpIdx
+                : 4;
+
+            gInstIdx = Sane(gInstIdx);
+            invIdx = Sane(invIdx);
+            mpIdx = Sane(mpIdx);
+            adjIdx = Sane(adjIdx);
         }
 
         return new SerializedIndexSizes

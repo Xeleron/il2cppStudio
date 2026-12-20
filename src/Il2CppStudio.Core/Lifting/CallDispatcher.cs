@@ -65,7 +65,8 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             return -1;
 
         var method = sym.Metadata.Methods[methodIndex];
-        if (method.DeclaringType != iface || method.GenericContainerIndex >= 0 || method.ParameterCount > 2
+        if (method.DeclaringType != iface || method.GenericContainerIndex >= 0
+            || IsIteratorMoveNext && method.ParameterCount > 2
             || emitter.Stubs.GetMethodDef(methodIndex) is not { IsPublic: true, IsVirtual: true, IsStatic: false })
             return -1;
 
@@ -88,10 +89,13 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             || !shape.HasReturnBuffer && Expr.KindOf(shape.ReturnType) is not (ValueKind.Void or ValueKind.Ref or ValueKind.I4 or ValueKind.I8))
             return -1;
 
-        Span<InterfaceInvokePair.ArgumentSource> sources = stackalloc InterfaceInvokePair.ArgumentSource[3];
+        Span<InterfaceInvokePair.ArgumentSource> sources = stackalloc InterfaceInvokePair.ArgumentSource[method.ParameterCount + 1];
+        var parameterIsFloat = shape.Parameters
+            .Select(parameter => parameter is not ByReferenceTypeSignature && MethodShape.IsFloat(parameter)).ToArray();
         var indirect = InterfaceInvokePair.FindCall(graph.Instructions, graph.Elided, index + 1, block.End,
-            method.ParameterCount, shape.HasReturnBuffer, sources, out var bufferAddress);
-        if (indirect < 0 || !RegisterTracker.AreStructurallyEqual(receiver, regs.Get(sources[0].SavedRegister))) return -1;
+            method.ParameterCount, shape.HasReturnBuffer, parameterIsFloat, sources, out var bufferAddress);
+        if (indirect < 0 || !RegisterTracker.AreStructurallyEqual(receiver, regs.Get(sources[0].SavedRegister)))
+            return -1;
 
         var returnBuffer = ResolveInterfaceReturnBuffer(bufferAddress, shape.ReturnType);
         if (shape.HasReturnBuffer && returnBuffer is null) return -1;
@@ -101,18 +105,26 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         {
             var parameter = shape.Parameters[pos];
             if (parameter is ByReferenceTypeSignature || ContainsGenericParameter(parameter)
-                || Expr.KindOf(parameter) is not (ValueKind.Ref or ValueKind.I4 or ValueKind.I8))
+                || Expr.KindOf(parameter) is not (ValueKind.Ref or ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8))
                 return -1;
             var source = sources[pos + 1];
             var value = source.SavedRegister != Register.None ? regs.Get(source.SavedRegister) : null;
-            if (value is not (ArgExpr or LocalExpr) || !comparer.Equals(value.Type, parameter))
+            var isFloatParam = Expr.KindOf(parameter) is ValueKind.R4 or ValueKind.R8;
+            if (isFloatParam)
+            {
+                if (value is not (ArgExpr or LocalExpr or FloatExpr) || value is not FloatExpr
+                    && !comparer.Equals(value?.Type, parameter))
+                    value = InterfaceLiteralArgument(source, parameter);
+            }
+            else if (value is not (ArgExpr or LocalExpr) || !comparer.Equals(value?.Type, parameter))
                 value = InterfaceLiteralArgument(source, parameter);
             if (value is null) return -1;
             args[pos] = value;
         }
 
         var dispatchReceiver = castReceiver ? new InterfaceCastExpr(receiver, dispatchType) : receiver;
-        if (!emitter.Emit(ctx, methodIndex, -1, dispatchReceiver, interfaceType, args, returnBuffer)) return -1;
+        if (!emitter.Emit(ctx, methodIndex, -1, dispatchReceiver, interfaceType, args, returnBuffer))
+            return -1;
         Elided++;
         return indirect;
     }
@@ -494,11 +506,8 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             {
                 var td = ifaceEntry.Index;
                 var slot = u.Index;
-                if ((uint)td < (uint)sym.Metadata.TypeDefinitions.Length)
-                {
-                    var def = sym.Metadata.TypeDefinitions[td];
-                    if (slot < def.MethodCount && emitter.Emit(ctx, def.MethodStart + (int)slot, -1, ifaceObj)) return false;
-                }
+                if (VTableResolver.Resolve(sym.Metadata, td, (int)slot, sym.Registration, sym.Names) is { } it
+                    && emitter.Emit(ctx, it.MethodIndex, it.SpecIndex, ifaceObj)) return false;
             }
             else Report(DiagnosticCodes.UnresolvedVTableCall, $"Indirect call through [{ins.MemoryBase}+0x{ins.MemoryDisplacement64:X}] (interface/delegate dispatch).", ins.IP);
         }
@@ -508,11 +517,8 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             {
                 var td = vt.Index;
                 var slot = iu.Index;
-                if ((uint)td < (uint)sym.Metadata.TypeDefinitions.Length)
-                {
-                    var def = sym.Metadata.TypeDefinitions[td];
-                    if ((uint)slot < def.MethodCount && emitter.Emit(ctx, def.MethodStart + slot, -1, regObj)) return false;
-                }
+                if (VTableResolver.Resolve(sym.Metadata, td, (int)slot, sym.Registration, sym.Names) is { } rt
+                    && emitter.Emit(ctx, rt.MethodIndex, rt.SpecIndex, regObj)) return false;
             }
             else
             {
@@ -621,15 +627,12 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                 {
                     var iface = ArgumentLocations.ReadHelperArg(regs, 1);
                     var obj = ArgumentLocations.ReadHelperArg(regs, 2);
-                    if (iface is MarkerExpr { Marker: MarkerKind.TypeInfo } im && (uint)im.Index < (uint)sym.Metadata.TypeDefinitions.Length)
+                    if (iface is MarkerExpr { Marker: MarkerKind.TypeInfo } im
+                        && VTableResolver.Resolve(sym.Metadata, im.Index, (int)slot, sym.Registration, sym.Names) is { } inv)
                     {
-                        var def = sym.Metadata.TypeDefinitions[im.Index];
-                        if ((uint)slot < def.MethodCount)
-                        {
-                            regs.RspDelta -= 8;
-                            try { if (emitter.Emit(ctx, def.MethodStart + slot, -1, obj)) return false; }
-                            finally { regs.RspDelta += 8; }
-                        }
+                        regs.RspDelta -= 8;
+                        try { if (emitter.Emit(ctx, inv.MethodIndex, inv.SpecIndex, obj)) return false; }
+                        finally { regs.RspDelta += 8; }
                     }
                 }
             }

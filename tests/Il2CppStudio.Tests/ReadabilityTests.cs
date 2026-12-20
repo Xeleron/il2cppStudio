@@ -811,6 +811,92 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
     }
 
     [Fact]
+    public void InlinedCallReconstructor_NullSyntaxGuards_DoNotThrow()
+    {
+        // Declarations without a type or initializer must not fault the referenced-type scan.
+        var declarationTree = new SyntaxTree();
+        var declarationType = new TypeDeclaration { Name = "NullDeclaration", ClassType = ClassType.Class };
+        // Constructors are never extracted as templates, so the malformed declaration is only seen by
+        // the referenced-type scan and cannot reach TemplateExtractor's ToString-based dedup key.
+        declarationType.Members.Add(new ConstructorDeclaration
+        {
+            Name = "NullDeclaration",
+            Modifiers = Modifiers.Public,
+            Body = new BlockStatement
+            {
+                Statements =
+                {
+                    new VariableDeclarationStatement { Type = null!, Variables = { new VariableInitializer("x") } },
+                    new VariableDeclarationStatement { Type = new PrimitiveType("int"), Variables = { new VariableInitializer("y") } },
+                },
+            },
+        });
+        declarationTree.Members.Add(declarationType);
+        Assert.False(InlinedCallReconstructor.Apply(declarationTree));
+
+        static CalleeTemplate Template(string name, Expression pureReturn) => new()
+        {
+            DeclaringTypeFullName = "NullGuard",
+            DeclaringTypeName = "NullGuard",
+            BaseTypeFullNames = new HashSet<string>(StringComparer.Ordinal),
+            Name = name,
+            IsPropertyGetter = false,
+            IsStatic = true,
+            IsVoid = false,
+            ReturnTypeFullName = "System.Int32",
+            Accessibility = Accessibility.Public,
+            Parameters = [],
+            Statements = [],
+            PureReturnExpression = pureReturn,
+            FixedArgs = null,
+            AccessesPrivateMembers = false,
+            ContainsControlFlow = false,
+            HasCompoundSingleStatement = false,
+            IsUniquePublicZeroArgConstantSetter = false,
+            Weight = 100,
+            CalleeSignatureKey = name + "()",
+        };
+
+        static SyntaxTree CallerTree(Expression returned)
+        {
+            var tree = new SyntaxTree();
+            var type = new TypeDeclaration { Name = "NullGuard", ClassType = ClassType.Class };
+            type.Members.Add(new MethodDeclaration
+            {
+                Name = "Run",
+                Modifiers = Modifiers.Public | Modifiers.Static,
+                ReturnType = new PrimitiveType("int"),
+                Body = new BlockStatement
+                {
+                    Statements =
+                    {
+                        new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Noop"))),
+                        new ReturnStatement(returned),
+                    },
+                },
+            });
+            tree.Members.Add(type);
+            return tree;
+        }
+
+        // Parenthesized expressions with no inner expression strip to null in the matcher.
+        var parenProvider = new StaticTemplateProvider(new Dictionary<string, IReadOnlyList<CalleeTemplate>>(StringComparer.Ordinal)
+        {
+            ["NullGuard"] = [Template("OtherParen", new ParenthesizedExpression(null!))],
+        });
+        Assert.False(InlinedCallReconstructor.Apply(
+            CallerTree(new ParenthesizedExpression(new PrimitiveExpression(1))), parenProvider, "NullGuard"));
+
+        // Default expressions without a type syntax must be rejected rather than dereferenced.
+        var defaultProvider = new StaticTemplateProvider(new Dictionary<string, IReadOnlyList<CalleeTemplate>>(StringComparer.Ordinal)
+        {
+            ["NullGuard"] = [Template("OtherDefault", new DefaultValueExpression(null!))],
+        });
+        Assert.False(InlinedCallReconstructor.Apply(
+            CallerTree(new DefaultValueExpression(new SimpleType("int"))), defaultProvider, "NullGuard"));
+    }
+
+    [Fact]
     public void InlinedCallReconstructor_SingleReturnPeerBodiesDoNotCallEachOther()
     {
         // Two same-type methods with the same whole-body single-return expression (ICF duplicate)

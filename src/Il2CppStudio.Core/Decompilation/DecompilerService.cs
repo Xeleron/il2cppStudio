@@ -216,7 +216,7 @@ public sealed class DecompilerService : IDisposable
             ExportProfiler.RecordHygInheritedStatic(tSub);
 
             tSub = ExportProfiler.Start();
-            Transforms.ExplicitInterfaces.ExplicitImplementationFixer.Apply(tree, in flags, compilation);
+            if (Transforms.PassSwitch.IsEnabled("ExplicitImplementationFixer.Apply")) Transforms.ExplicitInterfaces.ExplicitImplementationFixer.Apply(tree, in flags, compilation);
             ExportProfiler.RecordHygExplicitImpl(tSub);
 
             tSub = ExportProfiler.Start();

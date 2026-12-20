@@ -167,6 +167,23 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void UnresolvedLdtokenFieldHandleBecomesAPlaceholderArgument()
+    {
+        var ldtoken = new InvocationExpression(new IdentifierExpression("__ldtoken"),
+            new MemberReferenceExpression(new IdentifierExpression("Row"), "Field"));
+        var handle = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("FieldInfo"), "GetFieldFromHandle"), ldtoken);
+        var tree = Tree(new ExpressionStatement(
+            new InvocationExpression(new IdentifierExpression("Take"), handle)));
+
+        ReinterpretFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("FieldInfo.GetFieldFromHandle(Il2CppStudio.Native.NativeIntrinsics.Reinterpret<RuntimeFieldHandle>(\"unresolved member token\"))", output);
+        Assert.DoesNotContain("__ldtoken", output);
+    }
+
+    [Fact]
     public void RefLikeArgumentDoesNotBecomeADefaultValue()
     {
         var tree = Tree(new ExpressionStatement(Invoke("Reinterpret",

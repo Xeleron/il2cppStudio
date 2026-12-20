@@ -118,6 +118,18 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                     case PackedIntsExpr pi when shift == 4:
                         regs.Set(ins.Op0Register, pi.Hi);
                         return true;
+                    case PackedLanesExpr pl when shift is > 0 and < 16:
+                        if (pl.ShiftRight(shift) is { } shiftedLanes)
+                        {
+                            regs.Set(ins.Op0Register, shiftedLanes);
+                            return true;
+                        }
+                        return false;
+                    case FloatExpr { FullXmmZero: true } when shift > 0:
+                        return true;
+                    case Const128Expr { Lo: 0, Hi: 0 } when shift is > 0 and < 16:
+                        regs.Set(ins.Op0Register, new Const128Expr(0, 0));
+                        return true;
                     case FieldExpr fe when shift is > 0 and < 16 && mem.FindFieldOffset(fe) is >= 0 and var fOff:
                         regs.Set(ins.Op0Register, new StructChunkExpr(fe.Instance, fOff + shift, 16 - shift));
                         return true;

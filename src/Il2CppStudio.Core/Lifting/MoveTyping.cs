@@ -21,6 +21,8 @@ public static class MoveTyping
             {
                 ConstExpr c when !wide => new FloatExpr(BitConverter.Int32BitsToSingle(unchecked((int)c.Value)), single: true),
                 ConstExpr c => new FloatExpr(BitConverter.Int64BitsToDouble(c.Value), single: false),
+                FloatExpr { FullXmmZero: true } zero when ins.Mnemonic is not (Mnemonic.Movaps or Mnemonic.Movups
+                    or Mnemonic.Movapd or Mnemonic.Movupd or Mnemonic.Movdqa or Mnemonic.Movdqu) => new FloatExpr(zero.Value, zero.Kind == ValueKind.R4),
                 _ => value,
             };
         }

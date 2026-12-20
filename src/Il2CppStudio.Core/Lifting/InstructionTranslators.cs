@@ -29,7 +29,7 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             case Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movapd
                 or Mnemonic.Movupd or Mnemonic.Movdqa or Mnemonic.Movdqu or Mnemonic.Movq or Mnemonic.Movd
                 or Mnemonic.Movlpd or Mnemonic.Movhpd:
-                Write(ctx, ins, MoveTyping.Retype(ins, ops.Read(ins, 1))); return true;
+                Write(ctx, ins, MoveTyping.Retype(ins, ops.ReadMoveSource(ctx, ins))); return true;
             case Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Movsxd:
             {
                 var extSrc = ops.Read(ins, 1);
@@ -43,7 +43,7 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             case Mnemonic.Lea:
                 Write(ctx, ins, ops.AddressOf(ins)); return true;
             case Mnemonic.Xor or Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor when IsSelf(ins):
-                Write(ctx, ins, ins.Op0Register.IsXMM() ? new FloatExpr(0, true) : new ConstExpr(0, ins.Op0Register.IsGPR64() ? ValueKind.I8 : ValueKind.I4));
+                Write(ctx, ins, ins.Op0Register.IsXMM() ? new FloatExpr(0, true, fullXmmZero: true) : new ConstExpr(0, ins.Op0Register.IsGPR64() ? ValueKind.I8 : ValueKind.I4));
                 return true;
             case Mnemonic.Add: return Binary(ctx, ins, CilOpCodes.Add);
             case Mnemonic.Sub: return Binary(ctx, ins, CilOpCodes.Sub);
