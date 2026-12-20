@@ -86,3 +86,80 @@ public sealed class PackedBytesExpr(Expr lo, Expr hi) : Expr
         ctx.IL.Add(CilOpCodes.Or);
     }
 }
+
+/// <summary>One proven non-overlapping byte slice inside a multi-lane value.</summary>
+public readonly record struct PackedLane(int Offset, int Width, Expr Value);
+
+/// <summary>
+/// Non-overlapping scalar/pointer parts packed across a wide XMM register or stack slot (for example a
+/// 16-byte <c>Span&lt;T&gt;</c> / <c>ReadOnlySpan&lt;T&gt;</c> reloaded via <c>movaps</c>/<c>movups</c>/<c>movdqa</c>
+/// with pointer at +0 and length at +8). Uncovered bytes are intentionally omitted rather than guessed.
+/// </summary>
+public sealed class PackedLanesExpr : Expr
+{
+    public IReadOnlyList<PackedLane> Parts { get; }
+    public int TotalSize { get; }
+
+    public PackedLanesExpr(IReadOnlyList<PackedLane> parts, int totalSize = 16)
+    {
+        Parts = parts;
+        TotalSize = totalSize;
+    }
+
+    public override ValueKind Kind => ValueKind.I8;
+    public override string Describe() =>
+        $"lanes{TotalSize}({string.Join(", ", Parts.Select(p => $"@{p.Offset}:{p.Width}={p.Value.Describe()}"))})";
+
+    public override void Emit(EmitContext ctx) => ctx.Native(Describe());
+
+    internal bool CoversWholeValue()
+    {
+        var covered = 0;
+        foreach (var part in Parts)
+        {
+            if (part.Offset != covered || part.Width <= 0) return false;
+            covered += part.Width;
+        }
+        return covered == TotalSize;
+    }
+
+    /// <summary>Reads lane 0 at the requested width without guessing across missing or narrower coverage.</summary>
+    public Expr? TryReadLane0(int width, CorLibTypeFactory corlib)
+    {
+        if (Parts.Count == 0 || Parts[0].Offset != 0) return null;
+        var first = Parts[0];
+        if (first.Width == width) return first.Value;
+        if (width == 4 && first.Width == 8 && first.Value.Kind is ValueKind.I8 or ValueKind.Native)
+            return new ConvExpr(first.Value, corlib.Int32);
+        return null;
+    }
+
+    /// <summary>
+    /// Shifts lanes right by <paramref name="shift"/> bytes (matching <c>psrldq</c>).
+    /// Returns <c>null</c> if any part straddles the shift boundary or no proven lanes remain.
+    /// </summary>
+    public PackedLanesExpr? ShiftRight(int shift)
+    {
+        if (shift <= 0 || shift >= TotalSize) return null;
+        List<PackedLane>? shifted = null;
+        foreach (var part in Parts)
+        {
+            if (part.Offset < shift && part.Offset + part.Width > shift)
+                return null;
+            if (part.Offset < shift)
+                continue;
+            shifted ??= [];
+            shifted.Add(new PackedLane(part.Offset - shift, part.Width, part.Value));
+        }
+        return shifted is { Count: > 0 } ? new PackedLanesExpr(shifted, TotalSize - shift) : null;
+    }
+
+    public bool HasSameLayout(PackedLanesExpr other)
+    {
+        if (TotalSize != other.TotalSize || Parts.Count != other.Parts.Count) return false;
+        for (var i = 0; i < Parts.Count; i++)
+            if (Parts[i].Offset != other.Parts[i].Offset || Parts[i].Width != other.Parts[i].Width)
+                return false;
+        return true;
+    }
+}

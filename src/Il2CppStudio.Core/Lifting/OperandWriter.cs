@@ -60,7 +60,47 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                 return;
             }
         }
+        if (value is PackedLanesExpr lanes)
+        {
+            if (size == lanes.TotalSize)
+            {
+                if (TryStackSlotKey(ins, 0) is { } dstKey)
+                {
+                    ClearEarlierOverlaps(dstKey);
+                    for (var inner = 0; inner < size; inner++)
+                    {
+                        regs.ClearSlot(dstKey + inner);
+                        slots.Forget(dstKey + inner);
+                    }
+                }
+                else if (!lanes.CoversWholeValue())
+                {
+                    EmitNativeStore(ctx, ins, value);
+                    return;
+                }
+                foreach (var part in lanes.Parts)
+                    WriteAt(ctx, ins, part.Offset, part.Width, part.Value);
+                return;
+            }
+            if (lanes.Parts.Count > 0 && lanes.Parts[0].Offset == 0 && lanes.Parts[0].Width == size)
+            {
+                WriteAt(ctx, ins, 0, size, lanes.Parts[0].Value);
+                return;
+            }
+            WriteAt(ctx, ins, 0, size, new NativeExpr(lanes.Describe(), size <= 4 ? ValueKind.I4 : ValueKind.I8));
+            return;
+        }
         WriteAt(ctx, ins, 0, size, value is PackedFloatsExpr p && size == 4 ? p.Lane0 : value);
+    }
+
+    private long? TryStackSlotKey(in Instruction ins, long extra)
+    {
+        var rawDisp = unchecked((long)ins.MemoryDisplacement64);
+        if (ArgumentLocations.PointerSize == 4 && rawDisp > int.MaxValue) rawDisp = unchecked((int)ins.MemoryDisplacement32);
+        var disp = rawDisp + extra;
+        return ins.MemoryBase is Register.RSP or Register.ESP && ins.MemoryIndex == Register.None ? regs.SlotKey(disp)
+            : !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None && regs.Get(ins.MemoryBase) is StackAddrPlaceholder p ? p.Key + disp
+            : null;
     }
 
     private void WriteAt(EmitContext ctx, in Instruction ins, long extra, int size, Expr value)
@@ -68,12 +108,10 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
         var rawDisp = unchecked((long)ins.MemoryDisplacement64);
         if (ArgumentLocations.PointerSize == 4 && rawDisp > int.MaxValue) rawDisp = unchecked((int)ins.MemoryDisplacement32);
         var disp = rawDisp + extra;
-        long? key = ins.MemoryBase is Register.RSP or Register.ESP && ins.MemoryIndex == Register.None ? regs.SlotKey(disp)
-            : !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None && regs.Get(ins.MemoryBase) is StackAddrPlaceholder p ? p.Key + disp
-            : null;
+        long? key = TryStackSlotKey(ins, extra);
         if (key is { } k)
         {
-            regs.ClearOverlappingPointerSlots(k);
+            ClearEarlierOverlaps(k);
             if (size != ArgumentLocations.PointerSize && RegisterTracker.IsPointerSlotValue(value))
                 value = new NativeExpr($"{size}-byte store of {value.Describe()}", size <= 4 ? ValueKind.I4 : ValueKind.I8);
             if (value is not StructChunkExpr
@@ -112,14 +150,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
             // A wide store (movsd/movq 8 bytes, movaps 16) overwrites every narrower value inside it: drop them, or a
             // later struct bind replays a stale field (EnvMapAnimator: scale.y = euler.y after movsd [rsp+30h]).
             for (var inner = k + 1; inner < k + size; inner++) { regs.ClearSlot(inner); slots.Forget(inner); }
-            for (var prev = 1; prev < 16; prev++)
-            {
-                if (regs.GetSlot(k - prev) is LocalExpr prevLocal
-                    && Expr.KindOf(prevLocal.Type) == ValueKind.Struct
-                    && mem.ValueSize(prevLocal.Type) > prev)
-                    regs.ClearSlot(k - prev);
-            }
-            regs.SetSlot(k, value);
+            regs.SetSlot(k, value, size);
             if (value is StructChunkExpr { Source: LocalExpr srcLocal } ch)
             {
                 var dstBase = k - ch.Offset;
@@ -160,6 +191,26 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
             var index = ins.MemoryIndex == Register.None ? null : regs.Get(ins.MemoryIndex);
             if (mem.Store(ctx, regs.Get(ins.MemoryBase), index, ins.MemoryIndexScale, disp, size, value)) return;
         }
+        EmitNativeStore(ctx, ins, value);
+    }
+
+    private void ClearEarlierOverlaps(long key)
+    {
+        regs.ClearOverlappingPointerSlots(key);
+        for (var delta = 1; delta < 16; delta++)
+        {
+            var earlier = key - delta;
+            if (regs.GetSlotWidth(earlier) > delta
+                || regs.GetSlot(earlier) is LocalExpr { Kind: ValueKind.Struct } local
+                    && mem.ValueSize(local.Type!) > delta)
+            {
+                regs.ClearSlot(earlier);
+            }
+        }
+    }
+
+    private void EmitNativeStore(EmitContext ctx, in Instruction ins, Expr value)
+    {
         Fallbacks++;
         ctx.IL.Add(CilOpCodes.Ldstr, $"{ins} ; value = {value.Describe()}");
         ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
@@ -215,6 +266,25 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                 if (ReferenceEquals(storedValue, e)) storedValue = mat;
                 continue;
             }
+            if (e is PackedLanesExpr pl)
+            {
+                var matParts = new PackedLane[pl.Parts.Count];
+                for (var i = 0; i < pl.Parts.Count; i++)
+                {
+                    var part = pl.Parts[i];
+                    var matVal = part.Value is not AddressExpr
+                        && RegisterTracker.IsStorable(part.Value)
+                        && ReferencesLocal(part.Value, target, mutOffset, mutSize)
+                        ? MaterializeScalar(ctx, part.Value, regs.TypeFor(part.Value))
+                        : part.Value;
+                    matParts[i] = new PackedLane(part.Offset, part.Width, matVal);
+                }
+                var mat = new PackedLanesExpr(matParts, pl.TotalSize);
+                regs.ReplaceAll(e, mat);
+                OnExprMaterialized?.Invoke(e, mat);
+                if (ReferenceEquals(storedValue, e)) storedValue = mat;
+                continue;
+            }
             var rep = MaterializeScalar(ctx, e, regs.TypeFor(e));
             regs.ReplaceAll(e, rep);
             OnExprMaterialized?.Invoke(e, rep);
@@ -265,6 +335,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
             || ReferencesLocal(pf4.Lane2, target, mutOffset, mutSize)
             || ReferencesLocal(pf4.Lane3, target, mutOffset, mutSize),
         PackedIntsExpr pi => ReferencesLocal(pi.Lo, target, mutOffset, mutSize) || ReferencesLocal(pi.Hi, target, mutOffset, mutSize),
+        PackedLanesExpr pl => pl.Parts.Any(p => ReferencesLocal(p.Value, target, mutOffset, mutSize)),
         PackedBytesExpr pb => ReferencesLocal(pb.Lo, target, mutOffset, mutSize) || ReferencesLocal(pb.Hi, target, mutOffset, mutSize),
         StructChunkExpr ch => ReferencesLocal(ch.Source, target, mutOffset, mutSize),
         ArrayElementExpr ae => ReferencesLocal(ae.Array, target, mutOffset, mutSize) || ReferencesLocal(ae.Index, target, mutOffset, mutSize),

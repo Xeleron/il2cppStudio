@@ -519,6 +519,28 @@ public sealed class PackageAndParityTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ProjectFileWriter_NativeShim_OmitsRestrictedRefStructConstraint(bool defineUnscopedRef)
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"il2cppstudio-shim-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            ProjectFileWriter.Write(tmp, "Assembly-CSharp", [], defineUnscopedRef);
+            var shim = File.ReadAllText(Path.Combine(tmp, "Il2CppStudio.Native.cs"));
+            Assert.DoesNotContain("allows ref struct", shim);
+            Assert.Contains("public static ref T AsRef<T>", shim);
+            Assert.Contains("public static unsafe T* AsPointer<T>", shim);
+            Assert.Equal(defineUnscopedRef, shim.Contains("UnscopedRefAttribute", StringComparison.Ordinal));
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+    }
+
     [Fact]
     public void ProjectFileWriter_OmitsAllowsRefStructOnMono_AndEmitsOnCoreClr()
     {

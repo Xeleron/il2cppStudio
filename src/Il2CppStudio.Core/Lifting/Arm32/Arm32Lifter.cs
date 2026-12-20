@@ -2529,15 +2529,10 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                 {
                     if (ReadReg("r0") is ConstExpr { Value: >= 0 and var slotLong }
                         && ReadReg("r1") is MarkerExpr { Marker: MarkerKind.TypeInfo } ifaceM
-                        && (uint)ifaceM.Index < (uint)_sym.Metadata.TypeDefinitions.Length)
+                        && VTableResolver.Resolve(_sym.Metadata, ifaceM.Index, (int)slotLong, _sym.Registration, _sym.Names) is { } invT)
                     {
-                        var def = _sym.Metadata.TypeDefinitions[ifaceM.Index];
-                        var slot = (int)slotLong;
-                        if ((uint)slot < def.MethodCount)
-                        {
-                            if (EmitManagedCall(ctx, def.MethodStart + slot, -1, argOffset: 2))
-                                return;
-                        }
+                        if (EmitManagedCall(ctx, invT.MethodIndex, invT.SpecIndex, argOffset: 2))
+                            return;
                     }
                     break;
                 }

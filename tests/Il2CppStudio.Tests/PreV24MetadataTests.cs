@@ -292,6 +292,65 @@ public sealed class PreV24MetadataTests
         Assert.Same(aggregate, reader.Read(wide, 1));
     }
 
+    [Theory]
+    [InlineData(0x08u, 0x10C01u, -1, false, "0F1001", true)]
+    [InlineData(0x08u, 0x10C01u, 0x18, false, "660F6F01", true)]
+    [InlineData(0x08u, 0x10C01u, 0x1C, false, "0F1001", false)]
+    [InlineData(0x10u, 0x10C01u, -1, false, "0F1001", false)]
+    [InlineData(0x08u, 0x10401u, -1, false, "0F1001", false)]
+    [InlineData(0x08u, 0x0C01u, -1, false, "0F1001", false)]
+    [InlineData(0x08u, 0x10C01u, -1, true, "0F1001", false)]
+    [InlineData(0x08u, 0x10C01u, -1, false, "0F104108", false)]
+    [InlineData(0x08u, 0x10C01u, -1, false, "640F1001", false)]
+    public void PackedArgumentMoveSnapshotsOnlyProvenLanes(uint flags, uint bitfield, int secondOffset, bool byRef,
+        string encoding, bool expectProjection)
+    {
+        var metadata = BuildSyntheticMetadata(new MetadataVersion(23), out _, secondField: true);
+        var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+        using var md = GlobalMetadata.Load(VirtualFileBuffer.FromArray("global-metadata.dat", metadata), sink);
+        md.TypeDefinitions[0] = md.TypeDefinitions[0] with { Flags = flags, Bitfield = bitfield };
+        var model = MetadataModel.Build(md, sink);
+        using var image = BuildSyntheticBinary(md, true, true, out _, out _, out _, 0x10, Il2CppTypeEnum.I,
+            secondFieldOffset: secondOffset);
+        var registration = Il2CppRegistration.Load(image, md, sink);
+        Assert.True(registration.IsComplete);
+        var names = new TypeNameService(md, model, registration);
+        var stubs = new StubAssemblyBuilder(md, model, registration, names, sink);
+        var module = stubs.GetModule(0).Module;
+        var owner = stubs.GetTypeDef(0)!.ToTypeSignature(true);
+        var method = new MethodDefinition("Forward", MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void, [byRef ? new ByReferenceTypeSignature(owner) : owner]));
+        var argument = new ArgExpr(method.Parameters[0], owner);
+        var memory = new MemoryResolver(md, model, registration, names, stubs, module, MemoryResolver.BuildTypeIndex(model));
+        var body = new CilMethodBody();
+        var registers = new RegisterTracker(body, module.CorLibTypeFactory);
+        registers.Set(Register.RCX, new AddressExpr(argument));
+        var reader = new OperandReader(registers, new StructSlotTable(registers), memory, null!, module.CorLibTypeFactory);
+        var instruction = Decoder.Create(64, new ByteArrayCodeReader(Convert.FromHexString(encoding))).Decode();
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var value = reader.ReadMoveSource(new EmitContext(body.Instructions, module, null!), instruction);
+            if (!expectProjection)
+            {
+                Assert.IsNotType<PackedLanesExpr>(value);
+                Assert.Empty(body.Instructions);
+                return;
+            }
+
+            var lanes = Assert.IsType<PackedLanesExpr>(value);
+            Assert.False(lanes.CoversWholeValue());
+            Assert.Null(lanes.ShiftRight(12));
+            Assert.Collection(lanes.Parts,
+                first => Assert.Equal((0, 8, ValueKind.I8), (first.Offset, first.Width, Assert.IsType<LocalExpr>(first.Value).Kind)),
+                second => Assert.Equal((8, 4, ValueKind.I4), (second.Offset, second.Width, Assert.IsType<LocalExpr>(second.Value).Kind)));
+            Assert.Equal(new[] { stubs.GetFieldDef(0), stubs.GetFieldDef(1) },
+                body.Instructions.Where(ins => ins.OpCode == CilOpCodes.Ldfld).Select(ins => Assert.IsType<FieldDefinition>(ins.Operand)));
+        }
+        finally { ArgumentLocations.Abi = previousAbi; }
+    }
+
     [Fact]
     public void StaticFieldsMarkerRetainsConcreteOwnerAndOrigin()
     {
@@ -651,7 +710,8 @@ public sealed class PreV24MetadataTests
     // ------------------------------------------------------------------ synthetic fixtures
 
     private static byte[] BuildSyntheticMetadata(MetadataVersion v, out string expectedLiteral,
-        uint rawMethodToken = 0x06000001u, byte[]? publicKey = null, ulong publicKeyToken = 0, int methodRecords = 1)
+        uint rawMethodToken = 0x06000001u, byte[]? publicKey = null, ulong publicKeyToken = 0, int methodRecords = 1,
+        bool secondField = false)
     {
         expectedLiteral = "pre_v24_ok";
 
@@ -674,6 +734,7 @@ public sealed class PreV24MetadataTests
         var sRun = AddStr("Run");
         var sParamX = AddStr("x");
         var sFieldHp = AddStr("hp");
+        var sLane = secondField ? AddStr("lane") : 0;
         var sPropScore = AddStr("Score");
         var sEventHit = AddStr("OnHit");
         var sObj = AddStr("Dummy");
@@ -742,18 +803,19 @@ public sealed class PreV24MetadataTests
             if (v.HasCustomAttributeIndex) w.Write(0);
             w.Write(0);
         });
-        sections["fields"] = WriteRecord(Il2CppFieldDefinition.SizeOf(v), w =>
+        byte[] FieldRecord(int name, int typeIndex) => WriteRecord(Il2CppFieldDefinition.SizeOf(v), w =>
         {
-            w.Write(sFieldHp);
-            w.Write(0);
+            w.Write(name);
+            w.Write(typeIndex);
             if (v.HasCustomAttributeIndex) w.Write(0);
-            if (v.HasTokens) w.Write(0x04000001u);
+            if (v.HasTokens) w.Write(0x04000001u + (uint)typeIndex);
         });
+        sections["fields"] = secondField ? [.. FieldRecord(sFieldHp, 0), .. FieldRecord(sLane, 1)] : FieldRecord(sFieldHp, 0);
 
         // TypeDefinitions: 2 types (Player with 1 field, Dummy in mscorlib with 0 fields) so Fields.Length (1) != TypeDefinitions.Length (2)
         var tdSize = Il2CppTypeDefinition.SizeOf(v);
         var tdBytes = new byte[tdSize * 2];
-        WriteTypeDef(tdBytes.AsSpan(0, tdSize), v, sPlayer, sNs, methodStart: 0, methodCount: 1, fieldStart: 0, fieldCount: 1, propCount: 1, eventCount: 1, token: 0x02000001u);
+        WriteTypeDef(tdBytes.AsSpan(0, tdSize), v, sPlayer, sNs, methodStart: 0, methodCount: 1, fieldStart: 0, fieldCount: (ushort)(secondField ? 2 : 1), propCount: 1, eventCount: 1, token: 0x02000001u);
         WriteTypeDef(tdBytes.AsSpan(tdSize, tdSize), v, sObj, sNs, methodStart: 0, methodCount: 0, fieldStart: 0, fieldCount: 0, propCount: 0, eventCount: 0, token: 0x02000002u);
         sections["typeDefinitions"] = tdBytes;
 
@@ -912,7 +974,8 @@ public sealed class PreV24MetadataTests
         out int expectedFieldOffset,
         out ulong expectedUsageGlobalVa,
         int fieldOffset = 0x18,
-        Il2CppTypeEnum fieldType = Il2CppTypeEnum.Class)
+        Il2CppTypeEnum fieldType = Il2CppTypeEnum.Class,
+        int? secondFieldOffset = null)
     {
         var ptrSize = is64Bit ? 8 : 4;
         const ulong imageBase = 0x100000;
@@ -947,8 +1010,15 @@ public sealed class PreV24MetadataTests
         WritePtr(type0Off, 0); // klassIndex = 0
         BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(type0Off + ptrSize, 4), (uint)fieldType << 16);
 
-        var typesArrOff = Alloc(ptrSize);
+        var typeCount = secondFieldOffset.HasValue ? 2 : 1;
+        var typesArrOff = Alloc(ptrSize * typeCount);
         WritePtr(typesArrOff, imageBase + (ulong)type0Off);
+        if (secondFieldOffset.HasValue)
+        {
+            var typeOffset = Alloc(ptrSize + 8);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(typeOffset + ptrSize, 4), (uint)Il2CppTypeEnum.I4 << 16);
+            WritePtr(typesArrOff + ptrSize, imageBase + (ulong)typeOffset);
+        }
 
         // typeDefinitionsSizes[2]: flat 16-byte structs for v16-v20 (and early v21), pointer table otherwise
         var flatTypeSizes = (md.Version.Major <= 20) || (md.Version.Major == 21 && !v21PointerFieldOffsets);
@@ -962,7 +1032,7 @@ public sealed class PreV24MetadataTests
         else
         {
             var tdSize0Off = Alloc(16);
-            BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(tdSize0Off, 4), 24);
+            BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(tdSize0Off, 4), secondFieldOffset.HasValue ? 32 : 24);
             tdSizesArrOff = Alloc(ptrSize * 2);
             WritePtr(tdSizesArrOff, imageBase + (ulong)tdSize0Off);
             WritePtr(tdSizesArrOff + ptrSize, imageBase + (ulong)tdSize0Off);
@@ -980,8 +1050,10 @@ public sealed class PreV24MetadataTests
         else
         {
             fieldOffsetsCount = (ulong)md.TypeDefinitions.Length;
-            var fo0Off = Alloc(4);
+            var fo0Off = Alloc(4 * typeCount);
             BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(fo0Off, 4), expectedFieldOffset);
+            if (secondFieldOffset is { } secondOffset)
+                BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(fo0Off + 4, 4), secondOffset);
             fieldOffsetsOff = Alloc(ptrSize * 2);
             WritePtr(fieldOffsetsOff, imageBase + (ulong)fo0Off);
             WritePtr(fieldOffsetsOff + ptrSize, 0);
@@ -1004,7 +1076,7 @@ public sealed class PreV24MetadataTests
         var metaRegOff = Alloc(metaRegWords * ptrSize);
         var fieldOffIdx = md.Version.HasMethodReferencesInMetadataReg ? 12 : 10;
         var typeSizeIdx = fieldOffIdx + 2;
-        WritePtr(metaRegOff + 6 * ptrSize, 1); // typesCount
+        WritePtr(metaRegOff + 6 * ptrSize, (ulong)typeCount); // typesCount
         WritePtr(metaRegOff + 7 * ptrSize, imageBase + (ulong)typesArrOff);
         WritePtr(metaRegOff + fieldOffIdx * ptrSize, fieldOffsetsCount);
         WritePtr(metaRegOff + (fieldOffIdx + 1) * ptrSize, imageBase + (ulong)fieldOffsetsOff);

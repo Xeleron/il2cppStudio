@@ -39,15 +39,24 @@ internal static class InterfaceInvokePair
     }
 
     internal static int FindCall(IReadOnlyList<Instruction> instructions, IReadOnlySet<int> elided,
-        int start, int end, int arity, bool hasReturnBuffer, Span<ArgumentSource> sources, out StackAddress? returnBuffer)
+        int start, int end, int arity, bool hasReturnBuffer, Span<ArgumentSource> sources, out StackAddress? returnBuffer) =>
+        FindCall(instructions, elided, start, end, arity, hasReturnBuffer, default, sources, out returnBuffer);
+
+    internal static int FindCall(IReadOnlyList<Instruction> instructions, IReadOnlySet<int> elided,
+        int start, int end, int arity, bool hasReturnBuffer, ReadOnlySpan<bool> parameterIsFloat,
+        Span<ArgumentSource> sources, out StackAddress? returnBuffer)
     {
         returnBuffer = null;
+        if (sources.Length < arity + 1) return -1;
         var firstArgument = hasReturnBuffer ? 1 : 0;
         var methodInfoPosition = firstArgument + arity + 1;
-        if (methodInfoPosition >= 4) return -1;
+        var methodInfoStackOffset = methodInfoPosition >= 4 ? 0x20 + 8L * (methodInfoPosition - 4) : -1;
+        var stackMethodInfo = new HashSet<long>();
+        var stackValues = new Dictionary<long, ArgumentSource>();
 
         var values = new Dictionary<Register, (Value Kind, ArgumentSource Source)> { [Register.RAX] = (Value.InvokeData, default) };
-        var methodInfoRegister = ArgumentLocations.IntArg(methodInfoPosition, NativeAbi.Win64);
+        var methodInfoRegister = methodInfoPosition < 4
+            ? ArgumentLocations.IntArg(methodInfoPosition, NativeAbi.Win64) : Register.None;
         StackAddress? bufferAddress = null;
         for (var i = start; i < Math.Min(end, start + 12); i++)
         {
@@ -61,12 +70,27 @@ internal static class InterfaceInvokePair
                     OpKind.Memory => Load(ins).Kind,
                     _ => Value.Unknown,
                 };
-                if (target != Value.MethodPointer || Read(methodInfoRegister).Kind != Value.MethodInfo
+                var methodInfoOk = methodInfoPosition < 4
+                    ? Read(methodInfoRegister).Kind == Value.MethodInfo
+                    : stackMethodInfo.Contains(methodInfoStackOffset);
+                if (target != Value.MethodPointer || !methodInfoOk
                     || hasReturnBuffer && Read(Register.RCX).Kind != Value.ReturnBuffer)
                     return -1;
                 for (var pos = 0; pos <= arity; pos++)
                 {
-                    var source = Read(ArgumentLocations.IntArg(firstArgument + pos, NativeAbi.Win64));
+                    var nativePos = firstArgument + pos;
+                    (Value Kind, ArgumentSource Source) source;
+                    if (nativePos >= 4)
+                    {
+                        source = stackValues.TryGetValue(0x20 + 8L * (nativePos - 4), out var sv)
+                            ? (Value.Saved, sv) : default;
+                    }
+                    else
+                    {
+                        var isFloat = pos > 0 && parameterIsFloat.Length > pos - 1 && parameterIsFloat[pos - 1];
+                        var reg = isFloat ? FloatArg(nativePos) : ArgumentLocations.IntArg(nativePos, NativeAbi.Win64);
+                        source = Read(reg);
+                    }
                     if (source.Kind != Value.Saved && (pos == 0 || source.Kind != Value.Literal)) return -1;
                     sources[pos] = source.Source;
                 }
@@ -82,6 +106,27 @@ internal static class InterfaceInvokePair
             {
                 bufferAddress = new StackAddress(ins.MemoryBase, unchecked((long)ins.MemoryDisplacement64));
                 values[Register.RCX] = (Value.ReturnBuffer, default);
+                continue;
+            }
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Memory && ins.Op1Kind == OpKind.Register
+                && ins.MemoryBase == Register.RSP && ins.MemoryIndex == Register.None && ins.SegmentPrefix == Register.None
+                && ins.MemorySize.GetSize() == 8)
+            {
+                var disp = unchecked((long)ins.MemoryDisplacement64);
+                var stored = Read(ins.Op1Register);
+                if (stored.Kind == Value.MethodInfo) { stackMethodInfo.Add(disp); continue; }
+                if (stored.Kind is Value.Saved or Value.Literal) { stackValues[disp] = stored.Source; continue; }
+                return -1;
+            }
+            if (ins.Op0Kind == OpKind.Register && ins.Op0Register.IsXMM() && ins.Op1Kind == OpKind.Register && ins.Op1Register.IsXMM()
+                && ins.Mnemonic is Mnemonic.Movaps or Mnemonic.Movapd or Mnemonic.Movss or Mnemonic.Movsd
+                    or Mnemonic.Movups or Mnemonic.Movupd or Mnemonic.Movdqa or Mnemonic.Movdqu or Mnemonic.Mov)
+            {
+                if (!IsVolatile(ins.Op0Register)) return -1;
+                var xmmValue = Read(ins.Op1Register);
+                if (xmmValue.Kind == Value.Unknown) return -1;
+                values[ins.Op0Register] = xmmValue;
+                values[ins.Op0Register.GetFullRegister()] = xmmValue;
                 continue;
             }
             if (ins is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register }) return -1;
@@ -126,11 +171,18 @@ internal static class InterfaceInvokePair
         }
     }
 
+    private static Register FloatArg(int position) => position switch
+    {
+        0 => Register.XMM0, 1 => Register.XMM1, 2 => Register.XMM2, _ => Register.XMM3,
+    };
+
     private static bool IsVolatile(Register register) =>
-        register is Register.RAX or Register.RCX or Register.RDX or Register.R8 or Register.R9 or Register.R10 or Register.R11;
+        register is Register.RAX or Register.RCX or Register.RDX or Register.R8 or Register.R9 or Register.R10 or Register.R11
+        || (register.IsXMM() || register.IsYMM() || register.IsZMM()) && register.GetNumber() <= 5;
 
     private static bool IsSaved(Register register) =>
-        register is Register.RBX or Register.RBP or Register.RSI or Register.RDI or >= Register.R12 and <= Register.R15;
+        register is Register.RBX or Register.RBP or Register.RSI or Register.RDI or >= Register.R12 and <= Register.R15
+        || (register.IsXMM() || register.IsYMM() || register.IsZMM()) && register.GetNumber() >= 6;
 }
 
 /// <summary>Retains the interface dispatch even if the concrete type has a same-named member.</summary>

@@ -86,7 +86,7 @@ public static class InlinedCallReconstructor
         });
         AstWalk.Visit<VariableDeclarationStatement>(tree, vd =>
         {
-            var t = vd.Type.Annotation<TypeResolveResult>()?.Type ?? vd.Variables.FirstOrDefault()?.Initializer?.Annotation<ResolveResult>()?.Type;
+            var t = vd.Type?.Annotation<TypeResolveResult>()?.Type ?? vd.Variables.FirstOrDefault()?.Initializer?.Annotation<ResolveResult>()?.Type;
             if (t is not null)
                 AddSameAssemblyType(t, curModule, referencedTypes);
         });
@@ -1381,6 +1381,7 @@ public static class InlinedCallReconstructor
     {
         tExpr = Unparen(tExpr);
         cExpr = Unparen(cExpr);
+        if (tExpr is null || cExpr is null) return false;
 
         // Parameter slot binding (`tExpr` is parameter name, possibly inside `(int)param`).
         var tParamCheck = tExpr is CastExpression { Type: PrimitiveType { Keyword: "int" or "long" } } tIntCast
@@ -2362,7 +2363,7 @@ public static class InlinedCallReconstructor
     private static Expression UnwrapLosslessIntCast(Expression e) =>
         Unparen(e) is CastExpression { Type: PrimitiveType { Keyword: "int" } } ce ? Unparen(ce.Expression) : Unparen(e);
 
-    private static Expression Unparen(Expression e)
+    private static Expression? Unparen(Expression? e)
     {
         while (e is ParenthesizedExpression p) e = p.Expression;
         return e;

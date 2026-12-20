@@ -19,6 +19,16 @@ public sealed class DiagnosticsAndStabilityTests
     }
 
     [Fact]
+    public void DecompilerSettings_KeepBackingFieldsExplicit()
+    {
+        // Auto-property syntax hides the backing fields; lifted field references to them then
+        // render as unbound generic casts. Emit explicit fields and property bodies instead.
+        var settings = Il2CppStudio.Core.Decompilation.DecompilerService.CreateSettings();
+        Assert.False(settings.AutomaticProperties);
+        Assert.False(settings.GetterOnlyAutomaticProperties);
+    }
+
+    [Fact]
     public void PerformanceMonitorService_SamplesCsvAndCompactsLoh()
     {
         var tmp = Path.Combine(Path.GetTempPath(), $"il2cpp-perf-test-{Guid.NewGuid():N}");
