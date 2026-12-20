@@ -29,7 +29,7 @@ public static class AnonymousMethodToLambda
                 // Passing an untyped lambda to a generic method loses the argument its type parameter was inferred
                 // from (`SendPacketCallback<Res>(packet, result => …)` cannot infer `Res`), so a type that is passed
                 // as a call argument keeps its parameter types.
-                if (!PassedAsArgument(method)) copy.Type = AstType.Null;
+                if (!PassedAsArgument(method)) copy.Type = null;
                 lambda.Parameters.Add(copy);
             }
             method.ReplaceWith(lambda);
@@ -39,7 +39,7 @@ public static class AnonymousMethodToLambda
     private static bool PassedAsArgument(AstNode node)
     {
         var current = node;
-        while (current.Parent is ParenthesizedExpression or CastExpression) current = current.Parent;
+        while (current.Parent is ParenthesizedExpression or CastExpression or NamedArgumentExpression) current = current.Parent;
         return current.Parent is InvocationExpression;
     }
 }

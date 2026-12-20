@@ -34,14 +34,14 @@ public static class DefiniteAssignment
             {
                 foreach (var v in decl.Variables)
                 {
-                    if (!v.Initializer.IsNull && v.Initializer is not DefaultValueExpression) continue;
+                    if (v.Initializer is not null && v.Initializer is not DefaultValueExpression) continue;
                     v.Initializer = MakeDefaultRefExpr(ct);
                 }
                 continue;
             }
             if (decl.Modifiers.HasFlag(Modifiers.Const) || decl.Type is SimpleType { Identifier: "var" }) continue;
             foreach (var v in decl.Variables)
-                if (v.Initializer.IsNull) v.Initializer = new DefaultValueExpression(decl.Type.Clone());
+                if (v.Initializer is null) v.Initializer = new DefaultValueExpression(decl.Type.Clone());
             if (decl.Variables.Count == 1 && decl.Variables.Single() is { Initializer: DefaultValueExpression } dv
                 && decl.NextSibling is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression id, Right: DefaultValueExpression } } next
                 && id.Identifier == dv.Name)
@@ -82,7 +82,7 @@ public static class DefiniteAssignment
                             decl.Remove();
                             block.Statements.InsertBefore(block.Statements.FirstOrDefault(), decl);
                         }
-                        else if (!rv.Initializer.IsNull)
+                        else if (rv.Initializer is not null)
                         {
                             var rhs = rv.Initializer is DirectionExpression ? rv.Initializer.Detach() : new DirectionExpression(FieldDirection.Ref, rv.Initializer.Detach());
                             var hoisted = new VariableDeclarationStatement(rct.Clone(), rv.Name, MakeDefaultRefExpr(rct));
@@ -99,7 +99,7 @@ public static class DefiniteAssignment
                     block.Statements.InsertBefore(block.Statements.FirstOrDefault(), decl);
                 }
                 else if (decl.Variables.Count == 1
-                    && decl.Variables.Single() is { Initializer: { IsNull: false } init } v
+                    && decl.Variables.Single() is { Initializer: {} init } v
                     && init is not ArrayInitializerExpression)
                 {
                     var hoisted = new VariableDeclarationStatement(decl.Type.Clone(), v.Name, new DefaultValueExpression(decl.Type.Clone()));
@@ -113,7 +113,7 @@ public static class DefiniteAssignment
 
         foreach (var method in methods)
         {
-            if (method.Body.IsNull) continue;
+            if (method.Body is null) continue;
             var outs = method.Parameters.Where(p => p.ParameterModifier == ICSharpCode.Decompiler.TypeSystem.ReferenceKind.Out).ToList();
             for (var pi = outs.Count - 1; pi >= 0; pi--)
             {

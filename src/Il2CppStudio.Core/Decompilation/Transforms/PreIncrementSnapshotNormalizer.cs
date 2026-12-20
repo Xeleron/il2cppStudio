@@ -20,9 +20,9 @@ public static class PreIncrementSnapshotNormalizer
                 Accessor a => a.Body,
                 OperatorDeclaration o => o.Body,
                 DestructorDeclaration d => d.Body,
-                _ => BlockStatement.Null,
+                _ => null,
             };
-            if (body.IsNull) continue;
+            if (body is null) continue;
 
             var paramNames = CollectParamNames(entity);
             var blocks = new List<BlockStatement> { body };
@@ -132,7 +132,7 @@ public static class PreIncrementSnapshotNormalizer
         if (stmt is VariableDeclarationStatement { Variables.Count: 1 } vds
             && !(vds.Type is ComposedType { HasRefSpecifier: true })
             && IsIntegralType(vds.Type)
-            && vds.Variables.Single() is { Initializer: { IsNull: false } init } v
+            && vds.Variables.Single() is { Initializer: {} init } v
             && IsPureLValue(init))
         {
             tmpName = v.Name;
@@ -360,7 +360,7 @@ public static class PreIncrementSnapshotNormalizer
             if (vi.Name != tmpName) continue;
             declCount++;
             if (declCount > 1) return false;
-            if (hoistedAssign is not null && vi.Initializer is not (null or { IsNull: true } or DefaultValueExpression))
+            if (hoistedAssign is not null && vi.Initializer is not (null or DefaultValueExpression))
                 return false;
         }
 
@@ -375,7 +375,7 @@ public static class PreIncrementSnapshotNormalizer
             return false;
         var v = vds.Variables.Single();
         if (v.Name == tmpName) return false;
-        if (v.Initializer.IsNull || HasSideEffects(v.Initializer)) return false;
+        if (v.Initializer is null || HasSideEffects(v.Initializer)) return false;
         if (ReferencesName(v.Initializer, tmpName)) return false;
         return targetExpr is not IdentifierExpression tId || v.Name != tId.Identifier;
     }
@@ -401,7 +401,7 @@ public static class PreIncrementSnapshotNormalizer
         foreach (var s in stmts)
         {
             if (s is VariableDeclarationStatement { Variables.Count: 1 } vds
-                && vds.Variables.Single() is { Initializer: { IsNull: false } init } v
+                && vds.Variables.Single() is { Initializer: {} init } v
                 && init is not DefaultValueExpression
                 && !mutated.Contains(v.Name)
                 && !HasSideEffects(init))

@@ -35,6 +35,7 @@ internal static class CastFixups
             if (parameterType is ByReferenceType byRef) parameterType = byRef.ElementType;
             if (parameterType is not ParameterizedType target || !AllObjectArguments(target)) continue;
 
+            if (cast.Expression is null) continue;
             var operand = UnwrapParens(cast.Expression);
             var innerType = operand switch
             {
@@ -199,6 +200,7 @@ internal static class CastFixups
             if (cast.Annotations.OfType<CallInstruction>().Any(call => call.Method is { IsOperator: true, Name: "op_Implicit" or "op_Explicit" }))
                 continue;
             if (cast.Type is ComposedType) continue;
+            if (cast.Expression is null) continue;
             var operand = UnwrapParens(cast.Expression);
             var target = cast.Type.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.Unknown } tt
                 ? tt
@@ -345,8 +347,12 @@ internal static class CastFixups
                 && !source.IsKnownType(KnownTypeCode.Object)
                 && operand is not CastExpression { Type: PrimitiveType { Keyword: "object" } })
             {
-                cast.ReplaceWith(new CastExpression((AstType)cast.Type.Clone(),
-                    new CastExpression(new PrimitiveType("object"), cast.Expression.Detach())));
+                // A by-ref-like value cannot be boxed; a numeric target takes its address bits.
+                if (IsByRefLike(source))
+                    cast.ReplaceWith(new CastExpression(cast.Type.Clone(), cast.Expression.Detach()));
+                else
+                    cast.ReplaceWith(new CastExpression((AstType)cast.Type.Clone(),
+                        new CastExpression(new PrimitiveType("object"), cast.Expression.Detach())));
                 continue;
             }
 
@@ -357,8 +363,12 @@ internal static class CastFixups
                 && !source.GetAllBaseTypes().Any(b => b.Equals(target) || b.FullName == target.FullName)
                 && !HasUserConversion(source, target))
             {
-                cast.ReplaceWith(new CastExpression((AstType)cast.Type.Clone(),
-                    new CastExpression(new PrimitiveType("object"), cast.Expression.Detach())));
+                // A by-ref-like value cannot be boxed; a numeric target takes its address bits.
+                if (IsByRefLike(source))
+                    cast.ReplaceWith(new CastExpression(cast.Type.Clone(), cast.Expression.Detach()));
+                else
+                    cast.ReplaceWith(new CastExpression((AstType)cast.Type.Clone(),
+                        new CastExpression(new PrimitiveType("object"), cast.Expression.Detach())));
                 continue;
             }
 
@@ -422,6 +432,16 @@ internal static class CastFixups
                     && (op.Parameters[0].Type.Equals(owner) || op.Parameters[0].Type.Equals(other))
                     && (op.ReturnType.Equals(owner) || op.ReturnType.Equals(other)));
             return DeclaresConversion(source, target) || DeclaresConversion(target, source);
+        }
+
+        static bool IsByRefLike(IType? t)
+        {
+            if (t is null) return false;
+            try { if (t.GetDefinition()?.IsByRefLike == true) return true; }
+            catch (InvalidOperationException) { /* fall through to the structural check */ }
+            return t.Kind == TypeKind.Struct && t.GetDefinition()?.Fields.Any(f =>
+                f.ReturnType.Kind == TypeKind.ByReference
+                || f.ReturnType.Name is "ByReference" or "Span" or "ReadOnlySpan") == true;
         }
 
         static bool IsNonPrimitiveStruct(IType? t) =>
@@ -591,6 +611,19 @@ internal static class CastFixups
         foreach (var cast in AstWalk.Collect<CastExpression>(tree))
         {
             if (cast.Parent is null) continue;
+            if (cast.Type is ComposedType) continue;
+            if (UnwrapParens(cast.Expression) is not UnaryOperatorExpression { Operator: UnaryOperatorType.AddressOf, Expression: var addressInner })
+                continue;
+            var innerType = addressInner.Annotation<ResolveResult>()?.Type
+                ?? addressInner.Annotation<LocalResolveResult>()?.Type;
+            var castType = cast.Type.Annotation<TypeResolveResult>()?.Type;
+            var matches = castType is { Kind: TypeKind.Struct } && castType.Equals(innerType);
+            if (!matches) continue;
+            cast.ReplaceWith(addressInner.Detach());
+        }
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree))
+        {
+            if (cast.Parent is null) continue;
             if (cast.Type is not ComposedType { PointerRank: 1, ArraySpecifiers.Count: 0 } pointer) continue;
             if (cast.Annotations.OfType<CallInstruction>().Any(call => call.Method is { IsOperator: true, Name: "op_Implicit" or "op_Explicit" })) continue;
             // Only the dereferenced-member shape is invalid: a bare cast to a pointer is a legal
@@ -598,6 +631,7 @@ internal static class CastFixups
             var parent = cast.Parent;
             while (parent is ParenthesizedExpression) parent = parent.Parent;
             if (parent is not PointerReferenceExpression) continue;
+            if (cast.Expression is null) continue;
             var operand = UnwrapParens(cast.Expression);
             var source = operand.Annotation<ResolveResult>()?.Type ?? operand.Annotation<LocalResolveResult>()?.Type;
             if (source is null || source.Kind != TypeKind.Struct) continue;
@@ -644,12 +678,26 @@ internal static class CastFixups
             if (cast.Parent is null || cast.Type is ComposedType) continue;
             // An outer cast to object already boxes; wrapping again only doubles it.
             if (cast.Type is PrimitiveType { Keyword: "object" }) continue;
+            if (cast.Expression is null) continue;
             var operand = UnwrapParens(cast.Expression);
             if (operand is CastExpression or ParenthesizedExpression) continue;
             if (operand.Annotation<ResolveResult>()?.Type is not { Kind: TypeKind.TypeParameter }) continue;
-            var wrapped = new CastExpression((AstType)cast.Type.Clone(),
-                new CastExpression(new PrimitiveType("object"), cast.Expression.Detach()));
-            cast.ReplaceWith(wrapped);
+            // A by-ref-like value cannot be boxed; a numeric target takes its address bits.
+            Expression replacement;
+            try
+            {
+                replacement = operand.Annotation<ResolveResult>()?.Type is { } operandType
+                    && operandType.GetDefinition()?.IsByRefLike == true
+                    ? new CastExpression(cast.Type.Clone(), cast.Expression.Detach())
+                    : new CastExpression((AstType)cast.Type.Clone(),
+                        new CastExpression(new PrimitiveType("object"), cast.Expression.Detach()));
+            }
+            catch (InvalidOperationException)
+            {
+                replacement = new CastExpression((AstType)cast.Type.Clone(),
+                    new CastExpression(new PrimitiveType("object"), cast.Expression.Detach()));
+            }
+            cast.ReplaceWith(replacement);
         }
     }
 
@@ -690,7 +738,7 @@ internal static class CastFixups
                 if (param.ParameterModifier != ReferenceKind.None) continue;
                 if (!IsErasedObjectType(param.Type)) continue;
                 var targetType = delegateParams[i];
-                if (targetType.IsNull || IsErasedObjectType(targetType)) continue;
+                if (targetType is null || IsErasedObjectType(targetType)) continue;
                 if (IsParameterMutated(body, param.Name)) continue;
                 param.Type = targetType.Clone();
             }

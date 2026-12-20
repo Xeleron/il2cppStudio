@@ -160,6 +160,95 @@ public sealed class LifterStateTests
         Assert.Null(regs.GetSlot(24));
     }
 
+    [Fact]
+    public void MutableStackSlotReuse_RequiresTypeIdentityAcrossPaths()
+    {
+        var module = new ModuleDefinition("SlotIdentity", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var regs = new RegisterTracker(new CilMethodBody(), module.CorLibTypeFactory);
+        var slots = new StructSlotTable(regs);
+        var originalAssembly = new AssemblyReference("Storage", new Version(1, 0));
+        var otherAssembly = new AssemblyReference("OtherStorage", new Version(1, 0));
+        TypeSignature Payload(AssemblyReference scope) =>
+            new TypeReference(module, scope, "Sample", "Payload").ToTypeSignature(isValueType: true);
+
+        var original = slots.GetOrCreate(-16, Payload(originalAssembly), 8, isMutableLvalue: true);
+        slots.EnterBlock(NewBlock(), isEntry: false);
+        Assert.NotSame(original, slots.GetOrCreate(-16, Payload(otherAssembly), 8, isMutableLvalue: true));
+        slots.EnterBlock(NewBlock(), isEntry: false);
+        Assert.Same(original, slots.GetOrCreate(-16, Payload(originalAssembly), 8, isMutableLvalue: true));
+    }
+
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    public void DeferredMethodInfoRequiresEveryExitToPreserveTheEntryValue(bool restored, bool inlined, bool valid)
+    {
+        var (regs, _, _) = NewTracker();
+        regs.AllowDeferredJoins = true;
+        var (ctx, _) = NewEmitContext(out _);
+        var entry = NewBlock();
+        var join = NewBlock();
+        var backedge = NewBlock();
+        join.Predecessors.AddRange([entry, backedge]);
+        join.Successors.Add(backedge);
+        backedge.Predecessors.Add(join);
+        entry.LiveOut.Add(Register.R13);
+        join.LiveIn.Add(Register.R13);
+        backedge.LiveOut.Add(Register.R13);
+        backedge.Def.Add(Register.R13);
+        var methodInfo = new MarkerExpr(MarkerKind.MethodInfo, 1, "entry") { IsEntryMethodInfo = true };
+
+        regs.Set(Register.R13, methodInfo);
+        regs.SetSlot(16, methodInfo);
+        regs.SpillLiveOut(ctx, entry);
+        regs.EnterBlock(join, isEntry: false);
+
+        Assert.Same(methodInfo, regs.Get(Register.R13));
+        Assert.Same(methodInfo, regs.GetSlot(16));
+        regs.SpillLiveOut(ctx, join);
+        regs.EnterBlock(backedge, isEntry: false);
+        if (restored)
+            regs.Set(Register.R13, regs.GetSlot(16)!);
+        else
+        {
+            regs.Set(Register.R13, new ConstExpr(0, ValueKind.I8));
+            regs.ClearSlot(16);
+        }
+        if (inlined) regs.NoteInlineEdge(NewBlock(), backedge);
+        regs.SpillLiveOut(ctx, backedge);
+
+        var rejected = new HashSet<RegisterTracker.DeferredJoinSite>();
+        Assert.Equal(valid, regs.ValidateDeferredJoins(rejected: rejected));
+        Assert.Equal(!valid, rejected.Contains(new(join.Va, Register.R13)));
+        Assert.Equal(!restored, rejected.Contains(new(join.Va, Register.None, 16)));
+    }
+
+    [Fact]
+    public void ExcludingOneDeferredJoinRetainsIndependentEntrySlot()
+    {
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        var (ctx, _) = NewEmitContext(out var module);
+        var entry = NewBlock();
+        var join = NewBlock();
+        var backedge = NewBlock();
+        join.Predecessors.AddRange([entry, backedge]);
+        join.Successors.Add(backedge);
+        var regs = new RegisterTracker(new CilMethodBody(), module.CorLibTypeFactory)
+        {
+            AllowDeferredJoins = true,
+            ExcludedDeferredJoins = new HashSet<RegisterTracker.DeferredJoinSite> { new(join.Va, Register.None, 16) },
+        };
+        var methodInfo = new MarkerExpr(MarkerKind.MethodInfo, 1, "entry") { IsEntryMethodInfo = true };
+        regs.SetSlot(16, methodInfo);
+        regs.SetSlot(24, methodInfo);
+        regs.SpillLiveOut(ctx, entry);
+        regs.EnterBlock(join, isEntry: false);
+
+        Assert.Null(regs.GetSlot(16));
+        Assert.Same(methodInfo, regs.GetSlot(24));
+    }
+
     private static (RegisterTracker Regs, CilLocalVariable ListLocal, NativeBlock Join) PhiScenario(bool keepHomeSlots = true)
     {
         var module = new ModuleDefinition("Phi", KnownCorLibs.SystemRuntime_v8_0_0_0);

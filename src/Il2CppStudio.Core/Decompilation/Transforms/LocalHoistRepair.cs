@@ -18,7 +18,7 @@ public static class LocalHoistRepair
         foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
         {
             var body = GetEntityBody(entity);
-            if (body.IsNull || !AstWalk.IsAttachedTo(body, tree)) continue;
+            if (body is null || !AstWalk.IsAttachedTo(body, tree)) continue;
             repaired += Repair(entity, body);
         }
         return repaired;
@@ -100,7 +100,7 @@ public static class LocalHoistRepair
         if (initializer is ArrayInitializerExpression) return false;
 
         var type = decl.Type.Clone();
-        if (!initializer.IsNull && initializer is not DefaultValueExpression)
+        if (initializer is not null && initializer is not DefaultValueExpression)
         {
             var init = initializer.Detach();
             decl.ReplaceWith(new ExpressionStatement(new AssignmentExpression(new IdentifierExpression(name), init)));
@@ -177,6 +177,6 @@ public static class LocalHoistRepair
         Accessor a => a.Body,
         OperatorDeclaration o => o.Body,
         DestructorDeclaration d => d.Body,
-        _ => BlockStatement.Null,
+        _ => null,
     };
 }

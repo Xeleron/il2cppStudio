@@ -138,7 +138,7 @@ public static class DistanceRecognizer
                     if (HasReferenceOutside(body, varName, helperSet))
                     {
                         if (!TryPromoteLaterAssignment(body, vds, varName, helperSet))
-                            vds.Variables.Single().Initializer = Expression.Null;
+                            vds.Variables.Single().Initializer = null;
                         continue;
                     }
                 }
@@ -216,7 +216,7 @@ public static class DistanceRecognizer
                     for (AstNode? a = u; a is not null && a != sqrtStmt; a = a.Parent)
                     {
                         if (sqrtStmt is IfElseStatement ifs2 && (a == ifs2.TrueStatement || a == ifs2.FalseStatement)
-                            || a.Role == Roles.EmbeddedStatement && a is Statement) { insideChildStmt = true; break; }
+                            || a.Slot == Slots.EmbeddedStatement && a is Statement) { insideChildStmt = true; break; }
                     }
                     if (!insideChildStmt) condCount++;
                 }
@@ -273,7 +273,7 @@ public static class DistanceRecognizer
 
     private static bool IsSafeInBranchAfterSqrt(Statement branch, string name, ref bool reusedAfter)
     {
-        if (branch.IsNull) return true;
+        if (branch is null) return true;
         if (branch is BlockStatement block)
         {
             foreach (var s in block.Statements)
@@ -450,7 +450,7 @@ public static class DistanceRecognizer
             if (body is not null && stmt?.PrevSibling is VariableDeclarationStatement { Variables.Count: 1 } vds)
             {
                 var v = vds.Variables.Single();
-                if (lhs is IdentifierExpression id && id.Identifier == v.Name && !v.Initializer.IsNull && Uses(body, v.Name) == 2)
+                if (lhs is IdentifierExpression id && id.Identifier == v.Name && v.Initializer is not null && Uses(body, v.Name) == 2)
                 {
                     lhs.ReplaceWith(v.Initializer.Clone());
                     vds.Remove();

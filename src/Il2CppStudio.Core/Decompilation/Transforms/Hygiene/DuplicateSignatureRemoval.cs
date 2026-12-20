@@ -54,7 +54,7 @@ internal static class DuplicateSignatureRemoval
                 // holds for explicit implementations of one member through two interfaces (e.g. IDictionary and
                 // IOrderedDictionary both declaring GetEnumerator returning IDictionaryEnumerator): the
                 // private implementation type is part of the member's identity, so it keys the signature.
-                var iface = method.PrivateImplementationType.IsNull ? "" : method.PrivateImplementationType + ".";
+                var iface = method.PrivateImplementationType is null ? "" : method.PrivateImplementationType + ".";
                 signature = iface + method.ReturnType + " " + method.Name + "`" + method.TypeParameters.Count
                     + "(" + HygieneNodes.JoinTypes(method.Parameters) + ")";
                 return true;
@@ -65,5 +65,5 @@ internal static class DuplicateSignatureRemoval
     }
 
     private static bool HasBody(EntityDeclaration member) =>
-        member is MethodDeclaration { Body.IsNull: false } or ConstructorDeclaration { Body.IsNull: false };
+        member is MethodDeclaration { Body: not null } or ConstructorDeclaration { Body: not null };
 }

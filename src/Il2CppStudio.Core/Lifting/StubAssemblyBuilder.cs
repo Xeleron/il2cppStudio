@@ -68,6 +68,7 @@ public sealed class StubAssemblyBuilder
     private readonly FieldDefinition?[] _fieldDefs;
     private readonly StubModule?[] _modules;
     private readonly Dictionary<(ModuleDefinition, int), ITypeDefOrRef> _typeRefCache = [];
+    private readonly Dictionary<ITypeDefOrRef, int> _typeIndexByReference = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<(ModuleDefinition, int), AssemblyReference> _asmRefCache = [];
     private readonly Lock _gate = new();
     private Dictionary<string, int>? _typeByFullName;
@@ -276,6 +277,7 @@ public sealed class StubAssemblyBuilder
             var tm = _model.Types[t];
             var td = new TypeDefinition(tm.DeclaringType is null && !string.IsNullOrEmpty(tm.Namespace) ? tm.Namespace : null, tm.Name, (TypeAttributes)def.Flags);
             _typeDefs[t] = td;
+            _typeIndexByReference.Add(td, t);
             AddGenericParameters(module, td.GenericParameters, def.GenericContainerIndex);
             if (def.Token != 0) attrTargets.Add((def.Token, td));
         }
@@ -288,6 +290,10 @@ public sealed class StubAssemblyBuilder
 
         // Pass 2: base types, interfaces, members.
         for (var t = start; t < end; t++) PopulateType(module, t, attrTargets);
+        // Accessibility is a declaration property of the stub itself: a public/protected member whose
+        // signature names a private nested type would be CS0050/CS0052 after ILSpy prints it. Widen
+        // here so the decompilation tree never has to recover it from printed C# type names.
+        WidenExposedSignatureTypes(module);
         // Pass 2b: a struct that hosts another byref-like struct may be populated before its inner type is marked.
         for (var changed = true; changed; )
         {
@@ -315,6 +321,123 @@ public sealed class StubAssemblyBuilder
         AttachCustomAttributes(module, imageIndex, attrTargets);
         NormalizeOptionalParameters(module);
         return stub;
+    }
+
+    /// <summary>
+    /// Widens nested types that are named by an exposed member signature, base type or interface.
+    /// Matches the C# accessibility rule (CS0050/CS0052/CS0060) before ILSpy builds the tree.
+    /// </summary>
+    internal static void WidenExposedSignatureTypes(ModuleDefinition module)
+    {
+        var pending = new Queue<TypeDefinition>();
+        var exposed = new HashSet<TypeDefinition>(ReferenceEqualityComparer.Instance);
+        void Enqueue(TypeDefinition td)
+        {
+            if (!exposed.Add(td)) return;
+            pending.Enqueue(td);
+            foreach (var child in td.NestedTypes)
+                if (ExposedType(child.Attributes)) Enqueue(child);
+        }
+
+        void EnsureVisible(TypeDefinition definition)
+        {
+            if (definition.DeclaringModule != module) return;
+            if (definition.DeclaringType is { } parent && !exposed.Contains(parent)) EnsureVisible(parent);
+            definition.Attributes = (definition.Attributes & ~TypeAttributes.VisibilityMask)
+                | (definition.DeclaringType is null ? TypeAttributes.Public : TypeAttributes.NestedPublic);
+            Enqueue(definition);
+        }
+
+        void AddRef(ITypeDefOrRef? type)
+        {
+            switch (type)
+            {
+                case null:
+                    return;
+                case TypeDefinition def:
+                    EnsureVisible(def);
+                    return;
+                case TypeReference reference when IsModuleScoped(reference)
+                    && ((ITypeDescriptor)reference).Resolve(module.RuntimeContext, out var resolved) == ResolutionStatus.Success
+                    && resolved is not null:
+                    EnsureVisible(resolved);
+                    return;
+                case TypeSpecification spec:
+                    AddSig(spec.Signature);
+                    return;
+            }
+        }
+
+        bool IsModuleScoped(TypeReference reference)
+        {
+            while (reference.Scope is TypeReference parent) reference = parent;
+            return ReferenceEquals(reference.Scope, module);
+        }
+
+        void AddSig(TypeSignature? sig)
+        {
+            switch (sig)
+            {
+                case null:
+                    return;
+                case TypeDefOrRefSignature t:
+                    AddRef(t.Type);
+                    return;
+                case GenericInstanceTypeSignature g:
+                    AddRef(g.GenericType);
+                    foreach (var arg in g.TypeArguments) AddSig(arg);
+                    return;
+                case SzArrayTypeSignature a:
+                    AddSig(a.BaseType);
+                    return;
+                case ArrayTypeSignature a:
+                    AddSig(a.BaseType);
+                    return;
+                case ByReferenceTypeSignature b:
+                    AddSig(b.BaseType);
+                    return;
+                case PointerTypeSignature p:
+                    AddSig(p.BaseType);
+                    return;
+                case PinnedTypeSignature p:
+                    AddSig(p.BaseType);
+                    return;
+            }
+        }
+
+        static bool ExposedMethod(MethodAttributes attrs) => (attrs & MethodAttributes.MemberAccessMask)
+            is MethodAttributes.Public or MethodAttributes.Family or MethodAttributes.FamilyOrAssembly;
+        static bool ExposedField(FieldAttributes attrs) => (attrs & FieldAttributes.FieldAccessMask)
+            is FieldAttributes.Public or FieldAttributes.Family or FieldAttributes.FamilyOrAssembly;
+        static bool ExposedType(TypeAttributes attrs)
+        {
+            var vis = attrs & TypeAttributes.VisibilityMask;
+            if (vis == TypeAttributes.Public) return true;
+            if (vis == TypeAttributes.NestedPublic) return true;
+            if (vis == TypeAttributes.NestedFamily) return true;
+            if (vis == TypeAttributes.NestedFamilyOrAssembly) return true;
+            return false;
+        }
+
+        foreach (var td in module.TopLevelTypes)
+            if (ExposedType(td.Attributes)) Enqueue(td);
+        while (pending.TryDequeue(out var td))
+        {
+            if (td.BaseType is not null) AddRef(td.BaseType);
+            foreach (var iface in td.Interfaces) AddRef(iface.Interface);
+            foreach (var field in td.Fields)
+                if (ExposedField(field.Attributes)) AddSig(field.Signature?.FieldType);
+            foreach (var method in td.Methods)
+            {
+                if (!ExposedMethod(method.Attributes)) continue;
+                AddSig(method.Signature?.ReturnType);
+                if (method.Signature is not null)
+                    foreach (var pt in method.Signature.ParameterTypes) AddSig(pt);
+            }
+            foreach (var ev in td.Events)
+                if (ev.Semantics.Any(s => s.Method is { } em && ExposedMethod(em.Attributes))) AddRef(ev.EventType);
+        }
+
     }
 
     private int _systemEnumTypeDef = -2;
@@ -681,7 +804,7 @@ public sealed class StubAssemblyBuilder
         var sig = isStatic ? MethodSignature.CreateStatic(ret, genericCount, paramTypes) : MethodSignature.CreateInstance(ret, genericCount, paramTypes);
         var method = new MethodDefinition(ExplicitImplKeywordName(_md.GetString(md.NameIndex)), attrs, sig)
         {
-            ImplAttributes = (MethodImplAttributes)md.IFlags & ~(MethodImplAttributes.InternalCall | MethodImplAttributes.Runtime),
+            ImplAttributes = (MethodImplAttributes)md.IFlags & ~MethodImplAttributes.Runtime,
         };
         // C# inherits generic constraints for overrides and explicit interface implementations; repeating them
         // on the reconstruction is CS0460, so only non-override methods keep metadata constraints.
@@ -733,7 +856,7 @@ public sealed class StubAssemblyBuilder
             && (ReferencesPrivateGeneratedType(sig.ReturnType) || sig.ParameterTypes.Any(ReferencesPrivateGeneratedType)))
             method.Attributes = (method.Attributes & ~MethodAttributes.MemberAccessMask) | MethodAttributes.Private;
         if (md.Token != 0) attrTargets.Add((md.Token, method));
-        if (!method.IsAbstract) SetPlaceholderBody(method);
+        if (!method.IsAbstract && (method.ImplAttributes & MethodImplAttributes.InternalCall) == 0) SetPlaceholderBody(method);
         return method;
     }
 
@@ -984,7 +1107,7 @@ public sealed class StubAssemblyBuilder
         td.CustomAttributes.Any(a => a.Constructor?.DeclaringType?.Name == "IsByRefLikeAttribute");
 
     /// <summary>Whether a signature denotes a type C# requires to live in a <c>ref struct</c>.</summary>
-    private static bool IsByRefLikeType(TypeSignature? sig) => sig switch
+    internal static bool IsByRefLikeType(TypeSignature? sig) => sig switch
     {
         ByReferenceTypeSignature { BaseType: { } pointee } => IsByRefLikeType(pointee),
         GenericInstanceTypeSignature gi => IsByRefLikeName(gi.GenericType),
@@ -1240,7 +1363,9 @@ public sealed class StubAssemblyBuilder
         var call = Make("CallNative", f.Int64, f.String, f.Int64, f.Int64, f.Int64, f.Int64);
         var reinterpret = new MethodDefinition("Reinterpret", MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
             MethodSignature.CreateStatic(new GenericParameterSignature(GenericParameterType.Method, 0), 1, [f.Object]));
-        reinterpret.GenericParameters.Add(new GenericParameter("T"));
+        // Ref-struct type arguments (ByReference<T> carriers) require the allows-ref-struct
+        // anti-constraint, or every such use is CS9244 (same precedent as Unsafe.As).
+        reinterpret.GenericParameters.Add(new GenericParameter("T") { HasAllowByRefLike = true });
         reinterpret.ParameterDefinitions.Add(new ParameterDefinition(1, "value", 0));
         SetPlaceholderBody(reinterpret);
         type.Methods.Add(reinterpret);
@@ -1248,7 +1373,7 @@ public sealed class StubAssemblyBuilder
         // argument is not expressible in C#, so a byref reinterpretation is emitted through this helper instead.
         var asRef = new MethodDefinition("AsRef", MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
             MethodSignature.CreateStatic(new ByReferenceTypeSignature(new GenericParameterSignature(GenericParameterType.Method, 0)), 1, [f.Object]));
-        asRef.GenericParameters.Add(new GenericParameter("T"));
+        asRef.GenericParameters.Add(new GenericParameter("T") { HasAllowByRefLike = true });
         asRef.ParameterDefinitions.Add(new ParameterDefinition(1, "value", 0));
         SetPlaceholderBody(asRef);
         type.Methods.Add(asRef);
@@ -1424,6 +1549,11 @@ public sealed class StubAssemblyBuilder
         return sig is CorLibTypeSignature c ? c.Type : new TypeSpecification(sig);
     }
 
+    internal int IndexOfTypeReference(ITypeDefOrRef type)
+    {
+        lock (_gate) return _typeIndexByReference.GetValueOrDefault(type, -1);
+    }
+
     /// <summary>A TypeDefinition when the type lives in <paramref name="ctx"/>, otherwise a cached TypeReference.</summary>
     public ITypeDefOrRef? TypeRefFor(ModuleDefinition ctx, int typeDefIndex)
     {
@@ -1450,6 +1580,7 @@ public sealed class StubAssemblyBuilder
             }
             var tr = new TypeReference(ctx, scope, tm.DeclaringType is null && !string.IsNullOrEmpty(tm.Namespace) ? tm.Namespace : null, tm.Name);
             _typeRefCache[(ctx, typeDefIndex)] = tr;
+            _typeIndexByReference.Add(tr, typeDefIndex);
             return tr;
         }
     }

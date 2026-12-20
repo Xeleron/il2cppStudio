@@ -42,7 +42,7 @@ public static class FactoryCallSites
                 continue;
             count++;
 
-            var ownerBody = assignStmt.Ancestors.OfType<EntityDeclaration>().FirstOrDefault()?.GetChildByRole(Roles.Body) ?? block;
+            var ownerBody = assignStmt.Ancestors.OfType<EntityDeclaration>().FirstOrDefault()?.GetChild(Slots.Body) ?? block;
             if (ownerBody.Descendants.OfType<IdentifierExpression>().Any(i => i.Identifier == lhs.Identifier))
                 continue;
             foreach (var d in ownerBody.Descendants.OfType<VariableDeclarationStatement>().Where(d => d.Variables.Count == 1).ToList())

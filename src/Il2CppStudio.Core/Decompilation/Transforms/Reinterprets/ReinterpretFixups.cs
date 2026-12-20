@@ -27,6 +27,9 @@ internal static class ReinterpretFixups
         RewriteByRefReinterprets(tree);
     }
 
+    /// <summary>Runs only the by-ref-like type-argument repair after pointer receiver lowering has minted new reinterpret calls.</summary>
+    public static void FixByRefLikeTypeArguments(SyntaxTree tree) => FixRefLikeReinterprets(tree);
+
     public static void FoldEnums(SyntaxTree tree) => FoldReinterpretEnums(tree);
 
     public static void FoldZeroes(SyntaxTree tree) => FoldZeroReinterpretArguments(tree);
@@ -51,91 +54,169 @@ internal static class ReinterpretFixups
         }
     }
 
-    /// <summary>
-    /// A ref struct (<c>ByReference&lt;byte&gt;</c>, <c>Span&lt;T&gt;</c>) can never be the argument of the reinterpretation
-    /// helper, whose parameter is <c>object</c>: a ref struct cannot be boxed. The value is unknown anyway.
-    /// </summary>
     private static void FixRefLikeReinterprets(SyntaxTree tree)
     {
-        var usedNames = new HashSet<string>(StringComparer.Ordinal);
-        AstWalk.ForEachNode(tree, n =>
-        {
-            if (n is IdentifierExpression id) usedNames.Add(id.Identifier);
-            else if (n is VariableInitializer vi) usedNames.Add(vi.Name);
-        });
-        var seq = 0;
         foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
         {
-            if (inv.Parent is null) continue;
-            // Unsafe.As<TFrom, TTo>(ref value): C# forbids a ref struct as a generic type argument (CS9244), so a
-            // reinterpretation between two of them can never compile. The view is a raw alias of the same bytes that
-            // no C# expression can name; every site uses it as a temporary receiver, so the target type's default
-            // value keeps that member access well-formed.
-            if (inv.Target is MemberReferenceExpression { MemberName: "As", TypeArguments.Count: > 0 } unsafeAs
-                && unsafeAs.TypeArguments.Any(IsByRefLikeArgument))
+            if (inv.Parent is null or ExpressionStatement or DirectionExpression
+                || inv.Arguments.Count != 1
+                || inv.Target is not MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } member
+                || !NativeIntrinsicsAst.IsTarget(member.Target)) continue;
+            var arg = member.TypeArguments.Single();
+            var value = UnwrapParens(inv.Arguments.Single());
+            if (value is CastExpression { Type: PrimitiveType { Keyword: "object" } } box)
+                value = UnwrapParens(box.Expression);
+            if (value is not DirectionExpression
+                && IsByRefLikeArgument(arg)
+                && arg.Annotation<TypeResolveResult>()?.Type is { Kind: TypeKind.Struct } targetType
+                && targetType.Equals(value.Annotation<ResolveResult>()?.Type))
             {
-                var view = unsafeAs.TypeArguments.Count >= 2 ? unsafeAs.TypeArguments.ElementAt(1) : unsafeAs.TypeArguments.ElementAt(0);
-                if (inv.Parent is MemberReferenceExpression or InvocationExpression or VariableInitializer
-                    or AssignmentExpression or ParenthesizedExpression or CastExpression)
-                {
-                    inv.ReplaceWith(new DefaultValueExpression(view.Clone()));
-                    continue;
-                }
-                // Passed by ref (ParseTag(ref As<…>(ref input), …)): a default cannot be a ref argument, so
-                // materialize the view in a temp local before the enclosing statement and pass that instead.
-                if (inv.Parent is DirectionExpression dir
-                    && HoistDefaultTemp(inv, view, usedNames, ref seq) is { } temp)
-                {
-                    dir.Expression = temp;
-                    continue;
-                }
-            }
-            if (inv.Target is not MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } mr) continue;
-            var arg = mr.TypeArguments.ElementAt(0);
-            // A byref-like pointer carrier cannot be boxed. A numeric load of a
-            // carrier with a single native-integer field reads that field directly.
-            if (arg is PrimitiveType { Keyword: "long" or "ulong" or "nint" or "nuint" }
-                && inv.Arguments.Count == 1 && inv.Arguments.Single() is { } operand
-                && operand.Annotation<ResolveResult>()?.Type.GetDefinition() is { } carrier
-                && (carrier.IsByRefLike || carrier.FullName == "System.ByReference")
-                && carrier.Fields.Where(f => !f.IsStatic).ToArray() is [var field]
-                && (field.ReturnType.IsKnownType(KnownTypeCode.IntPtr) || field.ReturnType.IsKnownType(KnownTypeCode.UIntPtr)))
-            {
-                inv.ReplaceWith(new CastExpression(arg.Clone(), new MemberReferenceExpression(operand.Detach(), field.Name)));
+                inv.ReplaceWith(value.Detach());
                 continue;
             }
-            if (!IsRefLikeType(arg))
+            // Assignment-position decomposition: `span = Reinterpret<Span<T>>((nint)span._pointer._value + k)`
+            // is not C# (CS9244) and the late cleanup would fabricate `default(Span<T>)`, losing the pointer
+            // update. The native code advanced only the pointer lane of the width-16 carrier, so spell the
+            // same update as a field store on the live local: `target._pointer._value = <numeric expr>`.
+            // (ByReference<T> carriers hold the pointer in the single `_value` field.)
+            if (IsByRefLikeArgument(arg)
+                && inv.Parent is AssignmentExpression { Operator: AssignmentOperatorType.Assign } assign
+                && assign.Right == inv
+                && UnwrapParens(value) is { } numeric
+                && IsNumericCarrierExpression(numeric)
+                && CarrierFieldChain(arg, out var leafIsIntPtr) is { } chain)
             {
-                // A ref struct cannot be boxed either: Reinterpret<T>(reader) with a reader/Span argument can
-                // never compile, and the reinterpreted value is unknown anyway. The same holds for a by-ref parameter
-                // holding a struct (ref writer): its value is a managed reference, never an object.
-                if (inv.Arguments.Count == 1 && arg is not ComposedType { HasRefSpecifier: true }
-                    && (IsRefLikeValue(inv.Arguments.Single()) || IsUnboxableByRefArgument(inv.Arguments.Single())))
-                    inv.ReplaceWith(new DefaultValueExpression(arg.Clone()));
+                var lhs = assign.Left.Detach();
+                foreach (var fieldName in chain)
+                    lhs = new MemberReferenceExpression(lhs, fieldName);
+                // The leaf pointer field is IntPtr while the lifter's numeric expression is
+                // long-typed: without the explicit cast the store is CS0266.
+                Expression rhs = numeric.Detach();
+                if (leafIsIntPtr && rhs is not CastExpression { Type: PrimitiveType { Keyword: "nint" } })
+                    rhs = new CastExpression(new PrimitiveType("nint"), rhs);
+                assign.ReplaceWith(new AssignmentExpression(lhs, rhs));
                 continue;
             }
-            inv.ReplaceWith(new DefaultValueExpression(arg.Clone()));
+            // A byref-like pointer carrier cannot be boxed. A numeric load of a carrier reads its
+            // native-pointer leaf through the same field chain the forward decomposition uses
+            // (ByReference<T>._value, Span<T>._pointer._value); anything else stays visible.
+            if ((arg is PrimitiveType { Keyword: "long" or "ulong" or "nint" or "nuint" }
+                    || arg is SimpleType { Identifier: "IntPtr" or "UIntPtr" })
+                && IsRefLikeValue(value)
+                && value.Annotation<ResolveResult>()?.Type is { } carrierType
+                && CarrierFieldChainFromType(carrierType) is { } readChain)
+            {
+                Expression carrier = value.Detach();
+                foreach (var fieldName in readChain)
+                    carrier = new MemberReferenceExpression(carrier, fieldName);
+                inv.ReplaceWith(new CastExpression(arg.Clone(), carrier));
+                continue;
+            }
+            // A by-ref parameter of a struct already holds the native address (ldarg.1 -> conv.i8
+            // in the IL), so its numeric slot is the address itself: spelling it as a reinterpret needs
+            // a box of the by-ref value, which C# forbids.
+            if ((arg is PrimitiveType { Keyword: "long" or "ulong" or "nint" or "nuint" }
+                    || arg is SimpleType { Identifier: "IntPtr" or "UIntPtr" })
+                && IsByRefStructValue(value, inv))
+            {
+                inv.ReplaceWith(new CastExpression(arg.Clone(),
+                    new InvocationExpression(NativeIntrinsicsAst.Member("Asm"),
+                        new PrimitiveExpression($"&{value.Detach()}"))));
+            }
         }
     }
 
-    private static IdentifierExpression? HoistDefaultTemp(InvocationExpression inv, AstType view,
-        HashSet<string> usedNames, ref int seq)
+    /// <summary>
+    /// The <see cref="CarrierFieldChain"/> logic starting from a resolved value type instead of
+    /// a type argument: the inverse (numeric-load) direction of the carrier gate.
+    /// </summary>
+    private static string[]? CarrierFieldChainFromType(IType carrierType)
     {
-        var statement = inv.GetParent<Statement>();
-        while (statement is not null && statement.Parent is not (BlockStatement or SwitchSection))
-            statement = statement.Parent as Statement;
-        if (statement is null) return null;
-        string name;
-        do { name = "__ref" + ++seq; } while (!usedNames.Add(name));
-        var decl = new VariableDeclarationStatement(view.Clone(), name, new DefaultValueExpression(view.Clone()));
-        if (statement.Parent is BlockStatement block)
-            block.InsertChildBefore(statement, decl, BlockStatement.StatementRole);
-        else if (statement.Parent is SwitchSection section)
-            section.Statements.InsertBefore(statement, decl);
-        else
-            return null;
-        return new IdentifierExpression(name);
+        var def = carrierType.GetDefinition();
+        if (def is null) return null;
+        var fields = def.Fields.Where(f => !f.IsStatic).ToArray();
+        // Single native-pointer field (ByReference<T>._value).
+        if (fields.Length == 1
+            && (fields[0].ReturnType.IsKnownType(KnownTypeCode.IntPtr)
+                || fields[0].ReturnType.IsKnownType(KnownTypeCode.UIntPtr)))
+            return [fields[0].Name];
+        // Struct-typed field whose own single field is the native pointer (Span<T>._pointer._value).
+        foreach (var field in fields)
+        {
+            if (field.ReturnType.Kind != TypeKind.Struct || field.ReturnType.GetDefinition() is not { } innerDef)
+                continue;
+            var innerFields = innerDef.Fields.Where(f => !f.IsStatic).ToArray();
+            if (innerFields.Length == 1
+                && (innerFields[0].ReturnType.IsKnownType(KnownTypeCode.IntPtr)
+                    || innerFields[0].ReturnType.IsKnownType(KnownTypeCode.UIntPtr)))
+                return [field.Name, innerFields[0].Name];
+        }
+        return null;
     }
+
+    /// <summary>
+    /// The field chain from a by-ref-like carrier to its single native-pointer leaf:
+    /// <c>Span&lt;T&gt;</c> → <c>_pointer._value</c>, <c>ByReference&lt;T&gt;</c> → <c>_value</c>.
+    /// Resolved from the type definition when available so an unfamiliar carrier layout
+    /// stays visible instead of being decomposed by guess.
+    /// </summary>
+    private static string[]? CarrierFieldChain(AstType arg, out bool leafIsIntPtr)
+    {
+        leafIsIntPtr = false;
+        var def = arg.Annotation<TypeResolveResult>()?.Type?.GetDefinition();
+        if (def is not null)
+        {
+            var fields = def.Fields.Where(f => !f.IsStatic).ToArray();
+            // Single native-pointer field: the carrier itself holds the pointer (ByReference<T>).
+            if (fields.Length == 1
+                && (fields[0].ReturnType.IsKnownType(KnownTypeCode.IntPtr) || fields[0].ReturnType.IsKnownType(KnownTypeCode.UIntPtr)))
+            {
+                leafIsIntPtr = fields[0].ReturnType.IsKnownType(KnownTypeCode.IntPtr);
+                return [fields[0].Name];
+            }
+            // A struct-typed field whose own single field is the native pointer: descend one
+            // level. This is Span<T>: fields [_pointer (ByReference<T>), _length (int)] — the
+            // pointer lane is the struct field, the length lane is the scalar.
+            foreach (var field in fields)
+            {
+                if (field.ReturnType.Kind != TypeKind.Struct || field.ReturnType.GetDefinition() is not { } innerDef)
+                    continue;
+                var innerFields = innerDef.Fields.Where(f => !f.IsStatic).ToArray();
+                if (innerFields.Length == 1
+                    && (innerFields[0].ReturnType.IsKnownType(KnownTypeCode.IntPtr)
+                        || innerFields[0].ReturnType.IsKnownType(KnownTypeCode.UIntPtr)))
+                {
+                    leafIsIntPtr = innerFields[0].ReturnType.IsKnownType(KnownTypeCode.IntPtr);
+                    return [field.Name, innerFields[0].Name];
+                }
+            }
+            return null;
+        }
+        // Unresolved spelling: only the two well-known BCL carrier layouts decompose.
+        leafIsIntPtr = true;
+        return IsRefLikeType(arg) && arg.ToString().Contains("ByReference", StringComparison.Ordinal)
+            ? ["_value"]
+            : IsRefLikeType(arg) ? ["_pointer", "_value"] : null;
+    }
+
+    /// <summary>
+    /// A numeric expression over carrier member accesses — the shape the lifter emits for a
+    /// pointer-lane advance (<c>(nint)span._pointer._value + 4L</c>). Anything else (a call, a
+    /// fabricated zero, an opaque asm payload) is not decomposed.
+    /// </summary>
+    private static bool IsNumericCarrierExpression(Expression e) => e switch
+    {
+        MemberReferenceExpression or IdentifierExpression or PrimitiveExpression or ThisReferenceExpression => true,
+        ParenthesizedExpression p => IsNumericCarrierExpression(p.Expression),
+        CastExpression c => IsNumericCarrierExpression(c.Expression),
+        UnaryOperatorExpression u => u.Operator is UnaryOperatorType.Minus or UnaryOperatorType.Not
+            && IsNumericCarrierExpression(u.Expression),
+        BinaryOperatorExpression b => b.Operator is BinaryOperatorType.Add or BinaryOperatorType.Subtract
+            or BinaryOperatorType.Multiply or BinaryOperatorType.Divide or BinaryOperatorType.ShiftLeft
+            or BinaryOperatorType.ShiftRight
+            && IsNumericCarrierExpression(b.Left) && IsNumericCarrierExpression(b.Right),
+        _ => false,
+    };
 
     /// <summary>
     /// A 4-byte struct chunk read (<c>local.field</c>, where the field's declaring type is the struct itself) reaches the
@@ -159,9 +240,8 @@ internal static class ReinterpretFixups
                 ?? (member.Target as IdentifierExpression)?.Annotation<MemberResolveResult>()?.Type;
             if (receiverType is null || string.Equals(receiverType.FullName, chunkType.FullName, StringComparison.Ordinal)) continue;
             if (IsByRefLikeArgument(typeArg) || IsRefLikeValue(member.Target)) continue;
-            var rebuilt = new InvocationExpression(new MemberReferenceExpression(
-                (Expression)target.Target.Clone(), target.MemberName));
-            rebuilt.Target.AddChild((AstType)typeArg.Clone(), Roles.TypeArgument);
+            var rebuilt = new InvocationExpression(NativeIntrinsicsAst.ReinterpretReferenceOn(
+                (Expression)target.Target.Clone(), (AstType)typeArg.Clone()));
             rebuilt.Arguments.Add(member.Target.Detach());
             inv.ReplaceWith(rebuilt);
         }
@@ -257,6 +337,69 @@ internal static class ReinterpretFixups
         return UnwrapParens(e).Annotation<ResolveResult>()?.Type is { Kind: TypeKind.Enum } enumType ? enumType : null;
     }
 
+    /// <summary>
+    /// True when <paramref name="e"/> is a by-ref parameter (or ref local) of a struct: the
+    /// value itself is a managed reference, so its numeric slot is the address. A ref-like
+    /// struct can never take this slot through a box, but an ordinary struct spelled as a
+    /// by-ref parameter reaches the same native address shape and gets the same address
+    /// spelling — the alternative is a box-cast of a by-ref variable, which is not C#.
+    /// </summary>
+    private static bool IsByRefStructValue(Expression e, AstNode context)
+    {
+        e = UnwrapParens(e);
+        if (e is not IdentifierExpression id) return false;
+        AstType? declaredType = null;
+        var isByRef = false;
+        for (var n = context; n is not (null or SyntaxTree); n = n.Parent)
+        {
+            if (n is BlockStatement block)
+            {
+                foreach (var stmt in block.Statements.OfType<VariableDeclarationStatement>())
+                    foreach (var variable in stmt.Variables)
+                        if (variable.Name == id.Identifier)
+                        {
+                            declaredType = stmt.Type;
+                            isByRef = stmt.Type is ComposedType { HasRefSpecifier: true };
+                            goto declared;
+                        }
+            }
+            if (n is EntityDeclaration owner)
+            {
+                var ps = owner switch
+                {
+                    MethodDeclaration m => m.Parameters,
+                    DelegateDeclaration d => d.Parameters,
+                    _ => null,
+                };
+                if (ps is not null)
+                    foreach (var p in ps)
+                        if (p.Name == id.Identifier)
+                        {
+                            declaredType = p.Type;
+                            isByRef = p.Type is ComposedType { HasRefSpecifier: true }
+                                || p.ParameterModifier is ReferenceKind.Ref or ReferenceKind.In or ReferenceKind.Out;
+                            goto declared;
+                        }
+                break;
+            }
+        }
+    declared:
+        if (!isByRef) return false;
+        var elementType = (declaredType as ComposedType)?.BaseType ?? declaredType;
+        if (elementType is not null)
+        {
+            if (elementType.Annotation<TypeResolveResult>()?.Type is { Kind: TypeKind.Struct } annotated
+                && annotated.FullName is not ("System.IntPtr" or "System.UIntPtr"))
+                return true;
+            if (IsRefLikeAstType(elementType)) return true;
+        }
+        var valueType = e.Annotation<ResolveResult>()?.Type
+            ?? e.Annotation<LocalResolveResult>()?.Type;
+        while (valueType is ByReferenceType byRef) valueType = byRef.ElementType;
+        return valueType is { Kind: TypeKind.Struct }
+            && valueType.FullName is not ("System.IntPtr" or "System.UIntPtr");
+    }
+
     /// <summary>True when the value's static type is a by-ref-like struct (one that can never be boxed).</summary>
     private static bool IsRefLikeValue(Expression e)
     {
@@ -265,7 +408,11 @@ internal static class ReinterpretFixups
             ?? (UnwrapParens(e) as TypeReferenceExpression)?.Annotation<TypeResolveResult>()?.Type;
         if (DeclaredTypeOf(e) is { } declared && IsRefLikeAstType(declared)) return true;
         if (t is null || t.Kind != TypeKind.Struct) return false;
-        return IsRefLikeDefinition(t.GetDefinition(), 0);
+        if (IsRefLikeDefinition(t.GetDefinition(), 0)) return true;
+        // Annotation-less fallback: a `_pointer` member is the Span<T>._pointer lane-0 carrier
+        // (a ByReference<T>) the lifter emits; `_pointer` is not a user field name on the
+        // surrounding types, and the receiver's declared type does not always resolve here.
+        return UnwrapParens(e) is MemberReferenceExpression { MemberName: "_pointer" };
     }
 
     private static bool IsRefLikeDefinition(ITypeDefinition? def, int depth)
@@ -281,13 +428,16 @@ internal static class ReinterpretFixups
                 || f.ReturnType.Kind == TypeKind.Struct && IsRefLikeDefinition(f.ReturnType.GetDefinition(), depth + 1)));
     }
 
-    private static bool IsRefLikeType(AstType t) => t switch
+    private static bool IsRefLikeType(AstType t)
     {
-        MemberType mt => mt.MemberName is "ByReference" or "Span" or "ReadOnlySpan",
-        SimpleType st => st.Identifier is "ByReference" or "Span" or "ReadOnlySpan",
-        ComposedType ct => IsRefLikeType(ct.BaseType),
-        _ => false,
-    };
+        if (t is ComposedType ct) return IsRefLikeType(ct.BaseType);
+        var text = t.ToString();
+        var genericStart = text.IndexOf('<');
+        if (genericStart >= 0) text = text[..genericStart];
+        var dot = text.LastIndexOf('.');
+        if (dot >= 0) text = text[(dot + 1)..];
+        return text is "ByReference" or "Span" or "ReadOnlySpan";
+    }
 
     /// <summary>True for a type that is a by-ref-like struct in the source itself (<c>System.ByReference&lt;T&gt;</c>).</summary>
     private static bool IsRefLikeAstType(AstType t) => IsRefLikeType(t);
@@ -306,16 +456,23 @@ internal static class ReinterpretFixups
         }
     }
 
-    /// <summary>True for an argument that is a <c>ref</c>/<c>out</c>/<c>in</c> parameter (or a ref local) of struct type.</summary>
-    private static bool IsUnboxableByRefArgument(Expression e)
+    /// <summary>The type a simple identifier or member access was declared with, when its declaration is in the same syntax tree.</summary>
+    private static AstType? DeclaredTypeOf(Expression e)
     {
         e = UnwrapParens(e);
-        if (e.Parent is DirectionExpression) return true;
-        if (e is IdentifierExpression id && id.Parent is not MemberReferenceExpression)
+        if (e is ThisReferenceExpression)
         {
-            // Only a parameter of this body can be judged from syntax alone: a ref local's own type is the same.
+            var owner = e.GetParent<TypeDeclaration>();
+            return owner is null ? null : new SimpleType(owner.Name);
+        }
+        if (e is IdentifierExpression id)
+        {
             for (var n = id.Parent; n is not (null or SyntaxTree); n = n.Parent)
             {
+                if (n is BlockStatement block)
+                    foreach (var decl in block.Statements.OfType<VariableDeclarationStatement>())
+                        if (decl.Variables.Any(v => v.Name == id.Identifier))
+                            return (decl.Type as ComposedType)?.BaseType ?? decl.Type;
                 if (n is not EntityDeclaration owner) continue;
                 var ps = owner switch
                 {
@@ -323,38 +480,39 @@ internal static class ReinterpretFixups
                     DelegateDeclaration d => d.Parameters,
                     _ => null,
                 };
-                if (ps is null) break;
-                foreach (var decl in ps)
-                    if (decl.Name == id.Identifier && decl.ParameterModifier is ReferenceKind.Ref or ReferenceKind.Out or ReferenceKind.In)
-                        return true;
+                if (ps is not null)
+                    foreach (var p in ps)
+                        if (p.Name == id.Identifier) return (p.Type as ComposedType)?.BaseType ?? p.Type;
                 break;
             }
+            return null;
         }
-        return false;
-    }
-
-    /// <summary>The type a simple identifier was declared with, when its declaration is in the same syntax tree.</summary>
-    private static AstType? DeclaredTypeOf(Expression e)
-    {
-        if (UnwrapParens(e) is not IdentifierExpression id) return null;
-        for (var n = id.Parent; n is not (null or SyntaxTree); n = n.Parent)
+        if (e is MemberReferenceExpression mr)
         {
-            if (n is BlockStatement block)
-                foreach (var decl in block.Statements.OfType<VariableDeclarationStatement>())
-                    if (decl.Variables.Any(v => v.Name == id.Identifier))
-                        return (decl.Type as ComposedType)?.BaseType ?? decl.Type;
-            if (n is not EntityDeclaration owner) continue;
-            var ps = owner switch
+            var targetType = DeclaredTypeOf(mr.Target);
+            if (targetType is null) return null;
+            var typeName = SimpleTypeName(targetType);
+            if (typeName is null) return null;
+            var tree = mr.GetParent<SyntaxTree>();
+            if (tree is null) return null;
+            var decl = tree.Descendants.OfType<TypeDeclaration>().FirstOrDefault(t => t.Name == typeName);
+            if (decl is null) return null;
+            foreach (var member in decl.Members)
             {
-                MethodDeclaration m => m.Parameters,
-                DelegateDeclaration d => d.Parameters,
-                _ => null,
-            };
-            if (ps is not null)
-                foreach (var p in ps)
-                    if (p.Name == id.Identifier) return (p.Type as ComposedType)?.BaseType ?? p.Type;
-            break;
+                if (member is PropertyDeclaration prop && prop.Name == mr.MemberName)
+                    return (prop.ReturnType as ComposedType)?.BaseType ?? prop.ReturnType;
+                if (member is FieldDeclaration field && field.Variables.Any(v => v.Name == mr.MemberName))
+                    return (field.ReturnType as ComposedType)?.BaseType ?? field.ReturnType;
+            }
         }
         return null;
     }
+
+    private static string? SimpleTypeName(AstType type) => type switch
+    {
+        SimpleType simple => simple.Identifier,
+        MemberType member => member.MemberName,
+        ComposedType composed => SimpleTypeName(composed.BaseType),
+        _ => null,
+    };
 }

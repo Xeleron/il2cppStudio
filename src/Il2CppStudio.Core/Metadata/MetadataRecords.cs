@@ -65,6 +65,8 @@ public readonly record struct Il2CppTypeDefinition(
     public bool IsBlittable => ((Bitfield >> 4) & 0x1) != 0;
     public bool IsInterface => (Flags & 0x20) != 0; // TypeAttributes.Interface
     public bool HasGeneratedMethods => ((Bitfield >> 19) & 0x1) != 0;
+    /// <summary>Bit 16: the type is a by-ref-like (ref) struct — never boxable, never a generic type argument.</summary>
+    public bool IsByRefLike => ((Bitfield >> 16) & 0x1) != 0;
 
     public static int SizeOf(MetadataVersion v) => 16 * 4 + 8 * 2 + (v.HasTokens ? 8 : 4)   // 88 (v27+) or 84 without token
         + (v.HasCustomAttributeIndex ? 4 : 0)

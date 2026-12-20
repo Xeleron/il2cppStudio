@@ -119,13 +119,6 @@ public sealed class RuntimeHelperMap
                         : $"bounds-checked [rcx+0x{arrayLenOff:X}] array element store with write barrier tail jump", s.Sites);
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsVirtSlotCall(disasm, va, vtableOff))
                 map.Add(va, RuntimeHelperKind.VirtSlotCall, $"Win32 virtual slot invoker (+0x{vtableOff:X})", s.Sites);
-            else if (s.Sites >= 2 && Agrees(s.RdxFromTypeInfo, s, 0.5)
-                     && IsIfaceTailDispatch(disasm, va, ifaceCountOff))
-                // The helper tail-jumps to the resolved implementation, so a used
-                // result (a value-returning interface call) is expected, not excluded.
-                map.Add(va, RuntimeHelperKind.IfaceSlotTailCall,
-                    $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo in rdx, result used at {s.RaxUsedAfter}/{s.Sites}, " +
-                    $"body scans [klass+0x{ifaceCountOff:X}] and tail-jumps through the invoke data", s.Sites);
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsIfaceSlotCall(disasm, va, ifaceCountOff, out var slowLookup))
             {
                 map.Add(va, RuntimeHelperKind.IfaceSlotCall, $"Win32 interface slot invoker (0x{ifaceCountOff:X})", s.Sites);
@@ -139,6 +132,13 @@ public sealed class RuntimeHelperMap
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && IsWin32CastClass(disasm, va))
                 map.Add(va, RuntimeHelperKind.Cast,
                     $"Win32 castclass helper (null-checked typeHierarchyDepth/typeHierarchy walk; {s.RdxFromTypeInfo}/{s.Sites} TypeInfo)", s.Sites);
+            // Win32/64 interface tail dispatch. The ABI-specific Win32 slot/cast helpers above
+            // run first so a returning invoker is classified by its own shape; a true tail helper
+            // (no return, indirect branch through the invoke data) lands here.
+            else if ((abi is Lifting.NativeAbi.Win64 or Lifting.NativeAbi.Win32)
+                     && s.Sites >= 2 && IsIfaceTailDispatch(disasm, va, ifaceCountOff))
+                map.Add(va, RuntimeHelperKind.IfaceSlotTailCall,
+                    $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo, body scans [klass+0x{ifaceCountOff:X}] and tail-jumps through the invoke data", s.Sites);
             else if (Agrees(s.RdxFromTypeInfo, s, abi == Lifting.NativeAbi.Win32 ? 0.3 : 0.4) && Ratio(s.RaxUsedAfter, s) >= 0.8 && s.FollowedByInt3 == 0)
                 map.Add(va, RuntimeHelperKind.Cast, $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo in rdx, result used {s.RaxUsedAfter}/{s.Sites}", s.Sites);
             else if (abi is Lifting.NativeAbi.SysV or Lifting.NativeAbi.Win32 && Agrees(s.RcxFromTypeInfo, s, 0.4) && Ratio(s.RaxUsedAfter, s) >= 0.8 && Ratio(s.RdxFromTypeInfo, s) < 0.1)
@@ -752,9 +752,11 @@ public sealed class RuntimeHelperMap
     /// Interface invoker that dispatches to the method itself: it walks the interface table (<c>[klass+interfaces_count]</c>),
     /// moves <c>this</c>/<c>MethodInfo*</c> into place and tail-jumps, so the body has an indirect branch and no return.
     /// </summary>
-    private static bool IsIfaceTailDispatch(X64Disassembler disasm, ulong va, int ifaceCountOffset)
+    private static bool IsIfaceTailDispatch(X64Disassembler disasm, ulong va, int ifaceCountOffset) =>
+        IsIfaceTailDispatchInstructions(disasm.Disassemble(va, 0x180).Instructions, ifaceCountOffset);
+
+    internal static bool IsIfaceTailDispatchInstructions(IReadOnlyList<Instruction> fn, int ifaceCountOffset)
     {
-        var fn = disasm.Disassemble(va, 0x180).Instructions;
         if (fn.Count is < 10 or > 60) return false;
         var hasIfaceCount = false;
         var hasTailBranch = false;

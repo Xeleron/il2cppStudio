@@ -934,4 +934,16 @@ public sealed class CoroutineTransformTests
         Assert.Contains("object _WarpText_d__ = default(object);", output);
         Assert.DoesNotContain("<WarpText>d__7 _WarpText_d__", output);
     }
+
+    [Theory]
+    // The raw native store to the <>2__current slot (offset 0x18) after an ObjectCreate.
+    [InlineData("mov [rax+18h],rcx", true)]
+    [InlineData("mov [rcx+18H],rax", true)]
+    [InlineData("mov qword ptr [rbx+24],rcx", true)]
+    [InlineData("mov [rax+10h],rcx", false)]
+    [InlineData("mov [rax+28h],rcx", false)]
+    [InlineData("mov rax,rcx", false)]
+    [InlineData("cmp byte ptr [rax+18h],0", true)]
+    public void StoresToCurrentField_MatchesOnlyTheCurrentSlotDisplacement(string asmText, bool expected) =>
+        Assert.Equal(expected, YieldRewriter.StoresToCurrentField(asmText));
 }

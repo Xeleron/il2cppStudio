@@ -41,7 +41,7 @@ public static class CompileHygiene
         {
             switch (n)
             {
-                case ParenthesizedExpression p when p.Parent is IfElseStatement or WhileStatement or DoWhileStatement && p.Role == Roles.Condition:
+                case ParenthesizedExpression p when p.Parent is IfElseStatement or WhileStatement or DoWhileStatement && p.Slot == Slots.Condition:
                     parens.Add(p);
                     break;
                 case ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign } a } s
@@ -180,7 +180,7 @@ public static class CompileHygiene
                     || UsesPointers(vds.Type, null))
                     continue;
                 var variable = vds.Variables.Single();
-                if (variable.Initializer.IsNull || !UsesPointers(variable.Initializer, null)) continue;
+                if (variable.Initializer is null || !UsesPointers(variable.Initializer, null)) continue;
                 var outer = new VariableDeclarationStatement(vds.Type.Clone(), variable.Name);
                 var assignment = new UnsafeStatement
                 {
@@ -265,7 +265,7 @@ public static class CompileHygiene
 
         foreach (var id in ids)
         {
-            if (KnownClashes.TryGetValue(id.Identifier, out var clash)
+            if (!string.IsNullOrEmpty(id.Identifier) && KnownClashes.TryGetValue(id.Identifier, out var clash)
                 && nsSet.Contains(clash.Namespace) && nsSet.Contains(clash.Other)
                 && clash.Namespace is var cns
                 && (id.Annotation<ICSharpCode.Decompiler.Semantics.ResolveResult>()?.Type is not { } it || it.Namespace == cns))
@@ -303,7 +303,7 @@ public static class CompileHygiene
                 ?? (st.Parent is DefaultValueExpression dve && dve.Type == st ? dve.Annotation<ICSharpCode.Decompiler.Semantics.ResolveResult>()?.Type : null)
                 ?? (st.Parent is CastExpression ce && ce.Type == st ? ce.Annotation<ICSharpCode.Decompiler.Semantics.ResolveResult>()?.Type : null)
                 ?? (st.Parent is TypeOfExpression toe && toe.Type == st ? toe.Type.Annotation<TypeResolveResult>()?.Type : null);
-            if (KnownClashes.TryGetValue(st.Identifier, out var clash)
+            if (!string.IsNullOrEmpty(st.Identifier) && KnownClashes.TryGetValue(st.Identifier, out var clash)
                 && nsSet.Contains(clash.Namespace) && nsSet.Contains(clash.Other)
                 && (resolved is null || resolved.Namespace == clash.Namespace))
             {

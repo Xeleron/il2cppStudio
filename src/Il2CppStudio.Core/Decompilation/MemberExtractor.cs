@@ -22,13 +22,17 @@ public static class MemberExtractor
         if (matches.Count != 1) return null;
 
         var result = new SyntaxTree();
-        foreach (var u in tree.Children.OfType<UsingDeclaration>()) result.AddChild((UsingDeclaration)u.Clone(), SyntaxTree.MemberRole);
+        foreach (var u in tree.Children.OfType<UsingDeclaration>()) result.Members.Add((UsingDeclaration)u.Clone());
 
         var method = matches[0];
+        var clone = (MethodDeclaration)method.Clone();
+        // Leading trivia (annotation/coroutine comments) lives on the declaration itself in the current tree model;
+        // the enumerating sibling walk below also picks up any legacy sibling comments.
+        foreach (var trivia in method.LeadingTrivia) clone.AddLeadingTrivia((Trivia)trivia.Clone());
         var leading = new List<Comment>();
         for (var n = method.PrevSibling; n is Comment c; n = n.PrevSibling) leading.Insert(0, c);
-        foreach (var c in leading) result.AddChild((Comment)c.Clone(), Roles.Comment);
-        result.AddChild((MethodDeclaration)method.Clone(), SyntaxTree.MemberRole);
+        foreach (var c in leading) clone.PrependLeadingTrivia((Comment)c.Clone());
+        result.Members.Add(clone);
         return result;
     }
 

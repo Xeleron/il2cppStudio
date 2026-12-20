@@ -73,6 +73,9 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
             : null;
         if (key is { } k)
         {
+            regs.ClearOverlappingPointerSlots(k);
+            if (size != ArgumentLocations.PointerSize && RegisterTracker.IsPointerSlotValue(value))
+                value = new NativeExpr($"{size}-byte store of {value.Describe()}", size <= 4 ? ValueKind.I4 : ValueKind.I8);
             if (value is not StructChunkExpr
                 && slots.TryFind(k, out var existingLocal, out var fieldOffset, out var isMutableLvalue)
                 && isMutableLvalue

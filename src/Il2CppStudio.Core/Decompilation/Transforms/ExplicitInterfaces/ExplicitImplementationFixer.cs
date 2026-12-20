@@ -40,10 +40,10 @@ public static class ExplicitImplementationFixer
                 case IndexerDeclaration dottedIndexer when ExplicitMemberNames.Split(dottedIndexer.Name) is var (dottedIface, dottedName):
                     explicitDecls.Add((dottedIndexer, dottedIface, dottedName));
                     break;
-                case IndexerDeclaration bareIndexer when bareIndexer.Parameters.Count == 0 && !bareIndexer.PrivateImplementationType.IsNull:
+                case IndexerDeclaration bareIndexer when bareIndexer.Parameters.Count == 0 && bareIndexer.PrivateImplementationType is not null:
                     explicitDecls.Add((bareIndexer, bareIndexer.PrivateImplementationType.ToString(), "Item"));
                     break;
-                case PropertyDeclaration bareProperty when bareProperty.Name == "Item" && !bareProperty.PrivateImplementationType.IsNull:
+                case PropertyDeclaration bareProperty when bareProperty.Name == "Item" && bareProperty.PrivateImplementationType is not null:
                     explicitDecls.Add((bareProperty, bareProperty.PrivateImplementationType.ToString(), "Item"));
                     break;
                 case MemberReferenceExpression mr when ExplicitMemberNames.Split(mr.MemberName) is var (iface, name):

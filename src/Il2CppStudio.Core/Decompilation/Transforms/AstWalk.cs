@@ -99,7 +99,7 @@ internal static class AstWalk
                         || td.Name.Contains("DisplayClass", StringComparison.Ordinal))
                         hasCompilerGen = true;
                     break;
-                case BlockStatement bs when !bs.IsNull && bs.Statements.Count > 0
+                case BlockStatement bs when bs is not null && bs.Statements.Count > 0
                     && bs.Parent is MethodDeclaration or ConstructorDeclaration or Accessor or DestructorDeclaration or OperatorDeclaration:
                     if (!hasBodies && !IsStubOnly(bs))
                         hasBodies = true;
@@ -131,7 +131,7 @@ internal static class AstWalk
         if (first is null) return true;
         if (first != bs.Statements.LastOrDefault()) return false;
         if (first is ThrowStatement { Expression: NullReferenceExpression }) return true;
-        return first is ReturnStatement r && (r.Expression.IsNull || r.Expression is NullReferenceExpression or DefaultValueExpression);
+        return first is ReturnStatement r && (r.Expression is null || r.Expression is NullReferenceExpression or DefaultValueExpression);
     }
 
     public static List<T> Collect<T>(AstNode root) where T : AstNode

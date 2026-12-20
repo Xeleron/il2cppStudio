@@ -305,9 +305,13 @@ public sealed class SharedIrPassesTests
         Assert.False(RuntimeHelperMap.IsWin64MemZeroThunk(reader, imageBase + 0x100, imageBase + 0x180));
     }
 
-    private sealed class TestCodeBinaryImage(ulong imageBase, byte[] data) : IBinaryImage
+    private sealed class TestCodeBinaryImage(ulong imageBase, byte[] data, bool withWritableData = false) : IBinaryImage
     {
-        private readonly List<BinarySection> _sections = [new(".text", 0, (ulong)data.Length, 0, (uint)data.Length, IsExecutable: true, IsWritable: false, IsReadable: true)];
+        private readonly List<BinarySection> _sections =
+        [
+            new(".text", 0, (ulong)data.Length, 0, (uint)data.Length, IsExecutable: true, IsWritable: false, IsReadable: true),
+            .. (withWritableData ? new[] { new BinarySection(".data", 0x100, 0x50000, 0, 0, IsExecutable: false, IsWritable: true, IsReadable: true) } : []),
+        ];
         public string Path => "memzero.dll";
         public BinaryFormat Format => BinaryFormat.PE;
         public CpuArchitecture Architecture => CpuArchitecture.X64;
@@ -318,6 +322,153 @@ public sealed class SharedIrPassesTests
         public bool TryRvaToFileOffset(ulong rva, out long fileOffset) => SectionMath.TryRvaToOffset(_sections, rva, out fileOffset);
         public bool TryFileOffsetToRva(long fileOffset, out ulong rva) => SectionMath.TryOffsetToRva(_sections, fileOffset, out rva);
         public void Dispose() { }
+    }
+
+    [Theory]
+    [InlineData("same-receiver", true, true)]
+    [InlineData("different-receiver", false, false)]
+    [InlineData("partial-overwrite", false, true)]
+    [InlineData("truncated-spill", false, true)]
+    [InlineData("missing-register", true, false)]
+    [InlineData("unseen-predecessor", false, false)]
+    public void DispatchMarkers_RequireAnExactSpillAndAgreementAtTheNativeJoin(string variant, bool slotProven, bool registerProven)
+    {
+        const ulong imageBase = 0x1000;
+        var stores = variant == "truncated-spill" ? "4089442418EB0A4089542418" : "4889442418EB0A4889542418";
+        var code = Convert.FromHexString("85C97407" + stores
+            + (variant == "partial-overwrite" ? "C644241C00" : "0F1F440000") + "488B5C24184C89D1FFE3");
+        using var img = new TestCodeBinaryImage(imageBase, code);
+        var registration = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < imageBase + (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            instructions.Add(ins);
+        }
+
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, registration);
+            var module = new ModuleDefinition("DispatchFixture", KnownCorLibs.SystemRuntime_v8_0_0_0);
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, module.CorLibTypeFactory) { RspDelta = 32 };
+            var slots = new StructSlotTable(regs);
+            var writer = new OperandWriter(regs, slots, null!);
+            var reader = new OperandReader(regs, slots, null!, null!, module.CorLibTypeFactory);
+            var ctx = new EmitContext(body.Instructions, module, null!);
+            var receiver = regs.NewLocal(module.CorLibTypeFactory.Object);
+            var changedReceiver = variant == "different-receiver" ? regs.NewLocal(receiver.VariableType) : receiver;
+            var left = graph.Blocks.Single(block => block.Va == imageBase + 4);
+            var right = graph.Blocks.Single(block => block.Va == imageBase + 11);
+            var join = graph.Blocks.Single(block => block.Va == imageBase + 21);
+            var usage = new MetadataUsage(0, MetadataUsageKind.TypeInfo, 6);
+            var marker = new MarkerExpr(MarkerKind.VTableEntry, 2, "dispatch entry", new LocalExpr(receiver), usage);
+
+            Assert.Equal(2, join.Predecessors.Count);
+            writer.Write(ctx, instructions[left.Start], marker);
+            regs.Set(Register.R10, marker);
+            regs.SpillLiveOut(ctx, left);
+            if (variant != "unseen-predecessor")
+            {
+                regs.EnterBlock(right, false);
+                var other = new MarkerExpr(MarkerKind.VTableEntry, 2, "dispatch entry", new LocalExpr(changedReceiver), usage);
+                writer.Write(ctx, instructions[right.Start], other);
+                if (variant == "partial-overwrite")
+                    writer.Write(ctx, instructions[right.Start + 1], new ConstExpr(0, ValueKind.I4));
+                if (variant != "missing-register") regs.Set(Register.R10, other);
+                regs.SpillLiveOut(ctx, right);
+            }
+            regs.EnterBlock(join, false);
+
+            Assert.Equal(slotProven, reader.Read(instructions[join.Start], 1) is MarkerExpr);
+            Assert.Equal(registerProven, regs.Get(Register.R10) is MarkerExpr);
+            Assert.IsNotType<MarkerExpr>(reader.ReadStack(regs.SlotKey(24), 4));
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData("backedge", true)]
+    [InlineData("definition", false)]
+    [InlineData("unknown-entry", false)]
+    [InlineData("missing-register", false)]
+    [InlineData("dynamic-marker", false)]
+    public void EntryMethodInfo_RequiresProofAcrossAnUnliftedPredecessor(string path, bool preservesMarker)
+    {
+        var module = CreateScratchModule(out _, out _, out _);
+        var body = new CilMethodBody();
+        var ctx = new EmitContext(body.Instructions, module, null!);
+        var regs = new RegisterTracker(body, module.CorLibTypeFactory);
+        var entry = new NativeBlock();
+        var unseen = new NativeBlock();
+        var join = new NativeBlock();
+        const Register register = Register.R13;
+        join.LiveIn.Add(register);
+        entry.LiveOut.Add(register);
+        join.Predecessors.AddRange([entry, unseen]);
+        if (path != "unknown-entry") unseen.Predecessors.Add(join);
+        if (path == "definition") unseen.Def.Add(register);
+        if (path == "missing-register")
+        {
+            var otherEntry = new NativeBlock();
+            join.Predecessors.Add(otherEntry);
+            regs.SpillLiveOut(ctx, otherEntry);
+        }
+
+        var marker = new MarkerExpr(MarkerKind.MethodInfo, 1, "method") { IsEntryMethodInfo = path != "dynamic-marker" };
+        regs.Set(register, marker);
+        regs.SpillLiveOut(ctx, entry);
+        regs.EnterBlock(join, false);
+
+        Assert.Equal(preservesMarker, ReferenceEquals(regs.Get(register), marker));
+    }
+
+    [Theory]
+    [InlineData("exact", true)]
+    [InlineData("wrong-bit-mask", false)]
+    [InlineData("non-image-base", false)]
+    [InlineData("live-result", false)]
+    [InlineData("live-flags", false)]
+    [InlineData("non-runtime-data", false)]
+    public void BlockGraph_ElidesOnlyOwnedInlineCardMarking(string variant, bool elides)
+    {
+        const ulong imageBase = 0x1000;
+        var code = Convert.FromHexString(
+            (variant == "non-image-base" ? "488D3DFAFFFFFF" : "488D3DF9FFFFFF")
+            + "48894310833DEE00000000743E4C8D431049C1E80C4181E0FFFF1F00418BD048C1EA064183E0"
+            + (variant == "wrong-bit-mask" ? "1F" : "3F")
+            + "0F0D8CD70002000090488B84D700020000488BC84C0FABC1F0480FB18CD70002000075E5"
+            + (variant switch { "live-result" => "488BC2C3", "live-flags" => "0F94C033C0C3", _ => "33C0C3" }));
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < imageBase + (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            instructions.Add(ins);
+        }
+
+        using var img = new TestCodeBinaryImage(imageBase, code, withWritableData: variant != "non-runtime-data");
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg);
+            Assert.Equal(elides ? 1 : 0, graph.ElidedGuards);
+            Assert.DoesNotContain(1, graph.Elided);
+            Assert.Equal(elides, graph.Elided.Contains(instructions.FindIndex(ins => ins.Mnemonic == Mnemonic.Cmpxchg)));
+            if (elides) Assert.Single(graph.Blocks);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
     }
 
     [Fact]
@@ -557,6 +708,274 @@ public sealed class SharedIrPassesTests
         var code = Convert.FromHexString("40534883EC20498BD8498BC0" + exchange + "480F45D8E8E6FFFFFF488BC34883C4205BC3");
 
         Assert.Equal(matches ? 0x1000UL : (ulong?)null, RuntimeHelperMap.ReferenceCompareExchangeBarrier(code, 0x1000));
+    }
+
+    [Fact]
+    public void InternalCallSignatures_SplitParameters_HandlesNestedGenericsAndReferences()
+    {
+        var parts = InternalCallSignatures.SplitParameters(
+            "System.Collections.Generic.List<int>, ref UnityEngine.Vector3, System.Func<int, string>");
+        Assert.Equal(3, parts.Count);
+        Assert.Equal("System.Collections.Generic.List<int>", parts[0]);
+        Assert.Equal("ref UnityEngine.Vector3", parts[1]);
+        Assert.Equal("System.Func<int, string>", parts[2]);
+        Assert.Empty(InternalCallSignatures.SplitParameters("void"));
+        Assert.Empty(InternalCallSignatures.SplitParameters(""));
+    }
+
+    [Fact]
+    public void BlockGraph_RegisterTailCandidate_AllowsCalleeSavedRestoresBeforeJmp()
+    {
+        var code = Convert.FromHexString("4883C4205BFFE0"); // add rsp,20h; pop rbx; jmp rax
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            instructions.Add(ins);
+        }
+        using var img = new TestCodeBinaryImage(0x1000, code);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg);
+            Assert.True(graph.IsRegisterTailCandidate(instructions.Count - 1));
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Fact]
+    public void BlockGraph_PreElidedInstructionsAndGuardsAreRecorded()
+    {
+        var code = Convert.FromHexString("90C3"); // nop; ret
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            instructions.Add(ins);
+        }
+        using var img = new TestCodeBinaryImage(0x1000, code);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var graph = new BlockGraph(instructions, reg, preElided: new HashSet<int> { 0 }, preElidedGuards: 1);
+        Assert.Contains(0, graph.Elided);
+        Assert.Equal(1, graph.ElidedGuards);
+    }
+
+    [Theory]
+    [InlineData(MetadataUsageKind.MethodRef, 2, 1, "", true)]
+    [InlineData(MetadataUsageKind.MethodDef, 2, 1, "", false)]
+    [InlineData(MetadataUsageKind.MethodRef, 1, 1, "", false)]
+    [InlineData(MetadataUsageKind.MethodRef, 2, 2, "", false)]
+    [InlineData(MetadataUsageKind.MethodRef, 2, 1, "4C8B4424504D8BCC488B542448", true)]
+    [InlineData(MetadataUsageKind.MethodRef, 2, 1, "4C8BC189D1", false)]
+    public void StackMethodInfoJoinRequiresDistinctExactSpecsForOneDefinition(MetadataUsageKind kind, int spec, int definition, string setup, bool expected)
+    {
+        var code = Convert.FromHexString("85C07409488B0D10000000EB07488B0D18000000" + setup + "48894C2440E802000000C3");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length) instructions.Add(decoder.Decode());
+        using var img = new TestCodeBinaryImage(0x1000, code);
+        var registration = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var graph = new BlockGraph(instructions, registration);
+        var join = Assert.Single(graph.Blocks, block => block.Predecessors.Count == 2);
+        var usages = new Dictionary<ulong, MetadataUsage>
+        {
+            [0x1B] = new(0x1B, MetadataUsageKind.MethodRef, 1),
+            [0x2C] = new(0x2C, kind, spec),
+        };
+
+        Assert.Equal(expected, LifterDriver.HasDistinctMethodInfoInputs(graph, join, usages, index => index == 1 ? 1 : definition));
+    }
+
+    [Theory]
+    [InlineData("488BCE", 1, Register.R8, 1, true)]
+    [InlineData("4C8BC1", 1, Register.R8, 1, false)]
+    [InlineData("488BCE", 2, Register.R8, 1, false)]
+    [InlineData("488BCE", 1, Register.R9, 1, false)]
+    [InlineData("488BCE", 1, Register.R8, 2, false)]
+    public void TerminalRegisterMethodInfoJoinPreservesDistinctReachableSpecs(string setup, int targetDefinition,
+        Register infoRegister, int laterDefinition, bool expected)
+    {
+        var code = Convert.FromHexString("85C074104C8B0510000000" + setup + "E80D000000C34C8B0518000000EBEE");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length) instructions.Add(decoder.Decode());
+        using var img = new TestCodeBinaryImage(0x1000, code);
+        var registration = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, registration);
+            var join = Assert.Single(graph.Blocks, block => block.Predecessors.Count == 2);
+            Assert.Contains(join.Predecessors, block => block.Start > join.Start);
+            var usages = new Dictionary<ulong, MetadataUsage>
+            {
+                [0x1B] = new(0x1B, MetadataUsageKind.MethodRef, 1),
+                [0x33] = new(0x33, MetadataUsageKind.MethodRef, 2),
+            };
+            Assert.Equal(expected, LifterDriver.HasDistinctMethodInfoInputs(graph, join, usages,
+                index => index == 1 ? 1 : laterDefinition, target => target == 32 ? (targetDefinition, infoRegister) : null));
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData("741385C0741A4C8B0510000000488BCEE80D000000488B5C24304883C4205FC34C8B0518000000EBE4", true)]
+    [InlineData("741385C074124C8B0510000000488BCEE80D00000031C0C34C8B0518000000EBEC", false)]
+    public void TerminalRegisterMethodInfoJoinAllowsOnlyReturnRestoresInSharedExit(string bytes, bool expected)
+    {
+        var code = Convert.FromHexString(bytes);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length) instructions.Add(decoder.Decode());
+        using var img = new TestCodeBinaryImage(0x1000, code);
+        var registration = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, registration);
+            var call = Assert.Single(instructions, ins => ins.FlowControl == FlowControl.Call);
+            var join = Assert.Single(graph.Blocks, block => block.Va == 13);
+            Assert.Equal(2, join.Predecessors.Count);
+            var exit = Assert.Single(join.Successors);
+            Assert.Equal(call.NextIP, exit.Va);
+            Assert.Equal(2, exit.Predecessors.Count);
+            var addresses = instructions.Where(ins => ins.IsIPRelativeMemoryOperand).Select(ins => ins.IPRelativeMemoryAddress).ToArray();
+            var usages = new Dictionary<ulong, MetadataUsage>
+            {
+                [addresses[0]] = new(addresses[0], MetadataUsageKind.MethodRef, 1),
+                [addresses[1]] = new(addresses[1], MetadataUsageKind.MethodRef, 2),
+            };
+            Assert.Equal(expected, LifterDriver.HasDistinctMethodInfoInputs(graph, join, usages,
+                _ => 1, target => target == call.NearBranchTarget ? (1, Register.R8) : null));
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData("4533FF85C0740B4C8BF941BF00000000EBF14D85FFC3", true)]
+    [InlineData("4533FF85C0740B4C8BF96641BF000090EBF14D85FFC3", false)]
+    [InlineData("85C074034533FF4D85FFC3", false)]
+    [InlineData("4533FFE8100000004D85FFC3", true)]
+    [InlineData("4533FFFFD04D85FFC3", true)]
+    [InlineData("4533FFE8FCFFFFFF4D85FFC3", false)]
+    [InlineData("4533FF41FFE74D85FFC3", false)]
+    public void NativeRegisterZeroProofChecksEveryRawPredecessor(string bytes, bool expected)
+    {
+        var code = Convert.FromHexString(bytes);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length) instructions.Add(decoder.Decode());
+        using var img = new TestCodeBinaryImage(0x1000, code);
+        var registration = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, registration);
+            var test = instructions.FindIndex(ins => ins.Mnemonic == Mnemonic.Test && ins.Op0Register == Register.R15);
+            Assert.True(test > 0);
+            Assert.Equal(expected, new NativeRegisterZeroProof(graph).IsZeroBefore(test, Register.R15));
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Fact]
+    public void BlockGraph_SharesCallRegisterEffectsBetweenBlockAndInstructionLiveness()
+    {
+        var code = Convert.FromHexString("9031D2E810000000C3");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length) instructions.Add(decoder.Decode());
+        using var img = new TestCodeBinaryImage(0x1000, code);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var callReads = 0;
+        var graph = new BlockGraph(instructions, reg, returnReg: Register.RAX, callReads: _ =>
+        {
+            callReads++;
+            return [Register.RCX];
+        });
+        var block = graph.Blocks[0];
+
+        Assert.Equal(1, callReads);
+        Assert.Contains(Register.RCX, block.Use);
+        Assert.DoesNotContain(Register.RDX, block.Use);
+        Assert.True(graph.IsLiveAfter(block, 0, Register.RCX));
+        Assert.False(graph.IsLiveAfter(block, 0, Register.RDX));
+    }
+
+    [Fact]
+    public void BlockGraph_TracksLogicalIndexAfterJumpTableSetupIsElided()
+    {
+        const ulong imageBase = 0x1000;
+        const int tableOffset = 25;
+        var code = Convert.FromHexString("83F901771390488D150C0000004863048A4801D0FFE0C3C3C3FDFFFFFFFEFFFFFF");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < imageBase + tableOffset) instructions.Add(decoder.Decode());
+        using var img = new TestCodeBinaryImage(imageBase, code);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var graph = new BlockGraph(instructions, reg, returnReg: Register.None);
+        var jumpTable = Assert.Single(graph.JumpTables).Value;
+        var block = Assert.IsType<NativeBlock>(graph.BlockAt(imageBase + 5));
+
+        Assert.Equal(new[] { imageBase + 22, imageBase + 23 }, jumpTable.Targets);
+        Assert.Contains(Register.RCX, block.Use);
+        Assert.True(graph.IsLiveAfter(block, block.Start, Register.RCX));
+        Assert.False(graph.IsLiveAfter(block, block.Start, Register.RAX));
+        Assert.False(graph.IsLiveAfter(block, block.Start, Register.RDX));
+    }
+
+    [Fact]
+    public void LiftedBodyRepair_AnchorsEveryDanglingLabelInstance()
+    {
+        var body = new CilMethodBody();
+        var first = new CilInstructionLabel();
+        var second = new CilInstructionLabel();
+        body.Instructions.Add(CilOpCodes.Br, first);
+        body.Instructions.Add(CilOpCodes.Br, second);
+
+        Assert.Equal(2, LiftedBodyRepair.AnchorDanglingLabels(body));
+        Assert.NotNull(first.Instruction);
+        Assert.NotNull(second.Instruction);
+        Assert.Same(first.Instruction, second.Instruction);
+        Assert.Contains(first.Instruction!, body.Instructions);
+        body.VerifyLabels();
+    }
+
+    [Fact]
+    public void LiftedBodyRepair_AnchorsDanglingSwitchLabels()
+    {
+        var body = new CilMethodBody();
+        var target = body.Instructions.Add(CilOpCodes.Nop);
+        var valid = new CilInstructionLabel { Instruction = target };
+        var dangling = new CilInstructionLabel();
+        var cases = new List<ICilLabel> { valid, dangling };
+        body.Instructions.Add(CilOpCodes.Switch, cases);
+        body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(1, LiftedBodyRepair.AnchorDanglingLabels(body));
+        Assert.Same(valid.Instruction, target);
+        Assert.NotNull(dangling.Instruction);
+        Assert.Contains(dangling.Instruction!, body.Instructions);
+        body.VerifyLabels();
     }
 
     [Fact]

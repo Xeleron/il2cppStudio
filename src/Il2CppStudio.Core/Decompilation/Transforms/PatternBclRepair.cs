@@ -124,7 +124,18 @@ internal static class PatternBclRepair
             var member = parentInv?.Annotation<InvocationResolveResult>()?.Member
                 ?? mr.Annotation<MemberResolveResult>()?.Member;
             if (member is null || member.DeclaringTypeDefinition is not { } declTd) continue;
-            var enclosingTd = mr.GetParent<TypeDeclaration>()?.GetSymbol() as ITypeDefinition;
+            if (member is IField { IsConst: true } obsoleteField
+                && obsoleteField.DeclaringTypeDefinition is { Kind: TypeKind.Enum }
+                && obsoleteField.GetAttributes().Any(a => a.AttributeType.FullName == "System.ObsoleteAttribute"
+                    && a.FixedArguments.Count() >= 2 && a.FixedArguments.ElementAt(1).Value is true)
+                && obsoleteField.GetConstantValue() is { } constant)
+            {
+                mr.ReplaceWith(new CastExpression(astBuilder.ConvertType(obsoleteField.DeclaringType),
+                    new PrimitiveExpression(constant)));
+                continue;
+            }
+            var enclosingTd = mr.GetParent<TypeDeclaration>()?.GetSymbol() as ITypeDefinition
+                ?? (mr.GetParent<EntityDeclaration>()?.GetSymbol() as IMember)?.DeclaringTypeDefinition;
             if (enclosingTd is null) continue;
 
             // Module instances can differ for the same assembly (a reference copy versus the decompiled module), so

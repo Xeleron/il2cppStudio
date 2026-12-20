@@ -18,12 +18,12 @@ internal static class StateMachineImplementationFixer
             var isAsync = iface.EndsWith("IAsyncStateMachine", StringComparison.Ordinal);
             foreach (var m in type.Members.OfType<MethodDeclaration>())
             {
-                if (m.Name == "MoveNext" && m.Parameters.Count == 0 && m.PrivateImplementationType.IsNull)
+                if (m.Name == "MoveNext" && m.Parameters.Count == 0 && m.PrivateImplementationType is null)
                 {
                     m.Modifiers = Modifiers.Public;
                     continue;
                 }
-                if (!(isAsync && m.Name == "SetStateMachine") || !m.PrivateImplementationType.IsNull
+                if (!(isAsync && m.Name == "SetStateMachine") || m.PrivateImplementationType is not null
                     || (m.Modifiers & Modifiers.Public) != 0) continue;
                 m.Modifiers = Modifiers.None;
                 m.PrivateImplementationType = ExplicitMemberNames.QualifiedType(iface);

@@ -153,9 +153,17 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 return HelperOutcome.Handled;
             }
             case RuntimeHelperKind.ObjectNew when TypeOf(rcx) is { } t:
+            {
+                var definition = TypeDefOf(rcx);
+                if (!CanNameAllocation(definition, module))
+                {
+                    ctx.Native($"il2cpp_codegen_object_new({t.FullName})");
+                    return Result(ctx, module.CorLibTypeFactory.Int64);
+                }
                 regs.ClobberVolatiles(CallEmitter.Volatile);
-                regs.Set(Register.RAX, new NewObjExpr(t, TypeDefOf(rcx), regs));
+                regs.Set(Register.RAX, new NewObjExpr(t, definition, regs));
                 return HelperOutcome.Handled;
+            }
             case RuntimeHelperKind.ArrayNew when TypeOf(rcx) is SzArrayTypeSignature arr:
                 Expr.EmitAs(ctx, rdx, module.CorLibTypeFactory.Int32);
                 ctx.IL.Add(CilOpCodes.Newarr, Expr.TypeToken(arr.BaseType));
@@ -274,6 +282,10 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
             : null;
 
     private TypeDefinition? TypeDefOf(Expr e) => e is MarkerExpr { Marker: MarkerKind.TypeInfo } m ? stubs.GetTypeDef(m.Index) : null;
+
+    internal static bool CanNameAllocation(TypeDefinition? type, ModuleDefinition module) =>
+        type?.DeclaringModule == module
+        || type is not { DeclaringType: not null } || type.Name?.ToString().StartsWith('<') != true;
 
     /// <summary>When IL2CPP passes an internal <c>il2cpp_defaults.*_class</c> global not in metadata usages, infer T from the stack slot/value.</summary>
     private TypeSignature? InferBoxType(Expr pointer)

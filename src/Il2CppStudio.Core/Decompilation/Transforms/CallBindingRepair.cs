@@ -167,21 +167,35 @@ internal static class CallBindingRepair
         {
             if (method.GetSymbol() is not IMethod
                 { IsStatic: true, Accessibility: Accessibility.Private, ReturnType: { } returnType }
-                || method.Body.IsNull || returnType.GetDefinition() is not { } definition
+                    symbol
+                || method.Body is null || returnType.GetDefinition() is not { } definition
                 || !definition.IsByRefLike && definition.ReflectionName is not ("System.Span`1" or "System.ReadOnlySpan`1"))
                 continue;
-            foreach (var parameter in method.Parameters)
+            foreach (var (parameter, index) in method.Parameters.Select((parameter, index) => (parameter, index)))
             {
-                if (parameter.ParameterModifier != ReferenceKind.Ref || parameter.IsScopedRef
-                    || !NativeEscapeSanitizer.IsIntegralPrimitive(parameter.Type))
+                if (parameter.ParameterModifier != ReferenceKind.Ref || parameter.IsScopedRef)
                     continue;
+                var integral = NativeEscapeSanitizer.IsIntegralPrimitive(parameter.Type);
+                if (!integral && (index >= symbol.Parameters.Count
+                    || (symbol.Parameters[index].Type is ByReferenceType reference ? reference.ElementType : symbol.Parameters[index].Type)
+                        is not { Kind: TypeKind.Struct })) continue;
                 var uses = AstWalk.Collect<IdentifierExpression>(method.Body, id => id.Identifier == parameter.Name);
-                if (uses.Count != 0 && uses.All(id => id.Parent is BinaryOperatorExpression or AssignmentExpression
-                    or CastExpression or UnaryOperatorExpression
-                    { Operator: UnaryOperatorType.Plus or UnaryOperatorType.Minus or UnaryOperatorType.BitNot }))
+                if (uses.Count != 0 && uses.All(id => integral ? IsValueUse(id) : IsValueOnlyFieldUse(id)))
                     parameter.IsScopedRef = true;
             }
         }
+
+        static bool IsValueUse(Expression value) => value.Parent is BinaryOperatorExpression or AssignmentExpression
+            or CastExpression or UnaryOperatorExpression
+            { Operator: UnaryOperatorType.Plus or UnaryOperatorType.Minus or UnaryOperatorType.BitNot };
+
+        static bool IsValueOnlyFieldUse(IdentifierExpression receiver) =>
+            receiver.Parent is MemberReferenceExpression member && member.Target == receiver
+            && member.GetSymbol() is IField { IsStatic: false, DeclaringType.Kind: TypeKind.Struct } field
+            && field.ReturnType.GetDefinition()?.KnownTypeCode is KnownTypeCode.Byte or KnownTypeCode.SByte
+                or KnownTypeCode.Int16 or KnownTypeCode.UInt16 or KnownTypeCode.Int32 or KnownTypeCode.UInt32
+                or KnownTypeCode.Int64 or KnownTypeCode.UInt64
+            && IsValueUse(member);
     }
 
     public static void RestoreDelegateReceivers(SyntaxTree tree)
@@ -267,14 +281,24 @@ internal static class CallBindingRepair
                 || method.Name != target.MemberName)
                 continue;
 
-            if (target.TypeArguments.Count == 0 && method.TypeArguments.Count > 0
-                && method.TypeArguments.All(t => t.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter)
-                    && !t.ReflectionName.Contains("<>f__AnonymousType", StringComparison.Ordinal))
+            if (target.TypeArguments.Count == 0
                 && (call.Arguments.Any(arg => arg.Annotation<MethodGroupResolveResult>() is not null)
                     || HasUninferableTypeParameter(method, call)))
             {
-                foreach (var type in method.TypeArguments)
-                    target.TypeArguments.Add(typeBuilder.ConvertType(type));
+                // The syntax-resolved method may carry only the open definition's type
+                // parameters (the lifter's CallInstruction knows the exact instantiation
+                // from the IL): prefer whichever source yields concrete arguments,
+                // since an untyped lambda cannot witness them.
+                var spellingSource = method.TypeArguments.Count > 0
+                    && method.TypeArguments.All(t => t.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter)
+                        && !t.ReflectionName.Contains("<>f__AnonymousType", StringComparison.Ordinal))
+                    ? method
+                    : call.Annotations.OfType<CallInstruction>().FirstOrDefault()?.Method;
+                if (spellingSource is { TypeArguments.Count: > 0 })
+                {
+                    foreach (var type in spellingSource.TypeArguments)
+                        target.TypeArguments.Add(typeBuilder.ConvertType(type));
+                }
             }
 
             var count = call.Arguments.Count;
@@ -407,8 +431,6 @@ internal static class CallBindingRepair
         }
     }
 
-    /// <summary>True when a generic method has a type parameter whose only corresponding arguments are
-    /// typeless (<c>null</c> / untyped <c>default</c>) or omitted, so C# type inference fails (CS0411).</summary>
     private static bool HasUninferableTypeParameter(IMethod method, InvocationExpression call)
     {
         if (method.MemberDefinition is not IMethod def || def.TypeParameters.Count == 0) return false;
@@ -431,8 +453,19 @@ internal static class CallBindingRepair
             if (param is null) continue;
             while (argExpr is ParenthesizedExpression pe) argExpr = pe.Expression;
             if (argExpr is DirectionExpression de) argExpr = de.Expression;
-            if (argExpr is NullReferenceExpression or DefaultValueExpression { Type.IsNull: true }
+            if (argExpr is NullReferenceExpression or DefaultValueExpression { Type: null }
                 or OutVarDeclarationExpression) continue;
+            // An anonymous function with no explicit parameter types cannot witness the
+            // delegate type's arguments for inference (CS0411): ILSpy spells lambdas as
+            // LambdaExpression and block-bodied anonymous methods as
+            // AnonymousMethodExpression — both must count as non-witnessing.
+            if (argExpr is AnonymousMethodExpression anonymousMethod
+                && anonymousMethod.Parameters.All(parameter => parameter.Type is null)
+                && param.Type.GetDelegateInvokeMethod()?.ReturnType.IsKnownType(KnownTypeCode.Void) == true)
+                continue;
+            if (argExpr is LambdaExpression lambda && lambda.Parameters.All(parameter => parameter.Type is null)
+                && param.Type.GetDelegateInvokeMethod()?.ReturnType.IsKnownType(KnownTypeCode.Void) == true)
+                continue;
             MarkReferencedMethodTypeParameters(param.Type, inferred);
         }
         return inferred.Any(static ok => !ok);

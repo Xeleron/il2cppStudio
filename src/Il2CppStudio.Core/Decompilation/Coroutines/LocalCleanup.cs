@@ -55,7 +55,7 @@ public static class LocalCleanup
         foreach (var decl in body.Descendants.OfType<VariableDeclarationStatement>().Where(d => d.Variables.Count == 1).ToList())
         {
             var v = decl.Variables.Single();
-            if (v.Initializer.IsNull || decl.NextSibling is not Statement next) continue;
+            if (v.Initializer is null || decl.NextSibling is not Statement next) continue;
             var uses = body.Descendants.OfType<IdentifierExpression>().Where(i => i.Identifier == v.Name).ToList();
             if (uses.Count != 1 || !uses[0].Ancestors.Contains(next)) continue;
             // Everything in the next statement other than the temp must be pure: then evaluating the initializer at the
@@ -77,7 +77,7 @@ public static class LocalCleanup
         IfElseStatement i => ConditionTools.IsPure(i.Condition),
         WhileStatement w => ConditionTools.IsPure(w.Condition),
         YieldReturnStatement y => ConditionTools.IsPure(y.Expression),
-        ReturnStatement r => r.Expression.IsNull || ConditionTools.IsPure(r.Expression),
+        ReturnStatement r => r.Expression is null || ConditionTools.IsPure(r.Expression),
         _ => false,
     };
 

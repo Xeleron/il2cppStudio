@@ -49,13 +49,46 @@ public sealed class CallEmitter(
     {
         if (methodIndex < 0 && specIndex >= 0 && specIndex < reg.MethodSpecs.Count) methodIndex = reg.MethodSpecs[specIndex].MethodDefinitionIndex;
         if ((uint)methodIndex >= (uint)md.Methods.Length) return false;
-        specIndex = ExactInstantiation(methodIndex, specIndex);
+        specIndex = ExactInstantiation(methodIndex, specIndex, out var methodInfo);
         var target = stubs.MethodRefFor(module, methodIndex, specIndex);
         if (target is null) return false;
-        if (interfaceType is not null)
-            target = new MemberReference(new TypeSpecification(interfaceType), target.Name, target.Signature as MethodSignature);
         var shape = MethodShape.Create(md, reg, stubs, mem, module, methodIndex, specIndex,
             classArgsOverride: interfaceType?.TypeArguments.ToArray());
+        var exactRgctxSignature = false;
+        // A closed instantiation argument equal to the declared constraint bound of the
+        // parameter it fills is the canonical shared spec's placeholder, not a concrete
+        // choice: it must not lock in via the exact path either, since receiver rebinding
+        // (or the caller's own parameter) is the evidence that recovers the real argument.
+        bool HasBoundErasure(int containerIndex, TypeSignature[] args) =>
+            args.Select((arg, i) => mem.IsConstraintBoundErasure(arg, containerIndex, i)).Any(b => b);
+        var declaringContainer = (uint)methodIndex < (uint)md.Methods.Length
+            ? md.TypeDefinitions[md.Methods[methodIndex].DeclaringType].GenericContainerIndex : -1;
+        var methodContainer = (uint)methodIndex < (uint)md.Methods.Length ? md.Methods[methodIndex].GenericContainerIndex : -1;
+        if (interfaceType is null && ArgumentLocations.Abi == NativeAbi.Win64
+            && mem.CloseRgctxCall(methodInfo, methodIndex, CurrentTypeDef) is { } closed
+            // An erased argument in the closed instantiation (canonical object spec) must not
+            // lock in via the exact path: receiver rebinding below can still recover it.
+            && !closed.Class.Any(MemoryResolver.IsErasedArgumentAllowCallerParameters) && !closed.Method.Any(MemoryResolver.IsErasedArgumentAllowCallerParameters)
+            && !HasBoundErasure(declaringContainer, closed.Class) && !HasBoundErasure(methodContainer, closed.Method)
+            && (target is MethodSpecification inst ? inst.Method : target) is IMethodDefOrRef declaration)
+        {
+            var candidate = MethodShape.Create(md, reg, stubs, mem, module, methodIndex, specIndex,
+                classArgsOverride: closed.Class, methodArgsOverride: closed.Method);
+            var owner = closed.Class.Length > 0 ? stubs.TypeRefFor(module, md.Methods[methodIndex].DeclaringType) : null;
+            if ((closed.Class.Length == 0 || owner is not null) && SameWin64CallLayout(shape, candidate))
+            {
+                var rebound = owner is null ? declaration
+                    : new MemberReference(new TypeSpecification(new GenericInstanceTypeSignature(owner,
+                        candidate.DeclaringIsValueType, closed.Class)), declaration.Name, declaration.Signature);
+                target = closed.Method.Length == 0 ? rebound
+                    : new MethodSpecification(rebound, new GenericInstanceMethodSignature(closed.Method));
+                shape = candidate;
+                exactRgctxSignature = true;
+            }
+
+        }
+        if (interfaceType is not null)
+            target = new MemberReference(new TypeSpecification(interfaceType), target.Name, target.Signature as MethodSignature);
         shape.EnsureAbiSupported(mem);
         ArgumentLocations.Layout(shape.FloatLayout(mem),
             ArgumentLocations.Abi == NativeAbi.SysV ? shape.SysVLayout(mem) : null,
@@ -68,7 +101,7 @@ public sealed class CallEmitter(
         var stackOwner = thisValue is StackAddrPlaceholder stack
             && target.DeclaringType is TypeSpecification { Signature: GenericInstanceTypeSignature sharedOwner }
             ? binder.CopiedGenericOwner(stack.Key, sharedOwner) : null;
-        if (interfaceType is null && (RebindReceiverGeneric(ref target, ref shape, thisValue, md, reg, stubs, mem, module, methodIndex, specIndex, stackOwner)
+        if (interfaceType is null && !exactRgctxSignature && (RebindReceiverGeneric(ref target, ref shape, thisValue, md, reg, stubs, mem, module, methodIndex, specIndex, stackOwner)
             || RebindStaticOwner(ref target, ref shape, methodIndex, specIndex)))
         {
             shape.EnsureAbiSupported(mem);
@@ -123,7 +156,7 @@ public sealed class CallEmitter(
 
         if (thisValue is not null) EmitThis(ctx, shape, target, thisValue);
         for (var i = 0; i < shape.Parameters.Count; i++)
-            EmitParameter(ctx, shape.Parameters[i], shape.FirstParameterPosition + i, forwardedArguments?[i]);
+            EmitParameter(ctx, shape.Parameters[i], shape.FirstParameterPosition + i, forwardedArguments?[i], exactRgctxSignature);
 
         var isBaseCall = explicitThis is null
             && thisValue is ArgExpr { Parameter.Index: -1 }
@@ -138,6 +171,13 @@ public sealed class CallEmitter(
         StoreResult(ctx, shape, retPtr);
         return true;
     }
+
+    private bool SameWin64CallLayout(MethodShape original, MethodShape candidate) =>
+        original.HasReturnBuffer == candidate.HasReturnBuffer
+        && (original.HasReturnBuffer || MethodShape.IsFloat(original.ReturnType) == MethodShape.IsFloat(candidate.ReturnType))
+        && original.FloatLayout(mem).SequenceEqual(candidate.FloatLayout(mem))
+        && original.Parameters.Zip(candidate.Parameters).All(pair =>
+            MethodShape.PassedByPointer(pair.First, mem) == MethodShape.PassedByPointer(pair.Second, mem));
 
     internal static bool IsDelegateConstructor(MethodDefinition? method) =>
         method is { IsConstructor: true, IsStatic: false,
@@ -247,12 +287,14 @@ public sealed class CallEmitter(
         if (value.Kind != ValueKind.Ref) Expr.Convert(ctx, value.Kind, ValueKind.Ref, declSig);
     }
 
-    private void EmitParameter(EmitContext ctx, TypeSignature type, int position, Expr? forwardedArgument = null)
+    private void EmitParameter(EmitContext ctx, TypeSignature type, int position, Expr? forwardedArgument = null, bool exactRgctxSignature = false)
     {
         if (type is ByReferenceTypeSignature byRef)
         {
             var ptr = ArgumentLocations.Read(regs, position, false);
-            var bound = Expr.KindOf(byRef.BaseType) == ValueKind.Struct || ptr is StackAddrPlaceholder
+            var bound = (mem.RecoverStructMemory || exactRgctxSignature) && mem.ResolveByRefFieldAddress(ptr, byRef.BaseType) is { } fieldAddress
+                ? fieldAddress
+                : Expr.KindOf(byRef.BaseType) == ValueKind.Struct || ptr is StackAddrPlaceholder
                 ? binder.BindAddress(ctx, ptr, byRef.BaseType)
                 : ptr;
             bound.Emit(ctx);
@@ -331,8 +373,9 @@ public sealed class CallEmitter(
     /// instantiation as its hidden trailing <c>const MethodInfo*</c> argument. When that argument is a method-spec
     /// marker of the same method definition, it identifies the real type arguments (GetComponent&lt;NavMeshAgent&gt;).
     /// </summary>
-    private int ExactInstantiation(int methodIndex, int specIndex)
+    private int ExactInstantiation(int methodIndex, int specIndex, out MarkerExpr? methodInfo)
     {
+        methodInfo = null;
         var baseShape = MethodShape.Create(md, reg, stubs, mem, module, methodIndex, specIndex);
         ArgumentLocations.Layout(baseShape.FloatLayout(mem),
             ArgumentLocations.Abi == NativeAbi.SysV ? baseShape.SysVLayout(mem) : null,
@@ -340,12 +383,15 @@ public sealed class CallEmitter(
         var position = baseShape.FirstParameterPosition + baseShape.Parameters.Count;
         var trailing = ArgumentLocations.Read(regs, position, false);
 
-        if (trailing is MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { Kind: Registration.MetadataUsageKind.MethodRef } u2 }
+        if (trailing is MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { Kind: Registration.MetadataUsageKind.MethodRef } u2 } marker
             && (uint)u2.Index < (uint)reg.MethodSpecs.Count)
         {
             var specDef = reg.MethodSpecs[u2.Index].MethodDefinitionIndex;
             if (specDef == methodIndex)
-                return u2.Index;
+            {
+                methodInfo = marker;
+                return mem.IsOpenMethodSpec(u2.Index) ? specIndex : u2.Index;
+            }
             // The marker may name a related definition's spec (duplicate copies, or
             // a forwarding wrapper sharing the body) — the instantiation arguments
             // are global, so the marker spec still identifies this call's exact
@@ -360,7 +406,7 @@ public sealed class CallEmitter(
                 var nsEq = md.GetString(md.TypeDefinitions[md.Methods[specDef].DeclaringType].NamespaceIndex)
                     == md.GetString(md.TypeDefinitions[md.Methods[methodIndex].DeclaringType].NamespaceIndex);
                 var arityEq = GenericArityOf(md.Methods[specDef].DeclaringType) == GenericArityOf(md.Methods[methodIndex].DeclaringType);
-                if (nameEq && paramEq && nsEq && arityEq)
+                if (nameEq && paramEq && nsEq && arityEq && !mem.IsOpenMethodSpec(u2.Index))
                     return u2.Index;
             }
         }
@@ -394,23 +440,39 @@ public sealed class CallEmitter(
     // when the formal type uses them once each, in declaration order.
     private bool RebindStaticOwner(ref IMethodDescriptor target, ref MethodShape shape, int methodIndex, int specIndex)
     {
-        if (!shape.IsStatic || shape.Parameters is not [GenericInstanceTypeSignature formal]
-            || target is MethodSpecification || target.Signature is not MethodSignature signature
-            || target.DeclaringType is not ITypeDefOrRef declaring || declaring is TypeSpecification || formal.TypeArguments.Count == 0) return false;
-        var td = md.Methods[methodIndex].DeclaringType;
-        var container = md.TypeDefinitions[td].GenericContainerIndex;
-        if ((uint)container >= (uint)md.GenericContainers.Length || md.GenericContainers[container].TypeArgc != formal.TypeArguments.Count)
-            return false;
-        for (var i = 0; i < formal.TypeArguments.Count; i++)
-            if (formal.TypeArguments[i] is not GenericParameterSignature { ParameterType: GenericParameterType.Type } param || param.Index != i)
-                return false;
-        var value = ArgumentLocations.Read(regs, shape.FirstParameterPosition, false);
-        if (value.Type is not GenericInstanceTypeSignature actual || !SignatureComparer.Default.Equals(formal.GenericType, actual.GenericType)
-            || HasOpenGenericParam(actual) || actual.TypeArguments.Count != formal.TypeArguments.Count) return false;
-        var owner = new GenericInstanceTypeSignature(declaring, shape.DeclaringIsValueType, actual.TypeArguments);
-        target = new MemberReference(new TypeSpecification(owner), target.Name, signature);
-        shape = MethodShape.Create(md, reg, stubs, mem, module, methodIndex, specIndex, classArgsOverride: [.. actual.TypeArguments]);
-        return true;
+        if (!shape.IsStatic || target is MethodSpecification || target.Signature is not MethodSignature signature) return false;
+        var declaring = target.DeclaringType switch
+        {
+            TypeSpecification { Signature: GenericInstanceTypeSignature gi } => gi.GenericType,
+            ITypeDefOrRef declType and not TypeSpecification => declType,
+            _ => null,
+        };
+        if (declaring is null) return false;
+        var declTd = md.Methods[methodIndex].DeclaringType;
+        var container = md.TypeDefinitions[declTd].GenericContainerIndex;
+        if ((uint)container >= (uint)md.GenericContainers.Length) return false;
+        var arity = md.GenericContainers[container].TypeArgc;
+        if (arity == 0) return false;
+        var def = md.Methods[methodIndex];
+        for (var p = 0; p < def.ParameterCount; p++)
+        {
+            var formal = stubs.ToSig(module, md.Parameters[def.ParameterStart + p].TypeIndex);
+            if (formal is not GenericInstanceTypeSignature formalGi || formalGi.TypeArguments.Count != arity) continue;
+            var usesClassParams = true;
+            for (var i = 0; i < arity; i++)
+                if (formalGi.TypeArguments[i] is not GenericParameterSignature { ParameterType: GenericParameterType.Type } gp || gp.Index != i)
+                { usesClassParams = false; break; }
+            if (!usesClassParams) continue;
+            var value = ArgumentLocations.Read(regs, shape.FirstParameterPosition + p, false);
+            if (value.Type is not GenericInstanceTypeSignature actual
+                || !SignatureComparer.Default.Equals(formalGi.GenericType, actual.GenericType)
+                || HasOpenGenericParam(actual) || actual.TypeArguments.Count != arity) continue;
+            var owner = new GenericInstanceTypeSignature(declaring, shape.DeclaringIsValueType, actual.TypeArguments);
+            target = new MemberReference(new TypeSpecification(owner), target.Name, signature);
+            shape = MethodShape.Create(md, reg, stubs, mem, module, methodIndex, specIndex, classArgsOverride: [.. actual.TypeArguments]);
+            return true;
+        }
+        return false;
     }
 
     internal static bool RebindReceiverGeneric(
@@ -434,28 +496,7 @@ public sealed class CallEmitter(
         if (recvType is PointerTypeSignature pointer && shape.DeclaringIsValueType) recvType = pointer.BaseType;
         if (recvType is null) return false;
 
-        GenericInstanceTypeSignature? matchingRecvGen = null;
-        if (recvType is GenericInstanceTypeSignature gi && mem.TypeDefOf(gi) == declTd)
-            matchingRecvGen = gi;
-        else if (targetGen is not null)
-        {
-            var curTd = mem.TypeDefOf(recvType);
-            for (var hop = 0; hop < 16 && (uint)curTd < (uint)md.TypeDefinitions.Length; hop++)
-            {
-                var parentIdx = md.TypeDefinitions[curTd].ParentIndex;
-                if (parentIdx < 0 || !reg.TryGetType(parentIdx, out var parentRec)) break;
-                var parentSig = stubs.ToSig(module, parentRec);
-                if (parentSig is GenericInstanceTypeSignature pGi && mem.TypeDefOf(pGi) == declTd)
-                {
-                    matchingRecvGen = pGi;
-                    break;
-                }
-                curTd = mem.TypeDefOf(parentSig);
-                if (curTd == declTd) break;
-            }
-        }
-
-        if (matchingRecvGen is null) return false;
+        if (mem.InstantiateAgainstBase(recvType, declTd) is not { } matchingRecvGen) return false;
         if (targetGen is null)
         {
             // A bare generic owner carries no class arguments. A receiver of that exact closed type

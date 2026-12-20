@@ -21,13 +21,19 @@ public static class LiftedBodyRepair
     public static int AnchorDanglingLabels(CilMethodBody body)
     {
         var owned = new HashSet<CilInstruction>(body.Instructions);
-        var dangling = new HashSet<CilInstructionLabel>();
+        // Labels with no instruction compare equal to each other (both have offset 0), so a value-equality
+        // set would collapse them and leave all but one dangling. Track the label instances themselves.
+        var dangling = new HashSet<CilInstructionLabel>(ReferenceEqualityComparer.Instance);
         foreach (var ins in body.Instructions)
         {
             switch (ins.Operand)
             {
                 case CilInstructionLabel single:
                     if (!IsOwned(single, owned)) dangling.Add(single);
+                    break;
+                case IList<ICilLabel> cases:
+                    foreach (var l in cases)
+                        if (l is CilInstructionLabel il && !IsOwned(il, owned)) dangling.Add(il);
                     break;
                 case IList<CilInstructionLabel> cases:
                     foreach (var l in cases)

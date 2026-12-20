@@ -11,6 +11,7 @@ public sealed class BlockLifter(
     Dictionary<NativeBlock, Register>? knownZeroOnEntry = null)
 {
     private const RflagsBits IntegerFlags = RflagsBits.OF | RflagsBits.SF | RflagsBits.ZF | RflagsBits.AF | RflagsBits.CF | RflagsBits.PF;
+    private NativeRegisterZeroProof? _zeroProof;
 
     public int Unsupported { get; private set; }
 
@@ -96,13 +97,18 @@ public sealed class BlockLifter(
                 case FlowControl.ConditionalBranch:
                     if (graph.BlockAt(ins.NearBranchTarget) is { } t)
                     {
+                        var provenUntaken = !t.IsTrap && ins.ConditionCode == ConditionCode.ne
+                            && i > block.Start && !graph.Elided.Contains(i - 1) && branch.HasUnwitnessedZeroTest
+                            && graph.Instructions[i - 1] is { Mnemonic: Mnemonic.Test, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register } test
+                            && test.Op0Register == test.Op1Register && test.Op0Register == branch.ZeroTestRegister
+                            && (_zeroProof ??= new(graph)).IsZeroBefore(i - 1, test.Op0Register);
                         if (!t.IsTrap)
                         {
                             branch.BeforeSpill();
                             regs.SpillLiveOut(ctx, block);
                             branch.AfterSpill();
                         }
-                        branch.EmitConditional(ctx, ins, t, next, isInitPath);
+                        if (!provenUntaken) branch.EmitConditional(ctx, ins, t, next, isInitPath);
                         if (knownZeroOnEntry is not null && branch.ZeroTestRegister != Register.None && !t.IsTrap)
                         {
                             if (ins.Mnemonic == Mnemonic.Jne && next is { Predecessors.Count: 1 })
@@ -129,6 +135,7 @@ public sealed class BlockLifter(
                     {
                         var dupNext = graph.BlockAt(graph.Instructions[dup.End - 1].NextIP);
                         var dupFirst = ctx.IL.Count;
+                        regs.NoteInlineEdge(block, dup);
                         if (!Lift(ctx, dup, dupNext, depth + 1) && dupNext is { IsTrap: false })
                             ctx.IL.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Br, dupNext.Label);
                         AnchorInlinedLabel(ctx, dup, dupFirst);
@@ -150,6 +157,9 @@ public sealed class BlockLifter(
                         ctx.IL.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Br, labels[0]);
                     return true;
                 }
+                case FlowControl.IndirectBranch when calls.TryEmitInternalCallTail(ctx, ins, returns.ReturnType):
+                    returns.Emit(ctx);
+                    return true;
                 case FlowControl.IndirectBranch when ins.Op0Kind == OpKind.Memory && ins.MemoryIndex == Register.None
                     || ins.Op0Kind == OpKind.Register && regs.Get(ins.Op0Register) is MarkerExpr { Marker: MarkerKind.VTableEntry }:
                     // Tail call through a vtable / function pointer (jmp [rax+398h]); jump tables use jmp reg / [base+index*8].
@@ -185,6 +195,7 @@ public sealed class BlockLifter(
         {
             var afterNext = graph.BlockAt(graph.Instructions[next.End - 1].NextIP);
             var nextFirst = ctx.IL.Count;
+            regs.NoteInlineEdge(block, next);
             if (!Lift(ctx, next, afterNext, depth + 1) && afterNext is { IsTrap: false })
                 ctx.IL.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Br, afterNext.Label);
             AnchorInlinedLabel(ctx, next, nextFirst);

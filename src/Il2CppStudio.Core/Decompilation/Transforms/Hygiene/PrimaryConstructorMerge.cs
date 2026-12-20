@@ -41,7 +41,7 @@ internal static class PrimaryConstructorMerge
                 if (field.Modifiers.HasFlag(Modifiers.Static)) continue;
                 foreach (var v in field.Variables)
                 {
-                    if (v.Initializer.IsNull) continue;
+                    if (v.Initializer is null) continue;
                     if (AstWalk.Collect<IdentifierExpression>(v).Any(id => paramNames.Contains(id.Identifier)))
                         splits.Add((field, v));
                 }
@@ -76,7 +76,7 @@ internal static class PrimaryConstructorMerge
                 hoisted.Add(new ExpressionStatement(new AssignmentExpression(
                     new MemberReferenceExpression(new ThisReferenceExpression(), v.Name),
                     v.Initializer.Detach())));
-                v.Initializer = Expression.Null;
+                v.Initializer = null;
             }
             var original = body.Statements.ToList();
             body.Statements.Clear();
@@ -91,10 +91,10 @@ internal static class PrimaryConstructorMerge
     private static void RestoreParameterInitializers(TypeDeclaration type)
     {
         var constructors = type.Members.OfType<ConstructorDeclaration>().Where(c => !c.Modifiers.HasFlag(Modifiers.Static)).ToArray();
-        if (constructors is not [var ctor] || ctor.Body.IsNull || ctor.Parameters.Count == 0) return;
+        if (constructors is not [var ctor] || ctor.Body is null || ctor.Parameters.Count == 0) return;
         var variables = type.Members.OfType<FieldDeclaration>()
             .Where(f => !f.Modifiers.HasFlag(Modifiers.Static) && !f.Modifiers.HasFlag(Modifiers.Const))
-            .SelectMany(f => f.Variables).Where(v => !v.Initializer.IsNull).ToArray();
+            .SelectMany(f => f.Variables).Where(v => v.Initializer is not null).ToArray();
         var first = Array.FindIndex(variables, v => AstWalk.Collect<IdentifierExpression>(v).Any(id =>
             id.Annotation<ILVariableResolveResult>()?.Variable is { Kind: VariableKind.Parameter }
             && ctor.Parameters.Any(p => p.Name == id.Identifier)));

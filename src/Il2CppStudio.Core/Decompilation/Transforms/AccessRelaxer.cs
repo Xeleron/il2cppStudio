@@ -322,8 +322,7 @@ public static class AccessRelaxer
             if (decl.Modifiers.HasFlag(Modifiers.Public)) continue;
             decl.Modifiers = (decl.Modifiers & ~Access) | Modifiers.Internal;
             widened.Add(token);
-            var comment = new Comment(" Il2CppStudio: declared private; widened because native code inlined into other types accesses it.");
-            decl.Parent?.InsertChildBefore(decl, comment, Roles.Comment);
+            decl.AddLeadingTrivia(new Comment(" Il2CppStudio: declared private; widened because native code inlined into other types accesses it.", CommentType.SingleLine));
         }
     }
 
@@ -378,7 +377,7 @@ public static class AccessRelaxer
                 if (acc.Parent is not PropertyDeclaration parentProp || !inTokens) continue;
                 if (parentProp.Modifiers.HasFlag(Modifiers.Public))
                 {
-                    if (parentProp.Getter is { IsNull: false } && parentProp.Setter is { IsNull: false }
+                    if (parentProp.Getter is {} && parentProp.Setter is {}
                         && (acc.Modifiers & Access) != Modifiers.None)
                         acc.Modifiers = Modifiers.Internal;
                     continue;
@@ -431,8 +430,7 @@ public static class AccessRelaxer
             decl.Modifiers = (decl.Modifiers & ~Access) | (keepProtected ? Modifiers.Protected | Modifiers.Internal : Modifiers.Internal);
             if (!isOverride && inTokens)
             {
-                var comment = new Comment($" Il2CppStudio: declared {(declaredProtected ? "protected" : "private")}; widened because native code inlined into other types accesses it.");
-                decl.Parent?.InsertChildBefore(decl, comment, Roles.Comment);
+                decl.AddLeadingTrivia(new Comment($" Il2CppStudio: declared {(declaredProtected ? "protected" : "private")}; widened because native code inlined into other types accesses it.", CommentType.SingleLine));
             }
         }
         return indirect;
@@ -447,9 +445,9 @@ public static class AccessRelaxer
 
     private static bool HasExplicitInterface(EntityDeclaration decl) => decl switch
     {
-        MethodDeclaration m => !m.PrivateImplementationType.IsNull,
-        PropertyDeclaration p => !p.PrivateImplementationType.IsNull,
-        IndexerDeclaration i => !i.PrivateImplementationType.IsNull,
+        MethodDeclaration m => m.PrivateImplementationType is not null,
+        PropertyDeclaration p => p.PrivateImplementationType is not null,
+        IndexerDeclaration i => i.PrivateImplementationType is not null,
         Accessor a => a.Parent is EntityDeclaration parent && HasExplicitInterface(parent),
         _ => false,
     };

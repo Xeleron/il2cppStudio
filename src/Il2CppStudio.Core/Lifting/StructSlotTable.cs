@@ -10,7 +10,7 @@ public sealed class StructSlotTable(RegisterTracker regs)
     private readonly Dictionary<NativeBlock, Dictionary<long, (CilLocalVariable Local, int Size, bool IsMutableLvalue)>> _exitSlots = [];
     private readonly HashSet<long> _pathTouched = [];
     private readonly Dictionary<NativeBlock, HashSet<long>> _exitTouched = [];
-    private readonly Dictionary<(long Key, string TypeName), CilLocalVariable> _firstLocalByKeyAndType = [];
+    private readonly Dictionary<long, Dictionary<TypeSignature, CilLocalVariable>> _firstLocalsBySlot = [];
 
     public bool TryFind(long key, out CilLocalVariable local, out long fieldOffset) =>
         TryFind(key, out local, out fieldOffset, out _);
@@ -80,19 +80,19 @@ public sealed class StructSlotTable(RegisterTracker regs)
     /// </summary>
     public CilLocalVariable GetOrCreate(long key, TypeSignature type, int size, bool isMutableLvalue = false)
     {
-        CilLocalVariable local;
-        if (isMutableLvalue && !_pathTouched.Contains(key) && _firstLocalByKeyAndType.TryGetValue((key, type.FullName), out var shared))
-        {
-            local = shared;
-        }
-        else
-        {
-            local = regs.NewLocal(type);
-            if (isMutableLvalue)
-                _firstLocalByKeyAndType.TryAdd((key, type.FullName), local);
-        }
+        var local = isMutableLvalue ? GetOrCreateMutableLocal(key, type) : regs.NewLocal(type);
         _slots[key] = (local, size, isMutableLvalue);
         _pathTouched.Add(key);
+        return local;
+    }
+
+    private CilLocalVariable GetOrCreateMutableLocal(long key, TypeSignature type)
+    {
+        if (!_firstLocalsBySlot.TryGetValue(key, out var locals))
+            _firstLocalsBySlot[key] = locals = new(SignatureComparer.Default);
+        if (!_pathTouched.Contains(key) && locals.TryGetValue(type, out var shared)) return shared;
+        var local = regs.NewLocal(type);
+        locals.TryAdd(type, local);
         return local;
     }
 }

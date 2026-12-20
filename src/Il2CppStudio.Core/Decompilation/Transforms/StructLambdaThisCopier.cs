@@ -20,7 +20,7 @@ internal static class StructLambdaThisCopier
             if (td.ClassType != ClassType.Struct) continue;
             foreach (var method in td.Members.OfType<MethodDeclaration>())
             {
-                if (method.Body.IsNull || method.Modifiers.HasFlag(Modifiers.Static)) continue;
+                if (method.Body is null || method.Modifiers.HasFlag(Modifiers.Static)) continue;
                 CopyThisInto(method.Body);
             }
         }

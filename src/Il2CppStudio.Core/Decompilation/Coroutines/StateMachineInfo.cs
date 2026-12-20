@@ -29,7 +29,7 @@ public sealed partial class StateMachineInfo
     {
         var m = ClassName().Match(type.Name);
         if (!m.Success) return null;
-        var moveNext = type.Members.OfType<MethodDeclaration>().FirstOrDefault(md => md.Name == "MoveNext" && !md.Body.IsNull);
+        var moveNext = type.Members.OfType<MethodDeclaration>().FirstOrDefault(md => md.Name == "MoveNext" && md.Body is not null);
         var fields = type.Members.OfType<FieldDeclaration>().SelectMany(f => f.Variables.Select(v => (Field: f, v.Name))).ToList();
         if (moveNext is null || fields.All(f => f.Name != StateField) || fields.All(f => f.Name != CurrentField)) return null;
 

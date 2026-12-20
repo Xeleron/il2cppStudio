@@ -75,7 +75,7 @@ public static class CoroutineTransform
             // A state-machine copy of a parameter is that parameter: declaring it again would shadow the argument the
             // reconstructed method already takes (CS0136).
             foreach (var p in factory.Parameters) known.Remove(p.Name);
-            ScopeRepair.Run(newBody, known);
+            ScopeRepair.Run(newBody, known, parameters);
             if (!newBody.Descendants.OfType<YieldReturnStatement>().Any())
             {
                 report?.Invoke(type.Name, "no 'yield return' recovered - the lifted MoveNext body is incomplete");
@@ -84,7 +84,7 @@ public static class CoroutineTransform
 
             factory.Body = newBody;
             ThisQualifier.Simplify(factory);
-            foreach (var m in outer.Members.OfType<MethodDeclaration>().Where(m => m != factory && !m.Body.IsNull))
+            foreach (var m in outer.Members.OfType<MethodDeclaration>().Where(m => m != factory && m.Body is not null))
                 TempInliner.Run(m.Body);
             FactoryCallSites.Collapse(outer, type.Name, factory);
             var keepMachine = StillReferenced(tree, type)
@@ -93,9 +93,8 @@ public static class CoroutineTransform
                 report?.Invoke(type.Name, "body reconstructed, but a call site still constructs the state machine directly - class kept so the code compiles");
             else RemoveWithComments(type);
             var disposition = keepMachine ? "retained" : "hidden";
-            var comment = new Comment($" Il2CppStudio: coroutine reconstructed from {type.Name}.MoveNext (state machine class {disposition}).");
-            if (newBody.Statements.FirstOrDefault() is { } first) newBody.InsertChildBefore(first, comment, Roles.Comment);
-            else newBody.AddChild(comment, Roles.Comment);
+            var comment = new Comment($" Il2CppStudio: coroutine reconstructed from {type.Name}.MoveNext (state machine class {disposition}).", CommentType.SingleLine);
+            if (newBody.Statements.FirstOrDefault() is { } first) first.AddLeadingTrivia(comment);
             rebuilt++;
         }
         return rebuilt;
@@ -124,7 +123,7 @@ public static class CoroutineTransform
         foreach (var decl in body.Descendants.OfType<VariableDeclarationStatement>().Where(d => d.Variables.Count == 1))
         {
             var v = decl.Variables.Single();
-            if (!machineLocals.Contains(v.Name) || v.Initializer.IsNull) continue;
+            if (!machineLocals.Contains(v.Name) || v.Initializer is null) continue;
             ClassifyRhs(v.Name, v.Initializer);
         }
 
@@ -348,7 +347,7 @@ public static class CoroutineTransform
         static string LastSegment(string s) => s.Split('.', ':', '-').LastOrDefault(x => x.Length > 0) ?? s;
         var shortName = LastSegment(info.MethodName);
         var candidates = outer.Members.OfType<MethodDeclaration>()
-            .Where(m => (m.Name == info.MethodName || LastSegment(m.Name) == shortName) && !m.Body.IsNull
+            .Where(m => (m.Name == info.MethodName || LastSegment(m.Name) == shortName) && m.Body is not null
                         && m.Body.Descendants.OfType<ObjectCreateExpression>().Any(o => o.Type.ToString().Contains(machine.Name)))
             .ToList();
         if (candidates.Count <= 1) return candidates.FirstOrDefault();

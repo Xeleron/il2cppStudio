@@ -1,6 +1,9 @@
 <Project>
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
+    <!-- Compiler version for OUR source under the pinned .NET 11 SDK.
+         Unrelated to inspected games: decompiled output is pinned to
+         CSharp9_0 separately in DecompilerService.CreateSettings(). -->
     <LangVersion>15</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -8,6 +11,19 @@
     <Deterministic>true</Deterministic>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
     <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
+    <!-- Explicit analyzer + vulnerability-audit posture (NuGetAudit is on by
+         default on modern SDKs; stated here so it survives SDK changes).
+         Transitive pinning above means `all` cannot drift: every transitive
+         version is already pinned in Directory.Packages.props. -->
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <NuGetAudit>true</NuGetAudit>
+    <NuGetAuditMode>all</NuGetAuditMode>
+    <!-- No XML-doc generation anywhere except where a project opts in;
+         avoids CS1591 noise in app projects (Core already sets this). -->
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- Reproducible builds in CI only; local debugging keeps real paths. -->
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+    <PathMap Condition="'$(ContinuousIntegrationBuild)' == 'true'">$(MSBuildProjectDirectory)=/_/src</PathMap>
     <Version>2.5.0</Version>
     <Authors>Il2CppStudio</Authors>
   </PropertyGroup>

@@ -177,6 +177,7 @@ public sealed class TransformHelperTests
 
             Assert.True(ExplicitIndexerRestorer.Apply(property, "Proto.IFoo", "Item", typeSystem));
             var indexer = Assert.Single(tree.Descendants.OfType<IndexerDeclaration>());
+            Assert.Equal("Proto.IFoo.Item", indexer.Annotation<IProperty>()?.Name);
             Assert.Empty(tree.Descendants.OfType<PropertyDeclaration>());
             var parameter = Assert.Single(indexer.Parameters);
             Assert.Equal("index", parameter.Name);
@@ -218,6 +219,7 @@ public sealed class TransformHelperTests
             var tree = new SyntaxTree { Members = { new NamespaceDeclaration("Proto") { Members = { type } } } };
 
             Assert.True(ExplicitIndexerRestorer.Apply(indexer, "Proto.IFoo", "Item", typeSystem));
+            Assert.Equal("Proto.IFoo.Item", indexer.Annotation<IProperty>()?.Name);
             var parameter = Assert.Single(indexer.Parameters);
             Assert.Equal("index", parameter.Name);
             Assert.Equal("int", parameter.Type.ToString());
@@ -341,6 +343,27 @@ public sealed class TransformHelperTests
 
         // Condition `t` is the only use, so TryFold accepts when there is a single leaf.
         Assert.True(TempFolder.TryFold([decl], innerIf.Condition, block));
+    }
+
+    [Fact]
+    public void TempFolder_DeclinesRefLocalDeclaration()
+    {
+        // Hoisting a ref-local initializer into a ref argument would print `ref ref`.
+        var refType = new ComposedType { BaseType = new SimpleType("Bounds"), HasRefSpecifier = true };
+        var decl = new VariableDeclarationStatement(refType, "total",
+            new DirectionExpression(FieldDirection.Ref,
+                new MemberReferenceExpression(new IdentifierExpression("info"), "bounds")));
+        var call = new InvocationExpression(new IdentifierExpression("Contains"),
+            new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("total")));
+        var innerIf = new IfElseStatement(call, new BlockStatement());
+        var block = new BlockStatement { decl, innerIf };
+        var method = new MethodDeclaration { Name = "Run", ReturnType = new PrimitiveType("void"), Body = block };
+        var tree = new SyntaxTree { Members = { new TypeDeclaration { Name = "T", ClassType = ClassType.Class, Members = { method } } } };
+
+        Assert.False(TempFolder.TryFold([decl], innerIf.Condition, block));
+        var output = Render(tree);
+        Assert.Contains("ref Bounds total = ref info.bounds;", output);
+        Assert.DoesNotContain("ref ref", output);
     }
 
     [Fact]
@@ -494,6 +517,117 @@ public sealed class TransformHelperTests
         Assert.Contains("while (!", output);
         Assert.DoesNotContain("float limit", output);
         Assert.Contains("20f", output);
+    }
+
+    [Fact]
+    public void WhileConditionRestorer_PreservesMutationAfterAnUnrelatedDeclaration()
+    {
+        var counter = new VariableDeclarationStatement(new PrimitiveType("int"), "index", new PrimitiveExpression(0));
+        var condition = new BinaryOperatorExpression(new IdentifierExpression("index"), BinaryOperatorType.LessThan,
+            new IdentifierExpression("limit"));
+        var body = new BlockStatement
+        {
+            new VariableDeclarationStatement(new PrimitiveType("int"), "other", new IdentifierExpression("first")),
+            new ExpressionStatement(new UnaryOperatorExpression(UnaryOperatorType.PostIncrement, new IdentifierExpression("index"))),
+        };
+        var tree = Tree(new BlockStatement { counter, new WhileStatement(condition, body) });
+
+        WhileConditionRestorer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("int index = 0;", output);
+        Assert.Contains("while (index < limit)", output);
+        Assert.Contains("index++;", output);
+    }
+
+    [Fact]
+    public void WhileConditionRestorer_DoesNotInlineIntoShadowingLambdaParameter()
+    {
+        var lambda = new LambdaExpression
+        {
+            Parameters = { new ParameterDeclaration { Type = new PrimitiveType("bool"), Name = "value" } },
+            Body = new ConditionalExpression(
+                new IdentifierExpression("value"), new PrimitiveExpression(1), new PrimitiveExpression(0)),
+        };
+        var block = new BlockStatement();
+        block.Statements.Add(new VariableDeclarationStatement(new PrimitiveType("int"), "value", new PrimitiveExpression(1)));
+        block.Statements.Add(new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Register"), lambda)));
+        var tree = Tree(block);
+
+        WhileConditionRestorer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("value ? 1 : 0", output);
+        Assert.DoesNotContain("1 ? 1 : 0", output);
+    }
+
+    [Fact]
+    public void WhileConditionRestorer_RespectsUsingAndSwitchDeclarations()
+    {
+        ExpressionStatement Use() => new(new InvocationExpression(new IdentifierExpression("Work"), new IdentifierExpression("value")));
+        var usingUse = Use();
+        var switchUse = Use();
+        var outerUse = Use();
+        var tree = Tree(new BlockStatement
+        {
+            new VariableDeclarationStatement(new PrimitiveType("int"), "value", new PrimitiveExpression(42)),
+            new BlockStatement
+            {
+                new UsingStatement
+                {
+                    ResourceAcquisition = new VariableDeclarationStatement(new SimpleType("Resource"), "value", new IdentifierExpression("resource")),
+                    EmbeddedStatement = new EmptyStatement(),
+                    IsEnhanced = true,
+                },
+                usingUse,
+            },
+            new SwitchStatement
+            {
+                Expression = new IdentifierExpression("selector"),
+                SwitchSections =
+                {
+                    new SwitchSection
+                    {
+                        CaseLabels = { new CaseLabel(new PrimitiveExpression(0)) },
+                        Statements =
+                        {
+                            new VariableDeclarationStatement(new SimpleType("Other"), "value", new IdentifierExpression("other")),
+                            switchUse,
+                            new BreakStatement(),
+                        },
+                    },
+                },
+            },
+            outerUse,
+        });
+
+        Assert.True(WhileConditionRestorer.Apply(tree));
+        Assert.IsType<IdentifierExpression>(Assert.IsType<InvocationExpression>(usingUse.Expression).Arguments.Single());
+        Assert.IsType<IdentifierExpression>(Assert.IsType<InvocationExpression>(switchUse.Expression).Arguments.Single());
+        Assert.Equal(42, Assert.IsType<PrimitiveExpression>(Assert.IsType<InvocationExpression>(outerUse.Expression).Arguments.Single()).Value);
+    }
+
+    [Fact]
+    public void WhileConditionRestorer_DoesNotInlineAcrossDesignationScopes()
+    {
+        var use = new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Work"), new IdentifierExpression("value")));
+        var declaration = new DeclarationExpression
+        {
+            Type = new PrimitiveType("int"),
+            Designation = new SingleVariableDesignation { Identifier = "value" },
+        };
+        var tree = Tree(new BlockStatement
+        {
+            new VariableDeclarationStatement(new PrimitiveType("int"), "value", new PrimitiveExpression(42)),
+            new BlockStatement
+            {
+                new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Read"), new DirectionExpression(FieldDirection.Out, declaration))),
+                use,
+            },
+        });
+
+        Assert.False(WhileConditionRestorer.Apply(tree));
+        Assert.IsType<IdentifierExpression>(Assert.IsType<InvocationExpression>(use.Expression).Arguments.Single());
     }
 
     [Fact]
@@ -659,7 +793,7 @@ public sealed class TransformHelperTests
         PrimaryConstructorMerge.Apply(tree);
 
         Assert.Empty(type.PrimaryConstructorParameters);
-        Assert.True(field.Variables.Single().Initializer.IsNull);
+        Assert.True(field.Variables.Single().Initializer is null);
         Assert.Equal(2, ctor.Body.Statements.Count);
         var assignment = Assert.IsType<AssignmentExpression>(
             Assert.IsType<ExpressionStatement>(ctor.Body.Statements.First()).Expression);
@@ -852,6 +986,34 @@ public sealed class TransformHelperTests
         finally
         {
             dir.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void VectorOperatorRecognizer_PreservesAddressedTemporary(bool byReference, bool member)
+    {
+        var initializer = new IndexerExpression(new IdentifierExpression("items"), new PrimitiveExpression(0));
+        var declaration = new VariableDeclarationStatement(new SimpleType("Vector3"), "sample", initializer);
+        Expression argument = new IdentifierExpression("sample");
+        if (member) argument = new MemberReferenceExpression(argument, "x");
+        if (byReference) argument = new DirectionExpression(FieldDirection.Ref, argument);
+        var invocation = new InvocationExpression(new IdentifierExpression("Visit"), argument);
+        var tree = Tree(declaration, new ExpressionStatement(invocation));
+
+        VectorOperatorRecognizer.Apply(tree, AstWalk.ScanFlags(tree));
+
+        if (byReference)
+        {
+            Assert.NotNull(declaration.Parent);
+            Assert.Same(argument, invocation.Arguments.Single());
+        }
+        else
+        {
+            Assert.Null(declaration.Parent);
+            Assert.Same(initializer, invocation.Arguments.Single());
         }
     }
 

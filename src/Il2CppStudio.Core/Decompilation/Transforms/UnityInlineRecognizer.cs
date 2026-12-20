@@ -360,7 +360,7 @@ public static class UnityInlineRecognizer
                 if (stmts[i] is not VariableDeclarationStatement { Variables.Count: 1 } decl) continue;
                 var v = decl.Variables.Single();
                 if (decl.Type is not (SimpleType { Identifier: "Quaternion" } or MemberType { MemberName: "Quaternion" })
-                    || v.Initializer.IsNull)
+                    || v.Initializer is null)
                     continue;
                 if (stmts[i + 1] is not (VariableDeclarationStatement or ExpressionStatement)) continue;
                 if (AstWalk.Collect<IdentifierExpression>(block, id => id.Identifier == v.Name) is not [var use]) continue;
@@ -617,7 +617,7 @@ public static class UnityInlineRecognizer
         rhs = null!;
         isDecl = false;
         if (stmt is VariableDeclarationStatement { Variables.Count: 1, Type: PrimitiveType { Keyword: "float" or "double" or "byte" } } decl
-            && decl.Variables.Single() is { Initializer: { IsNull: false } init } v
+            && decl.Variables.Single() is { Initializer: {} init } v
             && init is not DefaultValueExpression)
         {
             name = v.Name;
@@ -631,7 +631,7 @@ public static class UnityInlineRecognizer
                 {
                     Operator: AssignmentOperatorType.Assign,
                     Left: IdentifierExpression lhs,
-                    Right: { IsNull: false } r
+                    Right: {} r
                 }
             }
             && r is not DefaultValueExpression
@@ -842,9 +842,9 @@ public static class UnityInlineRecognizer
                 MethodDeclaration m => m.Body,
                 ConstructorDeclaration c => c.Body,
                 Accessor a => a.Body,
-                _ => BlockStatement.Null,
+                _ => null,
             };
-            if (methodBody.IsNull) continue;
+            if (methodBody is null) continue;
 
             var progress = true;
             while (progress)
@@ -1104,9 +1104,9 @@ public static class UnityInlineRecognizer
                 MethodDeclaration m => m.Body,
                 ConstructorDeclaration c => c.Body,
                 Accessor a => a.Body,
-                _ => BlockStatement.Null,
+                _ => null,
             };
-            if (!methodBody.IsNull)
+            if (methodBody is not null)
                 CollapseSimpleMathRound(entity, methodBody);
         }
     }
@@ -1249,7 +1249,7 @@ public static class UnityInlineRecognizer
     }
 
     private static bool IsTrivialZeroInit(Expression init) =>
-        init.IsNull || init is DefaultValueExpression or NullReferenceExpression
+        init is null || init is DefaultValueExpression or NullReferenceExpression
         || init is PrimitiveExpression { Value: 0 or 0L or 0u or 0UL or 0f or 0.0 or false };
 
     private static bool IsLoopBody(BlockStatement block) =>
@@ -1263,7 +1263,7 @@ public static class UnityInlineRecognizer
                 name = id.Identifier;
                 rhs = r;
                 return true;
-            case VariableDeclarationStatement { Variables.Count: 1 } vd when !vd.Variables.Single().Initializer.IsNull:
+            case VariableDeclarationStatement { Variables.Count: 1 } vd when vd.Variables.Single().Initializer is not null:
                 var v = vd.Variables.Single();
                 name = v.Name;
                 rhs = v.Initializer;
@@ -1416,7 +1416,7 @@ public static class UnityInlineRecognizer
             || Unparen(tieRhs) is not IdentifierExpression tieTrunc
             || tieTrunc.Identifier != truncVar)
             return false;
-        if (tieBlock.Statements.Last() is not IfElseStatement { FalseStatement.IsNull: true } parityIf) return false;
+        if (tieBlock.Statements.Last() is not IfElseStatement { FalseStatement: null } parityIf) return false;
         if (!AstWalk.HasAny(parityIf.Condition, static n =>
                 n is BinaryOperatorExpression { Operator: BinaryOperatorType.BitwiseAnd } ba
                 && Unparen(ba.Right) is PrimitiveExpression { Value: 1 or 1L or 1u or 1UL }))
@@ -1746,7 +1746,7 @@ public static class UnityInlineRecognizer
             if (d.Variables.Count != 1) continue;
             var v = d.Variables.Single();
             if (deadCandidates.Contains(v.Name)
-                && (v.Initializer.IsNull || v.Initializer is DefaultValueExpression)
+                && (v.Initializer is null || v.Initializer is DefaultValueExpression)
                 && !remainingIds.Contains(v.Name))
                 d.Remove();
         }
@@ -1767,7 +1767,7 @@ public static class UnityInlineRecognizer
 
     private static void RecordDeclVars(VariableDeclarationStatement vd, Dictionary<string, AstType> map)
     {
-        if (vd.Type.IsNull) return;
+        if (vd.Type is null) return;
         foreach (var v in vd.Variables)
             map.TryAdd(v.Name, vd.Type.Clone());
     }
@@ -1809,7 +1809,7 @@ public static class UnityInlineRecognizer
                 if (ReferenceEquals(vd.Parent, methodBody) || vd.Variables.Count != 1) continue;
                 var v = vd.Variables.Single();
                 if (v.Name != name) continue;
-                if (v.Initializer.IsNull || v.Initializer is DefaultValueExpression)
+                if (v.Initializer is null || v.Initializer is DefaultValueExpression)
                     vd.Remove();
                 else
                     vd.ReplaceWith(new ExpressionStatement(new AssignmentExpression(new IdentifierExpression(name), v.Initializer.Detach())));

@@ -14,6 +14,9 @@ namespace Il2CppStudio.Core.Lifting;
 /// </summary>
 public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, MemoryResolver mem, NativeSymbolizer sym, CorLibTypeFactory corlib)
 {
+    /// <summary>Resolved icall cache globals for the current method: VA → metadata method index.</summary>
+    public IReadOnlyDictionary<ulong, int>? InternalCallCache { get; init; }
+
     public Expr Read(in Instruction ins, int operand)
     {
         switch (ins.GetOpKind(operand))
@@ -22,6 +25,10 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             {
                 var r = ins.GetOpRegister(operand);
                 var v = regs.Get(r);
+                if (operand == 1 && r.IsXMM() && ins.Op0Kind == OpKind.Register && ins.Op0Register.IsGPR()
+                    && ins.Mnemonic is Mnemonic.Movd or Mnemonic.Movq
+                    && ReadRefLikeScalarLane(v, ins.Mnemonic == Mnemonic.Movd ? 4 : 8) is { } lane)
+                    return lane;
                 if ((r.IsGPR8() || r.IsGPR16() || r.IsGPR32()) && r is not (Register.AH or Register.BH or Register.CH or Register.DH))
                 {
                     var width = r.GetSize();
@@ -30,7 +37,12 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                     // A struct returned in a register is tracked as the address of the buffer it was stored in; its
                     // sub-registers hold the value's bytes, never the pointer.
                     if (isSubRegister && inner is AddressExpr { Target: { Kind: ValueKind.Struct } addrTarget })
+                    {
+                        // A value-type `this` is an address, not a returned-struct buffer: reading a
+                        // sub-register yields the low bits of the pointer, never the struct value.
+                        if (addrTarget is ThisStructExpr) return new ConvExpr(v, corlib.Int32);
                         inner = addrTarget;
+                    }
                     if (inner.Kind == ValueKind.Struct && inner.Type is not null && mem.TypeDefOf(inner.Type) is var std and >= 0)
                     {
                         if (mem.StructField(inner, std, 0, desiredSize: width) is { Type: not null } f0
@@ -126,7 +138,8 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 return field;
             return new StructChunkExpr(holder, (int)offset, size);
         }
-        if (regs.GetSlot(key) is { } direct)
+        if (regs.GetSlot(key) is { } direct
+            && (size == ArgumentLocations.PointerSize || !RegisterTracker.IsPointerSlotValue(direct)))
         {
             if (scalarFloat && direct is { Kind: ValueKind.Struct, Type: { } structType }
                 && size < mem.ValueSize(structType)
@@ -210,6 +223,33 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             ? (mem.Load(source, null, 1, offset, desiredSize) ?? mem.StructField(source, td, offset, desiredSize: desiredSize))
             : null;
 
+    private FieldExpr? ReadRefLikeScalarLane(Expr value, int width)
+    {
+        var source = value;
+        var offset = 0;
+        if (value is StructChunkExpr chunk)
+        {
+            if (chunk.Size < width) return null;
+            source = chunk.Source;
+            offset = chunk.Offset;
+        }
+        if (source.Type is ByReferenceTypeSignature || !mem.IsByRefLikeType(source.Type)) return null;
+
+        for (var depth = 0; depth < 6; depth++)
+        {
+            if (source.Type is null || offset < 0 || offset > mem.ValueSize(source.Type) - width
+                || mem.TypeDefOf(source.Type) is not (var typeDef and >= 0)
+                || mem.StructField(source, typeDef, offset, stopAtExactField: true) is not FieldExpr { Type: { } fieldType } field)
+                return null;
+            if (field.Kind is ValueKind.I4 or ValueKind.I8 or ValueKind.Native)
+                return mem.ValueSize(fieldType) == width ? field : null;
+            if (field.Kind != ValueKind.Struct) return null;
+            source = field;
+            offset = 0;
+        }
+        return null;
+    }
+
     internal Expr? ReadNullableHighWord(Expr value)
     {
         if (value is not (LocalExpr or ArgExpr)
@@ -253,11 +293,15 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
     /// <summary>Runtime metadata global (string literal, TypeInfo, MethodInfo…) or a constant from read-only data.</summary>
     public Expr ReadGlobal(ulong va, MemorySize size)
     {
+        var fullPointer = size.GetSize() == ArgumentLocations.PointerSize;
+        if (fullPointer && InternalCallCache is { } icallCache && icallCache.TryGetValue(va, out var icallMethod))
+            return new MarkerExpr(MarkerKind.MethodPointer, icallMethod, $"icall_{icallMethod}",
+                usage: new MetadataUsage(0, MetadataUsageKind.MethodDef, icallMethod));
         var reader = sym.Registration.Reader;
-        if (sym.TryGetUsage(va, out var u)) return UsageValue(u);
+        if (fullPointer && sym.TryGetUsage(va, out var u)) return UsageValue(u);
         // Position-independent code (ELF/Clang): `mov rax, [rip+GOT]; mov rsi, [rax]`. The GOT slot holds the address
         // of the runtime-metadata global; both reads stand for the same metadata item, as `mov rsi, [rip+usage]` does.
-        if (size.GetSize() == ArgumentLocations.PointerSize && reader.IsWritableData(va) && sym.TryGetUsage(reader.ReadPointer(va), out var gu))
+        if (fullPointer && reader.IsWritableData(va) && sym.TryGetUsage(reader.ReadPointer(va), out var gu))
         {
             var viaGot = UsageValue(gu);
             _gotValues.Add(viaGot);

@@ -18,6 +18,9 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
     /// <summary>Register known to equal 0 when ZF == 1 immediately following <c>test r, r</c> or <c>cmp r, 0</c>.</summary>
     public Register ZeroTestRegister { get; private set; }
 
+    internal bool HasUnwitnessedZeroTest => ZeroTestRegister != Register.None
+        && _flags is { Source: FlagSource.Test, Left: NativeExpr, Right: ConstExpr { Value: 0 } };
+
     /// <summary>Clears <see cref="ZeroTestRegister"/> when an instruction overwrites that register before a branch.</summary>
     public void OnRegisterWritten(Register r)
     {

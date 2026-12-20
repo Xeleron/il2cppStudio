@@ -99,7 +99,12 @@ public static class DispatchLayout
         }
         foreach (var (state, a) in armOf) if (a is null && state != 0) { labels[state] = RestLabel; restUsed = true; }
         if (liftedTails.OfType<GotoStatement>().Any(g => g.Label == RestLabel)) restUsed = true;
-        if (armOf[0] is null && !restUsed) { /* entry falls into the remainder directly */ }
+        if (armOf[0] is null && emitted.Count > 0)
+        {
+            if (rest.Count == 0) return null;
+            output.Insert(0, new GotoStatement(RestLabel));
+            restUsed = true;
+        }
         if (restUsed) output.Add(new LabelStatement { Label = RestLabel });
         foreach (var s in rest) output.Add(s.Detach());
         foreach (var s in liftedTails) output.Add(s);
@@ -136,7 +141,7 @@ public static class DispatchLayout
     }
 
     internal static bool IsTrivialZeroOrNullInit(Expression init) =>
-        init.IsNull
+        init is null
         || init is DefaultValueExpression or NullReferenceExpression
         || init is PrimitiveExpression
         {
@@ -156,7 +161,7 @@ public static class DispatchLayout
         }
         else if (stmts[start] is IfElseStatement gif && StateEvaluator.IsStateOnly(gif.Condition, aliases))
         {
-            if (gif.FalseStatement.IsNull && gif.TrueStatement is BlockStatement gtb)
+            if (gif.FalseStatement is null && gif.TrueStatement is BlockStatement gtb)
             {
                 var gStmts = gtb.Statements.ToList();
                 var gi = 0;
@@ -222,7 +227,7 @@ public static class DispatchLayout
         {
             var block = new BlockStatement();
             foreach (var s in sec.Statements.ToList()) block.Statements.Add(s.Detach());
-            if (sec.CaseLabels.Any(cl => cl.Expression.IsNull))
+            if (sec.CaseLabels.Any(cl => cl.Expression is null))
             {
                 defaultBlock = block;
                 continue;
@@ -274,7 +279,7 @@ public static class DispatchLayout
             return;
         Statement anchor = guardIf ?? (Statement)sw;
         if (anchor.GetNextSibling(n => n is Statement) is not ReturnStatement trailingRet
-            || trailingRet.Expression.IsNull
+            || trailingRet.Expression is null
             || !StateEvaluator.IsStateOnly(trailingRet.Expression, aliases))
             return;
 
@@ -301,7 +306,7 @@ public static class DispatchLayout
 
         foreach (var sec in sw.SwitchSections)
         {
-            if (sec.CaseLabels.Any(cl => cl.Expression.IsNull))
+            if (sec.CaseLabels.Any(cl => cl.Expression is null))
             {
                 if (sec.CaseLabels.Count != 1) return;
                 defaultSection = sec;
@@ -403,7 +408,7 @@ public static class DispatchLayout
             sectionLabels[sec] = label;
             foreach (var cl in sec.CaseLabels)
             {
-                if (cl.Expression.IsNull)
+                if (cl.Expression is null)
                 {
                     defaultTarget = (sec, label);
                 }
@@ -445,7 +450,7 @@ public static class DispatchLayout
         IReadOnlyCollection<long> resumeStates)
     {
         LowerBranch(ifs.TrueStatement, aliases, ref exitCounter, resumeStates, rootBody);
-        if (!ifs.FalseStatement.IsNull)
+        if (ifs.FalseStatement is not null)
             LowerBranch(ifs.FalseStatement, aliases, ref exitCounter, resumeStates, rootBody);
 
         static void LowerBranch(Statement branch, ISet<string> aliases, ref int exitCounter, IReadOnlyCollection<long> resumeStates, BlockStatement rootBody)
@@ -542,10 +547,10 @@ public static class DispatchLayout
     private static void NormalizeStateOnlyTrailingReturn(BlockStatement body, List<Statement> stmts, int start, ISet<string> aliases, IReadOnlyCollection<long> resumeStates)
     {
         if (start + 1 >= stmts.Count) return;
-        if (stmts[start] is not IfElseStatement { FalseStatement.IsNull: true, TrueStatement: BlockStatement tb } ifs
+        if (stmts[start] is not IfElseStatement { FalseStatement: null, TrueStatement: BlockStatement tb } ifs
             || !StateEvaluator.IsStateOnly(ifs.Condition, aliases) || !CanFallThrough(tb))
             return;
-        if (stmts[start + 1] is not ReturnStatement ret || ret.Expression.IsNull || !StateEvaluator.IsStateOnly(ret.Expression, aliases))
+        if (stmts[start + 1] is not ReturnStatement ret || ret.Expression is null || !StateEvaluator.IsStateOnly(ret.Expression, aliases))
             return;
         if (tb.Descendants.OfType<IdentifierExpression>().Any(id => aliases.Contains(id.Identifier)))
             return;
@@ -562,7 +567,7 @@ public static class DispatchLayout
 
     private static void UnwrapInvertedDispatch(BlockStatement body, List<Statement> stmts, int start, ISet<string> aliases)
     {
-        if (start >= stmts.Count || stmts[start] is not IfElseStatement { FalseStatement.IsNull: true, TrueStatement: BlockStatement tb } ifs
+        if (start >= stmts.Count || stmts[start] is not IfElseStatement { FalseStatement: null, TrueStatement: BlockStatement tb } ifs
             || !StateEvaluator.IsStateOnly(ifs.Condition, aliases) || tb.Statements.Count <= 1
             || tb.Statements.First() is not IfElseStatement inner || !StateEvaluator.IsStateOnly(inner.Condition, aliases)
             || CanFallThrough(tb)) return;
@@ -590,7 +595,7 @@ public static class DispatchLayout
         var tail = head;
         for (var k = start + 1; k < stmts.Count; k++)
         {
-            if (!tail.FalseStatement.IsNull || CanFallThrough(LastOf(tail.TrueStatement))) return;
+            if (tail.FalseStatement is not null || CanFallThrough(LastOf(tail.TrueStatement))) return;
             if (stmts[k] is not IfElseStatement next || !StateEvaluator.IsStateOnly(next.Condition, aliases)) return;
             tail.FalseStatement = next.Detach();
             tail = next;
@@ -702,7 +707,7 @@ public static class DispatchLayout
         {
             if (StateEvaluator.Eval(cur.Condition, state, aliases) is not { } v) return false;
             var next = v != 0 ? cur.TrueStatement : cur.FalseStatement;
-            if (next.IsNull) return true;   // falls through to the remainder
+            if (next is null) return true;   // falls through to the remainder
             if (InnerChain(next, aliases) is { } nested) { cur = nested; continue; }
             arm = next;
             return true;
@@ -721,7 +726,7 @@ public static class DispatchLayout
     {
         null => true,
         BlockStatement b => CanFallThrough(b.Statements.LastOrDefault()),
-        IfElseStatement ifs => ifs.FalseStatement.IsNull || CanFallThrough(ifs.TrueStatement) || CanFallThrough(ifs.FalseStatement),
+        IfElseStatement ifs => ifs.FalseStatement is null || CanFallThrough(ifs.TrueStatement) || CanFallThrough(ifs.FalseStatement),
         ReturnStatement or GotoStatement or ThrowStatement or YieldBreakStatement or BreakStatement or ContinueStatement => false,
         _ => true,
     };

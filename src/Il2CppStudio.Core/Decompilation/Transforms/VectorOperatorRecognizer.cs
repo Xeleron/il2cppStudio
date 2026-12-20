@@ -209,7 +209,7 @@ public static class VectorOperatorRecognizer
                 {
                     if (stmt is not VariableDeclarationStatement { Variables.Count: 1 } decl || !IsInlineableVectorOrScalarTemp(decl.Type)) continue;
                     var v = decl.Variables.Single();
-                    if (v.Initializer.IsNull) continue;
+                    if (v.Initializer is null) continue;
                     // Uses must all be in the run of declarations + the first non-declaration statement after it.
                     var next = decl.NextSibling as Statement;
                     while (next is VariableDeclarationStatement) next = next.NextSibling as Statement;
@@ -227,7 +227,10 @@ public static class VectorOperatorRecognizer
                     if (!byName.TryGetValue(v.Name, out var uses) || uses.Count != 1) continue;
                     var isInNext = false;
                     for (AstNode? a = uses[0].Parent; a is not null && a != block; a = a.Parent)
+                    {
+                        if (a is DirectionExpression or UnaryOperatorExpression { Operator: UnaryOperatorType.AddressOf }) break;
                         if (a == next) { isInNext = true; break; }
+                    }
                     if (!isInNext) continue;
                     if (!Ordered(block, decl, next, v.Name)) continue;
                     var rep = v.Initializer.Detach();

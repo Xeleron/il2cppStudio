@@ -14,7 +14,9 @@ public static class TempFolder
         var wanted = new HashSet<string>(StringComparer.Ordinal);
         foreach (var d in decls)
         {
-            var n = d.Variables.Single().Name;
+            var variable = d.Variables.Single();
+            if (d.Type is ComposedType { HasRefSpecifier: true } || variable.Initializer is DirectionExpression) return false;
+            var n = variable.Name;
             names.Add(n);
             wanted.Add(n);
         }

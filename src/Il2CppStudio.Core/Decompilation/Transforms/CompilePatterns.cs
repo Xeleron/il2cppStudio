@@ -122,7 +122,8 @@ internal static class CompilePatterns
     {
         var nodes = PatternNodes.Collect(tree);
         var bcl = BclNodes.Collect(tree);
-        foreach (var (_, run) in Steps(nodes, bcl, tree, visibleInReference)) run();
+        foreach (var (_, run) in Steps(nodes, bcl, tree, visibleInReference))
+            run();
     }
 
     /// <summary>
@@ -154,7 +155,7 @@ internal static class CompilePatterns
         (nameof(PatternBclRepair.RepairFunctionPointerDelegates), () => PatternBclRepair.RepairFunctionPointerDelegates(bcl.FunctionPointerDelegates)),
         (nameof(NormalizeSwitchLabelTypes), () => NormalizeSwitchLabelTypes(tree)),
         (nameof(RenameCollidingEventBackingFields), () => { if (bcl.HasCustomEvents) RenameCollidingEventBackingFields(tree); }),
-        (nameof(RepairInlinedHashCore), () => RepairInlinedHashCore(nodes.Invocs, nodes.VarDecls, nodes.Methods)),
+        (nameof(RepairInlinedHashCore), () => RepairInlinedHashCore(tree)),
     ];
 
     /// <summary>The nodes the repairs run over. The up-front walk keeps every later repair a single flat loop.</summary>
@@ -196,7 +197,7 @@ internal static class CompilePatterns
                     case ObjectCreateExpression oce:
                         nodes.Oces.Add(oce);
                         break;
-                    case ConstructorDeclaration cd when !cd.Modifiers.HasFlag(Modifiers.Static) && cd.Initializer.IsNull:
+                    case ConstructorDeclaration cd when !cd.Modifiers.HasFlag(Modifiers.Static) && cd.Initializer is null:
                         nodes.Ctors.Add(cd);
                         break;
                     case ConstructorInitializer ci when ci.ConstructorInitializerType == ConstructorInitializerType.Base && ci.Arguments.Count > 0:
@@ -260,10 +261,10 @@ internal static class CompilePatterns
                     case MemberReferenceExpression mr:
                         nodes.MemberReferences.Add(mr);
                         break;
-                    case VariableDeclarationStatement vds when vds.Type.Annotation<TypeResolveResult>()?.Type.GetDefinition()?.IsStatic == true:
+                    case VariableDeclarationStatement vds when vds.Type?.Annotation<TypeResolveResult>()?.Type.GetDefinition()?.IsStatic == true:
                         nodes.StaticVarDecls.Add(vds);
                         break;
-                    case DefaultValueExpression dve when dve.Type.Annotation<TypeResolveResult>()?.Type.GetDefinition()?.IsStatic == true:
+                    case DefaultValueExpression dve when dve.Type?.Annotation<TypeResolveResult>()?.Type.GetDefinition()?.IsStatic == true:
                         nodes.StaticDefaults.Add(dve);
                         break;
                     case UnaryOperatorExpression { Operator: UnaryOperatorType.BitNot } u:
@@ -414,20 +415,32 @@ internal static class CompilePatterns
             if (args.Count > 0 && IsPointerLike(args[0].Annotation<ResolveResult>()?.Type))
                 return false;
         }
+        static Expression UnwrapArgument(Expression e) => e switch
+        {
+            NamedArgumentExpression named => UnwrapArgument(named.Expression),
+            DirectionExpression dir => UnwrapArgument(dir.Expression),
+            _ => e.Detach(),
+        };
+        static bool IsOutArgument(Expression e) => e switch
+        {
+            NamedArgumentExpression named => IsOutArgument(named.Expression),
+            DirectionExpression dir => dir.FieldDirection == FieldDirection.Out,
+            _ => false,
+        };
         if (isSet && prop.CanSet && prop.Setter?.Accessibility == Accessibility.Public)
         {
+            if (member is IMethod setter && setter.Parameters.Count > 0
+                && IsPointerLike(setter.Parameters[^1].Type) && !IsPointerLike(prop.ReturnType)) return false;
             if (member.IsStatic && args.Count == 2)
             {
-                if (args[1] is DirectionExpression { FieldDirection: FieldDirection.Out }) return false;
-                var val = args[1] is DirectionExpression dir ? dir.Expression.Detach() : args[1].Detach();
-                parentInv.ReplaceWith(new AssignmentExpression(new MemberReferenceExpression(args[0].Detach(), prop.Name), val));
+                if (IsOutArgument(args[1])) return false;
+                parentInv.ReplaceWith(new AssignmentExpression(new MemberReferenceExpression(UnwrapArgument(args[0]), prop.Name), UnwrapArgument(args[1])));
                 return true;
             }
             if (!member.IsStatic && args.Count == 1)
             {
-                if (args[0] is DirectionExpression { FieldDirection: FieldDirection.Out }) return false;
-                var val = args[0] is DirectionExpression dir ? dir.Expression.Detach() : args[0].Detach();
-                parentInv.ReplaceWith(new AssignmentExpression(new MemberReferenceExpression(mr.Target.Detach(), prop.Name), val));
+                if (IsOutArgument(args[0])) return false;
+                parentInv.ReplaceWith(new AssignmentExpression(new MemberReferenceExpression(mr.Target.Detach(), prop.Name), UnwrapArgument(args[0])));
                 return true;
             }
         }
@@ -437,7 +450,7 @@ internal static class CompilePatterns
                 return false;
             if (member.IsStatic && args.Count == 1)
             {
-                parentInv.ReplaceWith(new MemberReferenceExpression(args[0].Detach(), prop.Name));
+                parentInv.ReplaceWith(new MemberReferenceExpression(UnwrapArgument(args[0]), prop.Name));
                 return true;
             }
             if (!member.IsStatic && args.Count == 0)
@@ -464,7 +477,7 @@ internal static class CompilePatterns
     {
         foreach (var sw in AstWalk.Collect<SwitchStatement>(tree))
         {
-            if (sw.Expression.IsNull || sw.Expression.Annotation<ResolveResult>()?.Type is not { Kind: not TypeKind.Unknown } exprType)
+            if (sw.Expression is null || sw.Expression.Annotation<ResolveResult>()?.Type is not { Kind: not TypeKind.Unknown } exprType)
                 continue;
             string? keyword = exprType.IsKnownType(KnownTypeCode.Int32) ? "int"
                 : exprType.IsKnownType(KnownTypeCode.UInt32) ? "uint"
@@ -599,7 +612,7 @@ internal static class CompilePatterns
             foreach (var u in derefs)
             {
                 if (u.Parent is null || UnwrapParens(u.Expression) is not CastExpression { Type: ComposedType { PointerRank: > 0, BaseType: SimpleType bst } }) continue;
-                if (bst.Identifier == "_" || bst.Identifier.Length == 0 || IdentifierEscaper.Escape(bst.Identifier) == "_")
+                if (string.IsNullOrEmpty(bst.Identifier) || IdentifierEscaper.Escape(bst.Identifier) == "_")
                     u.ReplaceWith(new PrimitiveExpression(0));
             }
         }
@@ -610,7 +623,7 @@ internal static class CompilePatterns
         if (ptrs is not null)
         {
             foreach (var ct in ptrs)
-                if (ct.PointerRank > 0 && ct.BaseType is SimpleType bst && (bst.Identifier == "_" || bst.Identifier.Length == 0 || IdentifierEscaper.Escape(bst.Identifier) == "_"))
+                if (ct.PointerRank > 0 && ct.BaseType is SimpleType bst && (string.IsNullOrEmpty(bst.Identifier) || IdentifierEscaper.Escape(bst.Identifier) == "_"))
                     ct.BaseType = new PrimitiveType("void");
         }
     }
@@ -646,7 +659,7 @@ internal static class CompilePatterns
         var astBuilder = new TypeSystemAstBuilder();
         foreach (var ctor in ctors)
         {
-            if (ctor.Modifiers.HasFlag(Modifiers.Static) || !ctor.Initializer.IsNull) continue;
+            if (ctor.Modifiers.HasFlag(Modifiers.Static) || ctor.Initializer is not null) continue;
             var td = ctor.GetParent<TypeDeclaration>();
             var resolvedType = td?.Annotation<TypeResolveResult>()?.Type ?? td?.GetSymbol() as IType;
             var baseType = resolvedType?.DirectBaseTypes.FirstOrDefault(b => b.Kind == TypeKind.Class && !b.IsKnownType(KnownTypeCode.Object));
@@ -735,8 +748,10 @@ internal static class CompilePatterns
                 ?? (ae.Expression is ThisReferenceExpression ? ae.GetParent<TypeDeclaration>()?.GetSymbol() as IType : null);
             var dstT = ae.Type.Annotation<TypeResolveResult>()?.Type;
             if (srcT is { Kind: TypeKind.Class or TypeKind.Array } && dstT is { Kind: TypeKind.Class }
-                && !srcT.IsKnownType(KnownTypeCode.Object) && !dstT.IsKnownType(KnownTypeCode.Object)
-                && !srcT.Equals(dstT) && !IsStrictDerivedType(srcT, dstT) && !IsStrictDerivedType(dstT, srcT))
+                    && !srcT.IsKnownType(KnownTypeCode.Object) && !dstT.IsKnownType(KnownTypeCode.Object)
+                    && !srcT.Equals(dstT) && !IsStrictDerivedType(srcT, dstT) && !IsStrictDerivedType(dstT, srcT)
+                || srcT is { Kind: TypeKind.Struct } && srcT.GetDefinition() is { IsByRefLike: false }
+                    && dstT is { Kind: TypeKind.Interface } && !IsStrictDerivedType(srcT, dstT))
             {
                 ae.Expression = new CastExpression(new PrimitiveType("object"), ae.Expression.Detach());
             }
@@ -842,16 +857,22 @@ internal static class CompilePatterns
     /// An inlined <c>HashAlgorithm.ComputeHash</c> reaches the tree as a <c>HashCore</c> call
     /// (inaccessible-intrinsic form with its data argument lost to the inliner, or the remapped
     /// direct form <c>((HMAC)h).HashCore(data, 0, data.Length)</c>) followed by
-    /// <c>CaptureHashCodeAndReinitialize()</c> on the algorithm local. When the enclosing
+    /// <c>CaptureHashCodeAndReinitialize()</c> on the algorithm local — either the direct member
+    /// call, or itself rewritten to the inaccessible-intrinsic form, optionally wrapped in
+    /// <c>Reinterpret&lt;byte[]&gt;(…)</c> because it is used as a value. When the enclosing
     /// method has exactly one of each, the pair is one ComputeHash call whose data is the
     /// surviving identifier argument, else the method's single byte[] parameter. Multi-stage
     /// manual constructions (two HashCore/two captures, e.g. hand-rolled HMAC) are left alone.
     /// </summary>
-    private static void RepairInlinedHashCore(
-        List<InvocationExpression> invocs,
-        List<VariableDeclarationStatement> varDecls,
-        List<MethodDeclaration> methods)
+    private static void RepairInlinedHashCore(SyntaxTree tree)
     {
+        // The HashCore/capture calls reach this repair only after PatternBclRepair has
+        // rewritten inaccessible bindings into CallNative form, so the node lists are
+        // collected from the live tree here rather than taken from the up-front walk.
+        var fresh = PatternNodes.Collect(tree);
+        var invocs = fresh.Invocs;
+        var varDecls = fresh.VarDecls;
+        var methods = fresh.Methods;
         // (isHashCore, declaringTypeName) — the type name is the recorded HashCore declaring
         // type ("HMAC", "SHA256Managed", …), from the inaccessible string or the direct
         // form's receiver cast; null when a direct call carries no cast (decl gate then
@@ -875,10 +896,38 @@ internal static class CompilePatterns
             return (true, s[prefix.Length..dot]);
         }
 
+        // The capture in direct form carries its receiver identifier; the inaccessible-intrinsic
+        // form (bare or Reinterpret-wrapped) has lost it, so pairing falls back to the method's
+        // single algorithm local below. Returns null for the intrinsic form.
         string? CaptureReceiver(InvocationExpression inv) =>
             inv.Target is MemberReferenceExpression { MemberName: "CaptureHashCodeAndReinitialize", Target: IdentifierExpression id }
                 ? id.Identifier
                 : null;
+
+        (bool Match, string? TypeName) CaptureInfo(InvocationExpression inv)
+        {
+            if (CaptureReceiver(inv) is not null) return (true, null);
+            if (inv.Target is not MemberReferenceExpression mr) return (false, null);
+            // Reinterpret<T>(CallNative("inaccessible:X.CaptureHashCodeAndReinitialize", …)):
+            // the capture node is the wrapper; the CallNative inside names the member.
+            // A bare CallNative already wrapped by Reinterpret is matched at the wrapper (the
+            // replacement must replace the whole Reinterpret node), never on its own.
+            if (mr.MemberName == "CallNative"
+                && inv.Parent is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } }
+                    && UnwrapParens(inv.Parent is InvocationExpression parentInv ? parentInv.Arguments.First() : inv) == inv)
+                return (false, null);
+            var call = mr.MemberName == "Reinterpret" && inv.Arguments.Count == 1
+                && UnwrapParens(inv.Arguments.First()) is InvocationExpression inner
+                ? inner
+                : inv;
+            if (call.Target is not MemberReferenceExpression callMr || callMr.MemberName != "CallNative") return (false, null);
+            if (call.Arguments.Count == 0 || UnwrapParens(call.Arguments.First()) is not PrimitiveExpression { Value: string s }) return (false, null);
+            const string prefix = "inaccessible:";
+            if (!s.StartsWith(prefix, StringComparison.Ordinal)) return (false, null);
+            var dot = s.LastIndexOf('.');
+            if (dot <= prefix.Length || s[(dot + 1)..] != "CaptureHashCodeAndReinitialize") return (false, null);
+            return (true, s[prefix.Length..dot]);
+        }
 
         string? SimpleTypeName(AstType t) => t switch
         {
@@ -887,18 +936,77 @@ internal static class CompilePatterns
             _ => null,
         };
 
+        // The one algorithm local in the method whose declared type name equals or derives
+        // from (by printed-name prefix, or annotation base type) either recorded algorithm
+        // type. The inlined shape declares the algorithm twice (the local plus a same-typed
+        // alias the capture receiver was read from); the alias assignment is the witness
+        // that identifies the constructed instance. Null unless exactly one local
+        // qualifies — ambiguity leaves the pair untouched.
+        string? SingleAlgorithmLocalName(
+            List<VariableDeclarationStatement> decls, MethodDeclaration owner, params string?[] algorithmTypes)
+        {
+            var wanted = algorithmTypes.Where(t => t is not null).Cast<string>().Distinct(StringComparer.Ordinal).ToList();
+            if (wanted.Count == 0) return null;
+            bool Matches(VariableDeclarationStatement v) => wanted.Any(algorithmType =>
+            {
+                var typeName = SimpleTypeName(v.Type);
+                return typeName == algorithmType
+                    || typeName is not null && typeName.StartsWith(algorithmType, StringComparison.Ordinal)
+                    || v.Type.Annotation<TypeResolveResult>()?.Type is { } ann
+                        && ann.GetAllBaseTypes().Any(b => b.Name == algorithmType);
+            });
+            var names = decls
+                .Where(v => ReferenceEquals(v.GetParent<MethodDeclaration>(), owner) && Matches(v))
+                .SelectMany(v => v.Variables.Select(x => x.Name))
+                .Distinct()
+                .ToList();
+            if (names.Count == 1) return names[0];
+            // Inlined ComputeHash declares the algorithm local and a same-typed alias it
+            // reads the capture receiver from (`alias = local` before the capture). The
+            // alias assignment is the witness: exactly one candidate is assigned from
+            // another candidate, and the receiver is the assigned-from local — the
+            // constructed instance the HashCore ran on. Two independently constructed
+            // locals have no such assignment and stay ambiguous.
+            var aliases = new List<AssignmentExpression>();
+            AstWalk.Collect(owner.Body, static a => a is AssignmentExpression, aliases);
+            var fromAssignments = aliases
+                .Where(a => a.Left is IdentifierExpression leftId && names.Contains(leftId.Identifier)
+                    && a.Right is IdentifierExpression rightId && names.Contains(rightId.Identifier)
+                    && !string.Equals(leftId.Identifier, rightId.Identifier, StringComparison.Ordinal))
+                .Select(a => ((IdentifierExpression)a.Right).Identifier);
+            // The alias may be a declaration with an initializer (`alias = local`) rather
+            // than a later assignment.
+            var fromInitializers = decls
+                .Where(v => ReferenceEquals(v.GetParent<MethodDeclaration>(), owner))
+                .SelectMany(v => v.Variables
+                    .Where(x => names.Contains(x.Name)
+                        && x.Initializer is IdentifierExpression initId && names.Contains(initId.Identifier)
+                        && !string.Equals(x.Name, initId.Identifier, StringComparison.Ordinal))
+                    .Select(x => ((IdentifierExpression)x.Initializer).Identifier));
+            var sourceNames = fromAssignments.Concat(fromInitializers)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            return sourceNames.Count == 1 ? sourceNames[0] : null;
+        }
+
         foreach (var method in methods)
         {
-            if (method.Body.IsNull) continue;
+            if (method.Body is null) continue;
             var hashCores = invocs.Where(i => ReferenceEquals(i.GetParent<MethodDeclaration>(), method) && HashCoreInfo(i).Match).ToList();
             if (hashCores.Count != 1) continue;
-            var captures = invocs.Where(i => ReferenceEquals(i.GetParent<MethodDeclaration>(), method) && CaptureReceiver(i) is not null).ToList();
+            var captures = invocs.Where(i => ReferenceEquals(i.GetParent<MethodDeclaration>(), method) && CaptureInfo(i).Match).ToList();
             if (captures.Count != 1) continue;
             var hashCore = hashCores[0];
             var capture = captures[0];
             if (hashCore.Parent is not ExpressionStatement hashCoreStatement) continue;
-            var receiverName = CaptureReceiver(capture)!;
             var hashType = HashCoreInfo(hashCore).TypeName;
+            var captureType = CaptureInfo(capture).TypeName;
+            var receiverName = CaptureReceiver(capture)
+                // Intrinsic capture: the receiver identifier was lost with the call. Recover it
+                // as the method's single local whose declared type matches the HashCore type
+                // (or the capture's recorded declaring type when the HashCore name is absent).
+                ?? SingleAlgorithmLocalName(varDecls, method, hashType, captureType);
+            if (receiverName is null) continue;
             // The capture receiver must be a local declared with the hashed algorithm's type
             // (or a type derived from it: HashCore is recorded against its declaring base,
             // e.g. "HMAC" for an HMACSHA256 local). With no recorded type name (direct call
@@ -917,14 +1025,108 @@ internal static class CompilePatterns
             if (!declMatches) continue;
             var dataName = hashCore.Arguments
                 .OfType<IdentifierExpression>().Select(id => id.Identifier).FirstOrDefault();
+            // The upstream printer emits a PrimitiveType for byte[] parameters
+            // (and the pattern pass elsewhere sees SimpleType), so accept either
+            // shape, plus an annotated System.Byte base.
+            bool IsByteArrayType(AstType t) =>
+                t is ComposedType { PointerRank: 0 } ct
+                && ct.ArraySpecifiers.Count >= 1
+                && ct.ArraySpecifiers.First().Dimensions == 1
+                && (SimpleTypeName(ct.BaseType) == "byte"
+                    || ct.BaseType is PrimitiveType { Keyword: "byte" }
+                    || ct.BaseType.Annotation<TypeResolveResult>()?.Type is { FullName: "System.Byte" });
             if (dataName is null)
             {
-                var byteArrayParams = method.Parameters.Where(p =>
-                    p.Type is ComposedType { PointerRank: 0, ArraySpecifiers.Count: 1 } ct
-                    && ct.ArraySpecifiers.First().Dimensions == 1
-                    && SimpleTypeName(ct.BaseType) == "byte").ToList();
-                if (byteArrayParams.Count != 1) continue;
-                dataName = byteArrayParams[0].Name;
+                var byteArrayParams = method.Parameters.Where(p => IsByteArrayType(p.Type)).ToList();
+                if (byteArrayParams.Count == 1)
+                {
+                    dataName = byteArrayParams[0].Name;
+                }
+                else if (hashCoreStatement.Parent is BlockStatement)
+                {
+                    // The data was produced by the statement immediately before the
+                    // inlined HashCore (a byte[] local declaration or assignment):
+                    // that adjacency is the witness, since a method may hold several
+                    // unrelated byte[] locals. When the HashCore is the first
+                    // statement of its block, climb through the statement embedding
+                    // the block — no executable statement intervenes across an
+                    // index-0 edge, so the first predecessor found at the level
+                    // where one exists keeps the same adjacency witness. Only that
+                    // first predecessor is ever tested; a non-byte[] predecessor
+                    // ends the search rather than scanning further back.
+                    Statement? current = hashCoreStatement;
+                    string? candidate = null;
+                    var crossedConditions = new List<Expression>();
+                    while (current?.Parent is BlockStatement block)
+                    {
+                        var statements = block.Statements.ToList();
+                        var index = statements.IndexOf(current);
+                        if (index < 0) { candidate = null; break; }
+                        if (index > 0)
+                        {
+                            var previous = statements[index - 1];
+                            string? found = null;
+                            if (previous is VariableDeclarationStatement prevDecl
+                                && IsByteArrayType(prevDecl.Type) && prevDecl.Variables.Count == 1)
+                                found = prevDecl.Variables.First().Name;
+                            else if (previous is ExpressionStatement
+                                { Expression: AssignmentExpression { Left: IdentifierExpression targetId, Right: _ } }
+                                && varDecls.Any(v => ReferenceEquals(v.GetParent<MethodDeclaration>(), method)
+                                    && IsByteArrayType(v.Type)
+                                    && v.Variables.Any(x => x.Name == targetId.Identifier)))
+                                found = targetId.Identifier;
+                            // A candidate recovered across a block boundary must be
+                            // witnessed by a condition on the climb path (e.g. the
+                            // null check on the data local); a same-block candidate
+                            // needs no such witness.
+                            if (found is not null && crossedConditions.Count > 0)
+                            {
+                                var witnessed = false;
+                                foreach (var condition in crossedConditions)
+                                    AstWalk.Visit<IdentifierExpression>(condition, id =>
+                                    {
+                                        if (id.Identifier == found) witnessed = true;
+                                    });
+                                if (!witnessed) found = null;
+                            }
+                            if (found is null && crossedConditions.Count > 0)
+                            {
+                                // The statement immediately before the crossed
+                                // conditional need not itself produce the data: the
+                                // algorithm local is typically constructed there,
+                                // after the data. In that case the data is the single
+                                // byte[] declaration earlier in the same block that
+                                // a crossed condition names (the null check) — the
+                                // condition is the witness tying that local to this
+                                // HashCore, and uniqueness keeps it unambiguous.
+                                var named = new HashSet<string>(StringComparer.Ordinal);
+                                foreach (var condition in crossedConditions)
+                                    AstWalk.Visit<IdentifierExpression>(condition, id => named.Add(id.Identifier));
+                                var witnesses = statements
+                                    .OfType<VariableDeclarationStatement>()
+                                    .Where(d => IsByteArrayType(d.Type) && d.Variables.Count == 1)
+                                    .Select(d => d.Variables.First().Name)
+                                    .Where(n => named.Contains(n))
+                                    .Distinct(StringComparer.Ordinal)
+                                    .ToList();
+                                if (witnesses.Count == 1) found = witnesses[0];
+                            }
+                            candidate = found;
+                            break;
+                        }
+                        // index == 0: climb to the statement embedding this block.
+                        if (block.Parent is IfElseStatement ifs
+                            && (ifs.TrueStatement == block || ifs.FalseStatement == block))
+                        {
+                            crossedConditions.Add(ifs.Condition);
+                            current = ifs;
+                        }
+                        else { candidate = null; break; }
+                    }
+                    if (candidate is null) continue;
+                    dataName = candidate;
+                }
+                else continue;
             }
             var computeHash = new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression(receiverName), "ComputeHash"));
             computeHash.Arguments.Add(new IdentifierExpression(dataName));

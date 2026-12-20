@@ -1,4 +1,5 @@
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.Semantics;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
@@ -10,6 +11,22 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 /// </summary>
 internal static class NativeIntrinsicsAst
 {
+    public static bool IsTarget(Expression target)
+    {
+        if (target.Annotation<TypeResolveResult>() is { } resolved)
+            return resolved.Type.FullName == "Il2CppStudio.Native.NativeIntrinsics";
+        return target switch
+        {
+            IdentifierExpression { Identifier: "NativeIntrinsics" } => true,
+            TypeReferenceExpression { Type: SimpleType { Identifier: "NativeIntrinsics" } } => true,
+            TypeReferenceExpression { Type: MemberType
+                { MemberName: "NativeIntrinsics", Target: MemberType { MemberName: "Native", Target: SimpleType { Identifier: "Il2CppStudio" } } } } => true,
+            MemberReferenceExpression { MemberName: "NativeIntrinsics", Target: MemberReferenceExpression
+                { MemberName: "Native", Target: IdentifierExpression { Identifier: "Il2CppStudio" } } } => true,
+            _ => false,
+        };
+    }
+
     public static TypeReferenceExpression TypeReference() =>
         new(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics"));
 
@@ -22,6 +39,16 @@ internal static class NativeIntrinsicsAst
 
     public static MemberReferenceExpression ReinterpretReference(AstType targetType) =>
         Member("Reinterpret", targetType);
+
+    /// <summary>Rebuilds a <c>Reinterpret&lt;T&gt;</c> reference on an existing target expression
+    /// (detached), preserving whatever qualification the incoming node carried instead of
+    /// canonicalizing it. For rewrites that retarget an already-emitted intrinsic call.</summary>
+    public static MemberReferenceExpression ReinterpretReferenceOn(Expression target, AstType targetType)
+    {
+        var member = new MemberReferenceExpression(target, "Reinterpret");
+        member.TypeArguments.Add(targetType);
+        return member;
+    }
 
     public static InvocationExpression Reinterpret(AstType targetType, Expression argument) =>
         new(ReinterpretReference(targetType), argument);

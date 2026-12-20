@@ -7,6 +7,7 @@ using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Disassembly;
+using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Core.Lifting;
 
@@ -27,6 +28,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
 {
     private readonly Dictionary<string, int> _typeIndex = MemoryResolver.BuildTypeIndex(sym.Model);
     private readonly Runtime.PInvokeStubIndex _pinvokeIndex = new(sym);
+    private readonly Lazy<InternalCallSignatures> _internalCallSignatures = new(() => new InternalCallSignatures(sym));
 
     public bool SupportsParallelLifting => true;
 
@@ -43,17 +45,18 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
 
     public LiftResult Lift(int methodIndex)
     {
-        var result = LiftCore(methodIndex, optimisticJoins: true, out var deferredValid);
-        // A tentative join decision contradicted by a later-lifted predecessor re-lifts
-        // the method without optimism; the retry is the only sound rollback.
-        return result.Success && !deferredValid
-            ? LiftCore(methodIndex, optimisticJoins: false, out _)
+        var result = LiftCore(methodIndex, optimisticJoins: true, excluded: null, out var rejected);
+        if (!result.Success || rejected is null) return result;
+        result = LiftCore(methodIndex, optimisticJoins: true, excluded: rejected, out var remaining);
+        return result.Success && remaining is not null
+            ? LiftCore(methodIndex, optimisticJoins: false, excluded: null, out _)
             : result;
     }
 
-    private LiftResult LiftCore(int methodIndex, bool optimisticJoins, out bool deferredValid)
+    private LiftResult LiftCore(int methodIndex, bool optimisticJoins,
+        IReadOnlySet<RegisterTracker.DeferredJoinSite>? excluded, out HashSet<RegisterTracker.DeferredJoinSite>? rejected)
     {
-        deferredValid = true;
+        rejected = null;
         ArgumentLocations.Abi = abi;   // per-thread: argument registers, volatile set, struct passing rules
         var md = sym.Metadata;
         var image = stubs.ImageOfType(md.Methods[methodIndex].DeclaringType);
@@ -69,6 +72,15 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         }
         if (method is null || va == 0 || method.IsAbstract) return new(methodIndex, false, 0, 0, 0, 0, 0, "no native code");
         var loc = (ulong ip) => new DiagnosticLocation { Rva = ip - sym.Registration.Reader.ImageBase, MethodName = sym.MethodName(methodIndex) };
+        // An internal-call declaration has no managed body: the native body is the runtime's resolver wrapper,
+        // not source logic. Keep the declaration (StubAssemblyBuilder retains MethodImplOptions.InternalCall).
+        if (donorSpec < 0 && (md.Methods[methodIndex].IFlags & 0x1000) != 0)
+        {
+            stub.MarkLifted(methodIndex);
+            sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.LiftCompleted,
+                "Internal call declaration", loc(va));
+            return new(methodIndex, true, 0, 0, 0, 0, 0, null);
+        }
         // A [DllImport] method has no managed body: IL2CPP compiles it to a marshalling stub that caches the resolved
         // function pointer, and the PInvokeArguments it builds are the declaration the source had. Recovering them
         // replaces the lifted marshalling plumbing with the attribute itself, which is both the readable form and the
@@ -87,6 +99,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         try
         {
             var fn = disasm.Disassemble(va);
+            var icallScan = helpers is null ? null : InternalCallScan.Scan(fn.Instructions, sym, helpers, _internalCallSignatures.Value);
             var body = new CilMethodBody { InitializeLocals = true };
             var notes = new List<string>();
             if (fn.FailedVa != 0)
@@ -103,13 +116,22 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var f = stub.Module.CorLibTypeFactory;
 
             var isIteratorMoveNext = IsIteratorMoveNext(method);
-            var regs = new RegisterTracker(body, f) { KeepHomeSlotsEnabled = !isIteratorMoveNext, AllowDeferredJoins = optimisticJoins };
+            var regs = new RegisterTracker(body, f)
+            {
+                KeepHomeSlotsEnabled = !isIteratorMoveNext,
+                AllowDeferredJoins = optimisticJoins,
+                ExcludedDeferredJoins = excluded,
+            };
             var slots = new StructSlotTable(regs);
             var mem = new MemoryResolver(md, sym.Model, sym.Registration, sym.Names, stubs, stub.Module, _typeIndex, hasTypeObjectField: sym.HasTypeObjectField)
             {
                 RecoverStructMemory = abi == NativeAbi.Win64 && !isIteratorMoveNext,
+                CurrentMethodIndex = methodIndex,
             };
-            var ops = new OperandReader(regs, slots, mem, sym, f);
+            var ops = new OperandReader(regs, slots, mem, sym, f)
+            {
+                InternalCallCache = icallScan?.CacheGlobals,
+            };
             var writer = new OperandWriter(regs, slots, mem);
             var arith = new InstructionTranslators(regs, ops, writer, f, new ScalarIdioms(regs, ops, writer, f, sym.Registration.Reader, mem));
             var branch = new BranchTranslator(regs, ops, arith);
@@ -131,6 +153,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 InConstructor = method.IsConstructor && !method.IsStatic,
                 IsIteratorMoveNext = isIteratorMoveNext,
                 CurrentMethodIndex = methodIndex,
+                InternalCalls = helpers is null ? null : _internalCallSignatures.Value,
                 InlinedImport = callVa => InlinedMap().GetValueOrDefault(callVa, -1),
                 // The resolver call comes *before* the native call it feeds, so the map has to be built here first:
                 // reaching the resolver is what proves this body has an inlined copy whose pointer is now unread.
@@ -154,8 +177,9 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     && (Expr.KindOf(shape.ReturnType) == ValueKind.I8 || (Expr.KindOf(shape.ReturnType) == ValueKind.Struct && mem.ValueSize(shape.ReturnType) == 8))
                     ? new[] { Register.RAX, Register.RDX }
                 : null;
-            var graph = new BlockGraph(fn.Instructions, sym.Registration, helpers is null ? null : helpers.KindOf, returnReg, ins => CallRegisters(ins, stub.Module, mem), returnRegs, IsManagedCallTarget,
-                elideColdGuards: method.Name != ".ctor");
+            var graph = new BlockGraph(fn.Instructions, sym.Registration, helpers is null ? null : helpers.KindOf, returnReg, ins => CallRegisters(ins, stub.Module, mem, icallScan), returnRegs, IsManagedCallTarget,
+                elideColdGuards: method.Name != ".ctor",
+                preElided: icallScan?.PreElided, preElidedGuards: icallScan?.ElidedGuards ?? 0);
             var entry = new EntryState(method, shape, regs, mem);
             var returns = new ReturnEmitter(shape, regs, entry, mem);
             var loads = new LoadMaterializer(graph, regs, branch);
@@ -163,7 +187,14 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             regs.Mem = mem;
             mem.OnFieldStored = (val, fieldExpr) => { regs.ReplaceStructurallyEqual(val, fieldExpr); branch.ReplaceStructurallyEqual(val, fieldExpr); arith.ReplaceLastResult(val, fieldExpr); };
             Func<ulong, Runtime.RuntimeHelperKind>? helperKind = helpers is null ? null : helpers.KindOf;
-            var inlineJoinBlocks = ComputeInlineJoinBlocks(graph, helperKind);
+            var inlineJoinBlocks = ComputeInlineJoinBlocks(graph, helperKind, sym.Registration, target =>
+            {
+                if (sym.Map.SymbolAt(target) is not { MethodSpecIndex: >= 0 } symbol
+                    || (uint)symbol.MethodIndex >= (uint)md.Methods.Length) return null;
+                var targetShape = MethodShape.Create(md, sym.Registration, stubs, mem, stub.Module,
+                    symbol.MethodIndex, symbol.MethodSpecIndex);
+                return (symbol.MethodIndex, ArgumentLocations.IntRegister(targetShape.FirstParameterPosition + targetShape.Parameters.Count));
+            });
             var knownZeroOnEntry = new Dictionary<NativeBlock, Register>();
             var blocks = new BlockLifter(graph, regs, arith, branch, calls, returns, b => IsInitPath(graph, b), loads, helperKind, inlineJoinBlocks, knownZeroOnEntry);
 
@@ -238,7 +269,11 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.LiftCompleted,
                 $"{result.NativeInstructions} native -> {result.CilInstructions} CIL, {result.NativeFallbacks} unsupported, " +
                 $"{result.UnresolvedCalls} unresolved calls, {result.ElidedRuntimeChecks} runtime checks elided.", loc(va));
-            deferredValid = regs.ValidateDeferredJoins();
+            if (optimisticJoins && !regs.ValidateDeferredJoins())
+            {
+                rejected = [];
+                regs.ValidateDeferredJoins(ctx.InfoLog, rejected);
+            }
             return result;
         }
         catch (Exception ex)
@@ -368,9 +403,15 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
 
     private static Register[] AllCallArgs => ArgumentLocations.AllArgRegisters(ArgumentLocations.Abi);
 
-    private Register[] CallRegisters(in Instruction ins, AsmResolver.DotNet.ModuleDefinition module, MemoryResolver mem)
+    private Register[] CallRegisters(in Instruction ins, AsmResolver.DotNet.ModuleDefinition module, MemoryResolver mem, InternalCallScan? icallScan)
     {
-        if (ins.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)) return AllCallArgs;
+        if (ins.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32))
+        {
+            if (abi == NativeAbi.Win64 && icallScan is not null && icallScan.CacheCalls.TryGetValue(ins.IP, out var methodIndex)
+                && InternalCallSignatures.IsInternalCall(sym.Metadata.Methods[methodIndex]))
+                return WindowsCallRegisters(MethodShape.Create(sym.Metadata, sym.Registration, stubs, mem, module, methodIndex, -1), mem, hasMethodInfo: false);
+            return AllCallArgs;
+        }
         var target = ins.NearBranchTarget;
         if (sym.Map.SymbolAt(target) is { } s)
         {
@@ -389,22 +430,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                             if (sl.Reg != Register.None) regs.Add(sl.Reg);
                     return [.. regs];
                 }
-                else
-                {
-                    var regs = new List<Register>();
-                    for (var p = 0; p < sh.FirstParameterPosition; p++)
-                        if (ArgumentLocations.IntRegister(p) is var r && r != Register.None) regs.Add(r);
-                    for (var i = 0; i < sh.Parameters.Count; i++)
-                    {
-                        var pos = sh.FirstParameterPosition + i;
-                        var isFloat = sh.Parameters[i] is not AsmResolver.DotNet.Signatures.ByReferenceTypeSignature
-                            && !MethodShape.PassedByPointer(sh.Parameters[i], mem) && MethodShape.IsFloat(sh.Parameters[i]);
-                        var r = isFloat ? ArgumentLocations.FloatRegister(pos) : ArgumentLocations.IntRegister(pos);
-                        if (r != Register.None) regs.Add(r);
-                    }
-                    if (ArgumentLocations.IntRegister(sh.FirstParameterPosition + sh.Parameters.Count) is var mr && mr != Register.None) regs.Add(mr);
-                    return [.. regs];
-                }
+                return WindowsCallRegisters(sh, mem, hasMethodInfo: true);
             }
         }
         if (helpers is not null)
@@ -415,7 +441,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             {
                 case Runtime.RuntimeHelperKind.Win64StackProbe:
                     return [Register.RAX];
-                case Runtime.RuntimeHelperKind.MetadataInit or Runtime.RuntimeHelperKind.ClassInit or Runtime.RuntimeHelperKind.ObjectNew
+                case Runtime.RuntimeHelperKind.MetadataInit or Runtime.RuntimeHelperKind.ClassInit or Runtime.RuntimeHelperKind.ObjectNew or Runtime.RuntimeHelperKind.ResolveInternalCall
                     or Runtime.RuntimeHelperKind.Raise or Runtime.RuntimeHelperKind.ThrowHelper or Runtime.RuntimeHelperKind.ExceptionFactory
                     or Runtime.RuntimeHelperKind.ScopeCleanup:
                     return [ArgumentLocations.IntArg(0)];
@@ -449,6 +475,25 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         return AllCallArgs;
     }
 
+    private static Register[] WindowsCallRegisters(MethodShape shape, MemoryResolver mem, bool hasMethodInfo)
+    {
+        var regs = new List<Register>();
+        for (var position = 0; position < shape.FirstParameterPosition; position++)
+            if (ArgumentLocations.IntRegister(position) is var reg && reg != Register.None) regs.Add(reg);
+        for (var index = 0; index < shape.Parameters.Count; index++)
+        {
+            var parameter = shape.Parameters[index];
+            var position = shape.FirstParameterPosition + index;
+            var isFloat = parameter is not AsmResolver.DotNet.Signatures.ByReferenceTypeSignature
+                && !MethodShape.PassedByPointer(parameter, mem) && MethodShape.IsFloat(parameter);
+            var reg = isFloat ? ArgumentLocations.FloatRegister(position) : ArgumentLocations.IntRegister(position);
+            if (reg != Register.None) regs.Add(reg);
+        }
+        if (hasMethodInfo && ArgumentLocations.IntRegister(shape.FirstParameterPosition + shape.Parameters.Count) is var methodInfo
+            && methodInfo != Register.None) regs.Add(methodInfo);
+        return [.. regs];
+    }
+
     /// <summary>
     /// The <c>MoveNext</c> of a compiler-generated iterator. Obfuscated builds strip the angle brackets from the
     /// state field name, so only the <c>1__state</c> suffix is matched.
@@ -473,7 +518,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     /// Blocks targeted by a conditional branch are never inlined: that edge is emitted as <c>brtrue label</c> and the
     /// inlined copy leaves the label unanchored.
     /// </summary>
-    private static HashSet<NativeBlock> ComputeInlineJoinBlocks(BlockGraph graph, Func<ulong, Runtime.RuntimeHelperKind>? helperKind)
+    private static HashSet<NativeBlock> ComputeInlineJoinBlocks(BlockGraph graph, Func<ulong, Runtime.RuntimeHelperKind>? helperKind,
+        Il2CppRegistration registration, Func<ulong, (int Definition, Register Register)?> directMethodInfo)
     {
         var result = new HashSet<NativeBlock>();
         var jumpTableTargets = new HashSet<ulong>();
@@ -525,17 +571,16 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     hasZeroOffsetDeref = true;
                 }
             }
-            if (!hasStackLea && !hasZeroOffsetDeref && !hasEntryObjectNew) continue;
+            if (!hasStackLea && !hasZeroOffsetDeref && !hasEntryObjectNew
+                && !HasDistinctMethodInfoInputs(graph, b, registration.MetadataUsages,
+                    spec => (uint)spec < (uint)registration.MethodSpecs.Count ? registration.MethodSpecs[spec].MethodDefinitionIndex : -1,
+                    directMethodInfo)) continue;
 
             var safePreds = true;
             foreach (var p in b.Predecessors)
             {
                 if (p.IsTrap || p.IsPadding) { safePreds = false; break; }
-                var lastIdx = -1;
-                for (var k = p.End - 1; k >= p.Start; k--)
-                {
-                    if (!graph.Elided.Contains(k)) { lastIdx = k; break; }
-                }
+                var lastIdx = graph.LastLive(p);
                 if (lastIdx < 0) { safePreds = false; break; }
                 var last = graph.Instructions[lastIdx];
                 if (last.FlowControl is FlowControl.Return or FlowControl.Interrupt or FlowControl.IndirectBranch) { safePreds = false; break; }
@@ -564,5 +609,96 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         // Prevent chained inlining of join blocks so depth stays bounded cleanly at 1.
         result.RemoveWhere(b => b.Predecessors.Any(result.Contains));
         return result;
+    }
+
+    internal static bool HasDistinctMethodInfoInputs(BlockGraph graph, NativeBlock join,
+        IReadOnlyDictionary<ulong, MetadataUsage> usages, Func<int, int> definitionOf,
+        Func<ulong, (int Definition, Register Register)?>? directMethodInfo = null)
+    {
+        if (ArgumentLocations.Abi != NativeAbi.Win64 || join.Predecessors.Count < 2) return false;
+        var overwritten = new HashSet<Register>();
+        var source = Register.None;
+        var callDefinition = -1;
+        for (var index = join.Start; index < join.End; index++)
+        {
+            if (graph.Elided.Contains(index)) continue;
+            var ins = graph.Instructions[index];
+            if (ins is { FlowControl: FlowControl.Call, Op0Kind: OpKind.NearBranch64 }
+                && IsTerminalCallJoin(graph, join, index)
+                && directMethodInfo?.Invoke(ins.NearBranchTarget) is { Definition: >= 0, Register: not Register.None } call)
+            {
+                source = call.Register;
+                callDefinition = call.Definition;
+                break;
+            }
+            if (ins.Mnemonic != Mnemonic.Mov) return false;
+            if (ins.Op0Kind == OpKind.Register && ins.Op0Register.IsGPR())
+            {
+                var destination = BlockGraph.Normalize(ins.Op0Register);
+                if (destination == Register.RSP) return false;
+                overwritten.Add(destination);
+                continue;
+            }
+            if (ins.Op0Kind != OpKind.Memory || ins.MemoryBase != Register.RSP || ins.MemoryIndex != Register.None
+                || ins.MemoryDisplacement64 < 0x20 || ins.MemoryDisplacement64 % 8 != 0
+                || ins.Op1Kind != OpKind.Register || !ins.Op1Register.IsGPR64()) return false;
+            source = ins.Op1Register;
+            break;
+        }
+        if (source == Register.None || overwritten.Contains(source) || !join.LiveIn.Contains(source)) return false;
+
+        var firstSpec = -1;
+        var definition = callDefinition;
+        var distinct = false;
+        foreach (var predecessor in join.Predecessors)
+        {
+            if (callDefinition < 0 && predecessor.Start >= join.Start) return false;
+            var index = graph.LastLive(predecessor);
+            if (index < 0) return false;
+            var last = graph.Instructions[index];
+            if (last.FlowControl == FlowControl.UnconditionalBranch)
+            {
+                do { index--; } while (index >= predecessor.Start && graph.Elided.Contains(index));
+                if (index < predecessor.Start) return false;
+                last = graph.Instructions[index];
+            }
+            if (last.Mnemonic != Mnemonic.Mov || last.Op0Kind != OpKind.Register || last.Op0Register != source
+                || last.Op1Kind != OpKind.Memory || !last.IsIPRelativeMemoryOperand
+                || !usages.TryGetValue(last.IPRelativeMemoryAddress, out var usage) || usage.Kind != MetadataUsageKind.MethodRef
+                || definitionOf(usage.Index) is not (>= 0 and var owner)) return false;
+            if (definition >= 0 && definition != owner) return false;
+            if (firstSpec < 0) { firstSpec = usage.Index; definition = owner; }
+            else distinct |= firstSpec != usage.Index;
+        }
+        return distinct;
+    }
+
+    private static bool IsTerminalCallJoin(BlockGraph graph, NativeBlock join, int callIndex)
+    {
+        var start = callIndex + 1;
+        var end = join.End;
+        if (join.Successors.Count == 1 && start == end
+            && join.Successors[0] is { IsTrap: false, IsPadding: false } epilogue
+            && epilogue.Va == graph.Instructions[callIndex].NextIP && epilogue.Successors.Count == 0)
+        {
+            start = epilogue.Start;
+            end = epilogue.End;
+        }
+        else if (join.Successors.Count != 0) return false;
+
+        if (end - start is <= 0 or > 12 || graph.Instructions[end - 1].Code != Code.Retnq) return false;
+        for (var index = start; index < end - 1; index++)
+        {
+            var ins = graph.Instructions[index];
+            if (ins.Mnemonic == Mnemonic.Nop) continue;
+            if (ins is { Code: Code.Pop_r64 } && CalleeSaveElision.Registers.Contains(ins.Op0Register)) continue;
+            if (ins is { MemoryBase: Register.RSP, SegmentPrefix: Register.None }
+                && CalleeSaveElision.TryMatch(ins, out _, out var isStore) && !isStore) continue;
+            if (ins is { Mnemonic: Mnemonic.Add, Op0Register: Register.RSP,
+                    Op1Kind: OpKind.Immediate8to64 or OpKind.Immediate32to64 }
+                && unchecked((long)ins.GetImmediate(1)) is > 0 and var adjustment && adjustment % 8 == 0) continue;
+            return false;
+        }
+        return true;
     }
 }

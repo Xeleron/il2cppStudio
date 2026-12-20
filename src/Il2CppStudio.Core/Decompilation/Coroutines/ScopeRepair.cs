@@ -1,5 +1,6 @@
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.CSharp.Syntax.PatternMatching;
 
 namespace Il2CppStudio.Core.Decompilation.Coroutines;
@@ -13,9 +14,9 @@ namespace Il2CppStudio.Core.Decompilation.Coroutines;
 /// </summary>
 internal static class ScopeRepair
 {
-    public static void Run(BlockStatement body, IReadOnlyDictionary<string, AstType> known)
+    public static void Run(BlockStatement body, IReadOnlyDictionary<string, AstType> known, IReadOnlySet<string>? parameters = null)
     {
-        SeparateConflictingDeclarations(body, known);
+        SeparateConflictingDeclarations(body, known, parameters);
         foreach (var (name, type) in known)
         {
             var uses = body.Descendants.OfType<IdentifierExpression>()
@@ -70,34 +71,34 @@ internal static class ScopeRepair
         scopeRoot.Descendants.OfType<VariableDeclarationStatement>()
             .Any(d => d.Variables.Any(v => v.Name == name) && InScope(use, d));
 
-    private static void SeparateConflictingDeclarations(BlockStatement body, IReadOnlyDictionary<string, AstType> known)
+    private static void SeparateConflictingDeclarations(BlockStatement body, IReadOnlyDictionary<string, AstType> known,
+        IReadOnlySet<string>? parameters)
     {
         var identifiers = body.Descendants.OfType<IdentifierExpression>().ToLookup(id => id.Identifier);
-        var declarations = body.Descendants.OfType<VariableDeclarationStatement>()
-            .Where(d => !IsInsideNestedFunction(d, body))
+        var declarations = body.Descendants.OfType<VariableInitializer>()
+            .Where(local => (local.Parent is VariableDeclarationStatement { Parent: BlockStatement }
+                    || local.Parent is OutVarDeclarationExpression) && !IsInsideNestedFunction(local, body))
             .ToList();
-        var taken = identifiers.Select(group => group.Key).Concat(declarations.SelectMany(d => d.Variables.Select(v => v.Name)))
-            .Concat(known.Keys).ToHashSet(StringComparer.Ordinal);
-        foreach (var declaration in declarations)
+        var taken = identifiers.Select(group => group.Key).Concat(declarations.Select(local => local.Name))
+            .Concat(known.Keys).Concat(parameters ?? Enumerable.Empty<string>()).ToHashSet(StringComparer.Ordinal);
+        foreach (var local in declarations)
         {
-            if (declaration.Parent is not BlockStatement) continue;
-            foreach (var local in declaration.Variables)
+            var name = local.Name;
+            var conflict = local.Parent switch
             {
-                var name = local.Name;
-                if (!known.TryGetValue(name, out var type) || declaration.Type.IsMatch(type)
-                    || local.Annotation<ILVariableResolveResult>() is not { } binding)
-                    continue;
+                VariableDeclarationStatement declaration => known.TryGetValue(name, out var type) && !declaration.Type.IsMatch(type),
+                OutVarDeclarationExpression => parameters?.Contains(name) == true,
+                _ => false,
+            };
+            if (!conflict || local.Annotation<ILVariableResolveResult>() is not { } binding) continue;
 
-                // Inlined lambdas and independent resume arms can bring their own local with the same spelling.
-                // Only rename uses of this IL variable before the name-based hoist groups the remaining locals.
-                var suffix = 2;
-                string fresh;
-                do { fresh = name + suffix++; } while (!taken.Add(fresh));
-                local.Name = fresh;
-                foreach (var id in identifiers[name])
-                    if (id.Annotation<ILVariableResolveResult>()?.Variable == binding.Variable)
-                        id.Identifier = fresh;
-            }
+            var suffix = 2;
+            string fresh;
+            do { fresh = name + suffix++; } while (!taken.Add(fresh));
+            local.Name = fresh;
+            foreach (var id in identifiers[name])
+                if (id.Annotation<ILVariableResolveResult>()?.Variable == binding.Variable)
+                    id.Identifier = fresh;
         }
     }
 
@@ -114,12 +115,12 @@ internal static class ScopeRepair
     private static void Demote(VariableDeclarationStatement d, string name)
     {
         var v = d.Variables.First(x => x.Name == name);
-        Statement? replacement = v.Initializer.IsNull ? null
+        Statement? replacement = v.Initializer is null ? null
             : new ExpressionStatement(new AssignmentExpression(new IdentifierExpression(name), v.Initializer.Detach()));
         if (d.Variables.Count > 1)
         {
             v.Remove();
-            if (replacement is not null) d.Parent!.InsertChildAfter(d, replacement, BlockStatement.StatementRole);
+            if (replacement is not null) ((BlockStatement)d.Parent!).Statements.InsertAfter(d, replacement);
         }
         else if (replacement is not null) d.ReplaceWith(replacement);
         else d.Remove();

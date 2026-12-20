@@ -151,7 +151,7 @@ internal static class ErasedCollectionRepairs
             if (targetKind is not (CollectionShape.List or CollectionShape.Dictionary)) continue;
             foreach (var variable in vds.Variables)
             {
-                if (variable.Initializer.IsNull) continue;
+                if (variable.Initializer is null) continue;
                 var sourceKind = ExpressionShape(variable.Initializer, vds);
                 if (sourceKind is not (CollectionShape.List or CollectionShape.Dictionary)) continue;
                 if (sourceKind == targetKind) continue;
@@ -160,7 +160,7 @@ internal static class ErasedCollectionRepairs
         }
         foreach (var ret in returns)
         {
-            if (ret.Expression.IsNull) continue;
+            if (ret.Expression is null) continue;
             var owner = EnclosingReturnType(ret);
             if (owner is null) continue;
             var targetKind = ShapeOfAst(owner);
@@ -293,7 +293,7 @@ internal static class ErasedCollectionRepairs
         {
             foreach (var variable in vds.Variables)
             {
-                if (variable.Initializer.IsNull) continue;
+                if (variable.Initializer is null) continue;
                 var narrow = PrimitiveKeyword(vds.Type) is { } kw && IsNarrowIntegral(kw) ? kw : null;
                 if (narrow is null && vds.Type.Annotation<TypeResolveResult>()?.Type is { } leftType)
                     narrow = NarrowIntegral(leftType);

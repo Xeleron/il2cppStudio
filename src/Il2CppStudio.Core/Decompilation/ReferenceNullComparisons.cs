@@ -11,7 +11,7 @@ internal sealed class ReferenceNullComparisons : IILTransform
         var objectType = context.TypeSystem.FindType(KnownTypeCode.Object);
         foreach (var comparison in function.Descendants.OfType<Comp>())
         {
-            if (comparison.InputType != StackType.O || comparison.IsLifted
+            if (comparison.InputType != StackType.Obj || comparison.IsLifted
                 || comparison.Kind is not (ComparisonKind.Equality or ComparisonKind.Inequality))
                 continue;
 

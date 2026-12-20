@@ -23,7 +23,7 @@ public static class TempInliner
                 if (n is VariableDeclarationStatement { Variables.Count: 1 } d && d.Parent is BlockStatement)
                 {
                     var v = d.Variables.Single();
-                    if (!v.Initializer.IsNull)
+                    if (v.Initializer is not null)
                         (decls ??= []).Add(d);
                 }
                 else if (n is IdentifierExpression id)
@@ -85,7 +85,7 @@ public static class TempInliner
     }
 
     private static bool IsPureDecl(Statement s) =>
-        s is VariableDeclarationStatement { Variables.Count: 1 } d && !d.Variables.Single().Initializer.IsNull && IsPure(d.Variables.Single().Initializer);
+        s is VariableDeclarationStatement { Variables.Count: 1 } d && d.Variables.Single().Initializer is not null && IsPure(d.Variables.Single().Initializer);
 
     private static AstNode ScopeOfUse(Statement s, AstNode use) =>
         s is IfElseStatement ifs && IsAncestor(use, ifs.Condition) ? ifs.Condition : s;

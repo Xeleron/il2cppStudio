@@ -27,7 +27,7 @@ public static class DispatchNormalizer
             ifCount++;
             Shift(ifs.Condition, aliases, offset);
             NormalizeArm(ifs.TrueStatement, aliases, offset, rootBody, liftedTails);
-            if (!ifs.FalseStatement.IsNull) NormalizeArm(ifs.FalseStatement, aliases, offset, rootBody, liftedTails);
+            if (ifs.FalseStatement is not null) NormalizeArm(ifs.FalseStatement, aliases, offset, rootBody, liftedTails);
         }
         // Remaining statements may read the alias with the accumulated offset.
         for (var r = k; r < stmts.Count; r++) Shift(stmts[r], aliases, offset);
@@ -45,7 +45,7 @@ public static class DispatchNormalizer
     {
         if (tail.Count == 0 || tail.All(s => s is VariableDeclarationStatement vd && vd.Variables.All(v => DispatchLayout.IsTrivialZeroOrNullInit(v.Initializer))))
             return;
-        if (leadIf.FalseStatement.IsNull && !DispatchLayout.CanFallThrough(Last(leadIf.TrueStatement)))
+        if (leadIf.FalseStatement is null && !DispatchLayout.CanFallThrough(Last(leadIf.TrueStatement)))
             return; // MergeNested will fold the remainder into leadIf.FalseStatement cleanly.
         if (!CanReachAfterIf(leadIf)) return;
         var label = $"dispatch_tail_{liftedTails.Count}";
@@ -57,7 +57,7 @@ public static class DispatchNormalizer
     }
 
     private static bool CanReachAfterIf(IfElseStatement ifs) =>
-        ifs.FalseStatement.IsNull || DispatchLayout.CanFallThrough(ifs.TrueStatement) || DispatchLayout.CanFallThrough(ifs.FalseStatement);
+        ifs.FalseStatement is null || DispatchLayout.CanFallThrough(ifs.TrueStatement) || DispatchLayout.CanFallThrough(ifs.FalseStatement);
 
     private static void AppendGotoOnFallthrough(Statement stmt, string label)
     {
@@ -65,7 +65,7 @@ public static class DispatchNormalizer
         {
             case IfElseStatement ifs:
                 AppendGotoOnFallthrough(ifs.TrueStatement, label);
-                if (ifs.FalseStatement.IsNull)
+                if (ifs.FalseStatement is null)
                     ifs.FalseStatement = new BlockStatement { Statements = { new GotoStatement(label) } };
                 else
                     AppendGotoOnFallthrough(ifs.FalseStatement, label);
@@ -97,8 +97,8 @@ public static class DispatchNormalizer
         var tail = head;
         for (var i = 1; i < stmts.Count; i++)
         {
-            while (!tail.FalseStatement.IsNull && tail.FalseStatement is IfElseStatement deeper) tail = deeper;
-            if (!tail.FalseStatement.IsNull || DispatchLayout.CanFallThrough(Last(tail.TrueStatement))) return;
+            while (tail.FalseStatement is not null && tail.FalseStatement is IfElseStatement deeper) tail = deeper;
+            if (tail.FalseStatement is not null || DispatchLayout.CanFallThrough(Last(tail.TrueStatement))) return;
             if (stmts[i] is IfElseStatement next && StateEvaluator.IsStateOnly(next.Condition, aliases)) { tail.FalseStatement = next.Detach(); continue; }
             var remainder = new BlockStatement();
             foreach (var s in stmts.Skip(i)) remainder.Statements.Add(s.Detach());

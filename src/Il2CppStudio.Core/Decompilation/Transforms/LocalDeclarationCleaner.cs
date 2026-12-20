@@ -24,7 +24,7 @@ public static class LocalDeclarationCleaner
         foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
         {
             var body = GetEntityBody(entity);
-            if (body.IsNull) continue;
+            if (body is null) continue;
 
             var changed = true;
             while (changed)
@@ -53,7 +53,7 @@ public static class LocalDeclarationCleaner
         foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
         {
             var body = GetEntityBody(entity);
-            if (body.IsNull) continue;
+            if (body is null) continue;
 
             var blocks = new List<BlockStatement> { body };
             AstWalk.CollectInto(body, blocks);
@@ -87,7 +87,7 @@ public static class LocalDeclarationCleaner
                             if (referencedAfter)
                             {
                                 var v = vds.Variables.Single();
-                                if (!v.Initializer.IsNull && v.Initializer is not DefaultValueExpression)
+                                if (v.Initializer is not null && v.Initializer is not DefaultValueExpression)
                                 {
                                     v.Initializer = new DefaultValueExpression(vds.Type.Clone());
                                     any = true;
@@ -119,7 +119,7 @@ public static class LocalDeclarationCleaner
         foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
         {
             var body = GetEntityBody(entity);
-            if (body.IsNull) continue;
+            if (body is null) continue;
             var paramNames = CollectParamNames(entity);
 
             var progress = true;
@@ -194,7 +194,7 @@ public static class LocalDeclarationCleaner
         Accessor a => a.Body,
         OperatorDeclaration o => o.Body,
         DestructorDeclaration d => d.Body,
-        _ => BlockStatement.Null,
+        _ => null,
     };
 
     private static HashSet<string> CollectParamNames(EntityDeclaration entity)
@@ -213,7 +213,7 @@ public static class LocalDeclarationCleaner
 
     private static bool IsPureDeadStoreExpr(Expression expr)
     {
-        if (expr.IsNull) return true;
+        if (expr is null) return true;
         switch (expr)
         {
             case DefaultValueExpression:
@@ -355,7 +355,7 @@ public static class LocalDeclarationCleaner
         if (TryFindUnconditionalOutUse(firstStmt, name, out var dirExpr))
         {
             if (firstStmt is IfElseStatement ifs
-                && (!ifs.FalseStatement.IsNull && ContainsIdentifier(ifs.FalseStatement, name)))
+                && (ifs.FalseStatement is not null && ContainsIdentifier(ifs.FalseStatement, name)))
                 return false;
 
             var outVar = new OutVarDeclarationExpression(decl.Type.Clone(), name);
@@ -377,7 +377,7 @@ public static class LocalDeclarationCleaner
             IfElseStatement ifs => ifs.Condition,
             _ => null,
         };
-        if (root is null || root.IsNull) return false;
+        if (root is null || root is null) return false;
 
         var allRefs = AstWalk.Collect<IdentifierExpression>(stmt, id => id.Identifier == name);
         var inRootRefs = AstWalk.Collect<IdentifierExpression>(root, id => id.Identifier == name);
@@ -405,7 +405,7 @@ public static class LocalDeclarationCleaner
 
     private static bool IsSafeDeadInitializer(Expression init)
     {
-        if (init.IsNull) return true;
+        if (init is null) return true;
         if (init is DefaultValueExpression or NullReferenceExpression or PrimitiveExpression or ThisReferenceExpression or IdentifierExpression)
             return true;
         if (init is UnaryOperatorExpression { Operator: UnaryOperatorType.Minus or UnaryOperatorType.Plus, Expression: PrimitiveExpression })

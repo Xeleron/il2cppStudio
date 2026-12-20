@@ -20,19 +20,21 @@ public sealed record MethodShape(
 
     public static MethodShape Create(GlobalMetadata md, Il2CppRegistration reg, StubAssemblyBuilder stubs, MemoryResolver mem,
         ModuleDefinition ctx, int methodIndex, int specIndex, bool forCallSite = false,
-        IReadOnlyList<TypeSignature>? classArgsOverride = null)
+        IReadOnlyList<TypeSignature>? classArgsOverride = null, IReadOnlyList<TypeSignature>? methodArgsOverride = null)
     {
         var def = md.Methods[methodIndex];
         var classArgs = new List<TypeSignature>();
         var methodArgs = new List<TypeSignature>();
         if (classArgsOverride is not null)
             classArgs.AddRange(classArgsOverride);
+        if (methodArgsOverride is not null)
+            methodArgs.AddRange(methodArgsOverride);
         if (specIndex >= 0 && (uint)specIndex < (uint)reg.MethodSpecs.Count)
         {
             var spec = reg.MethodSpecs[specIndex];
             if (classArgsOverride is null && spec.ClassInstIndex >= 0 && spec.ClassInstIndex < reg.GenericInstVas.Count)
                 classArgs.AddRange(reg.ReadGenericInst(reg.GenericInstVas[spec.ClassInstIndex]).TypeArgVas.Select(v => stubs.ToSig(ctx, reg.GetTypeAt(v))));
-            if (spec.MethodInstIndex >= 0 && spec.MethodInstIndex < reg.GenericInstVas.Count)
+            if (methodArgsOverride is null && spec.MethodInstIndex >= 0 && spec.MethodInstIndex < reg.GenericInstVas.Count)
                 methodArgs.AddRange(reg.ReadGenericInst(reg.GenericInstVas[spec.MethodInstIndex]).TypeArgVas.Select(v => stubs.ToSig(ctx, reg.GetTypeAt(v))));
         }
 

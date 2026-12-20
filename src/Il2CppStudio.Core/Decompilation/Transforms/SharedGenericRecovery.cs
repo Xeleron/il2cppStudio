@@ -17,7 +17,7 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 /// </summary>
 public static class SharedGenericRecovery
 {
-    public static void Apply(SyntaxTree tree)
+    public static void Apply(SyntaxTree tree, ICompilation? compilation = null)
     {
         foreach (var td in AstWalk.Collect<TypeDeclaration>(tree))
             if (td.Parent is not TypeDeclaration)
@@ -28,7 +28,186 @@ public static class SharedGenericRecovery
         RestoreErasedArgumentCasts(tree);
         RewriteSharedCallSites(tree);
         RecoverConstrainedInstantiations(tree);
-        SplitCoarseTypeArguments(tree);
+        RecoverViolatedConstraintTypeArguments(tree, compilation);
+    }
+
+    /// <summary>
+    /// A constraint bound used as a type argument (an interface or abstract class under a
+    /// <c>new()</c> constraint) does not bind (CS0310). When the enclosing type or the member's own
+    /// casts name a concrete implementation of that bound that satisfies every constraint, that
+    /// implementation is the type argument the shared generic code was erased from.
+    /// </summary>
+    private static void RecoverViolatedConstraintTypeArguments(SyntaxTree tree, ICompilation? compilation)
+    {
+        var enclosingNs = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
+        IType? Resolve(AstType type)
+        {
+            var annotated = type.Annotation<TypeResolveResult>()?.Type;
+            if (annotated is { Kind: not TypeKind.Unknown }) return annotated;
+            return compilation is null ? null : CompileFixups.TypeFromPrinted(type, compilation, enclosingNs);
+        }
+
+        IMethod? ResolveCalledMethod(MemberReferenceExpression mr)
+        {
+            var called = (mr.GetSymbol() as IMethod)
+                ?? (mr.Parent?.Annotation<InvocationResolveResult>()?.Member as IMethod)
+                ?? mr.Parent?.Annotations.OfType<ICSharpCode.Decompiler.IL.CallInstruction>().FirstOrDefault()?.Method;
+            if (called is not null) return called;
+            IType? receiverType = mr.Target switch
+            {
+                TypeReferenceExpression tre => Resolve(tre.Type),
+                IdentifierExpression id => Resolve(new SimpleType(id.Identifier)),
+                _ => mr.Target.Annotation<ResolveResult>()?.Type
+                    ?? Resolve(new SimpleType(mr.Target.ToString())),
+            };
+            if (receiverType is null) return null;
+            var candidates = receiverType.GetMethods(m => m.Name == mr.MemberName
+                && m.TypeParameters.Count == mr.TypeArguments.Count).ToList();
+            if (mr.Parent is InvocationExpression invCall)
+            {
+                var arityMatches = candidates.Where(m => m.Parameters.Count >= invCall.Arguments.Count
+                    && m.Parameters.Skip(invCall.Arguments.Count).All(p => p.IsOptional)).ToList();
+                candidates = arityMatches;
+            }
+            return candidates.Count == 1 ? candidates[0] : null;
+        }
+
+        bool HasNonObjectConstraint(ITypeParameter param) =>
+            param.HasReferenceTypeConstraint || param.HasValueTypeConstraint || param.HasDefaultConstructorConstraint
+            || param.DirectBaseTypes.Any(b => !b.IsKnownType(KnownTypeCode.Object));
+
+        var sites = new List<(AstNode Node, AstNodeCollection<AstType> Args, ITypeParameter Param, int Index, IType ArgType,
+            TypeDeclaration? Containing)>();
+        void CollectSite(AstNode node, AstNodeCollection<AstType> args, IReadOnlyList<ITypeParameter> parameters)
+        {
+            if (parameters.Count != args.Count) return;
+            for (var i = 0; i < args.Count; i++)
+            {
+                var param = parameters[i];
+                var argType = Resolve(args.ElementAt(i));
+                if (argType is null || argType.Kind is TypeKind.TypeParameter or TypeKind.Unknown) continue;
+                if (!param.HasDefaultConstructorConstraint)
+                {
+                    if (!argType.IsKnownType(KnownTypeCode.Object) || !HasNonObjectConstraint(param)) continue;
+                }
+                if (SatisfiesConstraints(argType, param)) continue;
+                if (argType.Kind != TypeKind.Interface && argType.GetDefinition()?.IsAbstract != true
+                    && !argType.IsKnownType(KnownTypeCode.Object))
+                    continue;
+                sites.Add((node, args, param, i, argType, node.GetParent<TypeDeclaration>()));
+            }
+        }
+        foreach (var node in AstWalk.Collect<AstType>(tree))
+        {
+            switch (node)
+            {
+                case SimpleType { TypeArguments.Count: > 0 } st:
+                {
+                    var def = st.Annotation<TypeResolveResult>()?.Type?.GetDefinition()
+                        ?? (compilation is null ? null : CompileFixups.TypeFromPrinted(st, compilation, enclosingNs)?.GetDefinition());
+                    if (def is not null) CollectSite(node, st.TypeArguments, def.TypeParameters);
+                    break;
+                }
+                case MemberType { TypeArguments.Count: > 0 } mt:
+                {
+                    var def = mt.Annotation<TypeResolveResult>()?.Type?.GetDefinition()
+                        ?? (compilation is null ? null : CompileFixups.TypeFromPrinted(mt, compilation, enclosingNs)?.GetDefinition());
+                    if (def is not null) CollectSite(node, mt.TypeArguments, def.TypeParameters);
+                    break;
+                }
+            }
+        }
+        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree))
+        {
+            if (mr.TypeArguments.Count == 0 || mr.Parent is not InvocationExpression) continue;
+            var called = ResolveCalledMethod(mr);
+            if (called is not null) CollectSite(mr, mr.TypeArguments, called.TypeParameters);
+        }
+        if (sites.Count == 0) return;
+
+        var builder = new TypeSystemAstBuilder { AlwaysUseGlobal = true };
+        var replacements = new Dictionary<(AstNode Node, int Index), IType>();
+        foreach (var group in sites.GroupBy(s => (s.Containing, Member: s.Node.GetParent<EntityDeclaration>())))
+        {
+            var (scope, member) = group.Key;
+            var selfCandidates = new List<IType>();
+            var candidateTypes = new List<IType>();
+            if (scope is not null)
+            {
+                if (scope.GetSymbol() is IType selfType)
+                {
+                    selfCandidates.Add(selfType);
+                    candidateTypes.Add(selfType);
+                }
+                if (scope.GetSymbol() is ITypeDefinition selfDef)
+                {
+                    for (var baseType = selfDef.DirectBaseTypes.FirstOrDefault(b => b.Kind == TypeKind.Class);
+                         baseType is not null;
+                         baseType = baseType.DirectBaseTypes.FirstOrDefault(b => b.Kind == TypeKind.Class))
+                    {
+                        selfCandidates.Add(baseType);
+                        candidateTypes.Add(baseType);
+                    }
+                }
+                foreach (var child in member is TypeDeclaration or null ? Enumerable.Empty<AstNode>() : member.Descendants)
+                {
+                    if (child.GetParent<EntityDeclaration>() != member) continue;
+                    AstType? referenced = child switch
+                    {
+                        CastExpression cast => cast.Type,
+                        ObjectCreateExpression create => create.Type,
+                        DefaultValueExpression dv => dv.Type,
+                        AsExpression asExpr => asExpr.Type,
+                        IsExpression isExpr => isExpr.Type,
+                        VariableDeclarationStatement vds => vds.Type,
+                        ParameterDeclaration pd => pd.Type,
+                        FieldDeclaration fd => fd.ReturnType,
+                        _ => null,
+                    };
+                    if (referenced is null) continue;
+                    var resolved = Resolve(referenced);
+                    if (resolved is not null) candidateTypes.Add(resolved);
+                }
+            }
+            foreach (var site in group)
+            {
+                // The enclosing type (or a base type) is the strongest witness for a self-typed
+                // state machine or display class; prefer it over incidental local types.
+                var preferred = selfCandidates.FirstOrDefault(c =>
+                    SatisfiesConstraints(c, site.Param) && IsAssignableToBound(c, site.ArgType));
+                if (preferred is not null)
+                {
+                    replacements[(site.Node, site.Index)] = preferred;
+                    continue;
+                }
+                var matching = candidateTypes
+                    .Where(c => SatisfiesConstraints(c, site.Param))
+                    .Where(c => IsAssignableToBound(c, site.ArgType))
+                    .Distinct().Take(2).ToArray();
+                if (matching is [var replacement])
+                    replacements[(site.Node, site.Index)] = replacement;
+            }
+        }
+        foreach (var site in sites)
+        {
+            if (!replacements.TryGetValue((site.Node, site.Index), out var replacement)) continue;
+            var argNode = site.Args.ElementAt(site.Index);
+            if (argNode.Parent is null) continue;
+            argNode.ReplaceWith(builder.ConvertType(replacement));
+            site.Node.RemoveAnnotations<TypeResolveResult>();
+            if (site.Node is MemberReferenceExpression methodRef) methodRef.RemoveAnnotations<ResolveResult>();
+        }
+
+        static bool IsAssignableToBound(IType candidate, IType bound)
+        {
+            if (bound.IsKnownType(KnownTypeCode.Object)) return true;
+            if (candidate.Equals(bound)) return false;
+            if (bound.Kind == TypeKind.Interface || bound.GetDefinition()?.IsAbstract == true)
+                return candidate.GetAllBaseTypes().Any(bt => bt.Equals(bound)
+                    || bt.GetDefinition()?.Equals(bound.GetDefinition()) == true
+                        && TypeArgumentsEqual(bt, bound));
+            return false;
+        }
     }
 
     // A printed concrete method type argument determines the exact parameter
@@ -158,7 +337,7 @@ public static class SharedGenericRecovery
                 // A companion argument that is not rewritten must already bind/promote to the inferred type;
                 // otherwise removing the erased casts on the other arguments breaks inference (CS0411) or
                 // conversion, e.g. `Add<T>(List<T>, T)` with `(List<object>)(object)list` and `default(object)`.
-                if (compatible && argExpr is (NullReferenceExpression or DefaultValueExpression { Type.IsNull: true }))
+                if (compatible && argExpr is (NullReferenceExpression or DefaultValueExpression { Type: null }))
                 {
                     var expectedIsReference = IsMethodTypeParam(formal, typeParameter)
                         ? inferred.IsReferenceType == true || NullableType.IsNullable(inferred)
@@ -416,65 +595,6 @@ public static class SharedGenericRecovery
     }
 
     /// <summary>
-    /// A call site can also carry a type argument that is *too coarse*: the whole argument type where the callee's shape
-    /// expects the type parameter one level in. <c>Import&lt;T&gt;(out List&lt;T&gt;)</c> called as
-    /// <c>Import&lt;List&lt;AchievementPacket&gt;&gt;(out …)</c> would need a <c>List&lt;List&lt;AchievementPacket&gt;&gt;</c>
-    /// parameter (CS0311). The callee's parameter type says where the type parameter sits, so the type argument is split
-    /// through that shape: <c>List&lt;T&gt;</c> against <c>List&lt;AchievementPacket&gt;</c> gives <c>AchievementPacket</c>.
-    /// Only a structural match down to the type parameter is rewritten, so a correct type argument never changes.
-    /// </summary>
-    private static void SplitCoarseTypeArguments(SyntaxTree tree)
-    {
-        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
-        {
-            if (inv.Target is not MemberReferenceExpression { TypeArguments.Count: > 0 } mr) continue;
-            if (inv.Annotation<InvocationResolveResult>()?.Member is not IMethod resolved) continue;
-            var definition = resolved.MemberDefinition as IMethod ?? resolved;
-            if (definition.TypeParameters.Count != mr.TypeArguments.Count) continue;
-
-            for (var i = 0; i < definition.TypeParameters.Count; i++)
-            {
-                var current = mr.TypeArguments.ElementAt(i);
-                AstType? solved = null;
-                for (var p = 0; p < definition.Parameters.Count && p < inv.Arguments.Count; p++)
-                {
-                    if (SolveFromParameterType(definition.Parameters[p].Type, current, definition, i) is not { } candidate) continue;
-                    if (solved is not null && solved.ToString() != candidate.ToString()) { solved = null; break; }
-                    solved = candidate;
-                }
-                if (solved is null || solved.ToString() == current.ToString()) continue;
-                current.ReplaceWith(solved);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Walks a callee parameter type and the current type argument in parallel and returns the sub-term of the type
-    /// argument that sits where <paramref name="index"/>'s type parameter sits, or null when the shapes differ.
-    /// </summary>
-    private static AstType? SolveFromParameterType(IType parameter, AstType candidate, IMethod definition, int index)
-    {
-        while (parameter is ByReferenceType byRef) parameter = byRef.ElementType;
-        if (parameter is ITypeParameter { Owner: IMethod } tp)
-        {
-            if (!definition.TypeParameters.Any(d => d.Name == tp.Name && definition.TypeParameters[index].Name == tp.Name)) return null;
-            return candidate;
-        }
-
-        var args = candidate switch
-        {
-            MemberType { TypeArguments.Count: > 0 } mt => mt.TypeArguments,
-            SimpleType { TypeArguments.Count: > 0 } st => st.TypeArguments,
-            _ => null,
-        };
-        if (args is null || args.Count != parameter.TypeArguments.Count) return null;
-        for (var i = 0; i < args.Count; i++)
-            if (SolveFromParameterType(parameter.TypeArguments[i], args.ElementAt(i), definition, index) is { } solved)
-                return solved;
-        return null;
-    }
-
-    /// <summary>
     /// A shared body also names instantiations that no scope in the file can supply — <c>ResourceManagerCore&lt;object&gt;
     /// .ExtensionName</c>, a static member of a constrained generic type. C# rejects <c>object</c> there (CS0311), so the
     /// instantiation is rebuilt from the definition's own constraints: that instantiation is the one the constraint
@@ -495,9 +615,14 @@ public static class SharedGenericRecovery
             if (!IsAllObject(args)) continue;
             var def = node.Annotation<TypeResolveResult>()?.Type.GetDefinition();
             if (def is null || def.TypeParameters.Count != args.Count) continue;
-            // Only compiler-generated instantiations (state machines, display classes) are the enclosing method's own
-            // parameter one level down; an ordinary List<object> cast in the same body is a real object instantiation.
-            if (IsCompilerGeneratedType(def.Name) && EnclosingMethodTypeArguments(node, args.Count) is { } enclosing)
+            // Compiler-generated instantiations (state machines, display classes) and constrained
+            // instantiations inside a generic method are the enclosing method's own parameter one level down;
+            // an ordinary List<object> cast in the same body is a real object instantiation.
+            var hasConstraint = def.TypeParameters.Any(tp => tp.HasDefaultConstructorConstraint
+                || tp.HasReferenceTypeConstraint || tp.HasValueTypeConstraint
+                || tp.DirectBaseTypes.Any(b => !b.IsKnownType(KnownTypeCode.Object)));
+            if ((IsCompilerGeneratedType(def.Name) || hasConstraint)
+                && EnclosingMethodTypeArguments(node, args.Count) is { } enclosing)
             {
                 for (var i = 0; i < args.Count; i++)
                     args.ElementAt(i).ReplaceWith(enclosing[i].Clone());
@@ -556,7 +681,7 @@ public static class SharedGenericRecovery
             if (param is null) continue;
             while (argExpr is ParenthesizedExpression pe) argExpr = pe.Expression;
             if (argExpr is DirectionExpression de) argExpr = de.Expression;
-            if (argExpr is NullReferenceExpression or DefaultValueExpression { Type.IsNull: true }
+            if (argExpr is NullReferenceExpression or DefaultValueExpression { Type: null }
                 or OutVarDeclarationExpression) continue;
             MarkReferencedTypeParameters(param.Type, method, inferred);
         }
@@ -660,7 +785,7 @@ public static class SharedGenericRecovery
 
     // Constraints belong to the declaring type or method, not to the type parameter node.
     private static bool IsCompilerGeneratedType(string name) =>
-        name.StartsWith('_') || name.StartsWith('<');
+        name.StartsWith('_') || name.StartsWith('<') || name.StartsWith("__c", StringComparison.Ordinal);
 
     private static bool IsTypedParameter(MethodDeclaration method, TypeParameterDeclaration tp) =>
         method.Constraints.Any(c => c.TypeParameter.Identifier == tp.Name && c.BaseTypes.Any(t => !IsObject(t)));
@@ -768,12 +893,45 @@ public static class SharedGenericRecovery
         {
             if (b.IsKnownType(KnownTypeCode.Object)) continue;
             if (candidate.Equals(b)) continue;
-            if (!candidate.GetAllBaseTypes().Any(bt => bt.Equals(b)
-                || bt.GetDefinition()?.Equals(b.GetDefinition()) == true
-                || bt.FullName == b.FullName))
+            var closedBound = SubstituteTypeParameter(b, param, candidate);
+            if (!candidate.GetAllBaseTypes().Any(bt => bt.Equals(closedBound)
+                || bt.GetDefinition()?.Equals(closedBound.GetDefinition()) == true
+                    && TypeArgumentsEqual(bt, closedBound)
+                || bt.FullName == closedBound.FullName && bt.TypeArguments.Count == 0))
                 return false;
         }
         return true;
+    }
+
+    private static bool TypeArgumentsEqual(IType a, IType b)
+    {
+        if (a.TypeArguments.Count != b.TypeArguments.Count) return false;
+        for (var i = 0; i < a.TypeArguments.Count; i++)
+            if (!a.TypeArguments[i].Equals(b.TypeArguments[i])
+                && a.TypeArguments[i].FullName != b.TypeArguments[i].FullName)
+                return false;
+        return true;
+    }
+
+    private static IType SubstituteTypeParameter(IType type, ITypeParameter param, IType replacement)
+    {
+        if (type is ITypeParameter tp && tp.Index == param.Index
+            && (tp.Owner?.Equals(param.Owner) == true || tp.Name == param.Name))
+            return replacement;
+        switch (type)
+        {
+            case ParameterizedType p when p.GetDefinition() is { } pdef:
+                var args = p.TypeArguments.Select(a => SubstituteTypeParameter(a, param, replacement)).ToList();
+                return args.SequenceEqual(p.TypeArguments) ? p : new ParameterizedType(pdef, args);
+            case ByReferenceType br:
+                var brElem = SubstituteTypeParameter(br.ElementType, param, replacement);
+                return brElem.Equals(br.ElementType) ? br : new ByReferenceType(brElem);
+            case PointerType ptr:
+                var ptrElem = SubstituteTypeParameter(ptr.ElementType, param, replacement);
+                return ptrElem.Equals(ptr.ElementType) ? ptr : new PointerType(ptrElem);
+            default:
+                return type;
+        }
     }
 
     /// <summary>Replaces every erased <c>object</c> argument with its type parameter's constraint, when it has one.</summary>
