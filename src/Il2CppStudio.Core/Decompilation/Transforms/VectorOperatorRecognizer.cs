@@ -39,6 +39,7 @@ public static class VectorOperatorRecognizer
                     ok = MatchesSwapped(template, args[i], lanes[i], vecName);
                 if (!ok || Strip(template.Clone(), vecName) is not { } vectorExpr || Kind(vectorExpr, vecName) != OperandKind.Vector) continue;
                 if (!AstWalk.HasAny(template, n => n is MemberReferenceExpression m && m.MemberName == "x" && IsVector(m.Target, vecName))) continue;
+                NormalizeScalarVectorMultiply(vectorExpr, vecName);
                 foreach (var n in vectorExpr.DescendantsAndSelf)
                     if (n is BinaryOperatorExpression or UnaryOperatorExpression or ParenthesizedExpression)
                         n.RemoveAnnotations<ResolveResult>();
@@ -187,6 +188,33 @@ public static class VectorOperatorRecognizer
 
     private static bool IsVector(Expression e, string vectorType) =>
         e.Annotation<ResolveResult>()?.Type is { } t && t.FullName == "UnityEngine." + vectorType;
+
+    // Older Unity versions (e.g. 2018) only define operator *(Vector2, float) and not *(float, Vector2).
+    // Swap pure `scalar * vector` multiplies to `vector * scalar` so the emitted expression compiles everywhere.
+    private static void NormalizeScalarVectorMultiply(Expression expr, string vectorType)
+    {
+        foreach (var bin in expr.DescendantsAndSelf.OfType<BinaryOperatorExpression>().Reverse().ToList())
+        {
+            if (bin.Operator != BinaryOperatorType.Multiply) continue;
+            if (Kind(bin.Left, vectorType) != OperandKind.Scalar || Kind(bin.Right, vectorType) != OperandKind.Vector) continue;
+            if (!IsSideEffectFreeForSwap(bin.Right)) continue;
+            var left = bin.Left.Detach();
+            var right = bin.Right.Detach();
+            bin.Left = right;
+            bin.Right = left;
+        }
+    }
+
+    private static bool IsSideEffectFreeForSwap(Expression expr) => expr switch
+    {
+        ParenthesizedExpression p => IsSideEffectFreeForSwap(p.Expression),
+        IdentifierExpression or ThisReferenceExpression or BaseReferenceExpression or PrimitiveExpression => true,
+        MemberReferenceExpression m => IsSideEffectFreeForSwap(m.Target),
+        UnaryOperatorExpression { Operator: UnaryOperatorType.Minus or UnaryOperatorType.Plus } u => IsSideEffectFreeForSwap(u.Expression),
+        BinaryOperatorExpression b when b.Operator is BinaryOperatorType.Add or BinaryOperatorType.Subtract or BinaryOperatorType.Multiply or BinaryOperatorType.Divide
+            => IsSideEffectFreeForSwap(b.Left) && IsSideEffectFreeForSwap(b.Right),
+        _ => false,
+    };
 
     /// <summary><c>Vector3 a = E;</c> immediately preceding a statement that is its only use → inline <c>E</c>.</summary>
     private static void InlineVectorTemps(SyntaxTree tree)

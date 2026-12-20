@@ -312,4 +312,170 @@ public sealed class X86InstructionAndHelperTests
         Assert.Equal(ValueKind.R4, OperandReader.FloatMemoryKind(Decode64(0xF3, 0x0F, 0x2D, 0x00))); // cvtss2si eax, dword ptr [rax]
         Assert.Equal(ValueKind.R8, OperandReader.FloatMemoryKind(Decode64(0xF2, 0x0F, 0x2D, 0x00))); // cvtsd2si eax, qword ptr [rax]
     }
+
+    [Fact]
+    public void EmitCmov_LiftsFloatOrderedAndUnorderedWithoutAsm()
+    {
+        var h = new MiniX86Harness();
+        static Instruction Decode64(params byte[] bytes) =>
+            Decoder.Create(64, new ByteArrayCodeReader(bytes)).Decode();
+
+        h.Regs.Set(Register.XMM0, new FloatExpr(1.5, true));
+        h.Regs.Set(Register.RAX, new ConstExpr(10, ValueKind.I8));
+        h.Regs.Set(Register.RCX, new ConstExpr(20, ValueKind.I8));
+
+        // ucomisd xmm0, xmm0
+        h.Branch.Observe(Decode64(0x66, 0x0F, 0x2E, 0xC0));
+        // cmovnp rax, rcx
+        h.Branch.EmitCmov(h.Ctx, Decode64(0x48, 0x0F, 0x4B, 0xC1));
+
+        var result = h.Regs.Get(Register.RAX);
+        Assert.IsNotType<NativeExpr>(result);
+        Assert.IsType<LocalExpr>(result);
+
+        // Unresolved stack/NativeExpr operands must NOT be duplicated into `fa == fa`.
+        h.Regs.Set(Register.XMM0, new NativeExpr("stack[0x10]"));
+        h.Branch.Observe(Decode64(0x66, 0x0F, 0x2E, 0xC0));
+        h.Branch.EmitCmov(h.Ctx, Decode64(0x48, 0x0F, 0x4B, 0xC1));
+        Assert.IsType<NativeExpr>(h.Regs.Get(Register.RAX));
+    }
+
+    [Fact]
+    public void InlineWriteBarrier_ElidesMsvcCardTableVariantB_KeepingFieldStore()
+    {
+        // MSVC incremental Boehm write barrier Variant B:
+        //   cmp dword ptr [rip+...], 0   (elided)
+        //   lea r15, [rip+...]           (kept)
+        //   mov [rsi+0x50], rax          (kept)
+        //   je join                      (elided)
+        // setup: lea r8, [rsi+0x50]; shr r8, 12; and r8d, 0x1FFFFF; mov eax, r8d;
+        //        shr rax, 6; and r8d, 63; lea rdx, [r15+rax*8]; prefetchw [rdx+0x462E0]
+        // retry: mov rax, [rdx+0x462E0]; mov rcx, rax; bts rcx, r8; lock cmpxchg [rdx+0x462E0], rcx; jne retry
+        // join:  xor eax, eax; ret
+        byte[] code =
+        [
+            0x83, 0x3D, 0x00, 0x01, 0x00, 0x00, 0x00,       // cmp dword ptr [rip+0x100], 0
+            0x4C, 0x8D, 0x3D, 0x00, 0x02, 0x00, 0x00,       // lea r15, [rip+0x200]
+            0x48, 0x89, 0x46, 0x50,                         // mov [rsi+0x50], rax
+            0x74, 0x3E,                                     // je +0x3E (join)
+            0x4C, 0x8D, 0x46, 0x50,                         // lea r8, [rsi+0x50]
+            0x49, 0xC1, 0xE8, 0x0C,                         // shr r8, 12
+            0x41, 0x81, 0xE0, 0xFF, 0xFF, 0x1F, 0x00,       // and r8d, 0x1FFFFF
+            0x41, 0x8B, 0xC0,                               // mov eax, r8d
+            0x48, 0xC1, 0xE8, 0x06,                         // shr rax, 6
+            0x41, 0x83, 0xE0, 0x3F,                         // and r8d, 63
+            0x49, 0x8D, 0x14, 0xC7,                         // lea rdx, [r15+rax*8]
+            0x0F, 0x0D, 0x8A, 0xE0, 0x62, 0x04, 0x00,       // prefetchw [rdx+0x462E0]
+            0x48, 0x8B, 0x82, 0xE0, 0x62, 0x04, 0x00,       // mov rax, [rdx+0x462E0]
+            0x48, 0x8B, 0xC8,                               // mov rcx, rax
+            0x4C, 0x0F, 0xAB, 0xC1,                         // bts rcx, r8
+            0xF0, 0x48, 0x0F, 0xB1, 0x8A, 0xE0, 0x62, 0x04, 0x00, // lock cmpxchg [rdx+0x462E0], rcx
+            0x75, 0xE7,                                     // jne retry
+            0x33, 0xC0,                                     // xor eax, eax
+            0xC3,                                           // ret
+        ];
+        var insns = new List<Instruction>();
+        var dec = Decoder.Create(64, new ByteArrayCodeReader(code), 0x1800_1000);
+        while (dec.IP < 0x1800_1000UL + (ulong)code.Length)
+        {
+            dec.Decode(out var ins);
+            insns.Add(ins);
+        }
+
+        using var img = new FakeWritableBinaryImage(0x1800_0000, [new Il2CppStudio.Core.Binary.BinarySection(".data", 0x1000, 0x80000, 0, 0, false, true, true)]);
+        var reader = new Il2CppStudio.Core.Binary.VirtualReader(img);
+        var reg = Il2CppRegistration.CreateEmptyForTest(reader);
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(insns, reg, elideColdGuards: false);
+            Assert.Equal(1, graph.ElidedGuards);
+            Assert.Contains(0, graph.Elided);          // cmp
+            Assert.DoesNotContain(1, graph.Elided);    // lea r15
+            Assert.DoesNotContain(2, graph.Elided);    // mov [rsi+0x50], rax
+            Assert.Contains(3, graph.Elided);          // je
+            Assert.Contains(insns.Count - 3, graph.Elided); // jne retry
+            Assert.DoesNotContain(insns.Count - 2, graph.Elided); // xor eax, eax
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Fact]
+    public void InlineWriteBarrier_ElidesInterleavedTableBaseAndImmediateNullStore()
+    {
+        // Exact LauncherMain._Fade_d__24.MoveNext shape:
+        //   cmp dword ptr [rip+0x100], 0          (elided)
+        //   mov qword ptr [rbx+0x18], 0           (kept!)
+        //   je join                               (elided)
+        // setup: lea r8, [rbx+0x18]; shr r8, 12; lea r9, [rip+0x200]; and r8d, 0x1FFFFF;
+        //        mov edx, r8d; shr rdx, 6; and r8d, 63; prefetchw [r9+rdx*8]
+        // retry: mov rax, [r9+rdx*8]; mov rcx, rax; bts rcx, r8; lock cmpxchg [r9+rdx*8], rcx; jne retry
+        // join:  xor eax, eax; ret
+        byte[] code =
+        [
+            0x83, 0x3D, 0x00, 0x01, 0x00, 0x00, 0x00,       // cmp dword ptr [rip+0x100], 0
+            0x48, 0xC7, 0x43, 0x18, 0x00, 0x00, 0x00, 0x00, // mov qword ptr [rbx+0x18], 0
+            0x74, 0x39,                                     // je join (+0x39 -> offset 74)
+            0x4C, 0x8D, 0x43, 0x18,                         // lea r8, [rbx+0x18]
+            0x49, 0xC1, 0xE8, 0x0C,                         // shr r8, 12
+            0x4C, 0x8D, 0x0D, 0x00, 0x02, 0x00, 0x00,       // lea r9, [rip+0x200]
+            0x41, 0x81, 0xE0, 0xFF, 0xFF, 0x1F, 0x00,       // and r8d, 0x1FFFFF
+            0x41, 0x8B, 0xD0,                               // mov edx, r8d
+            0x48, 0xC1, 0xEA, 0x06,                         // shr rdx, 6
+            0x41, 0x83, 0xE0, 0x3F,                         // and r8d, 63
+            0x41, 0x0F, 0x0D, 0x0C, 0xD1,                   // prefetchw [r9+rdx*8]
+            0x49, 0x8B, 0x04, 0xD1,                         // mov rax, [r9+rdx*8]
+            0x48, 0x8B, 0xC8,                               // mov rcx, rax
+            0x4C, 0x0F, 0xAB, 0xC1,                         // bts rcx, r8
+            0xF0, 0x49, 0x0F, 0xB1, 0x0C, 0xD1,             // lock cmpxchg [r9+rdx*8], rcx
+            0x75, 0xED,                                     // jne retry (-19 -> offset 53)
+            0x33, 0xC0,                                     // xor eax, eax
+            0xC3,                                           // ret
+        ];
+        var insns = new List<Instruction>();
+        var dec = Decoder.Create(64, new ByteArrayCodeReader(code), 0x1800_1000);
+        while (dec.IP < 0x1800_1000UL + (ulong)code.Length)
+        {
+            dec.Decode(out var ins);
+            insns.Add(ins);
+        }
+
+        using var img = new FakeWritableBinaryImage(0x1800_0000, [new Il2CppStudio.Core.Binary.BinarySection(".data", 0x1000, 0x80000, 0, 0, false, true, true)]);
+        var reader = new Il2CppStudio.Core.Binary.VirtualReader(img);
+        var reg = Il2CppRegistration.CreateEmptyForTest(reader);
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(insns, reg, elideColdGuards: false);
+            Assert.Equal(1, graph.ElidedGuards);
+            Assert.Contains(0, graph.Elided);          // cmp
+            Assert.DoesNotContain(1, graph.Elided);    // mov qword ptr [rbx+0x18], 0
+            Assert.Contains(2, graph.Elided);          // je
+            Assert.Contains(insns.Count - 3, graph.Elided); // jne retry
+            Assert.DoesNotContain(insns.Count - 2, graph.Elided); // xor eax, eax
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    private sealed class FakeWritableBinaryImage(ulong imageBase, IReadOnlyList<Il2CppStudio.Core.Binary.BinarySection> sections) : Il2CppStudio.Core.Binary.IBinaryImage
+    {
+        public string Path => "fake.dll";
+        public Il2CppStudio.Core.Binary.BinaryFormat Format => Il2CppStudio.Core.Binary.BinaryFormat.PE;
+        public Il2CppStudio.Core.Binary.CpuArchitecture Architecture => Il2CppStudio.Core.Binary.CpuArchitecture.X64;
+        public bool Is64Bit => true;
+        public ulong ImageBase => imageBase;
+        public IReadOnlyList<Il2CppStudio.Core.Binary.BinarySection> Sections => sections;
+        public ReadOnlyMemory<byte> Data => ReadOnlyMemory<byte>.Empty;
+        public bool TryRvaToFileOffset(ulong rva, out long fileOffset) { fileOffset = 0; return false; }
+        public bool TryFileOffsetToRva(long fileOffset, out ulong rva) { rva = 0; return false; }
+        public void Dispose() { }
+    }
 }

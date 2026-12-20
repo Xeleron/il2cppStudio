@@ -978,4 +978,119 @@ public sealed class CoroutineTransformTests
         Assert.DoesNotContain("num = <>1__state", rendered);
         Assert.Contains(1L, labels.Keys);
     }
+
+    [Fact]
+    public void NormalizeBoolResultReturn_RewritesSwitchBreakResultAssigns()
+    {
+        var body = new BlockStatement
+        {
+            new VariableDeclarationStatement(new PrimitiveType("int"), "result", new PrimitiveExpression(0)),
+            new SwitchStatement
+            {
+                Expression = new IdentifierExpression("state"),
+                SwitchSections =
+                {
+                    new SwitchSection
+                    {
+                        CaseLabels = { new CaseLabel(new PrimitiveExpression(0)) },
+                        Statements =
+                        {
+                            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("result"), new PrimitiveExpression(1))),
+                            new BreakStatement(),
+                        },
+                    },
+                    new SwitchSection
+                    {
+                        CaseLabels = { new CaseLabel() },
+                        Statements =
+                        {
+                            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("result"), new PrimitiveExpression(0))),
+                            new BreakStatement(),
+                        },
+                    },
+                },
+            },
+            new ReturnStatement(new BinaryOperatorExpression(
+                new CastExpression(new PrimitiveType("byte"), new IdentifierExpression("result")),
+                BinaryOperatorType.InEquality,
+                new PrimitiveExpression(0))),
+        };
+
+        YieldRewriter.NormalizeBoolResultReturn(body);
+        var rendered = body.ToString();
+        Assert.Contains("return true;", rendered);
+        Assert.Contains("return false;", rendered);
+        Assert.DoesNotContain("result", rendered);
+    }
+
+    [Fact]
+    public void FactoryCallSites_CollapsesDirectInlineZeroArgNew()
+    {
+        var factory = new MethodDeclaration
+        {
+            Name = "FadeOff",
+            ReturnType = new SimpleType("IEnumerator"),
+            Body = new BlockStatement(),
+        };
+        var caller = new MethodDeclaration
+        {
+            Name = "Stop",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("StartCoroutine"),
+                    new ObjectCreateExpression(new SimpleType("_FadeOff_d__4"), new PrimitiveExpression(0)))),
+            },
+        };
+        var outer = new TypeDeclaration
+        {
+            Name = "Events",
+            ClassType = ClassType.Class,
+            Members = { factory, caller },
+        };
+
+        var collapsed = FactoryCallSites.Collapse(outer, "_FadeOff_d__4", factory);
+        Assert.Equal(1, collapsed);
+        Assert.Contains("StartCoroutine (FadeOff ());", caller.Body.ToString());
+        Assert.DoesNotContain("_FadeOff_d__4", caller.Body.ToString());
+    }
+
+    [Fact]
+    public void YieldRewriter_RenamesLocalShadowingCoroutineParameter()
+    {
+        var body = new BlockStatement
+        {
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>2__current"), new NullReferenceExpression())),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(1))),
+            new ReturnStatement(new PrimitiveExpression(true)),
+            new LabelStatement { Label = "resume_1" },
+            new VariableDeclarationStatement(new SimpleType("Result"), "result", new PrimitiveExpression(0)),
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Log"), new IdentifierExpression("result"))),
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Invoke"), new MemberReferenceExpression(new ThisReferenceExpression(), "result"))),
+            new ReturnStatement(new PrimitiveExpression(false)),
+        };
+        var smType = new TypeDeclaration
+        {
+            Name = "<Post>d__21",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new FieldDeclaration { ReturnType = new PrimitiveType("int"), Variables = { new VariableInitializer("<>1__state") } },
+                new FieldDeclaration { ReturnType = new PrimitiveType("object"), Variables = { new VariableInitializer("<>2__current") } },
+                new FieldDeclaration { ReturnType = new SimpleType("Action"), Variables = { new VariableInitializer("result") } },
+                new MethodDeclaration { Name = "MoveNext", ReturnType = new PrimitiveType("bool"), Body = new BlockStatement() },
+            },
+        };
+        var info = StateMachineInfo.TryCreate(smType)!;
+        var labels = new Dictionary<long, string> { [1L] = "resume_1" };
+        var parameters = new HashSet<string>(StringComparer.Ordinal) { "result" };
+
+        var ok = YieldRewriter.Rewrite(body, info, labels, parameters, out var failure);
+        Assert.True(ok, failure);
+        var rendered = body.ToString();
+        Assert.Contains("Result result2 = 0;", rendered);
+        Assert.Contains("Log (result2);", rendered);
+        Assert.Contains("Invoke (result);", rendered);
+    }
 }

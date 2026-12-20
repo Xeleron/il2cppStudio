@@ -302,7 +302,78 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
         var cond = ConditionMapper.Map(_flags, ins.ConditionCode);
         var src = ops.Read(ins, 1);
         var old = regs.Get(ins.Op0Register);
-        if (cond is null) { regs.Set(ins.Op0Register, new NativeExpr(ins.ToString())); return; }
+        if (cond is null)
+        {
+            if (_flags.Source == FlagSource.FloatCompare && _flags.Left is { } fa && _flags.Right is { } fb
+                && ins.ConditionCode is ConditionCode.np or ConditionCode.p
+                && !ContainsNativeExpr(fa) && !ContainsNativeExpr(fb))
+            {
+                var ordered = ins.ConditionCode == ConditionCode.np;
+                Expr MaterializeIfComplex(Expr e)
+                {
+                    if (e is LocalExpr or ConstExpr or FloatExpr) return e;
+                    var et = e.Type ?? (e.Kind == ValueKind.R4 ? ctx.Module.CorLibTypeFactory.Single : ctx.Module.CorLibTypeFactory.Double);
+                    var tmp = regs.NewLocal(et);
+                    Expr.EmitAs(ctx, e, et);
+                    ctx.IL.Add(CilOpCodes.Stloc, tmp);
+                    return new LocalExpr(tmp);
+                }
+
+                Expr floatCond;
+                if (fb is ConstExpr || ReferenceEquals(fa, fb) || fa.ToString() == fb.ToString())
+                {
+                    var ma = MaterializeIfComplex(fa);
+                    floatCond = new CompareExpr(ordered ? Condition.Eq : Condition.Ne, ma, ma);
+                }
+                else if (fa is ConstExpr)
+                {
+                    var mb = MaterializeIfComplex(fb);
+                    floatCond = new CompareExpr(ordered ? Condition.Eq : Condition.Ne, mb, mb);
+                }
+                else
+                {
+                    var ma = MaterializeIfComplex(fa);
+                    var mb = MaterializeIfComplex(fb);
+                    floatCond = new BinaryExpr(
+                        ordered ? CilOpCodes.And : CilOpCodes.Or,
+                        new CompareExpr(ordered ? Condition.Eq : Condition.Ne, ma, ma),
+                        new CompareExpr(ordered ? Condition.Eq : Condition.Ne, mb, mb),
+                        ValueKind.I4);
+                }
+                var f2 = ctx.Module.CorLibTypeFactory;
+                var ctype = old.Type ?? src.Type ?? (ins.Op0Register.IsGPR64() ? f2.Int64 : f2.Int32);
+                var ctemp = regs.NewLocal(ctype);
+                var cElse = new CilInstructionLabel();
+                var cEnd = new CilInstructionLabel();
+                floatCond.Emit(ctx);
+                ctx.IL.Add(CilOpCodes.Brfalse, cElse);
+                Expr.EmitAs(ctx, src, ctype);
+                ctx.IL.Add(CilOpCodes.Stloc, ctemp);
+                ctx.IL.Add(CilOpCodes.Br, cEnd);
+                cElse.Instruction = ctx.IL.Add(CilOpCodes.Nop);
+                Expr.EmitAs(ctx, old, ctype);
+                ctx.IL.Add(CilOpCodes.Stloc, ctemp);
+                cEnd.Instruction = ctx.IL.Add(CilOpCodes.Nop);
+                regs.Set(ins.Op0Register, new LocalExpr(ctemp));
+                return;
+            }
+            regs.Set(ins.Op0Register, new NativeExpr(ins.ToString()));
+            return;
+        }
+
+        static bool ContainsNativeExpr(Expr expr) => expr switch
+        {
+            NativeExpr or StackAddrExpr => true,
+            UnaryExpr u => ContainsNativeExpr(u.Operand),
+            BinaryExpr b => ContainsNativeExpr(b.Left) || ContainsNativeExpr(b.Right),
+            CompareExpr c => ContainsNativeExpr(c.Left) || ContainsNativeExpr(c.Right),
+            ConvExpr k => ContainsNativeExpr(k.Operand),
+            IndirectExpr ind => ContainsNativeExpr(ind.Pointer),
+            FieldExpr f => ContainsNativeExpr(f.Instance),
+            ArrayElementExpr ae => ContainsNativeExpr(ae.Array) || ContainsNativeExpr(ae.Index),
+            CondSelectExpr s => ContainsNativeExpr(s.Cond) || ContainsNativeExpr(s.TrueVal) || ContainsNativeExpr(s.FalseVal),
+            _ => false,
+        };
 
         var f = ctx.Module.CorLibTypeFactory;
         var type = old.Type ?? src.Type ?? (ins.Op0Register.IsGPR64() ? f.Int64 : f.Int32);

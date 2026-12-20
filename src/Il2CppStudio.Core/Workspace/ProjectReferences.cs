@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Reflection;
+using System.Reflection.PortableExecutable;
 using System.Runtime.CompilerServices;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Signatures;
@@ -35,7 +37,7 @@ public static class ProjectReferences
         foreach (var name in sharedBcl.IsCoreClr ? new[] { "System.Private.CoreLib", "System.Runtime", "mscorlib" } : new[] { "mscorlib", "System", "System.Core" })
         {
             if (sharedBcl.Find(name) is { } p)
-                tasks.Add(GetOrCreateBclLazy(p, fullRefDir, materialized, ws.Model));
+                tasks.Add(GetOrCreateBclLazy(p, fullRefDir, materialized, ws.Model, sharedBcl));
         }
 
         foreach (var dep in uniqueDeps.Values)
@@ -43,7 +45,7 @@ public static class ProjectReferences
             if (SkipDuplicateUnsafe(dep.Name, sharedBcl)) continue;
             if (BclReferenceProvider.IsBclAssembly(dep.Name) && sharedBcl.Find(dep.Name) is { } pristine)
             {
-                tasks.Add(GetOrCreateBclLazy(pristine, fullRefDir, materialized, ws.Model));
+                tasks.Add(GetOrCreateBclLazy(pristine, fullRefDir, materialized, ws.Model, sharedBcl));
                 continue;
             }
             var target = Path.GetFullPath(Path.Combine(fullRefDir, dep.ImageName));
@@ -75,10 +77,10 @@ public static class ProjectReferences
         {
             if (bcl.Find(name) is not { } p) continue;
             if (materialized is not null)
-                coreBcl.Add((p, GetOrCreateBclLazy(p, fullRefDir, materialized, ws.Model)));
+                coreBcl.Add((p, GetOrCreateBclLazy(p, fullRefDir, materialized, ws.Model, bcl)));
             else
                 paths.Add(PublicizedCopyCore(p, fullRefDir, Path.GetFullPath(Path.Combine(fullRefDir, Path.GetFileName(p))),
-                    SkipPublicizingFor(ws.Model, Path.GetFileNameWithoutExtension(p))));
+                    SkipPublicizingFor(ws.Model, Path.GetFileNameWithoutExtension(p), bcl)));
         }
 
         var depEntries = new List<(string? PristineFallback, Lazy<string?> Lazy)>();
@@ -89,10 +91,10 @@ public static class ProjectReferences
             if (BclReferenceProvider.IsBclAssembly(dep.Name) && bcl.Find(dep.Name) is { } pristine)
             {
                 if (materialized is not null)
-                    depEntries.Add((pristine, GetOrCreateBclLazy(pristine, fullRefDir, materialized, ws.Model)));
+                    depEntries.Add((pristine, GetOrCreateBclLazy(pristine, fullRefDir, materialized, ws.Model, bcl)));
                 else
                     paths.Add(PublicizedCopyCore(pristine, fullRefDir, Path.GetFullPath(Path.Combine(fullRefDir, Path.GetFileName(pristine))),
-                        SkipPublicizingFor(ws.Model, Path.GetFileNameWithoutExtension(pristine))));
+                        SkipPublicizingFor(ws.Model, Path.GetFileNameWithoutExtension(pristine), bcl)));
                 continue;
             }
             var target = Path.GetFullPath(Path.Combine(fullRefDir, dep.ImageName));
@@ -402,11 +404,11 @@ public static class ProjectReferences
         });
     }
 
-    private static Lazy<string?> GetOrCreateBclLazy(string pristine, string fullRefDir, ConcurrentDictionary<string, Lazy<string?>> materialized, MetadataModel model)
+    private static Lazy<string?> GetOrCreateBclLazy(string pristine, string fullRefDir, ConcurrentDictionary<string, Lazy<string?>> materialized, MetadataModel model, BclReferenceProvider bcl)
     {
         var target = Path.GetFullPath(Path.Combine(fullRefDir, Path.GetFileName(pristine)));
         return materialized.GetOrAdd(target, _ => new Lazy<string?>(
-            () => PublicizedCopyCore(pristine, fullRefDir, target, SkipPublicizingFor(model, Path.GetFileNameWithoutExtension(pristine))),
+            () => PublicizedCopyCore(pristine, fullRefDir, target, SkipPublicizingFor(model, Path.GetFileNameWithoutExtension(pristine), bcl)),
             LazyThreadSafetyMode.ExecutionAndPublication));
     }
 
@@ -495,12 +497,92 @@ public static class ProjectReferences
         return result;
     }
 
-    private static HashSet<string> SkipPublicizingFor(MetadataModel model, string assemblyName)
+    private static readonly ConcurrentDictionary<string, Dictionary<string, string>> BclDuplicateTypeHomes = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Internal BCL types compiled into multiple pristine BCL assemblies (e.g. <c>Interop</c> in
+    /// <c>mscorlib</c>, <c>System</c>, <c>System.Core</c>, <c>System.Xml</c>, <c>System.Configuration</c>)
+    /// are publicized only in their home assembly (<c>mscorlib</c>/<c>System.Private.CoreLib</c> first,
+    /// then alphabetical) so consumers referencing several BCL DLLs do not hit CS0433.
+    /// </summary>
+    internal static Dictionary<string, string> BclDuplicateTypeHomesFor(BclReferenceProvider bcl)
+    {
+        var corlib = bcl.IsCoreClr ? bcl.Find("System.Private.CoreLib") : bcl.Find("mscorlib");
+        var dir = corlib is not null ? Path.GetDirectoryName(Path.GetFullPath(corlib)) : null;
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return [];
+        return BclDuplicateTypeHomesForDirectory(dir);
+    }
+
+    internal static Dictionary<string, string> BclDuplicateTypeHomesForDirectory(string bclDir) =>
+        BclDuplicateTypeHomes.GetOrAdd(Path.GetFullPath(bclDir), static dir =>
+        {
+            var byFullName = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            foreach (var dllPath in Directory.EnumerateFiles(dir, "*.dll"))
+            {
+                var asmName = Path.GetFileNameWithoutExtension(dllPath);
+                if (!BclReferenceProvider.IsBclAssembly(asmName)) continue;
+                try
+                {
+                    using var stream = File.OpenRead(dllPath);
+                    using var pe = new PEReader(stream);
+                    if (!pe.HasMetadata) continue;
+                    var reader = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe);
+                    foreach (var th in reader.TypeDefinitions)
+                    {
+                        var td = reader.GetTypeDefinition(th);
+                        if ((td.Attributes & TypeAttributes.VisibilityMask) is TypeAttributes.Public or TypeAttributes.NestedPublic)
+                            continue;
+                        var name = reader.GetString(td.Name);
+                        if (name == "<Module>") continue;
+                        var fullName = BuildAsmResolverFullName(reader, th, td);
+                        if (!byFullName.TryGetValue(fullName, out var list))
+                            byFullName[fullName] = list = [];
+                        if (!list.Contains(asmName, StringComparer.OrdinalIgnoreCase))
+                            list.Add(asmName);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or BadImageFormatException or InvalidOperationException)
+                {
+                }
+            }
+            var result = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (fullName, assemblies) in byFullName)
+            {
+                if (assemblies.Count < 2) continue;
+                result[fullName] = assemblies
+                    .OrderBy(a => a.Equals("mscorlib", StringComparison.OrdinalIgnoreCase)
+                        || a.Equals("System.Private.CoreLib", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                    .ThenBy(a => a, StringComparer.OrdinalIgnoreCase)
+                    .First();
+            }
+            return result;
+        });
+
+    private static string BuildAsmResolverFullName(System.Reflection.Metadata.MetadataReader reader,
+        System.Reflection.Metadata.TypeDefinitionHandle handle, System.Reflection.Metadata.TypeDefinition td)
+    {
+        var name = reader.GetString(td.Name);
+        var declaring = td.GetDeclaringType();
+        if (!declaring.IsNil)
+        {
+            var dt = reader.GetTypeDefinition(declaring);
+            return BuildAsmResolverFullName(reader, declaring, dt) + "/" + name;
+        }
+        var ns = reader.GetString(td.Namespace);
+        return ns.Length == 0 ? name : ns + "." + name;
+    }
+
+    internal static HashSet<string> SkipPublicizingFor(MetadataModel model, string assemblyName, BclReferenceProvider? bcl = null)
     {
         var homes = DuplicateTypeHomesFor(model);
         var skip = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (fullName, home) in homes)
             if (!home.Equals(assemblyName, StringComparison.OrdinalIgnoreCase)) skip.Add(fullName);
+        if (bcl is not null && BclReferenceProvider.IsBclAssembly(assemblyName))
+        {
+            foreach (var (fullName, home) in BclDuplicateTypeHomesFor(bcl))
+                if (!home.Equals(assemblyName, StringComparison.OrdinalIgnoreCase)) skip.Add(fullName);
+        }
         return skip;
     }
 

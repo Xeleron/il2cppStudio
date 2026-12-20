@@ -53,6 +53,23 @@ public static class FactoryCallSites
             }
         }
 
+        if (parameters.Count == 0)
+        {
+            var factoryIsStatic = factory.Modifiers.HasFlag(Modifiers.Static);
+            foreach (var oce in outer.Descendants.OfType<ObjectCreateExpression>().ToList())
+            {
+                if (oce.Parent is null || oce.Parent is VariableInitializer or AssignmentExpression) continue;
+                if (!oce.Type.ToString().Contains(machineName, StringComparison.Ordinal)) continue;
+                if (oce.Arguments.Count > 1) continue;
+                if (oce.Arguments.Count == 1 && oce.Arguments.Single() is not PrimitiveExpression { Value: 0 }) continue;
+                if (oce.Ancestors.OfType<TypeDeclaration>().FirstOrDefault() != outer) continue;
+                if (!factoryIsStatic && oce.Ancestors.OfType<MethodDeclaration>().FirstOrDefault()?.Modifiers.HasFlag(Modifiers.Static) == true)
+                    continue;
+                oce.ReplaceWith(new InvocationExpression(new IdentifierExpression(factory.Name)));
+                count++;
+            }
+        }
+
         return count;
     }
 

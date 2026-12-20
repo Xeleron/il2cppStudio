@@ -944,6 +944,46 @@ public sealed class TransformHelperTests
     }
 
     [Fact]
+    public void VectorOperatorRecognizer_SwapsPureScalarVectorMultiply()
+    {
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "il2cppstudio-vec2-" + Guid.NewGuid().ToString("N")));
+        try
+        {
+            var path = Path.Combine(dir.FullName, "Scratch.dll");
+            BuildVectorModule(path);
+            using var pe = new PEFile(path);
+            using var resolver = new AccessRelaxerTests.TestResolver(dir.FullName);
+            var settings = DecompilerService.CreateSettings();
+            var compilation = new DecompilerTypeSystem(pe, resolver, settings);
+            var v2 = compilation.FindType(new FullTypeName("UnityEngine.Vector2"));
+            Assert.False(v2.Kind == ICSharpCode.Decompiler.TypeSystem.TypeKind.Unknown);
+
+            Expression Comp(string lane)
+            {
+                var target = new IdentifierExpression("speed");
+                target.AddAnnotation(new ResolveResult(v2));
+                return new BinaryOperatorExpression(
+                    new MemberReferenceExpression(new IdentifierExpression("Time"), "time"),
+                    BinaryOperatorType.Multiply,
+                    new MemberReferenceExpression(target, lane));
+            }
+            var create = new ObjectCreateExpression(new SimpleType("Vector2"), Comp("x"), Comp("y"));
+            var tree = Tree(new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("offset"), create)));
+
+            VectorOperatorRecognizer.Apply(tree, AstWalk.ScanFlags(tree));
+
+            var output = Render(tree);
+            Assert.Contains("offset = speed * Time.time;", output);
+            Assert.DoesNotContain("Time.time * speed", output);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public void VectorOperatorRecognizer_DoesNotCollapseScalarCallsOverVectors()
     {
         using var corePe = new PEFile(typeof(object).Assembly.Location);
@@ -1070,6 +1110,11 @@ public sealed class TransformHelperTests
         module.TopLevelTypes.Add(v3);
         foreach (var lane in new[] { "x", "y", "z" })
             v3.Fields.Add(new FieldDefinition(lane, FieldAttributes.Public, f.Single));
+        var v2 = new TypeDefinition("UnityEngine", "Vector2",
+            TypeAttributes.Public | TypeAttributes.SequentialLayout | TypeAttributes.BeforeFieldInit);
+        module.TopLevelTypes.Add(v2);
+        foreach (var lane in new[] { "x", "y" })
+            v2.Fields.Add(new FieldDefinition(lane, FieldAttributes.Public, f.Single));
         using var ms = new MemoryStream();
         module.Write(ms);
         File.WriteAllBytes(path, ms.ToArray());

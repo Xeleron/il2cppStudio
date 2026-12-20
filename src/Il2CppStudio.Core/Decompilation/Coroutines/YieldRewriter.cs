@@ -158,10 +158,45 @@ public static class YieldRewriter
                 s.Remove();
             }
         }
+        RenameLocalsShadowingParameters(body, parameters);
         var unresolvedNode = RewriteFields(body, info, parameters);
         if (unresolvedNode is null) return true;
         failure = $"iterator body still reads the state-machine field {unresolvedNode}";
         return false;
+    }
+
+    /// <summary>
+    /// Renames any <c>MoveNext</c> local whose name collides with a lifted coroutine parameter
+    /// (e.g. a local <c>UnityWebRequest.Result result</c> inside <c>post(Action&lt;string&gt; result, ...)</c>,
+    /// which would otherwise fail with CS0136 once <c>this.result</c> becomes <c>result</c>).
+    /// </summary>
+    private static void RenameLocalsShadowingParameters(BlockStatement body, ISet<string> parameters)
+    {
+        if (parameters.Count == 0) return;
+        var shadowing = OwnNodes<VariableDeclarationStatement>(body)
+            .SelectMany(d => d.Variables)
+            .Where(v => parameters.Contains(v.Name))
+            .ToList();
+        if (shadowing.Count == 0) return;
+
+        var taken = new HashSet<string>(parameters, StringComparer.Ordinal);
+        foreach (var id in OwnNodes<IdentifierExpression>(body)) taken.Add(id.Identifier);
+        foreach (var vi in OwnNodes<VariableInitializer>(body)) taken.Add(vi.Name);
+
+        foreach (var v in shadowing)
+        {
+            var oldName = v.Name;
+            var n = 2;
+            string fresh;
+            do { fresh = oldName + n++; } while (!taken.Add(fresh));
+            v.Name = fresh;
+            foreach (var id in OwnNodes<IdentifierExpression>(body))
+            {
+                if (id.Identifier != oldName) continue;
+                if (id.Annotation<MemberResolveResult>()?.Member is ICSharpCode.Decompiler.TypeSystem.IField) continue;
+                id.Identifier = fresh;
+            }
+        }
     }
 
     public static void NormalizeBoolResultReturn(BlockStatement body)
@@ -214,6 +249,8 @@ public static class YieldRewriter
             }
             if (finalRet.PrevSibling is IfElseStatement prevIf)
                 RewriteFallthroughResultAssigns(prevIf, name);
+            else if (finalRet.PrevSibling is SwitchStatement prevSwitch)
+                RewriteSwitchBreakResultAssigns(prevSwitch, name);
             else if (FindPrecedingConstAssign(finalRet, name, out var directAssign, out var dv))
             {
                 if (directAssign is ExpressionStatement)
@@ -229,6 +266,39 @@ public static class YieldRewriter
             if (finalRet.NextSibling is ThrowStatement { Expression: NullReferenceExpression } unreachableThrow)
                 unreachableThrow.Remove();
             finalRet.Remove();
+        }
+    }
+
+    private static void RewriteSwitchBreakResultAssigns(SwitchStatement sw, string resultName)
+    {
+        foreach (var section in sw.SwitchSections)
+            WalkForSwitchBreaks(section.Statements, resultName);
+
+        static void WalkForSwitchBreaks(IEnumerable<Statement> stmts, string name)
+        {
+            foreach (var stmt in stmts.ToList())
+            {
+                switch (stmt)
+                {
+                    case BreakStatement brk:
+                        if (FindPrecedingConstAssign(brk, name, out var s, out var v))
+                        {
+                            ClearOrRemoveAssign(s);
+                            brk.ReplaceWith(new ReturnStatement(new PrimitiveExpression(v != 0)));
+                        }
+                        break;
+                    case BlockStatement block:
+                        WalkForSwitchBreaks(block.Statements, name);
+                        break;
+                    case IfElseStatement ifs:
+                        if (ifs.TrueStatement is not null) WalkForSwitchBreaks([ifs.TrueStatement], name);
+                        if (ifs.FalseStatement is not null) WalkForSwitchBreaks([ifs.FalseStatement], name);
+                        break;
+                    // Do not descend into nested switches or loops whose `break` targets a different construct.
+                    case SwitchStatement or WhileStatement or DoWhileStatement or ForStatement or ForeachStatement:
+                        break;
+                }
+            }
         }
     }
 

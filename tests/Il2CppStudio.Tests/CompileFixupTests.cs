@@ -3669,6 +3669,33 @@ public sealed class CompileFixupTests
         Assert.DoesNotContain("SingletonConstraintHolder<T>", output);
     }
 
+    [Fact]
+    public void ProjectReferences_BclDuplicateTypeHomesFor_AssignsInternalInteropToMscorlib()
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "il2cppstudio-bcldup-" + Guid.NewGuid().ToString("N")));
+        try
+        {
+            static void EmitInternalInterop(string path, string asmName)
+            {
+                var mod = new AsmResolver.DotNet.ModuleDefinition(asmName);
+                var td = new AsmResolver.DotNet.TypeDefinition("", "Interop", AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.NotPublic | AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Class);
+                mod.TopLevelTypes.Add(td);
+                mod.Write(path);
+            }
+
+            EmitInternalInterop(Path.Combine(dir.FullName, "mscorlib.dll"), "mscorlib");
+            EmitInternalInterop(Path.Combine(dir.FullName, "System.Core.dll"), "System.Core");
+
+            var homes = Il2CppStudio.Core.Workspace.ProjectReferences.BclDuplicateTypeHomesForDirectory(dir.FullName);
+            Assert.True(homes.TryGetValue("Interop", out var home));
+            Assert.Equal("mscorlib", home);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
     private static InvocationExpression Invoke(string name, params Expression[] arguments)
     {
         var call = new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Helper"), name));
