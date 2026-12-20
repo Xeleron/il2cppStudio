@@ -51,6 +51,19 @@ public sealed class NativeIntrinsicsAstTests
     }
 
     [Fact]
+    public void ReinterpretReferenceOnPreservesTheExistingTarget()
+    {
+        // Rebuilds of an already-emitted intrinsic keep the incoming node's target (here a
+        // short identifier) instead of canonicalizing to the fully qualified type.
+        var target = new IdentifierExpression("NativeIntrinsics");
+        var reference = NativeIntrinsicsAst.ReinterpretReferenceOn(target, new SimpleType("nint"));
+
+        Assert.Same(target, reference.Target);
+        Assert.Equal("Reinterpret", reference.MemberName);
+        Assert.Equal("nint", reference.TypeArguments.Single().ToString());
+    }
+
+    [Fact]
     public void AsRefAndAsPointerUseTheSameQualifiedTargetShape()
     {
         var asRef = NativeIntrinsicsAst.AsRef(new SimpleType("Vector3"), new IdentifierExpression("value"));

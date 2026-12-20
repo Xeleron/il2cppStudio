@@ -7,11 +7,14 @@ namespace Il2CppStudio.Core.Decompilation.Transforms.ExplicitInterfaces;
 /// <summary>Naming and matching of the interface a member belongs to.</summary>
 internal static class ExplicitMemberNames
 {
-    internal static string StripExternAlias(string name) =>
-        name.IndexOf("::", StringComparison.Ordinal) is > 0 and var c
-        && !name.StartsWith("global::", StringComparison.Ordinal)
-            ? name[(c + 2)..]
-            : name;
+    internal static string StripExternAlias(string? name)
+    {
+        if (string.IsNullOrEmpty(name)) return name ?? "";
+        return name.IndexOf("::", StringComparison.Ordinal) is > 0 and var c
+            && !name.StartsWith("global::", StringComparison.Ordinal)
+                ? name[(c + 2)..]
+                : name;
+    }
 
     /// <summary>Metadata name without the generic arity suffix (`FastStack`1` → `FastStack`).</summary>
     internal static string DisplayName(string name) => name.IndexOf('`') is var tick and > 0 ? name[..tick] : name;

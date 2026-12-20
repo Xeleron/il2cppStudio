@@ -1,5 +1,6 @@
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.Semantics;
 using Il2CppStudio.Core.Decompilation.Transforms;
 
 namespace Il2CppStudio.Core.Decompilation.Coroutines;
@@ -64,7 +65,7 @@ public static class YieldRewriter
                     }
                     if (siblings[ci] is ExpressionStatement { Expression: InvocationExpression { Target: MemberReferenceExpression { MemberName: "Stmt" }, Arguments.Count: 1 } stmtInv }
                         && stmtInv.Arguments.Single() is PrimitiveExpression { Value: string asmText }
-                        && asmText.Contains("+18h]", StringComparison.Ordinal))
+                        && StoresToCurrentField(asmText))
                     {
                         for (var oi = ci - 1; oi >= 0; oi--)
                         {
@@ -277,7 +278,7 @@ public static class YieldRewriter
     private static void ClearOrRemoveAssign(Statement assignStmt)
     {
         if (assignStmt is VariableDeclarationStatement vd && vd.Variables.Count == 1)
-            vd.Variables.First().Initializer = Expression.Null;
+            vd.Variables.First().Initializer = null;
         else
             assignStmt.Remove();
     }
@@ -295,11 +296,11 @@ public static class YieldRewriter
                 if (last is not null)
                     RewriteFallthroughResultAssigns(last, resultName);
                 if (b.Statements.LastOrDefault(s => s is not LabelStatement) is IfElseStatement trailingGuard
-                    && trailingGuard.FalseStatement.IsNull
+                    && trailingGuard.FalseStatement is null
                     && !DispatchLayout.CanFallThrough(trailingGuard.TrueStatement))
                 {
                     var probe = (Statement)trailingGuard;
-                    while (probe.GetPrevSibling(s => s is Statement) is IfElseStatement { FalseStatement.IsNull: true } earlierGuard
+                    while (probe.GetPrevSibling(s => s is Statement) is IfElseStatement { FalseStatement: null } earlierGuard
                            && !DispatchLayout.CanFallThrough(earlierGuard.TrueStatement)
                            && !earlierGuard.DescendantsAndSelf.OfType<IdentifierExpression>().Any(id => id.Identifier == resultName))
                         probe = earlierGuard;
@@ -314,7 +315,7 @@ public static class YieldRewriter
                 break;
             case IfElseStatement ifs:
                 RewriteFallthroughResultAssigns(ifs.TrueStatement, resultName);
-                if (!ifs.FalseStatement.IsNull)
+                if (ifs.FalseStatement is not null)
                     RewriteFallthroughResultAssigns(ifs.FalseStatement, resultName);
                 break;
         }
@@ -398,7 +399,7 @@ public static class YieldRewriter
         if (target.Parent is SwitchSection sec)
             sec.Statements.InsertBefore(target, inserted);
         else
-            target.Parent!.InsertChildBefore(target, inserted, BlockStatement.StatementRole);
+            ((BlockStatement)target.Parent!).Statements.InsertBefore(target, inserted);
     }
 
     private static void InlineSharedStateTrampolinesBeforeReturn(BlockStatement body, LabelStatement retLbl, string resultName)
@@ -425,7 +426,7 @@ public static class YieldRewriter
             // Push trailing `goto midLbl;` into trailing `if/else` arms when both arms set the result.
             foreach (var mg in OwnNodes<GotoStatement>(body).Where(x => x.Label == midLbl.Label).ToList())
             {
-                if (mg.PrevSibling is IfElseStatement { FalseStatement.IsNull: false, TrueStatement: BlockStatement tb, FalseStatement: BlockStatement fb } ifs
+                if (mg.PrevSibling is IfElseStatement { FalseStatement: not null, TrueStatement: BlockStatement tb, FalseStatement: BlockStatement fb } ifs
                     && DispatchLayout.CanFallThrough(tb) && DispatchLayout.CanFallThrough(fb))
                 {
                     tb.Statements.Add(mg.Clone());
@@ -490,8 +491,8 @@ public static class YieldRewriter
                 foreach (var b in breaks)
                 {
                     if (b.Parent is not BlockStatement bb) continue;
-                    bb.InsertChildBefore(b, new ExpressionStatement(new AssignmentExpression(
-                        new IdentifierExpression(StateMachineInfo.StateField), new PrimitiveExpression(directK))), BlockStatement.StatementRole);
+                    bb.Statements.InsertBefore(b, new ExpressionStatement(new AssignmentExpression(
+                        new IdentifierExpression(StateMachineInfo.StateField), new PrimitiveExpression(directK))));
                     b.ReplaceWith(new ReturnStatement(new PrimitiveExpression(true)));
                 }
                 s1.Remove();
@@ -512,8 +513,8 @@ public static class YieldRewriter
                 {
                     if (b.Parent is not BlockStatement bb) continue;
                     ClearOrRemoveAssign(assign);
-                    bb.InsertChildBefore(b, new ExpressionStatement(new AssignmentExpression(
-                        new IdentifierExpression(StateMachineInfo.StateField), new PrimitiveExpression(kv))), BlockStatement.StatementRole);
+                    bb.Statements.InsertBefore(b, new ExpressionStatement(new AssignmentExpression(
+                        new IdentifierExpression(StateMachineInfo.StateField), new PrimitiveExpression(kv))));
                     b.ReplaceWith(new ReturnStatement(new PrimitiveExpression(true)));
                 }
                 s1.Remove();
@@ -528,7 +529,7 @@ public static class YieldRewriter
         {
             if (ret.Parent is null || ret.PrevSibling is not ExpressionStatement s1) continue;
             if (!IsFieldStore(s1, StateMachineInfo.StateField, out var rhs)) continue;
-            if (s1.PrevSibling is not IfElseStatement { FalseStatement.IsNull: false } ifs) continue;
+            if (s1.PrevSibling is not IfElseStatement { FalseStatement: not null } ifs) continue;
 
             var leaves = new List<BlockStatement>();
             if (!CollectFallthroughBlocks(ifs, leaves) || leaves.Count == 0) continue;
@@ -604,13 +605,13 @@ public static class YieldRewriter
             switch (stmt)
             {
                 case IfElseStatement ifs:
-                    if (ifs.FalseStatement.IsNull) return false;
+                    if (ifs.FalseStatement is null) return false;
                     return CollectFallthroughBlocks(ifs.TrueStatement, leaves)
                         && CollectFallthroughBlocks(ifs.FalseStatement, leaves);
                 case BlockStatement b:
                     if (!DispatchLayout.CanFallThrough(b.Statements.LastOrDefault()))
                         return true;
-                    if (b.Statements.LastOrDefault() is IfElseStatement innerIf && !innerIf.FalseStatement.IsNull)
+                    if (b.Statements.LastOrDefault() is IfElseStatement innerIf && innerIf.FalseStatement is not null)
                         return CollectFallthroughBlocks(innerIf, leaves);
                     leaves.Add(b);
                     return true;
@@ -634,7 +635,7 @@ public static class YieldRewriter
         }
         foreach (var ret in OwnNodes<ReturnStatement>(body).Where(r => r.Expression is PrimitiveExpression { Value: true }).ToList())
         {
-            if (ret.PrevSibling is IfElseStatement { FalseStatement.IsNull: false } ifs
+            if (ret.PrevSibling is IfElseStatement { FalseStatement: not null } ifs
                 && DispatchLayout.CanFallThrough(ifs.TrueStatement) && DispatchLayout.CanFallThrough(ifs.FalseStatement)
                 && ifs.TrueStatement is BlockStatement tb && ifs.FalseStatement is BlockStatement fb)
             {
@@ -670,7 +671,7 @@ public static class YieldRewriter
                     pushedAll = false;
                 }
             }
-            if (pushedAll && !ifs.FalseStatement.IsNull && ifs.TrueStatement is BlockStatement && ifs.FalseStatement is BlockStatement)
+            if (pushedAll && ifs.FalseStatement is not null && ifs.TrueStatement is BlockStatement && ifs.FalseStatement is BlockStatement)
                 s.Remove();
         }
     }
@@ -717,6 +718,44 @@ public static class YieldRewriter
         state = 0;
         constAssign = null;
         return false;
+    }
+
+    /// <summary>
+    /// True when a raw native statement stores through the <c>&lt;&gt;2__current</c> slot
+    /// (byte offset 0x18 of the state-machine <c>this</c>). The lifter emits the store as an
+    /// opaque <c>Stmt("mov [...], reg")</c> payload; recognition keys on the parsed numeric
+    /// displacement, never on substring-matching rendered C# text.
+    /// </summary>
+    internal static bool StoresToCurrentField(string asmText)
+    {
+        const int currentFieldOffset = 0x18;
+        foreach (var (start, length) in MemoryOperands(asmText))
+        {
+            var operand = asmText.AsSpan(start, length);
+            var plus = operand.IndexOf('+');
+            if (plus < 0) continue;
+            var digits = operand[(plus + 1)..].TrimEnd(']');
+            if (digits.Length == 0) continue;
+            var hex = digits.EndsWith("h", StringComparison.OrdinalIgnoreCase);
+            var text = hex ? digits[..^1] : digits;
+            var parsed = hex
+                ? int.TryParse(text, System.Globalization.NumberStyles.HexNumber, null, out var hv) && hv == currentFieldOffset
+                : int.TryParse(text, out var dv) && dv == currentFieldOffset;
+            if (parsed) return true;
+        }
+        return false;
+
+        static IEnumerable<(int Start, int Length)> MemoryOperands(string text)
+        {
+            for (var i = 0; i < text.Length; i++)
+            {
+                if (text[i] != '[') continue;
+                var end = text.IndexOf(']', i);
+                if (end < 0) yield break;
+                yield return (i, end - i + 1);
+                i = end;
+            }
+        }
     }
 
     private static bool IsFieldStore(Statement s, string field, out Expression? value)

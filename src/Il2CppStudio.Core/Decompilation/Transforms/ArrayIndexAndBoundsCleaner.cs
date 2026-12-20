@@ -144,14 +144,14 @@ public static class ArrayIndexAndBoundsCleaner
 
                 if (trueIsInBounds)
                 {
-                    if (!node.FalseStatement.IsNull && IsTrapBranch(node.FalseStatement, traps))
+                    if (node.FalseStatement is not null && IsTrapBranch(node.FalseStatement, traps))
                     {
                         UnwrapInto(parentBlock, node, node.TrueStatement);
                         changed = true;
                         continue;
                     }
 
-                    if (node.FalseStatement.IsNull && AlwaysTerminates(node.TrueStatement))
+                    if (node.FalseStatement is null && AlwaysTerminates(node.TrueStatement))
                     {
                         if (TryMatchTrapSuffix(node.NextSibling, traps, out var trailingTrapStmts, out var reachesTrapLabel))
                         {
@@ -171,7 +171,7 @@ public static class ArrayIndexAndBoundsCleaner
                 {
                     if (IsTrapBranch(node.TrueStatement, traps))
                     {
-                        if (node.FalseStatement.IsNull)
+                        if (node.FalseStatement is null)
                             node.Remove();
                         else
                             UnwrapInto(parentBlock, node, node.FalseStatement);
@@ -248,7 +248,7 @@ public static class ArrayIndexAndBoundsCleaner
         AstNode? curBlock = block;
         while (curBlock is BlockStatement cb && cb.Parent is IfElseStatement enclosingIf && enclosingIf.Parent is BlockStatement outerBlock)
         {
-            if (enclosingIf.TrueStatement == cb && enclosingIf.FalseStatement.IsNull)
+            if (enclosingIf.TrueStatement == cb && enclosingIf.FalseStatement is null)
             {
                 if (TryMatchTrapSuffix(enclosingIf.NextSibling, traps, out _, out _))
                     return true;
@@ -358,7 +358,7 @@ public static class ArrayIndexAndBoundsCleaner
     {
         ReturnStatement or ThrowStatement or GotoStatement or BreakStatement or ContinueStatement => true,
         BlockStatement bs => bs.Statements.LastOrDefault() is { } last && AlwaysTerminates(last),
-        IfElseStatement ie => !ie.FalseStatement.IsNull && AlwaysTerminates(ie.TrueStatement) && AlwaysTerminates(ie.FalseStatement),
+        IfElseStatement ie => ie.FalseStatement is not null && AlwaysTerminates(ie.TrueStatement) && AlwaysTerminates(ie.FalseStatement),
         _ => false,
     };
 
@@ -427,12 +427,12 @@ public static class ArrayIndexAndBoundsCleaner
                 node.ReplaceWith(block.Detach());
                 return;
             }
-            var anchor = (AstNode)node;
+            var anchor = (Statement)node;
             var toInsert = block.Statements.ToList();
             foreach (var stmt in toInsert)
             {
                 stmt.Detach();
-                parentBlock.InsertChildAfter(anchor, stmt, BlockStatement.StatementRole);
+                parentBlock.Statements.InsertAfter(anchor, stmt);
                 anchor = stmt;
             }
             node.Remove();

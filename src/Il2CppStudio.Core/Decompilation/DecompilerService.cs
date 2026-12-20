@@ -166,6 +166,17 @@ public sealed class DecompilerService : IDisposable
         Transforms.IInlinedCallTemplateProvider? templateProvider = null, string? declaringTypeFullName = null,
         ICompilation? compilation = null)
     {
+        // Identifier tokens the decompiler leaves unset (real null) on unresolved names are
+        // normalized to empty strings here and again before the hygiene stage, so passes that
+        // key dictionaries or render type names never see a null name.
+        foreach (var st0 in Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.SimpleType>(tree))
+            if (st0.Identifier is null) st0.Identifier = "";
+        foreach (var mt0 in Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.MemberType>(tree))
+        {
+            string? memberName0 = null;
+            try { memberName0 = mt0.MemberName; } catch (NullReferenceException) { /* unset token */ }
+            if (memberName0 is null) mt0.MemberName = "";
+        }
         var tAnn = ExportProfiler.Start();
         if (annotate && Annotations is { } a && Mapper() is { } mapper) new AstAnnotator(a, mapper).Annotate(tree);
         ExportProfiler.RecordFinishAnnotate(tAnn);
@@ -217,7 +228,7 @@ public sealed class DecompilerService : IDisposable
                 {
                     Transforms.AstWalk.Visit<ICSharpCode.Decompiler.CSharp.Syntax.MethodDeclaration>(tree, static m =>
                     {
-                        if (!m.Body.IsNull)
+                        if (m.Body is not null)
                             Coroutines.TempInliner.Run(m.Body);
                     });
                     if (Transforms.PassSwitch.IsEnabled("LocalDeclarationCleaner.PruneDeadWriteOnlyLocals")) Transforms.LocalDeclarationCleaner.PruneDeadWriteOnlyLocals(tree);
@@ -227,6 +238,19 @@ public sealed class DecompilerService : IDisposable
             ExportProfiler.RecordHygGetter(tSub);
 
             tSub = ExportProfiler.Start();
+            // The current decompiler AST leaves identifier tokens unset (real null) on nodes it
+            // emits for unresolved names, where the older AST defaulted them to empty strings.
+            // Normalize nameless type nodes back to empty up front so the many passes that key
+            // dictionaries on a type name (or render it) see the same shape as before; a null
+            // MemberName additionally throws on read, so those nodes are repaired too.
+            foreach (var st in Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.SimpleType>(tree))
+                if (st.Identifier is null) st.Identifier = "";
+            foreach (var mt in Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.MemberType>(tree))
+            {
+                string? memberName = null;
+                try { memberName = mt.MemberName; } catch (NullReferenceException) { /* unset token */ }
+                if (memberName is null) mt.MemberName = "";
+            }
             if (Transforms.PassSwitch.IsEnabled("CompileHygiene.Apply")) Transforms.CompileHygiene.Apply(tree, in flags);
             ExportProfiler.RecordHygCore(tSub);
 
@@ -394,7 +418,7 @@ public sealed class DecompilerService : IDisposable
         var changedAfterInline = false;
         Transforms.AstWalk.Visit<ICSharpCode.Decompiler.CSharp.Syntax.MethodDeclaration>(tree, m =>
         {
-            if (!m.Body.IsNull)
+            if (m.Body is not null)
                 changedAfterInline |= Coroutines.TempInliner.Run(m.Body);
         });
         changedAfterInline |= Transforms.WhileConditionRestorer.Apply(tree);
@@ -442,7 +466,11 @@ public sealed class DecompilerService : IDisposable
 
     private readonly Resolver _sharedResolver;
 
-    public static DecompilerSettings CreateSettings() => new(LanguageVersion.Latest)
+    // Unity compiles scripts as C# 9.0, and the exported project must recompile there, so pin
+    // the language version instead of inheriting the library's Latest (= newest). On 11.x that
+    // default also enables modern-syntax output (C# 10+ primary constructors, inline arrays,
+    // field keyword, ...) that the target compilers of these games cannot parse.
+    public static DecompilerSettings CreateSettings() => new(LanguageVersion.CSharp9_0)
     {
         ThrowOnAssemblyResolveErrors = false,
         ShowXmlDocumentation = false,
@@ -1421,5 +1449,13 @@ public sealed class DecompilerService : IDisposable
         public Task<MetadataFile?> ResolveAsync(IAssemblyReference reference) => Task.FromResult(Resolve(reference));
 
         public Task<MetadataFile?> ResolveModuleAsync(MetadataFile mainModule, string moduleName) => Task.FromResult<MetadataFile?>(null);
+
+        public IDisposable BeginSnapshot() => NullSnapshot.Instance;
+
+        private sealed class NullSnapshot : IDisposable
+        {
+            public static readonly NullSnapshot Instance = new();
+            public void Dispose() { }
+        }
     }
 }

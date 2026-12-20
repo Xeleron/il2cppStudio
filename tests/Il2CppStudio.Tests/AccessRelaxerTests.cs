@@ -448,5 +448,9 @@ public sealed class AccessRelaxerTests
 
         public Task<MetadataFile?> ResolveModuleAsync(MetadataFile mainModule, string moduleName) =>
             Task.FromResult<MetadataFile?>(null);
+
+        public IDisposable BeginSnapshot() => new NullSnapshot();
+
+        private sealed class NullSnapshot : IDisposable { public void Dispose() { } }
     }
 }

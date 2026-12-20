@@ -26,10 +26,10 @@ internal static class ExplicitCallQualifier
                     PropertyDeclaration pd => pd.PrivateImplementationType,
                     IndexerDeclaration id => id.PrivateImplementationType,
                     CustomEventDeclaration ce => ce.PrivateImplementationType,
-                    _ => AstType.Null,
+                    _ => null,
                 };
                 if (member is not EntityDeclaration entity) continue;
-                if (!iface.IsNull)
+                if (iface is not null)
                     (explicitMembers ??= new Dictionary<string, AstType>(StringComparer.Ordinal)).TryAdd(entity.Name, iface);
                 else
                     (plainMembers ??= new HashSet<string>(StringComparer.Ordinal)).Add(entity.Name);

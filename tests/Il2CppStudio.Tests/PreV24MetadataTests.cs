@@ -2,8 +2,13 @@ using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
+using AsmResolver.DotNet;
+using AsmResolver.DotNet.Code.Cil;
+using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Cil;
 using AsmResolver.PE.DotNet.Metadata.Tables;
 using AsmResolver.PE.DotNet.StrongName;
+using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
@@ -12,11 +17,74 @@ using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Registration;
 using Il2CppStudio.Core.Workspace;
+using Decoder = Iced.Intel.Decoder;
 
 namespace Il2CppStudio.Tests;
 
 public sealed class PreV24MetadataTests
 {
+    [Theory]
+    [InlineData(0, -1)]
+    [InlineData(0x1000, 0)]
+    public void InternalCallSignatures_RequiresInternalCallFlagAndMatchingSignature(ushort flags, int expected)
+    {
+        var metadata = BuildSyntheticMetadata(new MetadataVersion(23), out _);
+        var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+        using var md = GlobalMetadata.Load(VirtualFileBuffer.FromArray("global-metadata.dat", metadata), sink);
+        md.Methods[0] = md.Methods[0] with { IFlags = flags, ParameterCount = 0 };
+        var names = new TypeNameService(md, MetadataModel.Build(md, sink), null);
+        var signatures = new InternalCallSignatures(md, names);
+
+        Assert.Equal(expected, signatures.Resolve("Game.Player::Run()"));
+        Assert.Equal(-1, signatures.Resolve("Game.Player::Run(int)"));
+        Assert.Equal(-1, signatures.Resolve("Game.Player::Run() trailing"));
+    }
+
+    [Theory]
+    [InlineData(0x0046, 0)]
+    [InlineData(0x0146, 2)]
+    public void IcfResolver_UsesBaseSlotOnlyForAnOverride(ushort callerFlags, int expected)
+    {
+        var metadata = BuildSyntheticMetadata(new MetadataVersion(23), out _, methodRecords: 3);
+        var sink = NullDiagnosticSink.Instance;
+        using var md = GlobalMetadata.Load(VirtualFileBuffer.FromArray("global-metadata.dat", metadata), sink);
+        md.TypeDefinitions[1] = md.TypeDefinitions[1] with
+        {
+            ByvalTypeIndex = -1, ParentIndex = 0, MethodStart = 1, MethodCount = 2,
+        };
+        md.Methods[0] = md.Methods[0] with { Flags = 0x0146, Slot = 0, ParameterCount = 0 };
+        md.Methods[1] = md.Methods[1] with { Flags = callerFlags, DeclaringType = 1, Slot = 0, ParameterCount = 0 };
+        md.Methods[2] = md.Methods[2] with
+        {
+            Flags = 0x0146, DeclaringType = 1, Slot = 1, ParameterCount = 0,
+            NameIndex = md.TypeDefinitions[1].NameIndex,
+        };
+        using var image = BuildSyntheticBinary(md, true, true, out var address, out _, out _);
+        var registration = Il2CppRegistration.Load(image, md, sink);
+        var names = new TypeNameService(md, MetadataModel.Build(md, sink), registration);
+        var candidates = new NativeSymbol[] { new(address, 2, -1, "near", null), new(address, 0, -1, "base", null) };
+
+        Assert.True(registration.TryGetType(md.TypeDefinitions[1].ParentIndex, out var parentType));
+        Assert.Equal(0, names.ResolveTypeDefIndex(parentType));
+        Assert.Equal(2, IcfResolver.Choose(candidates, 1, md, registration, names,
+            context: new IcfCallContext(CallerTypeDef: 1)).MethodIndex);
+        Assert.Equal(expected, IcfResolver.Choose(candidates, 1, md, registration, names,
+            context: new IcfCallContext(CallerTypeDef: 1, CallerMethodIndex: 1)).MethodIndex);
+    }
+
+    [Fact]
+    public void RgctxScope_MustMatchTheOwnerMethodAritiesExactly()
+    {
+        // Owner with one class and one method generic parameter: only the exact pair passes;
+        // a wrong-but-plausible scope (extra argument from another call) is rejected.
+        Assert.True(MemoryResolver.ScopeMatchesArities(1, 1, 1, 1));
+        Assert.True(MemoryResolver.ScopeMatchesArities(0, 0, 0, 0));
+        Assert.False(MemoryResolver.ScopeMatchesArities(2, 1, 1, 1));
+        Assert.False(MemoryResolver.ScopeMatchesArities(1, 2, 1, 1));
+        Assert.False(MemoryResolver.ScopeMatchesArities(0, 1, 1, 1));
+        Assert.False(MemoryResolver.ScopeMatchesArities(1, 0, 1, 1));
+    }
+
     [Theory]
     [InlineData(16, 192, 108, 56, 12, 20, 60)]
     [InlineData(19, 216, 112, 56, 16, 24, 60)]
@@ -145,6 +213,133 @@ public sealed class PreV24MetadataTests
         {
             if (File.Exists(tmp)) File.Delete(tmp);
         }
+    }
+
+    [Theory]
+    [InlineData(0x10, 0, true)]
+    [InlineData(0x18, 0, false)]
+    [InlineData(0x18, 8, true)]
+    [InlineData(0x18, 9, false)]
+    [InlineData(0x18, -8, false)]
+    [InlineData(-1, 0, false)]
+    public void ByRefArgumentUsesTheOriginalFieldOnlyAtItsReportedOffset(int fieldOffset, int displacement, bool expectedMatch)
+    {
+        var metadata = BuildSyntheticMetadata(new MetadataVersion(23), out _);
+        var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+        using var md = GlobalMetadata.Load(VirtualFileBuffer.FromArray("global-metadata.dat", metadata), sink);
+        md.TypeDefinitions[0] = md.TypeDefinitions[0] with { Bitfield = 1 };
+        var model = MetadataModel.Build(md, sink);
+        using var image = BuildSyntheticBinary(md, true, true, out _, out _, out _, fieldOffset, Il2CppTypeEnum.I4);
+        var reg = Il2CppRegistration.Load(image, md, sink);
+        Assert.True(reg.IsComplete);
+        var names = new TypeNameService(md, model, reg);
+        var stubs = new StubAssemblyBuilder(md, model, reg, names, sink);
+        var module = stubs.GetModule(0).Module;
+        var owner = stubs.GetTypeDef(0)!.ToTypeSignature(true);
+        var integer = module.CorLibTypeFactory.Int32;
+        var caller = new MethodDefinition("Forward", MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void, [new ByReferenceTypeSignature(owner)]));
+        Expr pointer = new ArgExpr(caller.Parameters[0], new ByReferenceTypeSignature(owner));
+        if (displacement != 0)
+            pointer = new BinaryExpr(CilOpCodes.Add, pointer, new ConstExpr(displacement, ValueKind.I8), ValueKind.I8);
+        var resolver = new MemoryResolver(md, model, reg, names, stubs, module, MemoryResolver.BuildTypeIndex(model));
+        Assert.Null(resolver.ResolveByRefFieldAddress(pointer, owner));
+        Assert.Null(resolver.ResolveByRefFieldAddress(pointer, module.CorLibTypeFactory.UInt32));
+        var resolved = resolver.ResolveByRefFieldAddress(pointer, integer);
+        if (!expectedMatch)
+        {
+            Assert.Null(resolved);
+            return;
+        }
+
+        var instructions = new CilMethodBody().Instructions;
+        Assert.IsType<AddressExpr>(resolved).Emit(new EmitContext(instructions, module, null!));
+        Assert.Collection(instructions,
+            load => { Assert.Equal(CilOpCodes.Ldarg, load.OpCode); Assert.Same(caller.Parameters[0], load.Operand); },
+            field => { Assert.Equal(CilOpCodes.Ldflda, field.OpCode); Assert.Same(stubs.GetFieldDef(0), field.Operand); });
+    }
+
+    [Fact]
+    public void MovdReadsAProvenScalarLaneInsteadOfTheRefLikeAggregate()
+    {
+        var metadata = BuildSyntheticMetadata(new MetadataVersion(23), out _);
+        var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+        using var md = GlobalMetadata.Load(VirtualFileBuffer.FromArray("global-metadata.dat", metadata), sink);
+        md.TypeDefinitions[0] = md.TypeDefinitions[0] with { Bitfield = 1 };
+        var model = MetadataModel.Build(md, sink);
+        using var image = BuildSyntheticBinary(md, true, true, out _, out _, out _, 0x10, Il2CppTypeEnum.I4);
+        var registration = Il2CppRegistration.Load(image, md, sink);
+        Assert.True(registration.IsComplete);
+        var names = new TypeNameService(md, model, registration);
+        var stubs = new StubAssemblyBuilder(md, model, registration, names, sink);
+        var module = stubs.GetModule(0).Module;
+        var owner = stubs.GetTypeDef(0)!;
+        var attribute = new TypeReference(module, module.CorLibTypeFactory.CorLibScope,
+            "System.Runtime.CompilerServices", "IsByRefLikeAttribute");
+        owner.CustomAttributes.Add(new CustomAttribute(new MemberReference(attribute, ".ctor",
+            MethodSignature.CreateInstance(module.CorLibTypeFactory.Void))));
+        var memory = new MemoryResolver(md, model, registration, names, stubs, module, MemoryResolver.BuildTypeIndex(model));
+        var registers = new RegisterTracker(new CilMethodBody(), module.CorLibTypeFactory);
+        var reader = new OperandReader(registers, new StructSlotTable(registers), memory, null!, module.CorLibTypeFactory);
+        var aggregate = new LocalExpr(registers.NewLocal(owner.ToTypeSignature(true)));
+        registers.Set(Register.XMM0, aggregate);
+
+        var scalar = Decoder.Create(64, new ByteArrayCodeReader(Convert.FromHexString("660F7EC0"))).Decode();
+        var wide = Decoder.Create(64, new ByteArrayCodeReader(Convert.FromHexString("66480F7EC0"))).Decode();
+        var field = Assert.IsType<FieldExpr>(reader.Read(scalar, 1));
+        Assert.Same(stubs.GetFieldDef(0), field.Field);
+        Assert.Same(aggregate, field.Instance);
+        Assert.Same(aggregate, reader.Read(wide, 1));
+    }
+
+    [Fact]
+    public void StaticFieldsMarkerRetainsConcreteOwnerAndOrigin()
+    {
+        var metadata = BuildSyntheticMetadata(new MetadataVersion(23), out _);
+        var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+        using var md = GlobalMetadata.Load(VirtualFileBuffer.FromArray("global-metadata.dat", metadata), sink);
+        var model = MetadataModel.Build(md, sink);
+        using var image = BuildSyntheticBinary(md, true, true, out _, out _, out _);
+        var registration = Il2CppRegistration.Load(image, md, sink);
+        var names = new TypeNameService(md, model, registration);
+        var stubs = new StubAssemblyBuilder(md, model, registration, names, sink);
+        var module = stubs.GetModule(0).Module;
+        var memory = new MemoryResolver(md, model, registration, names, stubs, module, MemoryResolver.BuildTypeIndex(model));
+        var concreteOwner = new GenericInstanceTypeSignature(stubs.GetTypeDef(0)!, false, [module.CorLibTypeFactory.Int32]);
+        var usage = new MetadataUsage(0, MetadataUsageKind.TypeInfo, md.TypeDefinitions[0].ByvalTypeIndex);
+        var origin = new MarkerExpr(MarkerKind.MethodInfo, 0, "owner context");
+        var typeInfo = new MarkerExpr(MarkerKind.TypeInfo, 0, "owner", usage: usage) { ResolvedType = concreteOwner, Origin = origin };
+
+        var staticFields = Assert.IsType<MarkerExpr>(memory.Load(typeInfo, null, 1, memory.StaticFieldsOffset, 8));
+
+        Assert.Equal(MarkerKind.StaticFields, staticFields.Marker);
+        Assert.Equal(usage, staticFields.Usage);
+        Assert.Same(concreteOwner, staticFields.ResolvedType);
+        Assert.Same(origin, staticFields.Origin);
+    }
+
+    [Fact]
+    public void StubReferencesDistinguishSameNamedTypesWithImageLocalTokens()
+    {
+        var metadata = BuildSyntheticMetadata(new MetadataVersion(23), out _);
+        var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+        using var md = GlobalMetadata.Load(VirtualFileBuffer.FromArray("global-metadata.dat", metadata), sink);
+        var first = md.TypeDefinitions[0];
+        md.TypeDefinitions[1] = md.TypeDefinitions[1] with
+        {
+            NameIndex = first.NameIndex, NamespaceIndex = first.NamespaceIndex, Token = first.Token,
+        };
+        var model = MetadataModel.Build(md, sink);
+        var names = new TypeNameService(md, model, null);
+        var stubs = new StubAssemblyBuilder(md, model, null, names, sink);
+        var module = stubs.GetModule(0).Module;
+        var local = Assert.IsType<TypeDefinition>(stubs.TypeRefFor(module, 0));
+        var external = Assert.IsType<TypeReference>(stubs.TypeRefFor(module, 1));
+
+        Assert.Equal(local.FullName, external.FullName);
+        Assert.Equal(0, stubs.IndexOfTypeReference(local));
+        Assert.Equal(1, stubs.IndexOfTypeReference(external));
+        Assert.Equal(-1, stubs.IndexOfTypeReference(new TypeReference(module, external.Scope, external.Namespace, external.Name)));
     }
 
     [Theory]
@@ -456,7 +651,7 @@ public sealed class PreV24MetadataTests
     // ------------------------------------------------------------------ synthetic fixtures
 
     private static byte[] BuildSyntheticMetadata(MetadataVersion v, out string expectedLiteral,
-        uint rawMethodToken = 0x06000001u, byte[]? publicKey = null, ulong publicKeyToken = 0)
+        uint rawMethodToken = 0x06000001u, byte[]? publicKey = null, ulong publicKeyToken = 0, int methodRecords = 1)
     {
         expectedLiteral = "pre_v24_ok";
 
@@ -518,7 +713,7 @@ public sealed class PreV24MetadataTests
             if (v.HasCustomAttributeIndex) w.Write(0);
             if (v.HasTokens) w.Write(0x17000001u);
         });
-        sections["methods"] = WriteRecord(Il2CppMethodDefinition.SizeOf(v), w =>
+        byte[] MethodRecord(int ordinal) => WriteRecord(Il2CppMethodDefinition.SizeOf(v), w =>
         {
             w.Write(sRun); w.Write(0); w.Write(0);
             if (v.HasReturnParameterToken) w.Write(0u);
@@ -533,12 +728,13 @@ public sealed class PreV24MetadataTests
                 w.Write(-1); // rgctxStartIndex
                 w.Write(0);  // rgctxCount
             }
-            w.Write(rawMethodToken); // token
+            w.Write(rawMethodToken + (uint)ordinal); // token
             w.Write((ushort)0x0086); // Public
             w.Write((ushort)0);
             w.Write(ushort.MaxValue);
             w.Write((ushort)1);
         });
+        sections["methods"] = Enumerable.Range(0, methodRecords).SelectMany(MethodRecord).ToArray();
         sections["parameters"] = WriteRecord(Il2CppParameterDefinition.SizeOf(v), w =>
         {
             w.Write(sParamX);
@@ -714,7 +910,9 @@ public sealed class PreV24MetadataTests
         bool v21PointerFieldOffsets,
         out ulong expectedMethodVa,
         out int expectedFieldOffset,
-        out ulong expectedUsageGlobalVa)
+        out ulong expectedUsageGlobalVa,
+        int fieldOffset = 0x18,
+        Il2CppTypeEnum fieldType = Il2CppTypeEnum.Class)
     {
         var ptrSize = is64Bit ? 8 : 4;
         const ulong imageBase = 0x100000;
@@ -732,7 +930,7 @@ public sealed class PreV24MetadataTests
         // Code body at RVA 0x1100
         expectedMethodVa = imageBase + 0x1100;
         BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(0x1100, 4), 0xE12FFF1E); // bx lr
-        expectedFieldOffset = 0x18;
+        expectedFieldOffset = fieldOffset;
         expectedUsageGlobalVa = imageBase + 0x3800;
 
         // Data structures placed inside [0x2000..0x4000)
@@ -747,7 +945,7 @@ public sealed class PreV24MetadataTests
         // Il2CppType[1]
         var type0Off = Alloc(ptrSize + 8);
         WritePtr(type0Off, 0); // klassIndex = 0
-        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(type0Off + ptrSize, 4), (uint)Il2CppTypeEnum.Class << 16);
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(type0Off + ptrSize, 4), (uint)fieldType << 16);
 
         var typesArrOff = Alloc(ptrSize);
         WritePtr(typesArrOff, imageBase + (ulong)type0Off);

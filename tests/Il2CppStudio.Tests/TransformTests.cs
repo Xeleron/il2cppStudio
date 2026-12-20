@@ -1,8 +1,10 @@
 using System.Text;
 using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Decompilation.Coroutines;
 using Il2CppStudio.Core.Decompilation.Transforms;
+using Il2CppStudio.Core.Decompilation.Transforms.Reinterprets;
 using Il2CppStudio.Core.Metadata;
 
 namespace Il2CppStudio.Tests;
@@ -33,6 +35,65 @@ public sealed class TransformTests
 
         Assert.IsType<VariableDeclarationStatement>(predicateBody.Statements.First());
         Assert.IsType<ReturnStatement>(predicateBody.Statements.Last());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void IteratorDispatchKeepsStateZeroFallthroughAheadOfResumedArms(bool hasEntryRemainder)
+    {
+        var resumed = new ReturnStatement(new PrimitiveExpression(false));
+        var entry = new ReturnStatement(new PrimitiveExpression(true));
+        var body = new BlockStatement
+        {
+            new IfElseStatement(new BinaryOperatorExpression(
+                new IdentifierExpression(StateMachineInfo.StateField), BinaryOperatorType.Equality,
+                new PrimitiveExpression(1)), new BlockStatement { resumed }),
+        };
+        if (hasEntryRemainder) body.Statements.Add(entry);
+        var labels = new Dictionary<long, string>();
+        var layout = DispatchLayout.Build(body, [1L], labels);
+
+        if (!hasEntryRemainder)
+        {
+            Assert.Null(layout);
+            return;
+        }
+
+        Assert.Collection(Assert.IsType<List<Statement>>(layout),
+            statement => Assert.Equal(DispatchLayout.RestLabel, Assert.IsType<GotoStatement>(statement).Label),
+            statement => Assert.Equal(labels[1], Assert.IsType<LabelStatement>(statement).Label),
+            statement => Assert.Same(resumed, statement),
+            statement => Assert.Equal(DispatchLayout.RestLabel, Assert.IsType<LabelStatement>(statement).Label),
+            statement => Assert.Same(entry, statement));
+    }
+
+    [Fact]
+    public void IteratorScopeKeepsOutLocalDistinctFromFactoryParameter()
+    {
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(string).Assembly.Location);
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var types = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(pe, resolver);
+        var valueType = types.FindType(ICSharpCode.Decompiler.TypeSystem.KnownTypeCode.String);
+        var local = new ICSharpCode.Decompiler.IL.ILVariable(ICSharpCode.Decompiler.IL.VariableKind.Local, valueType);
+        var localBinding = new ICSharpCode.Decompiler.Semantics.ILVariableResolveResult(local);
+        var declaration = new OutVarDeclarationExpression(new SimpleType("var"), "item");
+        declaration.Variable.AddAnnotation(localBinding);
+        var use = new IdentifierExpression("item");
+        use.AddAnnotation(localBinding);
+        var parameterUse = new IdentifierExpression("item");
+        var body = new BlockStatement
+        {
+            new IfElseStatement(new InvocationExpression(new IdentifierExpression("TryRead"), declaration),
+                new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Consume"), use))),
+            new YieldReturnStatement { Expression = parameterUse },
+        };
+
+        ScopeRepair.Run(body, new Dictionary<string, AstType>(), new HashSet<string> { "item", "item2" });
+
+        Assert.Equal("item3", declaration.Variable.Name);
+        Assert.Equal("item3", use.Identifier);
+        Assert.Equal("item", parameterUse.Identifier);
     }
 
     [Fact]
@@ -339,6 +400,103 @@ public sealed class TransformTests
         Assert.DoesNotContain("throw null;", Render(tree));
     }
 
+    [Theory]
+    [InlineData("return", 0)]
+    [InlineData("nested-return", 0)]
+    [InlineData("complete-switch", 0)]
+    [InlineData("cleanup", 1)]
+    [InlineData("incomplete-switch", 1)]
+    public void ReturnPathRepair_OnlyAppendsATailWhenTheLabeledExitCanFallThrough(string shape, int expected)
+    {
+        var selector = new SwitchStatement { Expression = new IdentifierExpression("mode") };
+        selector.SwitchSections.Add(new SwitchSection
+        {
+            CaseLabels = { new CaseLabel { Expression = new PrimitiveExpression(1) } },
+            Statements = { new ReturnStatement(new PrimitiveExpression(true)) },
+        });
+        if (shape == "complete-switch")
+            selector.SwitchSections.Add(new SwitchSection
+            {
+                CaseLabels = { new CaseLabel() },
+                Statements = { new ReturnStatement(new PrimitiveExpression(false)) },
+            });
+        Statement tail = shape switch
+        {
+            "return" => new ReturnStatement(new PrimitiveExpression(true)),
+            "nested-return" => new BlockStatement { new ReturnStatement(new PrimitiveExpression(true)) },
+            "cleanup" => new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Cleanup"))),
+            _ => selector,
+        };
+        var tree = TreeWithMethod(new PrimitiveType("bool"), [Parameter("int", "mode")],
+            new GotoStatement("dispatch_tail_0"), new LabelStatement { Label = "dispatch_tail_0" }, tail);
+
+        Assert.Equal(expected, ReturnPathRepair.Apply(tree));
+    }
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    public void ReturnPathRepair_OnlyCountsBreaksOwnedByTheEndlessLoop(bool nested, int expected)
+    {
+        Statement exit = new BreakStatement();
+        if (nested)
+            exit = new ForeachStatement
+            {
+                VariableType = new SimpleType("var"), VariableDesignation = new SingleVariableDesignation { Identifier = "item" },
+                InExpression = new IdentifierExpression("items"),
+                EmbeddedStatement = new BlockStatement { exit },
+            };
+        var tree = TreeWithMethod(new PrimitiveType("bool"), [], new WhileStatement
+        {
+            Condition = new ParenthesizedExpression(new PrimitiveExpression(true)), EmbeddedStatement = new BlockStatement { exit },
+        });
+
+        Assert.Equal(expected, ReturnPathRepair.Apply(tree));
+    }
+
+    [Fact]
+    public void ReturnPathRepair_TrailingDeadLabelAfterReturnDoesNotForceThrowTail()
+    {
+        // The lifter emits a label at every join, including the final one. A trailing
+        // label nobody jumps to is dead text: the preceding return already covers every
+        // path, so no `throw null;` may be appended.
+        var tree = TreeWithMethod(new PrimitiveType("bool"), [],
+            new ReturnStatement(new PrimitiveExpression(true)),
+            new LabelStatement { Label = "dispatch_tail_dead" });
+
+        Assert.Equal(0, ReturnPathRepair.Apply(tree));
+        Assert.DoesNotContain("throw null;", Render(tree));
+    }
+
+    [Fact]
+    public void ReturnPathRepair_TrailingTargetedLabelAfterReturnStillForcesThrowTail()
+    {
+        // A goto elsewhere in the body targets the trailing label, making the code after
+        // it a genuine fallthrough entry: the tail must still be appended.
+        var tree = TreeWithMethod(new PrimitiveType("bool"), [],
+            new GotoStatement("dispatch_tail_live"),
+            new ReturnStatement(new PrimitiveExpression(true)),
+            new LabelStatement { Label = "dispatch_tail_live" },
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Cleanup"))));
+
+        Assert.Equal(1, ReturnPathRepair.Apply(tree));
+        Assert.Contains("throw null;", Render(tree));
+    }
+
+    [Fact]
+    public void ReturnPathRepair_DoesNotTreatANestedLambdaReturnAsTheOuterReturnType()
+    {
+        var nested = new LambdaExpression { Body = new BlockStatement { new ReturnStatement(new PrimitiveExpression(true)) } };
+        var outer = new LambdaExpression { Body = new BlockStatement
+        {
+            new VariableDeclarationStatement(new SimpleType("Func"), "nested", nested),
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Consume"), new IdentifierExpression("nested"))),
+        } };
+        var tree = TreeWithBody(new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Run"), outer)));
+
+        Assert.Equal(0, ReturnPathRepair.Apply(tree));
+    }
+
     [Fact]
     public void LeavesIteratorBodyAlone()
     {
@@ -425,6 +583,7 @@ public sealed class TransformTests
         // the declaration is storage, so the statement is not a store to nowhere.
         var decl = new DeclarationExpression
         {
+            Type = new PrimitiveType("var"),
             Designation = new SingleVariableDesignation { Identifier = "num" },
         };
         var tree = TreeWithBody(new ExpressionStatement(new AssignmentExpression(
@@ -710,7 +869,7 @@ public sealed class TransformTests
     public void ObjectCastArgumentToReinterpretReceiverElementBecomesElementCast()
     {
         var listType = new SimpleType("WidgetList");
-        listType.AddChild(new PrimitiveType("int"), Roles.TypeArgument);
+        listType.AddChild(new PrimitiveType("int"), Slots.TypeArgument);
         var receiver = new InvocationExpression(
             new MemberReferenceExpression(
                 new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
@@ -737,7 +896,7 @@ public sealed class TransformTests
     private static InvocationExpression AddToReinterpretedList(string element, Expression argument)
     {
         var listType = new SimpleType("WidgetList");
-        listType.AddChild(new PrimitiveType(element), Roles.TypeArgument);
+        listType.AddChild(new PrimitiveType(element), Slots.TypeArgument);
         var receiver = new InvocationExpression(
             new MemberReferenceExpression(
                 new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
@@ -1169,6 +1328,33 @@ public sealed class TransformTests
     }
 
     [Fact]
+    public void SharedGenericRecovery_PreservesAnExactNestedTypeArgument()
+    {
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(GenericAddFixture).Assembly.Location);
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var typeSystem = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(pe, resolver);
+        var fixture = typeSystem.MainModule.TypeDefinitions.Single(type => type.Name == nameof(GenericAddFixture));
+        var fill = fixture.GetMethods(method => method.Name == "Fill").Single();
+        var box = fixture.NestedTypes.Single(type => type.Name == "Box");
+        var intType = typeSystem.FindType(ICSharpCode.Decompiler.TypeSystem.KnownTypeCode.Int32);
+        var inner = new ICSharpCode.Decompiler.TypeSystem.ParameterizedType(box, [intType]);
+        var outer = new ICSharpCode.Decompiler.TypeSystem.ParameterizedType(box, [inner]);
+        var specialized = fill.Specialize(new ICSharpCode.Decompiler.TypeSystem.TypeParameterSubstitution(null, [inner]));
+
+        var target = new MemberReferenceExpression(new IdentifierExpression(nameof(GenericAddFixture)), "Fill");
+        target.TypeArguments.Add(new SimpleType("Box", new PrimitiveType("int")));
+        var argument = new IdentifierExpression("boxes");
+        argument.AddAnnotation(new ICSharpCode.Decompiler.Semantics.ResolveResult(outer));
+        var call = new InvocationExpression(target, new PrimitiveExpression(false), argument);
+        call.AddAnnotation(new ICSharpCode.Decompiler.Semantics.InvocationResolveResult(null, specialized));
+        var tree = TreeWithBody(new ExpressionStatement(call));
+
+        SharedGenericRecovery.Apply(tree);
+
+        Assert.Contains("GenericAddFixture.Fill<Box<int>>(false, boxes);", Render(tree));
+    }
+
+    [Fact]
     public void SharedGenericRecovery_DoesNotTreatOutVarAsInferenceEvidence()
     {
         using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(OutVarLookupFixture).Assembly.Location);
@@ -1256,6 +1442,78 @@ public sealed class TransformTests
         public static void Add<T>(Box<T> box, T item) { }
         public static void Collect<T>(bool includeInactive, Box<T> results) { }
         public static void Fill<T>(bool includeInactive, Box<T> results) { }
+        public static void Apply<T>(int position, Action<T> callback) { }
+    }
+
+    private struct ResultHeader
+    {
+        public int Count;
+    }
+
+    private static Span<int> ReadWithHeader(Span<int> values, ref ResultHeader header)
+    {
+        header.Count = values.Length;
+        return values;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CallBindingRepair_ScopesRefStructSlotOnlyWhileScalarFieldIsUsedByValue(bool byValue)
+    {
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(TransformTests).Assembly.Location);
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(pe, resolver);
+        var owner = ts.MainModule.TypeDefinitions.Single(type => type.Name == nameof(TransformTests));
+        var symbol = owner.GetMethods(method => method.Name == nameof(ReadWithHeader)).Single();
+        var field = owner.NestedTypes.Single(type => type.Name == nameof(ResultHeader)).Fields.Single();
+        var access = new MemberReferenceExpression(new IdentifierExpression("header"), "Count");
+        access.AddAnnotation(new ICSharpCode.Decompiler.Semantics.MemberResolveResult(null, field));
+        var use = byValue ? new AssignmentExpression(access, new PrimitiveExpression(2)) as Expression
+            : new InvocationExpression(new IdentifierExpression("Forward"), new DirectionExpression(FieldDirection.Ref, access));
+        var parameter = new ParameterDeclaration { Name = "header", Type = new SimpleType("ResultHeader"), ParameterModifier = ReferenceKind.Ref };
+        var declaration = new MethodDeclaration
+        {
+            Name = nameof(ReadWithHeader),
+            ReturnType = new SimpleType("Span", new PrimitiveType("int")),
+            Body = new BlockStatement { new ExpressionStatement(use) },
+        };
+        declaration.Parameters.Add(parameter);
+        declaration.AddAnnotation(new ICSharpCode.Decompiler.Semantics.MemberResolveResult(null, symbol));
+        var tree = new SyntaxTree();
+        tree.Members.Add(declaration);
+
+        CallBindingRepair.MarkValueOnlyRefParameters(tree);
+
+        Assert.Equal(byValue, parameter.IsScopedRef);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CallBindingRepair_UsesExactTypeWhenNamedCallbackCannotInferIt(bool explicitlyTyped)
+    {
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(GenericAddFixture).Assembly.Location);
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(pe, resolver);
+        var fixture = ts.MainModule.TypeDefinitions.Single(type => type.Name == nameof(GenericAddFixture));
+        var definition = fixture.GetMethods(method => method.Name == nameof(GenericAddFixture.Apply)).Single();
+        var itemType = ts.FindType(ICSharpCode.Decompiler.TypeSystem.KnownTypeCode.String);
+        var specialized = definition.Specialize(new ICSharpCode.Decompiler.TypeSystem.TypeParameterSubstitution(null, [itemType]));
+        var lambda = new LambdaExpression { Body = new BlockStatement() };
+        var parameter = new ParameterDeclaration { Name = "item" };
+        if (explicitlyTyped) parameter.Type = new PrimitiveType("string");
+        lambda.Parameters.Add(parameter);
+        var target = new MemberReferenceExpression(new IdentifierExpression(nameof(GenericAddFixture)), nameof(GenericAddFixture.Apply));
+        var call = new InvocationExpression(target, new NamedArgumentExpression("callback", lambda),
+            new NamedArgumentExpression("position", new PrimitiveExpression(1)));
+        call.AddAnnotation(new ICSharpCode.Decompiler.Semantics.InvocationResolveResult(null, specialized));
+        var tree = TreeWithBody(new ExpressionStatement(call));
+
+        CallBindingRepair.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains(explicitlyTyped ? "Apply(callback:" : "Apply<string>(callback:", output);
     }
 
     private static class OutVarLookupFixture
@@ -1293,6 +1551,32 @@ public sealed class TransformTests
         BaseType = new SimpleType(element),
         PointerRank = 1,
     };
+
+    [Fact]
+    public void RefLikeCarrierAssignment_DecomposesToPointerFieldStore()
+    {
+        // span = Reinterpret<Span<byte>>((nint)span._pointer._value + 4L) is CS9244 and the
+        // late cleanup would fabricate default(Span<byte>). Assignment-position decomposition
+        // spells the same update as a field store on the live local.
+        var pointerValue = new MemberReferenceExpression(
+            new MemberReferenceExpression(new IdentifierExpression("span"), "_pointer"), "_value");
+        var numeric = new CastExpression(new PrimitiveType("nint"),
+            new BinaryOperatorExpression(pointerValue, BinaryOperatorType.Add, new PrimitiveExpression(4L)));
+        var call = ReinterpretCall("Span<byte>", "ignored");
+        call.Arguments.Clear();
+        call.Arguments.Add(numeric);
+        var assign = new AssignmentExpression(new IdentifierExpression("span"), call);
+        var tree = TreeWithBody(new VariableDeclarationStatement(
+                new SimpleType("Span<byte>"), "span", new DefaultValueExpression(new SimpleType("Span<byte>"))),
+            new ExpressionStatement(assign));
+
+        ReinterpretFixups.FixByRefLikeTypeArguments(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("Reinterpret<Span<byte>>", output);
+        Assert.Contains("span._pointer._value = ", output);
+        Assert.Contains("+ 4", output);
+    }
 
     private static InvocationExpression ReinterpretCall(string typeArgument, string argument) =>
         new(new MemberReferenceExpression(

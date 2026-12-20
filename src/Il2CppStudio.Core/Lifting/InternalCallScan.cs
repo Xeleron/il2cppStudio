@@ -13,15 +13,20 @@ namespace Il2CppStudio.Core.Lifting;
 /// </summary>
 internal sealed class InternalCallSignatures
 {
+    internal static bool IsInternalCall(Il2CppMethodDefinition method) =>
+        (method.IFlags & (ushort)System.Reflection.MethodImplAttributes.InternalCall) != 0;
+
     private readonly GlobalMetadata _md;
     private readonly TypeNameService _names;
     private readonly Dictionary<string, List<int>> _typesByName = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, int> _resolved = new(StringComparer.Ordinal);
 
-    public InternalCallSignatures(NativeSymbolizer sym)
+    public InternalCallSignatures(NativeSymbolizer sym) : this(sym.Metadata, sym.Names) { }
+
+    internal InternalCallSignatures(GlobalMetadata metadata, TypeNameService names)
     {
-        _md = sym.Metadata;
-        _names = sym.Names;
+        _md = metadata;
+        _names = names;
         for (var i = 0; i < _md.TypeDefinitions.Length; i++)
         {
             var name = _names.TypeDefName(i, true);
@@ -43,14 +48,13 @@ internal sealed class InternalCallSignatures
         if (open <= 0) return -1;
         var methodName = rest[..open].Trim();
         var close = rest.LastIndexOf(')');
-        if (close <= open) return -1;
+        if (close <= open || rest[(close + 1)..].Trim().Length != 0) return -1;
         var parameterPart = rest[(open + 1)..close].Trim();
-        var parameterCount = SplitParameters(parameterPart).Count;
+        var parameters = SplitParameters(parameterPart);
         if (methodName.Length == 0 || typePart.Length == 0) return -1;
 
         if (FindTypes(typePart) is not { } types) return -1;
-        var matches = new List<int>();
-        var internalCalls = new List<int>();
+        var match = -1;
         foreach (var tdIndex in types)
         {
             var td = _md.TypeDefinitions[tdIndex];
@@ -58,23 +62,17 @@ internal sealed class InternalCallSignatures
             {
                 var methodIndex = td.MethodStart + i;
                 var method = _md.Methods[methodIndex];
-                if (_md.GetString(method.NameIndex) != methodName
-                    || method.ParameterCount != parameterCount
-                    || method.GenericContainerIndex >= 0)
+                if (!IsInternalCall(method) || method.GenericContainerIndex >= 0
+                    || method.ParameterCount != parameters.Count
+                    || _md.GetString(method.NameIndex) != methodName
+                    || !ParametersMatch(methodIndex, parameters))
                     continue;
-                matches.Add(methodIndex);
-                if ((method.IFlags & 0x1000) != 0)
-                    internalCalls.Add(methodIndex);
+                if (match >= 0) return -1;
+                match = methodIndex;
             }
         }
 
-        if (internalCalls.Count == 1) return internalCalls[0];
-        if (internalCalls.Count > 1)
-            return Disambiguate(parameterPart, internalCalls);
-        if (matches.Count == 1) return matches[0];
-        if (matches.Count > 1)
-            return Disambiguate(parameterPart, matches);
-        return -1;
+        return match;
     }
 
     private List<int>? FindTypes(string typePart)
@@ -82,30 +80,21 @@ internal sealed class InternalCallSignatures
         if (_typesByName.TryGetValue(typePart, out var direct)) return direct;
         var normalized = typePart.Replace('/', '.');
         if (_typesByName.TryGetValue(normalized, out var nested)) return nested;
-        var lt = normalized.IndexOf('<');
-        if (lt > 0 && _typesByName.TryGetValue(normalized[..lt], out var stripped)) return stripped;
         return null;
-    }
-
-    private int Disambiguate(string parameterPart, List<int> candidates)
-    {
-        if (candidates.Count == 1) return candidates[0];
-        var parameters = SplitParameters(parameterPart);
-        var matching = candidates.Where(index => ParametersMatch(index, parameters)).ToList();
-        return matching.Count == 1 ? matching[0] : -1;
     }
 
     private bool ParametersMatch(int methodIndex, List<string> parameters)
     {
         var method = _md.Methods[methodIndex];
+        if (parameters.Count != 0 && (method.ParameterStart < 0 || method.ParameterStart > _md.Parameters.Length - parameters.Count))
+            return false;
         for (var p = 0; p < parameters.Count; p++)
         {
             var pd = _md.Parameters[method.ParameterStart + p];
-            if (!_names.Registration!.TryGetType(pd.TypeIndex, out var type)) return false;
-            var actual = NormalizeTypeName(_names.CSharpName(type));
+            if (_names.Registration?.TryGetType(pd.TypeIndex, out var type) != true) return false;
+            var actual = NormalizeTypeName(_names.QualifiedCSharpName(type));
             var expected = NormalizeTypeName(parameters[p]);
-            if (!string.Equals(actual, expected, StringComparison.Ordinal)
-                && !string.Equals(LastSegment(actual), LastSegment(expected), StringComparison.Ordinal))
+            if (!string.Equals(actual, expected, StringComparison.Ordinal))
                 return false;
         }
         return true;
@@ -118,7 +107,10 @@ internal sealed class InternalCallSignatures
         if (s.StartsWith("ref ", StringComparison.Ordinal)) s = s[4..].Trim() + "&";
         else if (s.StartsWith("out ", StringComparison.Ordinal)) s = s[4..].Trim() + "&";
         else if (s.StartsWith("in ", StringComparison.Ordinal)) s = s[3..].Trim() + "&";
-        return s switch
+        var suffixIndex = s.IndexOfAny(['&', '*', '[']);
+        var suffix = suffixIndex < 0 ? "" : s[suffixIndex..];
+        var head = suffixIndex < 0 ? s : s[..suffixIndex].TrimEnd();
+        return (head switch
         {
             "System.Void" => "void",
             "System.Boolean" => "bool",
@@ -135,17 +127,10 @@ internal sealed class InternalCallSignatures
             "System.Double" => "double",
             "System.String" => "string",
             "System.Object" => "object",
-            _ => s,
-        };
-    }
-
-    private static string LastSegment(string typeName)
-    {
-        var lt = typeName.IndexOf('<');
-        var head = lt >= 0 ? typeName[..lt] : typeName;
-        var suffix = lt >= 0 ? typeName[lt..] : "";
-        var dot = head.LastIndexOf('.');
-        return (dot >= 0 ? head[(dot + 1)..] : head) + suffix;
+            "System.IntPtr" => "nint",
+            "System.UIntPtr" => "nuint",
+            _ => head,
+        }) + suffix;
     }
 
     internal static List<string> SplitParameters(string text)
@@ -222,16 +207,16 @@ internal sealed class InternalCallScan
                 result.CacheGlobals[cacheGlobal] = methodIndex;
                 if (FindColdGuard(instructions, indexOfVa, callIndex, storeIndex, cacheGlobal, pointerSize) is { } guard)
                 {
-                    if (pointerSize == 8 && FindReadyCall(instructions, guard.ReadyIndex) is >= 0 and var readyCall)
-                    {
-                        branchOrigins ??= instructions.Where(ins => ins.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch or FlowControl.Call)
-                            .ToLookup(ins => ins.NearBranchTarget, ins => ins.IP);
-                        var guardIp = instructions[guard.ColdStartIndex].IP;
-                        var readyIp = instructions[guard.ReadyIndex].IP;
-                        if (!Enumerable.Range(guard.ColdStartIndex - 1, readyCall - guard.ColdStartIndex + 2)
-                            .Any(index => branchOrigins[instructions[index].IP].Any(origin => origin != guardIp || instructions[index].IP != readyIp)))
-                            result.CacheCalls[instructions[readyCall].IP] = methodIndex;
-                    }
+                    var readyCall = pointerSize == 8 ? FindReadyCall(instructions, guard.ReadyIndex) : -1;
+                    branchOrigins ??= instructions.Where(ins => ins.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch or FlowControl.Call)
+                        .ToLookup(ins => ins.NearBranchTarget, ins => ins.IP);
+                    var guardIp = instructions[guard.ColdStartIndex].IP;
+                    var readyIp = instructions[guard.ReadyIndex].IP;
+                    var end = Math.Max(guard.ReadyIndex, readyCall);
+                    if (Enumerable.Range(guard.ColdStartIndex - 1, end - guard.ColdStartIndex + 2)
+                        .Any(index => branchOrigins[instructions[index].IP].Any(origin => origin != guardIp || instructions[index].IP != readyIp)))
+                        continue;
+                    if (readyCall >= 0) result.CacheCalls[instructions[readyCall].IP] = methodIndex;
                     var added = false;
                     for (var k = guard.ColdStartIndex; k < guard.ReadyIndex; k++)
                         added |= result.PreElided.Add(k);

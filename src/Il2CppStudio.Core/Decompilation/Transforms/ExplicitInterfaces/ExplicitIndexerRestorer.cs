@@ -10,7 +10,7 @@ internal static class ExplicitIndexerRestorer
     /// <summary>Rebuilds a dotted explicit indexer as a real C# indexer using the metadata property's parameters.</summary>
     public static bool Apply(PropertyDeclaration property, string iface, string name, ICompilation compilation)
     {
-        if (property.Getter.IsNull && property.Setter.IsNull && property.ExpressionBody.IsNull) return false;
+        if (property.Getter is null && property.Setter is null && property.ExpressionBody is null) return false;
         var metadata = FindMetadataProperty(property, $"{iface}.{name}", compilation);
         if (metadata is null || metadata.Parameters.Count == 0) return false;
 
@@ -27,9 +27,9 @@ internal static class ExplicitIndexerRestorer
         var setter = property.Setter;
         var expressionBody = property.ExpressionBody;
         property.ReplaceWith(indexer);
-        if (!getter.IsNull) { getter.Remove(); indexer.Getter = getter; }
-        if (!setter.IsNull) { setter.Remove(); indexer.Setter = setter; }
-        if (!expressionBody.IsNull) indexer.ExpressionBody = expressionBody.Detach();
+        if (getter is not null) { getter.Remove(); indexer.Getter = getter; }
+        if (setter is not null) { setter.Remove(); indexer.Setter = setter; }
+        if (expressionBody is not null) indexer.ExpressionBody = expressionBody.Detach();
         return true;
     }
 

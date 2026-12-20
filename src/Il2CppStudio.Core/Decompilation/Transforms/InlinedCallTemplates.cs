@@ -92,7 +92,7 @@ public static class TemplateExtractor
             {
                 if (member is MethodDeclaration md)
                 {
-                    if (md.Body.IsNull) continue;
+                    if (md.Body is null) continue;
                     if (md.Name.Contains('<') || md.Name.Contains('>')) continue;
                     if (md.Modifiers.HasFlag(Modifiers.Abstract) || md.Modifiers.HasFlag(Modifiers.Extern)) continue;
                     if (md.Parameters.Any(p => p.ParameterModifier != ReferenceKind.None)) continue;
@@ -160,14 +160,14 @@ public static class TemplateExtractor
                     }
                 }
                 else if (member is PropertyDeclaration pd
-                    && (!pd.ExpressionBody.IsNull || (pd.Getter is { IsNull: false } getter && !getter.Body.IsNull)))
+                    && (pd.ExpressionBody is not null || (pd.Getter is {} getter && getter.Body is not null)))
                 {
                     if (pd.Name.Contains('<')) continue;
                     var propSym = pd.GetSymbol() as IProperty;
                     var acc = propSym?.Getter?.Accessibility ?? propSym?.Accessibility ?? AccessibilityFromModifiers(pd.Modifiers);
                     var isStatic = pd.Modifiers.HasFlag(Modifiers.Static);
                     List<Statement> qualStmts;
-                    if (!pd.ExpressionBody.IsNull)
+                    if (pd.ExpressionBody is not null)
                     {
                         var qualRet = QualifyDeclaringMembers(
                             new ReturnStatement((Expression)pd.ExpressionBody.Clone()),
@@ -421,7 +421,7 @@ public static class TemplateExtractor
         {
             prunedAnyBranch = true;
             var chosen = result ? ifs.TrueStatement : ifs.FalseStatement;
-            if (!chosen.IsNull)
+            if (chosen is not null)
             {
                 if (chosen is BlockStatement b)
                     foreach (var s in b.Statements) AppendPruned(s, paramName, value, dest, ref prunedAnyBranch);
@@ -436,7 +436,7 @@ public static class TemplateExtractor
         {
             SubstituteBoolParam(clonedIf.Condition, paramName, value);
             var tb = new List<Statement>();
-            if (!clonedIf.TrueStatement.IsNull)
+            if (clonedIf.TrueStatement is not null)
             {
                 if (clonedIf.TrueStatement is BlockStatement tbBlk)
                     foreach (var s in tbBlk.Statements) AppendPruned(s, paramName, value, tb, ref prunedAnyBranch);
@@ -444,14 +444,14 @@ public static class TemplateExtractor
                     AppendPruned(clonedIf.TrueStatement, paramName, value, tb, ref prunedAnyBranch);
             }
             clonedIf.TrueStatement = WrapIfStatements(tb);
-            if (!clonedIf.FalseStatement.IsNull)
+            if (clonedIf.FalseStatement is not null)
             {
                 var fb = new List<Statement>();
                 if (clonedIf.FalseStatement is BlockStatement fbBlk)
                     foreach (var s in fbBlk.Statements) AppendPruned(s, paramName, value, fb, ref prunedAnyBranch);
                 else
                     AppendPruned(clonedIf.FalseStatement, paramName, value, fb, ref prunedAnyBranch);
-                clonedIf.FalseStatement = fb.Count == 0 ? Statement.Null : WrapIfStatements(fb);
+                clonedIf.FalseStatement = fb.Count == 0 ? null : WrapIfStatements(fb);
             }
         }
         else
@@ -496,7 +496,7 @@ public static class TemplateExtractor
 
     private static Expression? TryBuildPureReturnExpr(List<Statement> stmts, TypeMemberInfo info)
     {
-        if (stmts.Count == 1 && stmts[0] is ReturnStatement { Expression: { IsNull: false } r1 })
+        if (stmts.Count == 1 && stmts[0] is ReturnStatement { Expression: {} r1 })
         {
             return IsPureExpr(r1) ? (Expression)r1.Clone() : null;
         }
@@ -504,9 +504,9 @@ public static class TemplateExtractor
         // Collapse 2-statement guard-return bool helpers (`if (!a) return false; return b;` -> `a && b`,
         // `if (a) return false; return b;` -> `!a && b`, `if (a) return true; return b;` -> `a || b`).
         if (stmts.Count == 2
-            && stmts[0] is IfElseStatement { FalseStatement.IsNull: true } ifs
+            && stmts[0] is IfElseStatement { FalseStatement: null } ifs
             && UnwrapSingleStatement(ifs.TrueStatement) is ReturnStatement { Expression: PrimitiveExpression { Value: bool guardRet } }
-            && stmts[1] is ReturnStatement { Expression: { IsNull: false } tailExpr }
+            && stmts[1] is ReturnStatement { Expression: {} tailExpr }
             && IsPureReturnCondition(ifs.Condition, info)
             && IsPureReturnCondition(tailExpr, info))
         {
@@ -569,7 +569,7 @@ public static class TemplateExtractor
         var list = new List<Statement>();
         foreach (var raw in body.Statements)
             NormalizeStatementInto((Statement)raw.Clone(), list);
-        if (list.Count > 0 && list[^1] is ReturnStatement { Expression.IsNull: true })
+        if (list.Count > 0 && list[^1] is ReturnStatement { Expression: null })
             list.RemoveAt(list.Count - 1);
 
         // Drop hoisted uninitialized / default(T) `out`-only declarations (`InputBinding value; ... out value`)
@@ -578,7 +578,7 @@ public static class TemplateExtractor
         {
             if (list[i] is VariableDeclarationStatement { Variables.Count: 1 } vd
                 && vd.Variables.Single() is { Initializer: var init } v
-                && (init.IsNull || init is DefaultValueExpression))
+                && (init is null || init is DefaultValueExpression))
             {
                 var usedAsOut = false;
                 for (var j = i + 1; j < list.Count; j++)
@@ -612,7 +612,7 @@ public static class TemplateExtractor
 
             // `T tmp = (x = rhs);` -> `x = rhs; T tmp = x;`
             case VariableDeclarationStatement { Variables.Count: 1 } vds
-                when vds.Variables.Single() is { Initializer: { IsNull: false } rawInit } v
+                when vds.Variables.Single() is { Initializer: {} rawInit } v
                 && UnparenExpr(rawInit) is AssignmentExpression { Operator: AssignmentOperatorType.Assign } innerAssign:
                 var clonedLhs = (Expression)innerAssign.Left.Clone();
                 dest.Add(new ExpressionStatement((Expression)innerAssign.Clone()));
@@ -715,9 +715,9 @@ public static class TemplateExtractor
             {
                 (isStatic ? info.StaticNames : info.InstanceNames).Add(md.Name);
                 if (isNonPublic) info.NonPublicNames.Add(md.Name);
-                if (!md.Body.IsNull
+                if (md.Body is not null
                     && md.Body.Statements.Count == 1
-                    && md.Body.Statements.Single() is ReturnStatement { Expression: { IsNull: false } retExpr }
+                    && md.Body.Statements.Single() is ReturnStatement { Expression: {} retExpr }
                     && IsPureExpr(retExpr))
                 {
                     info.PureReadOnlyMethodNames.Add(md.Name);

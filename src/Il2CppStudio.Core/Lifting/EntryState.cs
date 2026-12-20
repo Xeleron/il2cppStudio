@@ -84,7 +84,7 @@ public sealed class EntryState(MethodDefinition method, MethodShape shape, Regis
                 Assign(position++, arg, MethodShape.IsFloat(type));
         }
         // The trailing `const MethodInfo*` argument is runtime plumbing.
-        var mi = new MarkerExpr(MarkerKind.MethodInfo, shape.MethodIndex, "method");
+        var mi = new MarkerExpr(MarkerKind.MethodInfo, shape.MethodIndex, "method") { IsEntryMethodInfo = true };
         Assign(position, mi, isFloat: false);
     }
 

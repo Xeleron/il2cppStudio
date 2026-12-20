@@ -91,10 +91,10 @@ internal static class NativeEscapeSanitizer
             var localName = $"_outSlot{++slot}";
             var decl = new VariableDeclarationStatement(slotType, localName, new DefaultValueExpression(slotType.Clone()));
             var methodBody = dir.Ancestors.OfType<MethodDeclaration>().FirstOrDefault()?.Body;
-            if (methodBody is not null && !methodBody.IsNull && methodBody.Statements.FirstOrDefault() is { } firstStmt)
-                methodBody.InsertChildBefore(firstStmt, decl, BlockStatement.StatementRole);
+            if (methodBody is not null && methodBody is not null && methodBody.Statements.FirstOrDefault() is { } firstStmt)
+                methodBody.Statements.InsertBefore(firstStmt, decl);
             else
-                insertBefore.Parent!.InsertChildBefore(insertBefore, decl, BlockStatement.StatementRole);
+                ((BlockStatement)insertBefore.Parent!).Statements.InsertBefore(insertBefore, decl);
             dir.Expression = new IdentifierExpression(localName);
         }
     }
@@ -132,7 +132,7 @@ internal static class NativeEscapeSanitizer
             {
                 var baseType = StripOnePointer(ct);
                 var localName = $"_ptrSlot{++slot}";
-                stmt.Parent!.InsertChildBefore(stmt, new VariableDeclarationStatement(baseType, localName, new DefaultValueExpression(baseType.Clone())), BlockStatement.StatementRole);
+                ((BlockStatement)stmt.Parent!).Statements.InsertBefore(stmt, new VariableDeclarationStatement(baseType, localName, new DefaultValueExpression(baseType.Clone())));
                 var rep = new MemberReferenceExpression(new IdentifierExpression(localName), p.MemberName);
                 foreach (var ta in p.TypeArguments.ToList()) rep.TypeArguments.Add(ta.Detach());
                 p.ReplaceWith(rep);
@@ -188,7 +188,7 @@ internal static class NativeEscapeSanitizer
                 continue;
             }
             if (anchor.Ancestors.OfType<ReturnStatement>().FirstOrDefault() is { Parent: BlockStatement body } ret)
-                body.InsertChildBefore(ret, new Comment(" Il2CppStudio: unrecovered native return value."), Roles.Comment);
+                ret.AddLeadingTrivia(new Comment(" Il2CppStudio: unrecovered native return value.", CommentType.SingleLine));
             if (anchor.Parent is CastExpression cast)
             {
                 if (cast.Type is ComposedType { PointerRank: > 0 }) continue;
@@ -445,9 +445,9 @@ internal static class NativeEscapeSanitizer
 
     private static BlockStatement? GetBody(EntityDeclaration decl) => decl switch
     {
-        MethodDeclaration m => m.Body.IsNull ? null : m.Body,
-        ConstructorDeclaration c => c.Body.IsNull ? null : c.Body,
-        Accessor a => a.Body.IsNull ? null : a.Body,
+        MethodDeclaration m => m.Body is null ? null : m.Body,
+        ConstructorDeclaration c => c.Body is null ? null : c.Body,
+        Accessor a => a.Body is null ? null : a.Body,
         _ => null,
     };
 

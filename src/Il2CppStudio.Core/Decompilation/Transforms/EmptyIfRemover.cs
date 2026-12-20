@@ -12,13 +12,13 @@ public static class EmptyIfRemover
     {
         // `if (cond) else { ... }` does not parse: a missing true branch still needs its block.
         foreach (var ifs in AstWalk.Collect<IfElseStatement>(tree, static i =>
-            i.TrueStatement.IsNull && !i.FalseStatement.IsNull))
+            i.TrueStatement is null && i.FalseStatement is not null))
             ifs.TrueStatement = new BlockStatement();
 
         foreach (var ifs in AstWalk.Collect<IfElseStatement>(tree, static i =>
-            i.FalseStatement.IsNull && i.TrueStatement is BlockStatement { Statements.Count: 0 } && i.Parent is BlockStatement))
+            i.FalseStatement is null && i.TrueStatement is BlockStatement { Statements.Count: 0 } && i.Parent is BlockStatement))
         {
-            if (ifs.Parent is null || !ifs.FalseStatement.IsNull) continue;
+            if (ifs.Parent is null || ifs.FalseStatement is not null) continue;
             if (ifs.TrueStatement is not BlockStatement { Statements.Count: 0 } || !IsPure(ifs.Condition)) continue;
             if (ifs.Parent is BlockStatement) ifs.Remove();
         }

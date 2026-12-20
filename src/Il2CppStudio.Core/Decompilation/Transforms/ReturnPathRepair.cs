@@ -17,7 +17,7 @@ public static class ReturnPathRepair
         var added = 0;
         foreach (var method in AstWalk.Collect<MethodDeclaration>(root))
         {
-            if (!method.Body.IsNull && AstWalk.IsAttachedTo(method.Body, root)
+            if (method.Body is not null && AstWalk.IsAttachedTo(method.Body, root)
                 && !IsVoid(method.ReturnType) && Needs(method.Body))
             {
                 method.Body.Add(ThrowNull());
@@ -26,7 +26,7 @@ public static class ReturnPathRepair
         }
         foreach (var accessor in AstWalk.Collect<Accessor>(root))
         {
-            if (accessor.Body.IsNull || !AstWalk.IsAttachedTo(accessor.Body, root) || !IsGetter(accessor)) continue;
+            if (accessor.Body is null || !AstWalk.IsAttachedTo(accessor.Body, root) || !IsGetter(accessor)) continue;
             if (Needs(accessor.Body))
             {
                 accessor.Body.Add(ThrowNull());
@@ -45,7 +45,7 @@ public static class ReturnPathRepair
         }
         foreach (var anonymous in AstWalk.Collect<AnonymousMethodExpression>(root))
         {
-            if (!anonymous.Body.IsNull && AstWalk.IsAttachedTo(anonymous.Body, root) && NeedsAnonymous(anonymous.Body))
+            if (anonymous.Body is not null && AstWalk.IsAttachedTo(anonymous.Body, root) && NeedsAnonymous(anonymous.Body))
             {
                 anonymous.Body.Add(ThrowNull());
                 added++;
@@ -60,22 +60,18 @@ public static class ReturnPathRepair
     /// </summary>
     private static bool Needs(BlockStatement body)
     {
-        if (HasOwnYield(body)) return false;
+        if (HasOwnNode(body, static node => node is YieldReturnStatement or YieldBreakStatement)) return false;
         return !CompletesNever(body);
     }
 
-    /// <summary>
-    /// A `yield` in this method's own body makes it an iterator. One inside a nested lambda or local function does
-    /// not — that closure is its own iterator, and the enclosing method still has to return its own value.
-    /// </summary>
-    private static bool HasOwnYield(AstNode body)
+    private static bool HasOwnNode(AstNode body, Predicate<AstNode> predicate)
     {
         var stack = new Stack<AstNode>(32);
         stack.Push(body);
         while (stack.Count > 0)
         {
             var node = stack.Pop();
-            if (node is YieldReturnStatement or YieldBreakStatement) return true;
+            if (predicate(node)) return true;
             if (node != body && node is LambdaExpression or AnonymousMethodExpression or LocalFunctionDeclarationStatement)
                 continue;
             for (var child = node.FirstChild; child is not null; child = child.NextSibling) stack.Push(child);
@@ -89,7 +85,7 @@ public static class ReturnPathRepair
     /// somewhere is treated as the `Func` whose missing exit the compiler reports as CS1643.
     /// </summary>
     private static bool NeedsAnonymous(BlockStatement body) =>
-        AstWalk.HasAny(body, n => n is ReturnStatement { Expression.IsNull: false }) && Needs(body);
+        HasOwnNode(body, static node => node is ReturnStatement { Expression: not null }) && Needs(body);
 
     private static bool IsVoid(AstType? type) => type is null || type.ToString() == "void";
 
@@ -110,27 +106,42 @@ public static class ReturnPathRepair
         BlockStatement block => BlockCompletesNever(block),
         UnsafeStatement block => CompletesNever(block.Body),
         IfElseStatement branch => CompletesNever(branch.TrueStatement)
-            && !branch.FalseStatement.IsNull && CompletesNever(branch.FalseStatement),
+            && branch.FalseStatement is not null && CompletesNever(branch.FalseStatement),
         // Every section must end in a jump and a `default` must exist, otherwise some value falls through.
-        SwitchStatement selector => selector.SwitchSections.Any(s => s.CaseLabels.Any(l => l.Expression.IsNull))
+        SwitchStatement selector => selector.SwitchSections.Any(s => s.CaseLabels.Any(l => l.Expression is null))
             && selector.SwitchSections.All(s => s.Statements.Count > 0 && CompletesNever(s.Statements.Last())),
         WhileStatement loop => IsAlwaysTrue(loop.Condition) && !BreaksOut(loop),
         DoWhileStatement loop => IsAlwaysTrue(loop.Condition) && !BreaksOut(loop),
-        ForStatement loop => loop.Condition.IsNull && !BreaksOut(loop),
-        TryCatchStatement guarded => CompletesNever(guarded.TryBlock)
-            && guarded.CatchClauses.All(c => CompletesNever(c.Body)),
+        ForStatement loop => loop.Condition is null && !BreaksOut(loop),
+        TryCatchStatement guarded => guarded.FinallyBlock is not null && CompletesNever(guarded.FinallyBlock)
+            || CompletesNever(guarded.TryBlock) && guarded.CatchClauses.All(c => CompletesNever(c.Body)),
         _ => false,
     };
 
     /// <summary>
-    /// A block ends only where its last statement ends. A label anywhere in it is a re-entry point, so something can
-    /// jump back in after the statement that looked terminal (`goto IL_x;` followed by `IL_x: cleanup;` — the shape a
-    /// recovered coroutine tail has), and the block is treated as able to reach its end.
+    /// An earlier label does not bypass the tail. A trailing label is itself a possible fallthrough entry —
+    /// but only when some <c>goto</c> in the body actually targets it: a label nobody jumps to is dead text
+    /// (the lifter emits one at every join, including the final one), and treating it as a fallthrough entry
+    /// forces a spurious <c>throw null;</c> onto bodies that already return on every path.
     /// </summary>
-    private static bool BlockCompletesNever(BlockStatement block) =>
-        block.Statements.LastOrDefault() is { } last
-        && CompletesNever(last)
-        && !block.Statements.OfType<LabelStatement>().Any();
+    private static bool BlockCompletesNever(BlockStatement block)
+    {
+        var last = block.Statements.LastOrDefault();
+        while (last is LabelStatement label && !HasGotoTo(block, label.Label))
+            last = last.PrevSibling as Statement;
+        return last is not null && CompletesNever(last);
+    }
+
+    private static bool HasGotoTo(BlockStatement block, string label)
+    {
+        // A goto may sit anywhere in the enclosing body, not only inside this block.
+        var scope = (AstNode)block;
+        while (scope.Parent is { } parent
+            && parent is not (MethodDeclaration or Accessor or LambdaExpression or AnonymousMethodExpression
+                or LocalFunctionDeclarationStatement))
+            scope = parent;
+        return AstWalk.Collect<GotoStatement>(scope).Any(gotoStmt => gotoStmt.Label == label);
+    }
 
     /// <summary>A `break` of this loop (not of a loop nested inside it) ends the endless loop.</summary>
     private static bool BreaksOut(AstNode loop)
@@ -138,13 +149,17 @@ public static class ReturnPathRepair
         foreach (var jump in AstWalk.Collect<BreakStatement>(loop))
         {
             var owner = jump.Parent;
-            while (owner is not null && owner is not (WhileStatement or DoWhileStatement or ForStatement or SwitchStatement))
+            while (owner is not null && owner is not (WhileStatement or DoWhileStatement or ForStatement or ForeachStatement or SwitchStatement))
                 owner = owner.Parent;
             if (owner == loop) return true;
         }
         return false;
     }
 
-    private static bool IsAlwaysTrue(Expression condition) =>
-        condition is PrimitiveExpression { Value: true } || condition.ToString() == "true";
+    private static bool IsAlwaysTrue(Expression condition) => condition switch
+    {
+        PrimitiveExpression { Value: true } => true,
+        ParenthesizedExpression grouped => IsAlwaysTrue(grouped.Expression),
+        _ => false,
+    };
 }

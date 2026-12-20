@@ -82,6 +82,30 @@ public sealed class CompilePatternTests
         Assert.DoesNotContain("(object)value", Render(tree));
     }
 
+    [Theory]
+    [InlineData("System.DateTime", "System.IDisposable", true)]
+    [InlineData("System.DateTime", "System.IFormattable", false)]
+    [InlineData("System.Span`1", "System.IDisposable", false)]
+    public void RepairAsExpressions_PreservesBoxedInterfaceTest(string sourceName, string targetName, bool expectsBox)
+    {
+        using var pe = new PEFile(typeof(string).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var sourceType = compilation.FindType(new FullTypeName(sourceName));
+        var targetType = compilation.FindType(new FullTypeName(targetName));
+        Assert.Equal(TypeKind.Struct, sourceType.Kind);
+        Assert.Equal(TypeKind.Interface, targetType.Kind);
+        var source = new IdentifierExpression("value");
+        source.AddAnnotation(new ResolveResult(sourceType));
+        var asType = new SimpleType(targetType.Name);
+        asType.AddAnnotation(new TypeResolveResult(targetType));
+        var tree = Tree(new ExpressionStatement(new AsExpression(source, asType)));
+
+        CompilePatterns.Apply(tree, default, null);
+
+        Assert.Equal(expectsBox, Render(tree).Contains("(object)value", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void RepairsRunInThePinnedOrder()
     {
@@ -143,7 +167,7 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
-    public void RefLikeArgumentBecomesTheDefaultOfTheTargetType()
+    public void RefLikeArgumentDoesNotBecomeADefaultValue()
     {
         var tree = Tree(new ExpressionStatement(Invoke("Reinterpret",
             new IdentifierExpression("buffer"), typeArgument: new SimpleType("MyStruct"))));
@@ -152,8 +176,8 @@ public sealed class CompilePatternTests
         ReinterpretFixups.Apply(tree);
 
         var output = Render(tree);
-        Assert.Contains("default(MyStruct)", output);
-        Assert.DoesNotContain("Reinterpret<MyStruct>(buffer)", output);
+        Assert.DoesNotContain("default(MyStruct)", output);
+        Assert.Contains("Reinterpret<MyStruct>(buffer)", output);
     }
 
     [Fact]
@@ -251,19 +275,18 @@ public sealed class CompilePatternTests
         Assert.False(CompilePatterns.TryRemapInaccessibleBinding(targetInv, targetMr, targetSet, td));
         Assert.Contains("set_Target_Injected", targetStmt.ToString());
 
-        // A Unity-object pointer argument unwraps to the object when the property type matches.
         var targetFixtureSet = td.GetMethods(m => m.Name == "set_TargetFixture_Injected").Single();
         var obj = new IdentifierExpression("obj");
         var cachedPtr = new MemberReferenceExpression(obj, "m_CachedPtr");
         var tfMr = new MemberReferenceExpression(new IdentifierExpression("BindingFixture"), "set_TargetFixture_Injected");
         var tfInv = new InvocationExpression(tfMr, new IdentifierExpression("self"), cachedPtr);
         var tfStmt = new ExpressionStatement(tfInv);
-        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(tfInv, tfMr, targetFixtureSet, td));
-        Assert.Equal("self.TargetFixture = obj;", tfStmt.ToString().Trim());
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(tfInv, tfMr, targetFixtureSet, td));
+        Assert.Same(tfInv, tfStmt.Expression);
     }
 
     [Fact]
-    public void TryRemapInaccessibleBindingUnmarshalsUnityObjectPointerSetter()
+    public void TryRemapInaccessibleBindingDoesNotInferObjectFromPointerSetterNamespace()
     {
         using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(UnityEngine.UnmarshalBindingFixture).Assembly.Location);
         var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(
@@ -275,10 +298,8 @@ public sealed class CompilePatternTests
         var inv = new InvocationExpression(mr, new IdentifierExpression("self"), new IdentifierExpression("ptr"));
         var stmt = new ExpressionStatement(inv);
 
-        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(inv, mr, setter, td));
-        var text = stmt.ToString().Trim().Replace("> (", ">(");
-        Assert.Contains("self.mesh = UnityEngine.Bindings.Unmarshal.UnmarshalUnityObject<", text);
-        Assert.EndsWith(">(ptr);", text);
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(inv, mr, setter, td));
+        Assert.Same(inv, stmt.Expression);
     }
 
     [Fact]
@@ -302,7 +323,7 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
-    public void RepairMemberReferences_RemapsBindingInStandaloneMethod()
+    public void RepairMemberReferences_PreservesOpaquePointerBindingInStandaloneMethod()
     {
         using var pe = new PEFile(typeof(UnityEngine.UnmarshalBindingFixture).Assembly.Location);
         var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
@@ -319,7 +340,8 @@ public sealed class CompilePatternTests
 
         PatternBclRepair.RepairMemberReferences([target], null);
 
-        Assert.Contains("self.mesh = UnityEngine.Bindings.Unmarshal.UnmarshalUnityObject<", method.ToString());
+        Assert.Contains("NativeIntrinsics.CallNative", method.ToString());
+        Assert.DoesNotContain("UnmarshalUnityObject", method.ToString());
     }
 
     private enum ObsoleteEnumFixture
@@ -345,7 +367,7 @@ public sealed class CompilePatternTests
 
     private sealed class TargetFixture
     {
-        public IntPtr m_CachedPtr;
+        public IntPtr m_CachedPtr = IntPtr.Zero;
     }
 
     /// <summary>A class with no metadata behind it, for the receiver type the pattern pass has to look members up on.</summary>
@@ -851,6 +873,107 @@ public sealed class CompilePatternTests
         Assert.DoesNotContain("CaptureHashCodeAndReinitialize", output);
     }
 
+    private static InvocationExpression InaccessibleCaptureCall(bool wrapped)
+    {
+        var call = new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "CallNative"));
+        call.Arguments.Add(new PrimitiveExpression("inaccessible:HashAlgorithm.CaptureHashCodeAndReinitialize"));
+        call.Arguments.Add(new PrimitiveExpression(0L));
+        call.Arguments.Add(new PrimitiveExpression(0L));
+        if (!wrapped) return call;
+        var reference = new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret");
+        reference.TypeArguments.Add(ByteArrayType());
+        return new InvocationExpression(reference, call);
+    }
+
+    [Fact]
+    public void InaccessibleCaptureBecomesComputeHash()
+    {
+        // The shape current exports actually produce: the capture itself was rewritten to the
+        // inaccessible-intrinsic form and wrapped in Reinterpret<byte[]> because it is used as
+        // a value, so its receiver identifier is gone. The single HMACSHA256 local in the
+        // method is the receiver; the pair still collapses to ComputeHash(data).
+        var body = new BlockStatement();
+        body.Statements.Add(new VariableDeclarationStatement(new SimpleType("HMACSHA256"), "hash",
+            new ObjectCreateExpression(new SimpleType("HMACSHA256"), new IdentifierExpression("key"))));
+        body.Statements.Add(new ExpressionStatement(HashCoreCall()));
+        body.Statements.Add(new VariableDeclarationStatement(
+            ByteArrayType(), "result", InaccessibleCaptureCall(wrapped: true)));
+        body.Statements.Add(new ReturnStatement(new IdentifierExpression("result")));
+        var method = new MethodDeclaration { Name = "Run", ReturnType = ByteArrayType(), Body = body };
+        method.Parameters.Add(new ParameterDeclaration { Type = ByteArrayType(), Name = "data" });
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        type.Members.Add(method);
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        CompilePatterns.Apply(tree, default, null);
+        var once = Render(tree);
+        CompilePatterns.Apply(tree, default, null);
+
+        Assert.Contains("hash.ComputeHash(data)", once);
+        Assert.DoesNotContain("HashCore", once);
+        Assert.DoesNotContain("CaptureHashCodeAndReinitialize", once);
+        Assert.Equal(once, Render(tree));
+    }
+
+    [Fact]
+    public void InaccessibleCaptureWithAliasedAlgorithmLocalBecomesComputeHash()
+    {
+        // The real inlined shape declares the algorithm twice: the constructed local plus a
+        // same-typed alias initialized from it, and the capture receiver was read from the
+        // alias. The alias initializer identifies the constructed instance.
+        var body = new BlockStatement();
+        body.Statements.Add(new VariableDeclarationStatement(new SimpleType("HMACSHA256"), "hash",
+            new ObjectCreateExpression(new SimpleType("HMACSHA256"), new IdentifierExpression("key"))));
+        body.Statements.Add(new VariableDeclarationStatement(new SimpleType("HMACSHA256"), "alias",
+            new IdentifierExpression("hash")));
+        body.Statements.Add(new ExpressionStatement(HashCoreCall()));
+        body.Statements.Add(new VariableDeclarationStatement(
+            ByteArrayType(), "result", InaccessibleCaptureCall(wrapped: true)));
+        body.Statements.Add(new ReturnStatement(new IdentifierExpression("result")));
+        var method = new MethodDeclaration { Name = "Run", ReturnType = ByteArrayType(), Body = body };
+        method.Parameters.Add(new ParameterDeclaration { Type = ByteArrayType(), Name = "data" });
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        type.Members.Add(method);
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        CompilePatterns.Apply(tree, default, null);
+
+        var output = Render(tree);
+        Assert.Contains("hash.ComputeHash(data)", output);
+        Assert.DoesNotContain("HashCore", output);
+        Assert.DoesNotContain("CaptureHashCodeAndReinitialize", output);
+    }
+
+    [Fact]
+    public void InaccessibleCaptureWithTwoAlgorithmLocalsIsLeftAlone()
+    {
+        // The intrinsic capture lost its receiver; with two locals matching the recorded
+        // algorithm type the receiver is ambiguous, so the pair must stay untouched.
+        var body = new BlockStatement();
+        body.Statements.Add(new VariableDeclarationStatement(new SimpleType("HMACSHA256"), "hash",
+            new ObjectCreateExpression(new SimpleType("HMACSHA256"), new IdentifierExpression("key"))));
+        body.Statements.Add(new VariableDeclarationStatement(new SimpleType("HMACSHA256"), "other",
+            new ObjectCreateExpression(new SimpleType("HMACSHA256"), new IdentifierExpression("key"))));
+        body.Statements.Add(new ExpressionStatement(HashCoreCall()));
+        body.Statements.Add(new VariableDeclarationStatement(
+            ByteArrayType(), "result", InaccessibleCaptureCall(wrapped: true)));
+        body.Statements.Add(new ReturnStatement(new IdentifierExpression("result")));
+        var method = new MethodDeclaration { Name = "Run", ReturnType = ByteArrayType(), Body = body };
+        method.Parameters.Add(new ParameterDeclaration { Type = ByteArrayType(), Name = "data" });
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        type.Members.Add(method);
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        CompilePatterns.Apply(tree, default, null);
+
+        var output = Render(tree);
+        Assert.Contains("HashCore", output);
+        Assert.DoesNotContain("ComputeHash", output);
+    }
+
     [Fact]
     public void MultiStageHashCoreIsLeftAlone()
     {
@@ -862,6 +985,99 @@ public sealed class CompilePatternTests
 
         Assert.Contains("HashCore", Render(tree));
         Assert.Contains("CaptureHashCodeAndReinitialize", Render(tree));
+    }
+
+    [Fact]
+    public void InaccessibleCaptureInNestedElseBlockBecomesComputeHash()
+    {
+        // Real shape: the data local is declared before an outer conditional, the
+        // HashCore sits as the first statement of a nested else block, and the null
+        // check on the data local is the condition crossed to reach it. The method
+        // has no byte[] parameter, so the data argument is recovered from the byte[]
+        // declaration reached by climbing index-0 edges: adjacency across block
+        // entry is the witness, and the crossed null check corroborates it.
+        var elseBody = new BlockStatement();
+        elseBody.Statements.Add(new ExpressionStatement(HashCoreCall()));
+        elseBody.Statements.Add(new VariableDeclarationStatement(
+            ByteArrayType(), "result", InaccessibleCaptureCall(wrapped: true)));
+        var inner = new IfElseStatement(
+            new BinaryOperatorExpression(new IdentifierExpression("payload"), BinaryOperatorType.Equality, new NullReferenceExpression()),
+            new BlockStatement { new ThrowStatement(new ObjectCreateExpression(new SimpleType("ArgumentNullException"))) })
+        {
+            FalseStatement = elseBody,
+        };
+        var outerBody = new BlockStatement();
+        outerBody.Statements.Add(inner);
+        var outer = new IfElseStatement(
+            new UnaryOperatorExpression(UnaryOperatorType.Not,
+                new MemberReferenceExpression(new IdentifierExpression("hash"), "_disposed")),
+            outerBody);
+        var body = new BlockStatement();
+        body.Statements.Add(new VariableDeclarationStatement(ByteArrayType(), "bytes",
+            new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Encoding"), "GetBytes"))));
+        body.Statements.Add(new VariableDeclarationStatement(new SimpleType("HMACSHA256"), "hash",
+            new ObjectCreateExpression(new SimpleType("HMACSHA256"))));
+        body.Statements.Add(new VariableDeclarationStatement(ByteArrayType(), "payload",
+            new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Encoding"), "GetBytes"))));
+        body.Statements.Add(outer);
+        body.Statements.Add(new ReturnStatement(new IdentifierExpression("result")));
+        var method = new MethodDeclaration { Name = "Run", ReturnType = ByteArrayType(), Body = body };
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        type.Members.Add(method);
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        CompilePatterns.Apply(tree, default, null);
+        var once = Render(tree);
+        CompilePatterns.Apply(tree, default, null);
+
+        Assert.Contains("hash.ComputeHash(payload)", once);
+        Assert.DoesNotContain("HashCore", once);
+        Assert.DoesNotContain("CaptureHashCodeAndReinitialize", once);
+        Assert.Equal(once, Render(tree));
+    }
+
+    [Fact]
+    public void InaccessibleCaptureInNestedElseBlockWithoutCrossedWitnessIsLeftAlone()
+    {
+        // Same nesting, but no condition on the climb path names the byte[] local:
+        // the crossed-boundary candidate has no witness, so the pair stays untouched
+        // rather than guessing which byte[] local was hashed.
+        var elseBody = new BlockStatement();
+        elseBody.Statements.Add(new ExpressionStatement(HashCoreCall()));
+        elseBody.Statements.Add(new VariableDeclarationStatement(
+            ByteArrayType(), "result", InaccessibleCaptureCall(wrapped: true)));
+        var inner = new IfElseStatement(
+            new BinaryOperatorExpression(new IdentifierExpression("flag"), BinaryOperatorType.Equality, new PrimitiveExpression(true)),
+            new BlockStatement { new ThrowStatement(new ObjectCreateExpression(new SimpleType("ArgumentNullException"))) })
+        {
+            FalseStatement = elseBody,
+        };
+        var outerBody = new BlockStatement();
+        outerBody.Statements.Add(inner);
+        var outer = new IfElseStatement(
+            new UnaryOperatorExpression(UnaryOperatorType.Not,
+                new MemberReferenceExpression(new IdentifierExpression("hash"), "_disposed")),
+            outerBody);
+        var body = new BlockStatement();
+        body.Statements.Add(new VariableDeclarationStatement(new SimpleType("HMACSHA256"), "hash",
+            new ObjectCreateExpression(new SimpleType("HMACSHA256"))));
+        body.Statements.Add(new VariableDeclarationStatement(ByteArrayType(), "payload",
+            new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Encoding"), "GetBytes"))));
+        body.Statements.Add(new VariableDeclarationStatement(new PrimitiveType("bool"), "flag", new PrimitiveExpression(true)));
+        body.Statements.Add(outer);
+        body.Statements.Add(new ReturnStatement(new IdentifierExpression("result")));
+        var method = new MethodDeclaration { Name = "Run", ReturnType = ByteArrayType(), Body = body };
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        type.Members.Add(method);
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        CompilePatterns.Apply(tree, default, null);
+
+        var output = Render(tree);
+        Assert.Contains("HashCore", output);
+        Assert.DoesNotContain("ComputeHash", output);
     }
 
     [Fact]

@@ -15,12 +15,12 @@ public static class WhileConditionRestorer
         AstWalk.Visit<MethodDeclaration>(tree, m =>
         {
             var body = m.Body;
-            if (body.IsNull) return;
+            if (body is null) return;
             changed |= InlineLocalsAndProps(body, m);
             foreach (var w in AstWalk.Collect<WhileStatement>(body, static w => w.Condition is PrimitiveExpression { Value: true } && w.EmbeddedStatement is BlockStatement))
             {
                 if (w.EmbeddedStatement is not BlockStatement wb) continue;
-                if (wb.Statements.FirstOrDefault() is not IfElseStatement { FalseStatement.IsNull: true } ifs || !IsBreak(ifs.TrueStatement)) continue;
+                if (wb.Statements.FirstOrDefault() is not IfElseStatement { FalseStatement: null } ifs || !IsBreak(ifs.TrueStatement)) continue;
                 w.Condition = ConditionTools.Negate(ifs.Condition.Detach());
                 ifs.Remove();
                 changed = true;
@@ -48,6 +48,7 @@ public static class WhileConditionRestorer
         if (litDecls is null && propDecls is null) return false;
 
         var byName = new Dictionary<string, List<IdentifierExpression>>(StringComparer.Ordinal);
+        var designationNames = new HashSet<string>(StringComparer.Ordinal);
         Dictionary<string, int>? initCounts = null;
         AstWalk.ForEachNode(body, n =>
         {
@@ -57,6 +58,8 @@ public static class WhileConditionRestorer
                     byName[id.Identifier] = list = [];
                 list.Add(id);
             }
+            else if (n is SingleVariableDesignation designation)
+                designationNames.Add(designation.Identifier);
             else if (propDecls is not null && n is VariableInitializer vi)
             {
                 initCounts ??= new Dictionary<string, int>(StringComparer.Ordinal);
@@ -80,6 +83,7 @@ public static class WhileConditionRestorer
             {
                 if (!AstWalk.IsAttachedTo(decl, body)) continue;
                 var v = decl.Variables.Single();
+                if (designationNames.Contains(v.Name)) continue;
                 if (v.Initializer is not PrimitiveExpression lit) continue;
                 var uses = byName.TryGetValue(v.Name, out var rawUses)
                     ? rawUses.Where(u => AstWalk.IsAttachedTo(u, body) && IsBoundTo(u, decl, v.Name)).ToList()
@@ -99,6 +103,7 @@ public static class WhileConditionRestorer
             {
                 if (!AstWalk.IsAttachedTo(decl, body)) continue;
                 var v = decl.Variables.Single();
+                if (designationNames.Contains(v.Name)) continue;
                 if (v.Initializer is not MemberReferenceExpression { Target: ThisReferenceExpression, MemberName: "transform" or "gameObject" } prop) continue;
                 var allUses = byName.TryGetValue(v.Name, out var rawAllUses)
                     ? rawAllUses.Where(u => AstWalk.IsAttachedTo(u, body) && IsBoundTo(u, decl, v.Name)).ToList()
@@ -172,8 +177,11 @@ public static class WhileConditionRestorer
                 case AnonymousMethodExpression anon when anon.Parameters.Any(p => p.Name == name): return false;
                 case LocalFunctionDeclarationStatement localFn when localFn.Declaration.Parameters.Any(p => p.Name == name): return false;
                 case ForStatement f when f.Initializers.OfType<VariableDeclarationStatement>().Any(d => d.Variables.Any(v => v.Name == name)): return false;
-                case ForeachStatement f when f.VariableDesignation is SingleVariableDesignation svd && svd.Identifier == name: return false;
                 case CatchClause c when c.VariableName == name: return false;
+                case UsingStatement { ResourceAcquisition: VariableDeclarationStatement resource }
+                    when resource.Variables.Any(v => v.Name == name): return false;
+                case SwitchStatement selection when selection.SwitchSections.Any(section => section.Statements
+                    .Any(statement => DeclaresName(statement, name))): return false;
                 case BlockStatement nested when nested != block:
                     if (IsDeclaredBefore(nested, use, name)) return false;
                     break;
@@ -193,9 +201,16 @@ public static class WhileConditionRestorer
                         return true;
                 return false;
             }
-            if (stmt is VariableDeclarationStatement decl && decl.Variables.Any(v => v.Name == name))
-                return true;
+            if (DeclaresName(stmt, name)) return true;
         }
         return false;
     }
+
+    private static bool DeclaresName(Statement statement, string name) => statement switch
+    {
+        VariableDeclarationStatement declaration => declaration.GetVariable(name) is {},
+        UsingStatement { IsEnhanced: true, ResourceAcquisition: VariableDeclarationStatement resource } =>
+            resource.GetVariable(name) is {},
+        _ => false,
+    };
 }

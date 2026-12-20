@@ -75,8 +75,43 @@ public abstract class Expr
     public static void EmitAs(EmitContext ctx, Expr e, TypeSignature target, bool numeric = false)
     {
         var tk = KindOf(target);
+        // A ref-like struct flowing into a numeric slot is passed by its native address,
+        // never boxed: emit the address of the lvalue instead of the value. This must be
+        // checked before the AddressExpr unwrap below, which is exactly how entry state
+        // seeds by-pointer struct parameters.
+        if (e is AddressExpr addr && addr.Target.Kind == ValueKind.Struct
+            && tk is ValueKind.I4 or ValueKind.I8 or ValueKind.Native
+            && target is not ByReferenceTypeSignature
+            && (addr.Target.Type is ByReferenceTypeSignature || StubAssemblyBuilder.IsByRefLikeType(addr.Target.Type)))
+        {
+            e.Emit(ctx);
+            if (tk == ValueKind.I8) ctx.IL.Add(CilOpCodes.Conv_I8);
+            else if (tk == ValueKind.I4) ctx.IL.Add(CilOpCodes.Conv_I4);
+            return;
+        }
         if (e is AddressExpr ae && target is not ByReferenceTypeSignature && tk != ValueKind.Native)
             e = ae.Target;
+        // A by-ref ref-like parameter holds its native address: emit it directly for a numeric slot.
+        if (e is ArgExpr or LocalExpr && e.Type is ByReferenceTypeSignature byRefValue
+            && tk is ValueKind.I4 or ValueKind.I8 or ValueKind.Native
+            && target is not ByReferenceTypeSignature
+            && StubAssemblyBuilder.IsByRefLikeType(byRefValue))
+        {
+            e.Emit(ctx);
+            if (tk == ValueKind.I8) ctx.IL.Add(CilOpCodes.Conv_I8);
+            else if (tk == ValueKind.I4) ctx.IL.Add(CilOpCodes.Conv_I4);
+            return;
+        }
+        if (e is not AddressExpr && e.Kind == ValueKind.Struct
+            && tk is ValueKind.I4 or ValueKind.I8 or ValueKind.Native
+            && target is not ByReferenceTypeSignature
+            && (e.Type is ByReferenceTypeSignature || StubAssemblyBuilder.IsByRefLikeType(e.Type)))
+        {
+            new AddressExpr(e).Emit(ctx);
+            if (tk == ValueKind.I8) ctx.IL.Add(CilOpCodes.Conv_I8);
+            else if (tk == ValueKind.I4) ctx.IL.Add(CilOpCodes.Conv_I4);
+            return;
+        }
         var sk = e.Kind;
         // A zero reached through XMM (`xorps` + `movsd [mem], xmm0`) arrives as a float zero, not as the
         // integer constant the shortcut below was written for: boxed and reinterpreted, a reference field
@@ -508,6 +543,7 @@ public sealed class MarkerExpr(MarkerKind marker, int index, string text, Expr? 
     public int Index => index;
     public Expr? Base => baseExpr;
     public Registration.MetadataUsage? Usage => usage;
+    internal bool IsEntryMethodInfo { get; init; }
     internal MarkerExpr? Origin { get; init; }
     internal TypeSignature? ResolvedType { get; init; }
     public override bool IsMarker => true;

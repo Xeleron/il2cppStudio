@@ -24,9 +24,9 @@ public static class StringConcatFolder
                 MethodDeclaration m => m.Body,
                 ConstructorDeclaration c => c.Body,
                 Accessor a => a.Body,
-                _ => BlockStatement.Null,
+                _ => null,
             };
-            if (body.IsNull) continue;
+            if (body is null) continue;
 
             foreach (var block in CollectBlocksSelf(body))
             {
@@ -262,7 +262,7 @@ public static class StringConcatFolder
             return false;
         }
 
-        if (init is not ArrayCreateExpression { Arguments.Count: 1, Initializer.IsNull: true } ace)
+        if (init is not ArrayCreateExpression { Arguments.Count: 1, Initializer: null } ace)
             return false;
         if (ace.Arguments.Single() is not PrimitiveExpression { Value: int n } || n < 2)
             return false;
@@ -304,7 +304,7 @@ public static class StringConcatFolder
 
         if (stmt is VariableDeclarationStatement { Variables.Count: 1 } d
             && d.Type is PrimitiveType { Keyword: "object" }
-            && d.Variables.Single() is { Initializer: { IsNull: false } init } v
+            && d.Variables.Single() is { Initializer: {} init } v
             && init is not DefaultValueExpression
             && !ContainsIdentifier(init, activeArr))
         {
@@ -319,7 +319,7 @@ public static class StringConcatFolder
                 {
                     Operator: AssignmentOperatorType.Assign,
                     Left: IdentifierExpression lhs,
-                    Right: { IsNull: false } r
+                    Right: {} r
                 }
             }
             && r is not DefaultValueExpression

@@ -404,7 +404,7 @@ public sealed class PackageAndParityTests
             },
         };
         var tree = new SyntaxTree();
-        tree.AddChild(new UsingDeclaration("UnityEngine"), SyntaxTree.MemberRole);
+        tree.Members.Add(new UsingDeclaration("UnityEngine"));
         tree.Members.Add(type);
 
         UnityInlineRecognizer.Apply(tree);
@@ -488,7 +488,7 @@ public sealed class PackageAndParityTests
             },
         };
         var tree = new SyntaxTree();
-        tree.AddChild(new UsingDeclaration("UnityEngine"), SyntaxTree.MemberRole);
+        tree.Members.Add(new UsingDeclaration("UnityEngine"));
         tree.Members.Add(type);
 
         UnityInlineRecognizer.Apply(tree);
@@ -660,7 +660,7 @@ public sealed class PackageAndParityTests
         };
 
         var tree = new SyntaxTree();
-        tree.AddChild(new UsingDeclaration("UnityEngine"), SyntaxTree.MemberRole);
+        tree.Members.Add(new UsingDeclaration("UnityEngine"));
         tree.Members.Add(new TypeDeclaration
         {
             Name = "AILocationSelectorScript",

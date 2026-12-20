@@ -52,8 +52,42 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     /// after the lift and re-lifts without optimism if any predecessor disagrees.
     /// </summary>
     public bool AllowDeferredJoins { get; set; }
+    internal readonly record struct DeferredJoinSite(ulong BlockVa, Register Register, long Slot = 0);
+    internal IReadOnlySet<DeferredJoinSite>? ExcludedDeferredJoins { get; init; }
 
-    private readonly List<(NativeBlock Block, Register Reg, Expr Constant)> _deferredJoins = [];
+    private readonly List<(NativeBlock Block, Register Reg, Expr Value)> _deferredJoins = [];
+    private readonly List<(NativeBlock Block, long Key, MarkerExpr Value)> _deferredEntrySlots = [];
+    private readonly HashSet<NativeBlock> _inlinedBlocks = [];
+    private readonly Dictionary<NativeBlock, Dictionary<long, Expr>> _inlinedEntrySlotExits = [];
+    private readonly Dictionary<(NativeBlock Predecessor, NativeBlock Target),
+        (Dictionary<Register, Expr> Registers, Dictionary<long, Expr> Slots)> _inlineMethodInfoInputs = [];
+
+    internal void NoteInlineEdge(NativeBlock predecessor, NativeBlock target)
+    {
+        if (!AllowDeferredJoins || ArgumentLocations.Abi != NativeAbi.Win64) return;
+        if (_inlinedBlocks.Add(target) && _exitSlotRecords.TryGetValue(target, out var previous))
+            _inlinedEntrySlotExits[target] = EntryMethodSlots(previous.Slots);
+        if (_inlinedBlocks.Contains(predecessor))
+        {
+            MergeInlinedEntrySlotExit(predecessor);
+            return;
+        }
+        _inlineMethodInfoInputs[(predecessor, target)] = (
+            _regs.Where(pair => target.LiveIn.Contains(pair.Key) && CanDeferMethodInfo(pair.Value)).ToDictionary(),
+            EntryMethodSlots(_slots));
+    }
+
+    private static Dictionary<long, Expr> EntryMethodSlots(Dictionary<long, Expr> slots) =>
+        slots.Where(pair => pair.Key >= 8 && IsEntryMethodInfo(pair.Value)).ToDictionary();
+
+    private void MergeInlinedEntrySlotExit(NativeBlock block)
+    {
+        if (!_inlinedEntrySlotExits.TryGetValue(block, out var commonSlots))
+            _inlinedEntrySlotExits[block] = EntryMethodSlots(_slots);
+        else
+            foreach (var key in commonSlots.Keys.ToArray())
+                if (!AreStructurallyEqual(commonSlots[key], _slots.GetValueOrDefault(key))) commonSlots.Remove(key);
+    }
 
     public StructSlotTable? Slots { get; set; }
     public MemoryResolver? Mem { get; set; }
@@ -147,6 +181,15 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     public Expr? GetSlot(long key) => _slots.GetValueOrDefault(key)
         ?? (_slotLocals.TryGetValue(key, out var l) ? new LocalExpr(l) : _slotArgs.TryGetValue(key, out var a) ? a : null);
 
+    internal static bool IsPointerSlotValue(Expr value) => value is MarkerExpr or AddressExpr or StackAddrPlaceholder
+        || value.Kind == ValueKind.Ref || value.Type is ByReferenceTypeSignature or PointerTypeSignature;
+
+    internal void ClearOverlappingPointerSlots(long key)
+    {
+        for (var delta = 1; delta < ArgumentLocations.PointerSize; delta++)
+            if (GetSlot(key - delta) is { } value && IsPointerSlotValue(value)) ClearSlot(key - delta);
+    }
+
     /// <summary>Forgets the value tracked at a stack slot (it was overwritten by a wider store).</summary>
     public void ClearSlot(long key) { _slots.Remove(key); _slotLocals.Remove(key); _slotArgs.Remove(key); }
 
@@ -235,12 +278,20 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 continue;
             }
             if (values.Count > 0 && values[0] is { } first && IsRematerializable(first)
-                && (allDone || !IsStorable(first) || IsInvariantAcrossUnlifted(block, r, first)) && values.All(v => SameValue(v!, first)))
+                && (first is MarkerExpr marker ? values.Count == preds.Count
+                    || !allDone && marker.IsEntryMethodInfo
+                    && values.Count == preds.Count(_exit.ContainsKey)
+                    && IsInvariantAcrossUnlifted(block, r, first, requireKnownEntry: true)
+                    : allDone || !IsStorable(first) || IsInvariantAcrossUnlifted(block, r, first))
+                && values.All(v => SameValue(v!, first)))
             {
                 _regs[r] = first;
             }
             else if (AllowDeferredJoins && values.Count > 0 && values[0] is { } deferredFirst
-                && deferredFirst is ConstExpr && IsRematerializable(deferredFirst) && IsStorable(deferredFirst)
+                && ExcludedDeferredJoins?.Contains(new(block.Va, r)) != true
+                && (deferredFirst is ConstExpr && IsRematerializable(deferredFirst) && IsStorable(deferredFirst)
+                    || !allDone && ArgumentLocations.Abi == NativeAbi.Win64 && CanDeferMethodInfo(deferredFirst)
+                    && values.Count == preds.Count(_exit.ContainsKey))
                 && values.All(v => SameValue(v!, deferredFirst)))
             {
                 _regs[r] = deferredFirst;
@@ -263,7 +314,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                     _regs[r] = new LocalExpr(SpillLocalFor(r, SpillType(storable)));
                 else if (_spillLocals.TryGetValue(r, out var list) && list.Count > 0)
                     _regs[r] = new LocalExpr(list[^1]);
-                else if (values.FirstOrDefault() is { } any && IsRematerializable(any))
+                else if (values.FirstOrDefault() is { } any && any is not MarkerExpr && IsRematerializable(any))
                     _regs[r] = any;   // no local exists: best available (logged by the caller when values disagree)
             }
             if (_regs.TryGetValue(r, out var bound))
@@ -280,6 +331,11 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
 
     private static bool SameValue(Expr a, Expr b) => AreStructurallyEqual(a, b);
 
+    private static bool IsEntryMethodInfo(Expr value) => value is MarkerExpr { Marker: MarkerKind.MethodInfo, IsEntryMethodInfo: true };
+
+    private static bool CanDeferMethodInfo(Expr value) => IsEntryMethodInfo(value)
+        || value is MarkerExpr { Marker: MarkerKind.MethodInfo, Base: null, Usage.Kind: Registration.MetadataUsageKind.MethodRef };
+
     internal static bool AreStructurallyEqual(Expr? a, Expr? b)
     {
         if (ReferenceEquals(a, b)) return true;
@@ -292,10 +348,14 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             (ConstExpr x, ConstExpr y) => x.Value == y.Value && x.Kind == y.Kind,
             (FloatExpr x, FloatExpr y) => BitConverter.DoubleToInt64Bits(x.Value) == BitConverter.DoubleToInt64Bits(y.Value) && x.Kind == y.Kind,
             (ArgExpr x, ArgExpr y) => x.Parameter == y.Parameter,
-            (MarkerExpr x, MarkerExpr y) => x.Marker == y.Marker && x.Index == y.Index && x.Describe() == y.Describe()
-                && SignatureComparer.Default.Equals(x.ResolvedType, y.ResolvedType),
+            (MarkerExpr x, MarkerExpr y) => x.Marker == y.Marker && x.Index == y.Index && x.Usage == y.Usage
+                && x.IsEntryMethodInfo == y.IsEntryMethodInfo
+                && (x.Usage is not null || x.Base is not null || x.Origin is not null || x.ResolvedType is not null)
+                && (ReferenceEquals(x.ResolvedType, y.ResolvedType) || SignatureComparer.Default.Equals(x.ResolvedType, y.ResolvedType))
+                && AreStructurallyEqual(x.Base, y.Base)
+                && (ReferenceEquals(x.Base, x.Origin) && ReferenceEquals(y.Base, y.Origin) || AreStructurallyEqual(x.Origin, y.Origin)),
             (StringExpr x, StringExpr y) => string.Equals(x.Value, y.Value, StringComparison.Ordinal),
-            (ThisStructExpr x, ThisStructExpr y) => x.Type?.FullName == y.Type?.FullName,
+            (ThisStructExpr x, ThisStructExpr y) => SignatureComparer.Default.Equals(x.Type, y.Type),
             (StaticFieldExpr x, StaticFieldExpr y) => x.Field == y.Field,
             (FieldExpr x, FieldExpr y) => x.Field == y.Field && AreStructurallyEqual(x.Instance, y.Instance),
             (ArrayElementExpr x, ArrayElementExpr y) => AreStructurallyEqual(x.Array, y.Array) && AreStructurallyEqual(x.Index, y.Index),
@@ -316,7 +376,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         };
     }
 
-    private bool IsInvariantAcrossUnlifted(NativeBlock block, Register r, Expr first)
+    private bool IsInvariantAcrossUnlifted(NativeBlock block, Register r, Expr first, bool requireKnownEntry = false)
     {
         if (block.Def.Contains(r)) return false;
         var seen = new HashSet<NativeBlock>();
@@ -327,7 +387,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         while (stack.Count > 0)
         {
             var cur = stack.Pop();
-            if (cur.Def.Contains(r)) return false;
+            if (cur.Def.Contains(r) || requireKnownEntry && cur.Predecessors.Count == 0) return false;
             foreach (var pp in cur.Predecessors)
             {
                 if (_exit.TryGetValue(pp, out var ppExit))
@@ -483,6 +543,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
 
     private void SaveSlots(EmitContext ctx, NativeBlock block)
     {
+        if (AllowDeferredJoins && _inlinedBlocks.Contains(block))
+            MergeInlinedEntrySlotExit(block);
         if (_exitSlotRecords.ContainsKey(block)) return;
 
         foreach (var s in block.Successors)
@@ -542,7 +604,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         if (records.Count == 1)
         {
             var rec = records[0];
-            foreach (var (k, v) in rec.Slots) _slots[k] = v;
+            foreach (var (k, v) in rec.Slots)
+                if (allDone || v is not MarkerExpr || TryDeferEntrySlot(block, k, v, records.Count)) _slots[k] = v;
             foreach (var (k, l) in rec.SlotLocals) _slotLocals[k] = l;
             foreach (var (k, a) in rec.SlotArgs) _slotArgs[k] = a;
 
@@ -571,6 +634,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             var first = vals[0];
             if (vals.All(v => SameValue(v, first)))
             {
+                if (!allDone && first is MarkerExpr && !TryDeferEntrySlot(block, k, first, records.Count)) continue;
                 _slots[k] = first;
                 if (records.All(r => r.SlotLocals.ContainsKey(k))
                     && records.Select(r => r.SlotLocals[k]).Distinct().ToList() is [var commonLocal])
@@ -691,14 +755,53 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     /// <summary>
     /// Checks every deferred join decision against all predecessors' exit records.
     /// A predecessor with no exit record (padding, or inlined into another block) fails
-    /// validation, so the caller re-lifts without optimism rather than guessing.
+    /// validation, so the caller can retry without the contradicted assumptions.
     /// </summary>
-    internal bool ValidateDeferredJoins()
+    internal bool ValidateDeferredJoins(Action<string>? onConflict = null, ISet<DeferredJoinSite>? rejected = null)
     {
-        foreach (var (block, reg, constant) in _deferredJoins)
+        var valid = true;
+        foreach (var (block, reg, value) in _deferredJoins)
             foreach (var pred in block.Predecessors)
-                if (!_exit.TryGetValue(pred, out var exit) || !exit.TryGetValue(reg, out var v) || !SameValue(v, constant))
-                    return false;
+                if (CanDeferMethodInfo(value)
+                    ? _inlinedBlocks.Contains(pred) || !AreStructurallyEqual(value,
+                        _inlineMethodInfoInputs.TryGetValue((pred, block), out var edge)
+                            ? edge.Registers.GetValueOrDefault(reg) : _exit.GetValueOrDefault(pred)?.GetValueOrDefault(reg))
+                    : !AreStructurallyEqual(value, _exit.GetValueOrDefault(pred)?.GetValueOrDefault(reg)))
+                {
+                    onConflict?.Invoke($"Deferred register {reg} at 0x{block.Va:X} disagrees with predecessor 0x{pred.Va:X}.");
+                    if (rejected is null) return false;
+                    rejected.Add(new(block.Va, reg));
+                    valid = false;
+                    break;
+                }
+        foreach (var (block, key, value) in _deferredEntrySlots)
+            foreach (var pred in block.Predecessors)
+                if (!AreStructurallyEqual(value, EntrySlotExit(pred, block, key)))
+                {
+                    onConflict?.Invoke($"Deferred stack slot {key} at 0x{block.Va:X} disagrees with predecessor 0x{pred.Va:X}.");
+                    if (rejected is null) return false;
+                    rejected.Add(new(block.Va, Register.None, key));
+                    valid = false;
+                    break;
+                }
+        return valid;
+    }
+
+    private Expr? EntrySlotExit(NativeBlock predecessor, NativeBlock target, long key)
+    {
+        if (_inlinedBlocks.Contains(predecessor))
+            return _inlinedEntrySlotExits.GetValueOrDefault(predecessor)?.GetValueOrDefault(key);
+        return _inlineMethodInfoInputs.TryGetValue((predecessor, target), out var edge)
+            ? edge.Slots.GetValueOrDefault(key) : _exitSlotRecords.GetValueOrDefault(predecessor)?.Slots.GetValueOrDefault(key);
+    }
+
+    private bool TryDeferEntrySlot(NativeBlock block, long key, Expr value, int knownExits)
+    {
+        if (!AllowDeferredJoins || ArgumentLocations.Abi != NativeAbi.Win64 || block.Successors.Count == 0 || key < 8 || key % 8 != 0
+            || ExcludedDeferredJoins?.Contains(new(block.Va, Register.None, key)) == true
+            || value is not MarkerExpr { Marker: MarkerKind.MethodInfo, IsEntryMethodInfo: true } marker
+            || knownExits != block.Predecessors.Count(_exit.ContainsKey)) return false;
+        _deferredEntrySlots.Add((block, key, marker));
         return true;
     }
 

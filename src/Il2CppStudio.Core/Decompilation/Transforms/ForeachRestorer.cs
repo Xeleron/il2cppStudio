@@ -62,7 +62,7 @@ public static class ForeachRestorer
             if (ws.Parent is not BlockStatement) continue;
             if (ws.PrevSibling is not VariableDeclarationStatement { Variables.Count: 1 } initDecl) continue;
             var loopVar = initDecl.Variables.Single();
-            if (loopVar.Initializer.IsNull) continue;
+            if (loopVar.Initializer is null) continue;
             if (!AstWalk.HasAny(ws.Condition, n => n is IdentifierExpression i && i.Identifier == loopVar.Name)
                 && ws.Condition is not IdentifierExpression ci || (ws.Condition is IdentifierExpression ci2 && ci2.Identifier != loopVar.Name))
             {
@@ -106,7 +106,7 @@ public static class ForeachRestorer
 
         foreach (var temp in stmts.Take(stepIndex).OfType<VariableDeclarationStatement>().SelectMany(d => d.Variables))
         {
-            if (temp.Initializer.IsNull || !HasIdentifier(stepStmt.Expression, temp.Name)) continue;
+            if (temp.Initializer is null || !HasIdentifier(stepStmt.Expression, temp.Name)) continue;
             // Moving the value into the iterator also moves when it is evaluated, which is only safe for a pure one.
             if (AstWalk.HasAny(temp.Initializer, static n => n is InvocationExpression or ObjectCreateExpression or AssignmentExpression)) continue;
             var decl = temp.Parent as VariableDeclarationStatement;

@@ -216,7 +216,7 @@ public static class LocalTypeNarrowing
     {
         foreach (var method in AstWalk.Collect<MethodDeclaration>(tree))
         {
-            if (method.Body.IsNull) continue;
+            if (method.Body is null) continue;
             RetargetDelegateLocalsFromField(method);
             if (compilation is null) continue;
             var ns = method.Ancestors.OfType<NamespaceDeclaration>().FirstOrDefault()?.Name ?? "";
@@ -397,7 +397,7 @@ public static class LocalTypeNarrowing
         {
             if (decl.Variables.Count != 1) continue;
             var variable = decl.Variables.Single();
-            if (variable.Initializer.IsNull || variable.Initializer is NullReferenceExpression) continue;
+            if (variable.Initializer is null || variable.Initializer is NullReferenceExpression) continue;
             var declared = CompileFixups.TypeFromPrinted(decl.Type, compilation, ns);
             if (declared is null || declared.Kind != TypeKind.Class || declared.IsKnownType(KnownTypeCode.Object)) continue;
             if (variable.Initializer is CastExpression existingCast

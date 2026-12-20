@@ -115,7 +115,7 @@ public static class InlinedCallReconstructor
         var entities = AstWalk.Collect<EntityDeclaration>(tree);
         foreach (var entity in entities)
         {
-            if (entity is MethodDeclaration m && !m.Body.IsNull)
+            if (entity is MethodDeclaration m && m.Body is not null)
                 anyChanged |= DuplicateSingleStatementGotoTails(m.Body);
         }
 
@@ -171,7 +171,7 @@ public static class InlinedCallReconstructor
                 bool isPropertyGetter;
                 IReadOnlyList<string> callerParamNames;
                 IReadOnlyList<string> callerParamShortTypes;
-                if (entity is MethodDeclaration md && !md.Body.IsNull)
+                if (entity is MethodDeclaration md && md.Body is not null)
                 {
                     if (md.Name.Contains('<') || md.Name.Contains('>')) continue;
                     body = md.Body;
@@ -192,7 +192,7 @@ public static class InlinedCallReconstructor
                     callerParamShortTypes = pShort;
                     callerSigKey = paramList.Count == 0 ? md.Name : $"{md.Name}({string.Join(',', pTypes)})";
                 }
-                else if (entity is Accessor acc && !acc.Body.IsNull && acc.Parent is PropertyDeclaration prop)
+                else if (entity is Accessor acc && acc.Body is not null && acc.Parent is PropertyDeclaration prop)
                 {
                     if (prop.Name.Contains('<') || prop.Setter == acc) continue;
                     body = acc.Body;
@@ -493,35 +493,35 @@ public static class InlinedCallReconstructor
         switch (stmt)
         {
             case ExpressionStatement es:
-                if (!es.Expression.IsNull) yield return es.Expression;
+                if (es.Expression is not null) yield return es.Expression;
                 yield break;
             case VariableDeclarationStatement vds:
                 foreach (var v in vds.Variables)
-                    if (!v.Initializer.IsNull) yield return v.Initializer;
+                    if (v.Initializer is not null) yield return v.Initializer;
                 yield break;
             case ReturnStatement rs:
-                if (!rs.Expression.IsNull) yield return rs.Expression;
+                if (rs.Expression is not null) yield return rs.Expression;
                 yield break;
             case ThrowStatement ts:
-                if (!ts.Expression.IsNull) yield return ts.Expression;
+                if (ts.Expression is not null) yield return ts.Expression;
                 yield break;
             case IfElseStatement ifs:
                 for (IfElseStatement? cur = ifs; cur is not null; cur = cur.FalseStatement as IfElseStatement)
                 {
-                    if (!cur.Condition.IsNull) yield return cur.Condition;
+                    if (cur.Condition is not null) yield return cur.Condition;
                 }
                 yield break;
             case WhileStatement ws:
-                if (!ws.Condition.IsNull) yield return ws.Condition;
+                if (ws.Condition is not null) yield return ws.Condition;
                 yield break;
             case DoWhileStatement dws:
-                if (!dws.Condition.IsNull) yield return dws.Condition;
+                if (dws.Condition is not null) yield return dws.Condition;
                 yield break;
             case ForStatement fs:
-                if (!fs.Condition.IsNull) yield return fs.Condition;
+                if (fs.Condition is not null) yield return fs.Condition;
                 yield break;
             case SwitchStatement ss:
-                if (!ss.Expression.IsNull) yield return ss.Expression;
+                if (ss.Expression is not null) yield return ss.Expression;
                 yield break;
         }
     }
@@ -559,7 +559,7 @@ public static class InlinedCallReconstructor
 
     private static IEnumerable<BlockStatement> CollectBranchBlocks(Statement s)
     {
-        if (s.IsNull) yield break;
+        if (s is null) yield break;
         if (s is BlockStatement b) { yield return b; yield break; }
         if (s is IfElseStatement nestedIf)
         {
@@ -577,7 +577,7 @@ public static class InlinedCallReconstructor
             case VariableDeclarationStatement { Variables.Count: 1 } vds
                 when vds.Variables.Single() is var v:
                 InvalidateAliasesReferencing(liveAliases, v.Name);
-                if (!v.Initializer.IsNull && v.Initializer is not DefaultValueExpression
+                if (v.Initializer is not null && v.Initializer is not DefaultValueExpression
                     && !(vds.Type is ComposedType { HasRefSpecifier: true })
                     && !HasSideEffects(v.Initializer))
                 {
@@ -752,7 +752,7 @@ public static class InlinedCallReconstructor
                 // First: try matching single-if trailing conjunct split (`if (A && !bullySeen) { body }` -> `if (A) { TargetBully(); }`)
                 for (var i = 0; i < stmts.Count; i++)
                 {
-                    if (stmts[i] is IfElseStatement { FalseStatement.IsNull: true } ifs
+                    if (stmts[i] is IfElseStatement { FalseStatement: null } ifs
                         && TrySplitIfTailConjunctMatch(ifs, templates, caller, aliases, stmts, i, out var rewrittenIf))
                     {
                         ifs.ReplaceWith(rewrittenIf);
@@ -830,7 +830,7 @@ public static class InlinedCallReconstructor
         foreach (var tmpl in templates)
         {
             if (IsSameCallee(tmpl, caller) || tmpl.Statements.Count != 1) continue;
-            if (tmpl.Statements[0] is not IfElseStatement { FalseStatement.IsNull: true }) continue;
+            if (tmpl.Statements[0] is not IfElseStatement { FalseStatement: null }) continue;
 
             var bindings = new MatchBindings();
             Expression? receiver = null;
@@ -891,7 +891,7 @@ public static class InlinedCallReconstructor
             // to the caller's body. It must stay out of the removed range whenever something after the run reads it,
             // even when the template's own first statement is a declaration (the callee's local of the same shape).
             if (stmts[cIdx] is VariableDeclarationStatement { Variables.Count: 1 } defaultDecl
-                && defaultDecl.Variables.Single() is { Initializer: DefaultValueExpression } or { Initializer.IsNull: true })
+                && defaultDecl.Variables.Single() is { Initializer: DefaultValueExpression } or { Initializer: null })
             {
                 candidatePreservedDecls.Add(defaultDecl);
                 cIdx++;
@@ -963,7 +963,7 @@ public static class InlinedCallReconstructor
 
             // Handle `T v = (lhs = rhs);` where caller aliases an embedded assignment (`float num = (baldiScript.baldiAnger = value + ...)`).
             if (stmts[cIdx] is VariableDeclarationStatement { Variables.Count: 1 } embeddedVd
-                && embeddedVd.Variables.Single() is { Initializer: { IsNull: false } rawInit } embeddedVar
+                && embeddedVd.Variables.Single() is { Initializer: {} rawInit } embeddedVar
                 && Unparen(rawInit) is AssignmentExpression { Operator: AssignmentOperatorType.Assign } embeddedAssign)
             {
                 var embBindings = bindings.Clone();
@@ -1098,7 +1098,7 @@ public static class InlinedCallReconstructor
         rhs = null!;
 
         if (stmts[idx] is VariableDeclarationStatement { Variables.Count: 1 } vds
-            && vds.Variables.Single() is { Initializer: { IsNull: false } init } v
+            && vds.Variables.Single() is { Initializer: {} init } v
             && !HasSideEffects(init)
             && !(vds.Type is ComposedType { HasRefSpecifier: true }))
         {
@@ -1205,8 +1205,8 @@ public static class InlinedCallReconstructor
                 var tv = tvd.Variables.Single();
                 var cv = cvd.Variables.Single();
                 ctx.Bindings.LocalRenames[tv.Name] = cv.Name;
-                if (tv.Initializer.IsNull != cv.Initializer.IsNull) return false;
-                return tv.Initializer.IsNull || MatchExpr(tv.Initializer, cv.Initializer, ctx.Template, ctx.Caller, ctx.Aliases, ctx.Bindings, ref receiver, ref recvThis);
+                if (tv.Initializer is null != cv.Initializer is null) return false;
+                return tv.Initializer is null || MatchExpr(tv.Initializer, cv.Initializer, ctx.Template, ctx.Caller, ctx.Aliases, ctx.Bindings, ref receiver, ref recvThis);
 
             case (VariableDeclarationStatement tvd, ExpressionStatement
             {
@@ -1214,7 +1214,7 @@ public static class InlinedCallReconstructor
             })
                 when tvd.Variables.Count == 1 && ctx.Caller.CallerLocalAndParamNames.Contains(cvId.Identifier):
                 var tv2 = tvd.Variables.Single();
-                if (tv2.Initializer.IsNull) return false;
+                if (tv2.Initializer is null) return false;
                 ctx.Bindings.LocalRenames[tv2.Name] = cvId.Identifier;
                 ctx.HoistedMatchedLocals?.Add(cvId.Identifier);
                 return MatchExpr(tv2.Initializer, cInit, ctx.Template, ctx.Caller, ctx.Aliases, ctx.Bindings, ref receiver, ref recvThis);
@@ -1223,8 +1223,8 @@ public static class InlinedCallReconstructor
                 return MatchBlock(tb, cb, ctx, ref receiver, ref recvThis);
 
             case (ReturnStatement tr, ReturnStatement cr):
-                if (tr.Expression.IsNull != cr.Expression.IsNull) return false;
-                return tr.Expression.IsNull || MatchExpr(tr.Expression, cr.Expression, ctx.Template, ctx.Caller, ctx.Aliases, ctx.Bindings, ref receiver, ref recvThis);
+                if (tr.Expression is null != cr.Expression is null) return false;
+                return tr.Expression is null || MatchExpr(tr.Expression, cr.Expression, ctx.Template, ctx.Caller, ctx.Aliases, ctx.Bindings, ref receiver, ref recvThis);
 
             default:
                 return false;
@@ -1252,9 +1252,9 @@ public static class InlinedCallReconstructor
         receiver = saveRecv;
         recvThis = saveRecvThis;
 
-        if (tif.FalseStatement.IsNull && cif.FalseStatement.IsNull
+        if (tif.FalseStatement is null && cif.FalseStatement is null
             && Unparen(tif.Condition) is BinaryOperatorExpression { Operator: BinaryOperatorType.ConditionalAnd } tAnd
-            && UnwrapSingleStmt(cif.TrueStatement) is IfElseStatement { FalseStatement.IsNull: true } nestedCif)
+            && UnwrapSingleStmt(cif.TrueStatement) is IfElseStatement { FalseStatement: null } nestedCif)
         {
             var tConjuncts = new List<Expression>();
             FlattenLogicChain(tAnd, BinaryOperatorType.ConditionalAnd, tConjuncts);
@@ -1280,7 +1280,7 @@ public static class InlinedCallReconstructor
         while (true)
         {
             FlattenLogicChain(cur.Condition, BinaryOperatorType.ConditionalAnd, conjuncts);
-            if (cur.FalseStatement.IsNull && UnwrapSingleStmt(cur.TrueStatement) is IfElseStatement inner && inner.FalseStatement.IsNull)
+            if (cur.FalseStatement is null && UnwrapSingleStmt(cur.TrueStatement) is IfElseStatement inner && inner.FalseStatement is null)
             {
                 cur = inner;
                 continue;
@@ -1307,8 +1307,8 @@ public static class InlinedCallReconstructor
 
     private static bool MatchStatementBranch(Statement tBranch, Statement cBranch, MatchContext ctx, ref Expression? receiver, ref bool recvThis)
     {
-        if (tBranch.IsNull && cBranch.IsNull) return true;
-        if (tBranch.IsNull || cBranch.IsNull) return false;
+        if (tBranch is null && cBranch is null) return true;
+        if (tBranch is null || cBranch is null) return false;
         var tb = tBranch is BlockStatement blkT ? blkT : new BlockStatement { Statements = { (Statement)tBranch.Clone() } };
         var cb = cBranch is BlockStatement blkC ? blkC : new BlockStatement { Statements = { (Statement)cBranch.Clone() } };
         return MatchBlock(tb, cb, ctx, ref receiver, ref recvThis);
@@ -2197,7 +2197,7 @@ public static class InlinedCallReconstructor
         foreach (var s in block.Statements)
         {
             if (s is VariableDeclarationStatement { Variables.Count: 1 } vd
-                && vd.Variables.Single() is { Initializer: { IsNull: false } init } v
+                && vd.Variables.Single() is { Initializer: {} init } v
                 && init is not DefaultValueExpression
                 && !mutatedVars.Contains(v.Name)
                 && !(vd.Type is ComposedType { HasRefSpecifier: true })
@@ -2234,7 +2234,7 @@ public static class InlinedCallReconstructor
                 cur = nextIf;
                 continue;
             }
-            if (!cur.FalseStatement.IsNull && CollectDirectAssignsIfNotTerminating(cur.FalseStatement, out var fbMap))
+            if (cur.FalseStatement is not null && CollectDirectAssignsIfNotTerminating(cur.FalseStatement, out var fbMap))
                 branchMaps.Add(fbMap);
             break;
         }

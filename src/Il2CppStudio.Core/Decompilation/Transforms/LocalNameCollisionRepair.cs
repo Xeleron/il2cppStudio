@@ -18,7 +18,7 @@ public static class LocalNameCollisionRepair
         foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
         {
             var body = GetEntityBody(entity);
-            if (body.IsNull || !AstWalk.IsAttachedTo(body, tree)) continue;
+            if (body is null || !AstWalk.IsAttachedTo(body, tree)) continue;
 
             var typeNames = CollectTypeNamesInScope(body);
             if (typeNames.Count == 0) continue;
@@ -74,7 +74,7 @@ public static class LocalNameCollisionRepair
         foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
         {
             var body = GetEntityBody(entity);
-            if (body.IsNull || !AstWalk.IsAttachedTo(body, tree)) continue;
+            if (body is null || !AstWalk.IsAttachedTo(body, tree)) continue;
 
             var parameters = entity switch
             {
@@ -96,7 +96,7 @@ public static class LocalNameCollisionRepair
                     if (!parameterTypes.TryGetValue(variable.Name, out var parameterType)) continue;
                     if (declaration.Type.ToString() != parameterType) continue;
 
-                    if (variable.Initializer.IsNull || variable.Initializer is DefaultValueExpression)
+                    if (variable.Initializer is null || variable.Initializer is DefaultValueExpression)
                     {
                         declaration.Remove();
                     }
@@ -124,7 +124,7 @@ public static class LocalNameCollisionRepair
                     {
                         if (covering.Type == declType)
                         {
-                            if (variable.Initializer.IsNull || variable.Initializer is DefaultValueExpression)
+                            if (variable.Initializer is null || variable.Initializer is DefaultValueExpression)
                                 declaration.Remove();
                             else
                                 declaration.ReplaceWith(new ExpressionStatement(new AssignmentExpression(
@@ -231,10 +231,10 @@ public static class LocalNameCollisionRepair
         {
             switch (n)
             {
-                case SimpleType st when st.Identifier.Length > 0:
+                case SimpleType st when !string.IsNullOrEmpty(st.Identifier):
                     names.Add(st.Identifier);
                     break;
-                case MemberType mt when mt.MemberName.Length > 0:
+                case MemberType mt when !string.IsNullOrEmpty(mt.MemberName):
                     names.Add(mt.MemberName);
                     break;
             }
@@ -271,6 +271,6 @@ public static class LocalNameCollisionRepair
         Accessor a => a.Body,
         OperatorDeclaration o => o.Body,
         DestructorDeclaration d => d.Body,
-        _ => BlockStatement.Null,
+        _ => null,
     };
 }

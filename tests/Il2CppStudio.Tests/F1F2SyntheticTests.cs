@@ -7,6 +7,7 @@ using Iced.Intel;
 using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Lifting.Runtime;
+using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Tests;
@@ -14,6 +15,23 @@ namespace Il2CppStudio.Tests;
 /// <summary>Synthetic shapes for the F1 marker/layout paths and F2 internal-call scan guards and fallbacks.</summary>
 public sealed class F1F2SyntheticTests
 {
+    [Fact]
+    public void ObjectAllocationKeepsExternalCompilerGeneratedNestedTypeOpaque()
+    {
+        var caller = new ModuleDefinition("Caller");
+        var dependency = new ModuleDefinition("Dependency");
+        var owner = new TypeDefinition("Sample", "Factory", TypeAttributes.Public);
+        var hidden = new TypeDefinition(null, "<Iterate>d__0", TypeAttributes.NestedPrivate);
+        var visible = new TypeDefinition(null, "NamedIterator", TypeAttributes.NestedPublic);
+        dependency.TopLevelTypes.Add(owner);
+        owner.NestedTypes.Add(hidden);
+        owner.NestedTypes.Add(visible);
+
+        Assert.False(RuntimeHelperEmitter.CanNameAllocation(hidden, caller));
+        Assert.True(RuntimeHelperEmitter.CanNameAllocation(hidden, dependency));
+        Assert.True(RuntimeHelperEmitter.CanNameAllocation(visible, caller));
+    }
+
     private sealed class TestImage(ulong imageBase, byte[] data) : IBinaryImage
     {
         private readonly List<BinarySection> _sections = [new(".text", 0, (ulong)data.Length, 0, (uint)data.Length, IsExecutable: true, IsWritable: false, IsReadable: true)];
@@ -46,7 +64,7 @@ public sealed class F1F2SyntheticTests
         return list;
     }
 
-    private static byte[] IcallSequence(bool withCacheTest = true, bool withNullTrap = true, bool withForeignEntry = false)
+    private static byte[] IcallSequence(bool withCacheTest = true, bool withNullTrap = true, int? foreignEntryOffset = null)
     {
         var buf = new byte[0x500];
         // mov rax, [rip+CacheVa]; test rax,rax; jne ready; lea rcx,[rip+SignatureVa]; call ResolverVa;
@@ -64,9 +82,9 @@ public sealed class F1F2SyntheticTests
             0xFF, 0xD0,
             0xC3,
         };
-        if (withForeignEntry) code.AddRange([0xEB, 0xFB]);
+        if (foreignEntryOffset is int offset) code.AddRange([0xEB, unchecked((byte)(offset - code.Count - 2))]);
         code.CopyTo(buf, 0);
-        System.Text.Encoding.ASCII.GetBytes("UnityEngine.Time::get_timeScale()\0").CopyTo(buf, 0x100);
+        System.Text.Encoding.ASCII.GetBytes("Demo.Clock::GetScale()\0").CopyTo(buf, 0x100);
         return buf;
     }
 
@@ -78,7 +96,7 @@ public sealed class F1F2SyntheticTests
         var instructions = Decode(IcallSequence());
         var scan = InternalCallScan.Scan(instructions, reader,
             va => va == ResolverVa ? RuntimeHelperKind.ResolveInternalCall : RuntimeHelperKind.Unknown,
-            signature => signature == "UnityEngine.Time::get_timeScale()" ? 42 : -1, 8);
+            signature => signature == "Demo.Clock::GetScale()" ? 42 : -1, 8);
 
         Assert.Equal(42, scan.CacheGlobals[CacheVa]);
         Assert.Equal(42, scan.CacheCalls[BaseVa + 0x28]);
@@ -89,16 +107,119 @@ public sealed class F1F2SyntheticTests
         Assert.DoesNotContain(8, scan.PreElided);
     }
 
-    [Fact]
-    public void InternalCallScan_DoesNotNarrowCallWithForeignEntry()
+    [Theory]
+    [InlineData(0x0C)]
+    [InlineData(0x28)]
+    public void InternalCallScan_DoesNotNarrowCallOrElideGuardWithForeignEntry(int offset)
     {
-        var code = IcallSequence(withForeignEntry: true);
+        var code = IcallSequence(foreignEntryOffset: offset);
         using var img = new TestImage(BaseVa, code);
         var scan = InternalCallScan.Scan(Decode(code), new VirtualReader(img),
             va => va == ResolverVa ? RuntimeHelperKind.ResolveInternalCall : RuntimeHelperKind.Unknown,
             _ => 42, 8);
 
         Assert.Empty(scan.CacheCalls);
+        Assert.Empty(scan.PreElided);
+        Assert.Equal(0, scan.ElidedGuards);
+    }
+
+    [Fact]
+    public void RgctxMethodOrigin_RequiresSameMethodAndClassAndInflatesMethodParameters()
+    {
+        var module = new ModuleDefinition("GenericOrigin", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var owner = new Il2CppGenericContainer(7, 1, 1, 0);
+        var target = new Il2CppMethodSpecRecord(7, 0, 1);
+        var origin = new Il2CppMethodSpecRecord(7, 0, 2);
+        GenericInstanceMethodSignature? Read(int index) => index switch
+        {
+            0 => new GenericInstanceMethodSignature([module.CorLibTypeFactory.Int32]),
+            1 => new GenericInstanceMethodSignature([new GenericParameterSignature(GenericParameterType.Method, 0)]),
+            2 => new GenericInstanceMethodSignature([module.CorLibTypeFactory.String]),
+            _ => null,
+        };
+
+        Assert.True(MemoryResolver.CanUseMethodOrigin(target, origin, owner, Read));
+        Assert.False(MemoryResolver.CanUseMethodOrigin(target, origin with { MethodInstIndex = -1 }, owner, Read));
+        Assert.False(MemoryResolver.CanUseMethodOrigin(target, origin with { MethodDefinitionIndex = 8 }, owner, Read));
+        Assert.False(MemoryResolver.CanUseMethodOrigin(target, origin with { ClassInstIndex = 2 }, owner, Read));
+        Assert.False(MemoryResolver.CanUseMethodOrigin(target with { MethodInstIndex = 0 }, origin, owner, Read));
+    }
+
+    [Fact]
+    public void RgctxSlotArguments_AreClosedInTheOriginsTwoSeparateScopes()
+    {
+        var module = new ModuleDefinition("GenericOrigin", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var classArg = new GenericParameterSignature(GenericParameterType.Type, 0);
+        var methodArg = new GenericParameterSignature(GenericParameterType.Method, 1);
+        TypeSignature[] slot = [methodArg, classArg.MakeSzArrayType(), corlib.Boolean];
+        var classContext = new GenericInstanceMethodSignature([corlib.String]);
+        var methodContext = new GenericInstanceMethodSignature([corlib.Int32, corlib.Int64]);
+        var closed = Assert.IsType<TypeSignature[]>(MemoryResolver.CloseRgctxArguments(slot, classContext, methodContext));
+        Assert.True(closed.SequenceEqual([corlib.Int64, corlib.String.MakeSzArrayType(), corlib.Boolean], SignatureComparer.Default));
+        Assert.Null(MemoryResolver.CloseRgctxArguments(slot, null, methodContext));
+        Assert.Null(MemoryResolver.CloseRgctxArguments(slot, classContext, new GenericInstanceMethodSignature([corlib.Int32])));
+        Assert.Null(MemoryResolver.CloseRgctxArguments(slot, new GenericInstanceMethodSignature([corlib.Object]), methodContext));
+        Assert.Null(MemoryResolver.CloseRgctxArguments([methodArg, corlib.Object], classContext, methodContext));
+        Assert.Null(MemoryResolver.CloseRgctxArguments(slot, classContext, new GenericInstanceMethodSignature([corlib.Int32, methodArg])));
+    }
+
+    [Fact]
+    public void NestedRgctxSlotArguments_UseCallerClassParametersWithoutReinterpretingTheirIndices()
+    {
+        var module = new ModuleDefinition("GenericOrigin", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var callerType = new GenericParameterSignature(GenericParameterType.Type, 0);
+        var callerVector = callerType.MakeSzArrayType();
+        var helperType = new GenericParameterSignature(GenericParameterType.Type, 0);
+        var helperMethod = new GenericParameterSignature(GenericParameterType.Method, 1);
+        var classContext = new GenericInstanceMethodSignature([callerVector]);
+        var methodContext = new GenericInstanceMethodSignature([module.CorLibTypeFactory.Int64, callerType]);
+
+        var closed = Assert.IsType<TypeSignature[]>(MemoryResolver.CloseRgctxArguments([helperMethod, helperType],
+            classContext, methodContext, allowCallerParameters: true));
+        Assert.True(closed.SequenceEqual([callerType, callerVector], SignatureComparer.Default));
+        Assert.Null(MemoryResolver.CloseRgctxArguments([helperMethod, helperType], classContext, null, allowCallerParameters: true));
+        Assert.Null(MemoryResolver.CloseRgctxArguments([helperType],
+            new GenericInstanceMethodSignature([module.CorLibTypeFactory.Object.MakeSzArrayType()]), null, allowCallerParameters: true));
+    }
+
+    [Fact]
+    public void RgctxClassScope_RequiresTheActualEntryMethodInfoAndExactCallerType()
+    {
+        var entry = new MarkerExpr(MarkerKind.MethodInfo, 4, "method") { IsEntryMethodInfo = true };
+        var observed = new MarkerExpr(MarkerKind.MethodInfo, 4, "method");
+        var scope = new MarkerExpr(MarkerKind.RgctxData, 3, "scope") { Origin = entry };
+        Assert.True(MemoryResolver.IsEntryClassRgctx(scope, 3));
+        Assert.False(MemoryResolver.IsEntryClassRgctx(scope, 2));
+        Assert.False(MemoryResolver.IsEntryClassRgctx(new MarkerExpr(MarkerKind.RgctxData, 3, "scope") { Origin = observed }, 3));
+    }
+
+    [Fact]
+    public void RgctxClassScope_UsesRegisteredClassOwnerButNotMethodArguments()
+    {
+        var module = new ModuleDefinition("GenericOrigin", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var spec = new Il2CppMethodSpecRecord(0, 7, 9);
+        Il2CppMethodDefinition[] methods = [new Il2CppMethodDefinition { DeclaringType = 3 }];
+        var usage = new MetadataUsage(BaseVa, MetadataUsageKind.MethodRef, 0);
+        var origin = new MarkerExpr(MarkerKind.MethodInfo, 0, "method", usage: usage);
+        var scope = new MarkerExpr(MarkerKind.RgctxData, 3, "scope") { Origin = origin };
+
+        Assert.Equal((3, spec), MemoryResolver.ReadRegisteredClassRgctxOrigin(scope, [spec], methods));
+        Assert.Null(MemoryResolver.ReadRegisteredClassRgctxOrigin(scope, [spec with { ClassInstIndex = -1 }], methods));
+        Assert.Null(MemoryResolver.ReadRegisteredClassRgctxOrigin(scope, [spec with { MethodDefinitionIndex = 1 }], methods));
+        Assert.Null(MemoryResolver.ReadRegisteredClassRgctxOrigin(scope, [spec], [methods[0] with { DeclaringType = 2 }]));
+        var derived = new MarkerExpr(MarkerKind.MethodInfo, 0, "derived", usage: usage with { Va = 0 });
+        Assert.Null(MemoryResolver.ReadRegisteredClassRgctxOrigin(
+            new MarkerExpr(MarkerKind.RgctxData, 3, "scope") { Origin = derived }, [spec], methods));
+        Assert.Null(MemoryResolver.ReadRegisteredClassRgctxOrigin(
+            new MarkerExpr(MarkerKind.RgctxData, 3, "scope", baseExpr: origin) { Origin = origin }, [spec], methods));
+
+        var classArg = new GenericParameterSignature(GenericParameterType.Type, 0);
+        var methodArg = new GenericParameterSignature(GenericParameterType.Method, 0);
+        var classContext = new GenericInstanceMethodSignature([corlib.String]);
+        Assert.Equal([corlib.String], MemoryResolver.CloseRgctxArguments([classArg], classContext, null));
+        Assert.Null(MemoryResolver.CloseRgctxArguments([methodArg], classContext, null));
     }
 
     [Fact]
@@ -140,15 +261,21 @@ public sealed class F1F2SyntheticTests
     {
         var marker = new MarkerExpr(MarkerKind.MethodPointer, 7, "icall_7",
             usage: new MetadataUsage(0, MetadataUsageKind.MethodDef, 7));
-        Assert.True(CallDispatcher.TryReadCachedInternalCallMarker(marker, 10, 1, out var method));
+        var methods = new Il2CppMethodDefinition[10];
+        Assert.False(CallDispatcher.TryReadCachedInternalCallMarker(marker, methods, 1, out _));
+        methods[7] = methods[7] with { IFlags = 0x1000, GenericContainerIndex = -1 };
+        Assert.True(CallDispatcher.TryReadCachedInternalCallMarker(marker, methods, 1, out var method));
         Assert.Equal(7, method);
-        Assert.False(CallDispatcher.TryReadCachedInternalCallMarker(marker, 10, 7, out _));
-        Assert.False(CallDispatcher.TryReadCachedInternalCallMarker(marker, 7, 1, out _));
-        Assert.False(CallDispatcher.TryReadCachedInternalCallMarker(new ConstExpr(7, ValueKind.I8), 10, 1, out _));
+        Assert.False(CallDispatcher.TryReadCachedInternalCallMarker(marker, methods, 7, out _));
+        Assert.False(CallDispatcher.TryReadCachedInternalCallMarker(marker, methods.AsSpan(0, 7), 1, out _));
+        Assert.False(CallDispatcher.TryReadCachedInternalCallMarker(new ConstExpr(7, ValueKind.I8), methods, 1, out _));
+        var metadata = new MarkerExpr(MarkerKind.MethodInfo, marker.Index, "info", usage: marker.Usage);
+        var metadataPointer = new MarkerExpr(MarkerKind.MethodPointer, marker.Index, "pointer", metadata, metadata.Usage);
+        Assert.False(CallDispatcher.TryReadCachedInternalCallMarker(metadataPointer, methods, 1, out _));
         var methodRef = new MarkerExpr(MarkerKind.MethodPointer, 1, "icall_spec",
             usage: new MetadataUsage(0, MetadataUsageKind.MethodRef, 1));
-        Assert.False(CallDispatcher.TryReadCachedInternalCallMarker(methodRef, 10, -1, out _));
-        Assert.False(CallDispatcher.TryReadCachedInternalCallMarker(null, 10, -1, out _));
+        Assert.False(CallDispatcher.TryReadCachedInternalCallMarker(methodRef, methods, -1, out _));
+        Assert.False(CallDispatcher.TryReadCachedInternalCallMarker(null, methods, -1, out _));
     }
 
     [Fact]
@@ -211,8 +338,12 @@ public sealed class F1F2SyntheticTests
         var mod = new ModuleDefinition("AccessibilityStub", KnownCorLibs.SystemRuntime_v8_0_0_0);
         var outer = new TypeDefinition("Demo", "Outer", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
         mod.TopLevelTypes.Add(outer);
-        var nested = new TypeDefinition(null, "Hidden", TypeAttributes.NestedPrivate | TypeAttributes.BeforeFieldInit);
-        outer.NestedTypes.Add(nested);
+        var container = new TypeDefinition("Demo", "Container", TypeAttributes.NotPublic);
+        mod.TopLevelTypes.Add(container);
+        var nested = new TypeDefinition(null, "_Data", TypeAttributes.NestedPrivate | TypeAttributes.BeforeFieldInit);
+        container.NestedTypes.Add(nested);
+        var unrelated = new TypeDefinition(null, "_Data", TypeAttributes.NestedPrivate);
+        outer.NestedTypes.Add(unrelated);
         var get = new MethodDefinition("Get", MethodAttributes.Public | MethodAttributes.Static,
             MethodSignature.CreateStatic(nested.ToTypeSignature(false)));
         outer.Methods.Add(get);
@@ -229,6 +360,8 @@ public sealed class F1F2SyntheticTests
         Il2CppStudio.Core.Lifting.StubAssemblyBuilder.WidenExposedSignatureTypes(privateOnlyMod);
 
         Assert.Equal(TypeAttributes.NestedPublic, nested.Attributes & TypeAttributes.VisibilityMask);
+        Assert.Equal(TypeAttributes.Public, container.Attributes & TypeAttributes.VisibilityMask);
+        Assert.Equal(TypeAttributes.NestedPrivate, unrelated.Attributes & TypeAttributes.VisibilityMask);
         Assert.Equal(TypeAttributes.NestedPrivate, privateNested.Attributes & TypeAttributes.VisibilityMask);
     }
 

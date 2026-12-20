@@ -16,7 +16,7 @@ public static class SelfAliasAndTailSink
     {
         AstWalk.Visit<MethodDeclaration>(tree, static m =>
         {
-            if (m.Body.IsNull) return;
+            if (m.Body is null) return;
             RemoveSelfAliases(m.Body);
             RemoveRefLocals(m.Body);
             RemoveZeroObjectLocals(m.Body);
@@ -78,7 +78,7 @@ public static class SelfAliasAndTailSink
             if (d.Variables.Count == 1 && d.Type is PrimitiveType { Keyword: "int" or "long" })
             {
                 var init = d.Variables.Single().Initializer;
-                if (init.IsNull || init is DefaultValueExpression or PrimitiveExpression { Value: 0 or 0L })
+                if (init is null || init is DefaultValueExpression or PrimitiveExpression { Value: 0 or 0L })
                     (cands ??= []).Add(d);
             }
         });
@@ -158,7 +158,7 @@ public static class SelfAliasAndTailSink
             if (d.Variables.Count == 1)
             {
                 var init = d.Variables.Single().Initializer;
-                if (init.IsNull || init is DefaultValueExpression or ThisReferenceExpression)
+                if (init is null || init is DefaultValueExpression or ThisReferenceExpression)
                     (cands ??= []).Add(d);
             }
         });
@@ -219,9 +219,9 @@ public static class SelfAliasAndTailSink
                 if (cur.TrueStatement is not BlockStatement tb) { chain.Clear(); break; }
                 chain.Add(tb);
                 if (cur.FalseStatement is IfElseStatement next) { cur = next; continue; }
-                if (cur.FalseStatement is BlockStatement { Statements.Count: 1 } eb && eb.Statements.Single() is ReturnStatement { Expression.IsNull: true })
+                if (cur.FalseStatement is BlockStatement { Statements.Count: 1 } eb && eb.Statements.Single() is ReturnStatement { Expression: null })
                 {
-                    cur.FalseStatement = Statement.Null;
+                    cur.FalseStatement = null;
                     foreach (var b in chain) b.Statements.Add(tail.Clone());
                     tail.Remove();
                 }

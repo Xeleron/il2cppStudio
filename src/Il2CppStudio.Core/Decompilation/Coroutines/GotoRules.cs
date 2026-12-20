@@ -31,7 +31,7 @@ public static class GotoRules
                 || DeclaresEscapingLocal(body, segment)) continue;
 
             var site = jumps[0];
-            foreach (var s in segment) site.Parent!.InsertChildBefore(site, s.Detach(), BlockStatement.StatementRole);
+            foreach (var s in segment) ((BlockStatement)site.Parent!).Statements.InsertBefore(site, s.Detach());
             site.Remove();
             label.Remove();
             return true;

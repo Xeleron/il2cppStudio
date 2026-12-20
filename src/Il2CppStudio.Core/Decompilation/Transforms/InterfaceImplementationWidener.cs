@@ -141,9 +141,9 @@ public static class InterfaceImplementationWidener
 
     private static bool HasExplicitInterface(EntityDeclaration decl) => decl switch
     {
-        MethodDeclaration m => !m.PrivateImplementationType.IsNull,
-        PropertyDeclaration p => !p.PrivateImplementationType.IsNull,
-        IndexerDeclaration i => !i.PrivateImplementationType.IsNull,
+        MethodDeclaration m => m.PrivateImplementationType is not null,
+        PropertyDeclaration p => p.PrivateImplementationType is not null,
+        IndexerDeclaration i => i.PrivateImplementationType is not null,
         _ => false,
     };
 }

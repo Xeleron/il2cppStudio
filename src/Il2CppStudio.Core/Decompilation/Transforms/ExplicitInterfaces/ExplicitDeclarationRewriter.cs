@@ -12,7 +12,7 @@ internal static class ExplicitDeclarationRewriter
         foreach (var (member, rawIface, name) in declarations)
         {
             var iface = ExplicitMemberNames.StripExternAlias(rawIface);
-            if (member is MethodDeclaration { PrivateImplementationType.IsNull: false } or PropertyDeclaration { PrivateImplementationType.IsNull: false }) continue;
+            if (member is MethodDeclaration { PrivateImplementationType: not null } or PropertyDeclaration { PrivateImplementationType: not null }) continue;
             // An explicit indexer has no C# property form in the reference stub (a parameterised property cannot be
             // declared), so the decompiler drops its parameters and `T IList<T>.Item` names a member the interface does
             // not have (CS0539). Restore the real member from metadata, parameters included.
@@ -46,16 +46,16 @@ internal static class ExplicitDeclarationRewriter
                 var parentMembers = (m.Parent as TypeDeclaration)?.Members;
                 var existing = parentMembers?.FirstOrDefault(p => p switch
                 {
-                    PropertyDeclaration pd => pd.Name == propName && !pd.PrivateImplementationType.IsNull && ExplicitMemberNames.SameType(pd.PrivateImplementationType, iface),
-                    IndexerDeclaration id => id.Name == propName && !id.PrivateImplementationType.IsNull && ExplicitMemberNames.SameType(id.PrivateImplementationType, iface),
+                    PropertyDeclaration pd => pd.Name == propName && pd.PrivateImplementationType is not null && ExplicitMemberNames.SameType(pd.PrivateImplementationType, iface),
+                    IndexerDeclaration id => id.Name == propName && id.PrivateImplementationType is not null && ExplicitMemberNames.SameType(id.PrivateImplementationType, iface),
                     _ => false,
                 });
                 if (indexParams.Length > 0)
                 {
                     if (existing is IndexerDeclaration idx)
                     {
-                        if (isGetter && idx.Getter.IsNull) idx.Getter = acc;
-                        else if (!isGetter && idx.Setter.IsNull) idx.Setter = acc;
+                        if (isGetter && idx.Getter is null) idx.Getter = acc;
+                        else if (!isGetter && idx.Setter is null) idx.Setter = acc;
                         m.Remove();
                         continue;
                     }
@@ -71,8 +71,8 @@ internal static class ExplicitDeclarationRewriter
                 }
                 if (existing is PropertyDeclaration prop)
                 {
-                    if (isGetter && prop.Getter.IsNull) prop.Getter = acc;
-                    else if (!isGetter && prop.Setter.IsNull) prop.Setter = acc;
+                    if (isGetter && prop.Getter is null) prop.Getter = acc;
+                    else if (!isGetter && prop.Setter is null) prop.Setter = acc;
                     m.Remove();
                     continue;
                 }

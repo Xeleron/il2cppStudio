@@ -51,32 +51,35 @@ public sealed class TypeNameService(GlobalMetadata md, MetadataModel model, Il2C
         return name;
     }
 
-    private string CSharpNameCore(Il2CppTypeRecord t, int depth)
+    internal string QualifiedCSharpName(Il2CppTypeRecord type) =>
+        CSharpNameCore(type, 0, qualified: true) + (type.ByRef ? "&" : "");
+
+    private string CSharpNameCore(Il2CppTypeRecord t, int depth, bool qualified = false)
     {
         if (depth > 16 || reg is null) return "?";
         if (CSharpPrimitives.TryGetValue(t.Type, out var p)) return p;
         switch (t.Type)
         {
             case Il2CppTypeEnum.Class or Il2CppTypeEnum.ValueType:
-                return TypeDefName(reg.TypeDefIndexOf(t), includeNamespace: false);
+                return TypeDefName(reg.TypeDefIndexOf(t), includeNamespace: qualified);
             case Il2CppTypeEnum.Var or Il2CppTypeEnum.MVar:
                 return GenericParameterName(reg.GenericParameterIndexOf(t));
             case Il2CppTypeEnum.SzArray:
-                return CSharpNameCore(reg.GetTypeAt(t.Data), depth + 1) + "[]";
+                return CSharpNameCore(reg.GetTypeAt(t.Data), depth + 1, qualified) + "[]";
             case Il2CppTypeEnum.Ptr:
-                return CSharpNameCore(reg.GetTypeAt(t.Data), depth + 1) + "*";
+                return CSharpNameCore(reg.GetTypeAt(t.Data), depth + 1, qualified) + "*";
             case Il2CppTypeEnum.Array:
             {
                 var a = reg.ReadArrayType(t.Data);
-                return CSharpNameCore(reg.GetTypeAt(a.ElementTypeVa), depth + 1) + "[" + new string(',', Math.Max(0, a.Rank - 1)) + "]";
+                return CSharpNameCore(reg.GetTypeAt(a.ElementTypeVa), depth + 1, qualified) + "[" + new string(',', Math.Max(0, a.Rank - 1)) + "]";
             }
             case Il2CppTypeEnum.GenericInst:
             {
                 var gc = reg.ReadGenericClass(t.Data);
                 var def = reg.GetTypeAt(gc.TypeVa);
-                var baseName = StripArity(CSharpNameCore(def, depth + 1));
+                var baseName = StripArity(CSharpNameCore(def, depth + 1, qualified));
                 var inst = reg.ReadGenericInst(gc.ClassInstVa);
-                return $"{baseName}<{string.Join(", ", inst.TypeArgVas.Select(a => CSharpNameCore(reg.GetTypeAt(a), depth + 1)))}>";
+                return $"{baseName}<{string.Join(", ", inst.TypeArgVas.Select(a => CSharpNameCore(reg.GetTypeAt(a), depth + 1, qualified)))}>";
             }
             default:
                 return $"/*{t.Type}*/object";

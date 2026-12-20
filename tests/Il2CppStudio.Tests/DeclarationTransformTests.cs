@@ -205,7 +205,7 @@ public sealed class DeclarationTransformTests
         {
             Arguments = { new PrimitiveExpression(2) },
         };
-        call.Target.AddChild(new MemberType(new PrimitiveType("string"), "TrimType"), Roles.TypeArgument);
+        call.Target.AddChild(new MemberType(new PrimitiveType("string"), "TrimType"), Slots.TypeArgument);
         var tree = Tree(Statement(call));
 
         KeywordNestedTypeQualification.Apply(tree);

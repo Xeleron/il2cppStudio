@@ -520,6 +520,27 @@ public sealed class TransformHelperTests
     }
 
     [Fact]
+    public void WhileConditionRestorer_PreservesMutationAfterAnUnrelatedDeclaration()
+    {
+        var counter = new VariableDeclarationStatement(new PrimitiveType("int"), "index", new PrimitiveExpression(0));
+        var condition = new BinaryOperatorExpression(new IdentifierExpression("index"), BinaryOperatorType.LessThan,
+            new IdentifierExpression("limit"));
+        var body = new BlockStatement
+        {
+            new VariableDeclarationStatement(new PrimitiveType("int"), "other", new IdentifierExpression("first")),
+            new ExpressionStatement(new UnaryOperatorExpression(UnaryOperatorType.PostIncrement, new IdentifierExpression("index"))),
+        };
+        var tree = Tree(new BlockStatement { counter, new WhileStatement(condition, body) });
+
+        WhileConditionRestorer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("int index = 0;", output);
+        Assert.Contains("while (index < limit)", output);
+        Assert.Contains("index++;", output);
+    }
+
+    [Fact]
     public void WhileConditionRestorer_DoesNotInlineIntoShadowingLambdaParameter()
     {
         var lambda = new LambdaExpression
@@ -538,6 +559,75 @@ public sealed class TransformHelperTests
         var output = Render(tree);
         Assert.Contains("value ? 1 : 0", output);
         Assert.DoesNotContain("1 ? 1 : 0", output);
+    }
+
+    [Fact]
+    public void WhileConditionRestorer_RespectsUsingAndSwitchDeclarations()
+    {
+        ExpressionStatement Use() => new(new InvocationExpression(new IdentifierExpression("Work"), new IdentifierExpression("value")));
+        var usingUse = Use();
+        var switchUse = Use();
+        var outerUse = Use();
+        var tree = Tree(new BlockStatement
+        {
+            new VariableDeclarationStatement(new PrimitiveType("int"), "value", new PrimitiveExpression(42)),
+            new BlockStatement
+            {
+                new UsingStatement
+                {
+                    ResourceAcquisition = new VariableDeclarationStatement(new SimpleType("Resource"), "value", new IdentifierExpression("resource")),
+                    EmbeddedStatement = new EmptyStatement(),
+                    IsEnhanced = true,
+                },
+                usingUse,
+            },
+            new SwitchStatement
+            {
+                Expression = new IdentifierExpression("selector"),
+                SwitchSections =
+                {
+                    new SwitchSection
+                    {
+                        CaseLabels = { new CaseLabel(new PrimitiveExpression(0)) },
+                        Statements =
+                        {
+                            new VariableDeclarationStatement(new SimpleType("Other"), "value", new IdentifierExpression("other")),
+                            switchUse,
+                            new BreakStatement(),
+                        },
+                    },
+                },
+            },
+            outerUse,
+        });
+
+        Assert.True(WhileConditionRestorer.Apply(tree));
+        Assert.IsType<IdentifierExpression>(Assert.IsType<InvocationExpression>(usingUse.Expression).Arguments.Single());
+        Assert.IsType<IdentifierExpression>(Assert.IsType<InvocationExpression>(switchUse.Expression).Arguments.Single());
+        Assert.Equal(42, Assert.IsType<PrimitiveExpression>(Assert.IsType<InvocationExpression>(outerUse.Expression).Arguments.Single()).Value);
+    }
+
+    [Fact]
+    public void WhileConditionRestorer_DoesNotInlineAcrossDesignationScopes()
+    {
+        var use = new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Work"), new IdentifierExpression("value")));
+        var declaration = new DeclarationExpression
+        {
+            Type = new PrimitiveType("int"),
+            Designation = new SingleVariableDesignation { Identifier = "value" },
+        };
+        var tree = Tree(new BlockStatement
+        {
+            new VariableDeclarationStatement(new PrimitiveType("int"), "value", new PrimitiveExpression(42)),
+            new BlockStatement
+            {
+                new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Read"), new DirectionExpression(FieldDirection.Out, declaration))),
+                use,
+            },
+        });
+
+        Assert.False(WhileConditionRestorer.Apply(tree));
+        Assert.IsType<IdentifierExpression>(Assert.IsType<InvocationExpression>(use.Expression).Arguments.Single());
     }
 
     [Fact]
@@ -703,7 +793,7 @@ public sealed class TransformHelperTests
         PrimaryConstructorMerge.Apply(tree);
 
         Assert.Empty(type.PrimaryConstructorParameters);
-        Assert.True(field.Variables.Single().Initializer.IsNull);
+        Assert.True(field.Variables.Single().Initializer is null);
         Assert.Equal(2, ctor.Body.Statements.Count);
         var assignment = Assert.IsType<AssignmentExpression>(
             Assert.IsType<ExpressionStatement>(ctor.Body.Statements.First()).Expression);
@@ -896,6 +986,34 @@ public sealed class TransformHelperTests
         finally
         {
             dir.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void VectorOperatorRecognizer_PreservesAddressedTemporary(bool byReference, bool member)
+    {
+        var initializer = new IndexerExpression(new IdentifierExpression("items"), new PrimitiveExpression(0));
+        var declaration = new VariableDeclarationStatement(new SimpleType("Vector3"), "sample", initializer);
+        Expression argument = new IdentifierExpression("sample");
+        if (member) argument = new MemberReferenceExpression(argument, "x");
+        if (byReference) argument = new DirectionExpression(FieldDirection.Ref, argument);
+        var invocation = new InvocationExpression(new IdentifierExpression("Visit"), argument);
+        var tree = Tree(declaration, new ExpressionStatement(invocation));
+
+        VectorOperatorRecognizer.Apply(tree, AstWalk.ScanFlags(tree));
+
+        if (byReference)
+        {
+            Assert.NotNull(declaration.Parent);
+            Assert.Same(argument, invocation.Arguments.Single());
+        }
+        else
+        {
+            Assert.Null(declaration.Parent);
+            Assert.Same(initializer, invocation.Arguments.Single());
         }
     }
 

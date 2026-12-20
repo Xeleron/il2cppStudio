@@ -27,7 +27,7 @@ public sealed class AstAnnotator(AnnotationContext ctx, EntityMapper map)
                 IField f when f.DeclaringTypeDefinition is { } dt && map.Type(dt) is { } ftm && map.Field(f) is { } fm => FieldLine(ftm, fm),
                 _ => null,
             };
-            if (line is not null && ctx.ShowTokens) node.Parent?.InsertChildBefore(node, new Comment(" " + line), Roles.Comment);
+            if (line is not null && ctx.ShowTokens) node.AddLeadingTrivia(new Comment(" " + line, CommentType.SingleLine));
         }
     }
 
@@ -36,11 +36,11 @@ public sealed class AstAnnotator(AnnotationContext ctx, EntityMapper map)
     private string MethodLine(Metadata.MethodModel m, EntityDeclaration node)
     {
         var (rva, offset) = ctx.MethodLocation(m);
-        if (ctx.FallbackReason(m) is { } reason && node.GetChildByRole(Roles.Body) is { IsNull: false } body
+        if (ctx.FallbackReason(m) is { } reason && node.GetChild(Slots.Body) is {} body
             && body.Statements.FirstOrDefault() is ThrowStatement first)
         {
-            body.InsertChildBefore(first, new Comment($" Il2CppStudio Decompilation Fallback: throw null; emitted because {reason}" +
-                (rva != 0 ? $" (RVA 0x{rva:X8}, file offset 0x{offset:X8})." : ".")), Roles.Comment);
+            first.AddLeadingTrivia(new Comment($" Il2CppStudio Decompilation Fallback: throw null; emitted because {reason}" +
+                (rva != 0 ? $" (RVA 0x{rva:X8}, file offset 0x{offset:X8})." : "."), CommentType.SingleLine));
         }
         return Token(m.Token) + (rva != 0 ? $" RVA: 0x{rva:X8} File Offset: 0x{offset:X8}" : "");
     }

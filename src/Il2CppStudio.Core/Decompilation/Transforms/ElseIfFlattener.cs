@@ -22,8 +22,8 @@ public static class ElseIfFlattener
         var changes = 0;
         AstWalk.Visit<EntityDeclaration>(tree, e =>
         {
-            var body = e.GetChildByRole(Roles.Body);
-            if (body.IsNull) return;
+            var body = e.GetChild(Slots.Body);
+            if (body is null) return;
             var ifsList = AstWalk.Collect<IfElseStatement>(body);
             for (var i = ifsList.Count - 1; i >= 0; i--)
             {
@@ -43,7 +43,7 @@ public static class ElseIfFlattener
         if (branch is BlockStatement guarded) NormalizeGuard(guarded);
         if (branch is not BlockStatement block || block.Statements.Count < 2 || block.Statements.Last() is not IfElseStatement inner) return 0;
         var temps = block.Statements.Take(block.Statements.Count - 1).ToList();
-        if (!temps.All(t => t is VariableDeclarationStatement { Variables.Count: 1 } v && !v.Variables.Single().Initializer.IsNull)) return 0;
+        if (!temps.All(t => t is VariableDeclarationStatement { Variables.Count: 1 } v && v.Variables.Single().Initializer is not null)) return 0;
         var decls = temps.Cast<VariableDeclarationStatement>().ToList();
         if (!TempFolder.TryFold(decls, inner.Condition, body)) return 0;
         foreach (var d in decls) d.Remove();
@@ -57,7 +57,7 @@ public static class ElseIfFlattener
     private static void NormalizeGuard(BlockStatement block)
     {
         var stmts = block.Statements.ToList();
-        var g = stmts.FindIndex(s => s is IfElseStatement { FalseStatement.IsNull: true });
+        var g = stmts.FindIndex(s => s is IfElseStatement { FalseStatement: null });
         if (g < 0 || g == stmts.Count - 1 || stmts.Take(g).Any(s => s is not VariableDeclarationStatement)) return;
         var guard = (IfElseStatement)stmts[g];
         var exit = guard.TrueStatement is BlockStatement b ? b.Statements.LastOrDefault() : guard.TrueStatement;
@@ -73,7 +73,7 @@ public static class ElseIfFlattener
     /// <summary>if (!c) { chain } else { action } → if (c) { action } else chain.</summary>
     private static bool TrySwap(IfElseStatement ifs)
     {
-        if (ifs.FalseStatement.IsNull) return false;
+        if (ifs.FalseStatement is null) return false;
         var swap = IsChain(ifs.TrueStatement) && !IsChain(ifs.FalseStatement)
             || !IsChain(ifs.TrueStatement) && !IsChain(ifs.FalseStatement) && ifs.Condition is UnaryOperatorExpression { Operator: UnaryOperatorType.Not };
         if (!swap) return false;

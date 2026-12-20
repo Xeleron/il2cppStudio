@@ -181,7 +181,7 @@ public static class KeywordNestedTypeQualification
         {
             if (member.Target is not PrimitiveType primitive) continue;
             if (!KeywordToSystemType.TryGetValue(primitive.Keyword, out var systemName)) continue;
-            if (member.MemberName.Length == 0 || !char.IsUpper(member.MemberName[0])) continue;
+            if (string.IsNullOrEmpty(member.MemberName) || !char.IsUpper(member.MemberName[0])) continue;
             member.Target.ReplaceWith(new MemberType { Target = new SimpleType("System"), MemberName = systemName });
         }
     }
@@ -253,7 +253,7 @@ public static class AmbiguousTypeQualification
         foreach (var simple in AstWalk.Collect<SimpleType>(tree))
         {
             var name = simple.Identifier;
-            if (name.Length == 0 || !byName.TryGetValue(name, out var sameName)) continue;
+            if (string.IsNullOrEmpty(name) || !byName.TryGetValue(name, out var sameName)) continue;
             // A receiver that binds to an in-scope member, local or parameter is an
             // instance access, not a type reference, even when a type shares the name
             // (a property named like its own type): qualifying it is CS0120.
@@ -382,7 +382,7 @@ public static class AmbiguousTypeQualification
             foreach (var ta in simple.TypeArguments.ToList())
             {
                 ta.Detach();
-                qualified.AddChild(ta, Roles.TypeArgument);
+                qualified.AddChild(ta, Slots.TypeArgument);
             }
             simple.ReplaceWith(qualified);
         }
@@ -466,7 +466,7 @@ public static class AmbiguousTypeQualification
                 segments.Add(mt.MemberName);
                 cursor = mt.Target;
             }
-            if (cursor is not SimpleType rootSimple || rootSimple.Identifier.Length == 0) continue;
+            if (cursor is not SimpleType rootSimple || string.IsNullOrEmpty(rootSimple.Identifier)) continue;
             segments.Reverse();
             var chain = new List<string> { rootSimple.Identifier };
             chain.AddRange(segments);

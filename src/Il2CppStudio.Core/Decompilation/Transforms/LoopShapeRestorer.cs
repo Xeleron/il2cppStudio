@@ -31,7 +31,7 @@ public static class LoopShapeRestorer
                 case ExpressionStatement { Expression: AssignmentExpression { Left: IdentifierExpression { Identifier: "_" }, Right: BinaryOperatorExpression } } s:
                     discards.Add(s);
                     break;
-                case IfElseStatement ie when ie.FalseStatement.IsNull && ie.TrueStatement is BlockStatement { Statements.Count: 2 }:
+                case IfElseStatement ie when ie.FalseStatement is null && ie.TrueStatement is BlockStatement { Statements.Count: 2 }:
                     ifs.Add(ie);
                     break;
             }
@@ -63,11 +63,11 @@ public static class LoopShapeRestorer
 
     private static void TryRotatedFor(IfElseStatement ifs)
     {
-        if (!ifs.FalseStatement.IsNull || ifs.TrueStatement is not BlockStatement block || block.Statements.Count != 2) return;
+        if (ifs.FalseStatement is not null || ifs.TrueStatement is not BlockStatement block || block.Statements.Count != 2) return;
         if (block.Statements.First() is not VariableDeclarationStatement { Variables.Count: 1 } decl) return;
         if (block.Statements.Last() is not DoWhileStatement loop || loop.EmbeddedStatement is not BlockStatement body) return;
         var v = decl.Variables.Single();
-        if (v.Initializer.IsNull || body.Statements.LastOrDefault() is not ExpressionStatement step || !IsStep(step.Expression, v.Name)) return;
+        if (v.Initializer is null || body.Statements.LastOrDefault() is not ExpressionStatement step || !IsStep(step.Expression, v.Name)) return;
         if (AstWalk.HasAny<ContinueStatement>(body)) return;
         if (loop.Condition is not IdentifierExpression { Identifier: var cid } || cid != v.Name)
         {

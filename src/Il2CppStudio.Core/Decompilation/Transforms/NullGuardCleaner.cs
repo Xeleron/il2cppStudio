@@ -79,7 +79,7 @@ public static class NullGuardCleaner
                     // Pattern 1: if (x == null) { throw null; } [else { body }]
                     if (IsNullCheck(ifs.Condition, expectNotNull: false) && IsThrowNull(ifs.TrueStatement))
                     {
-                        if (ifs.FalseStatement.IsNull)
+                        if (ifs.FalseStatement is null)
                         {
                             ifs.Remove();
                             changed = true;
@@ -104,7 +104,7 @@ public static class NullGuardCleaner
 
                     // Pattern 3: if (x != null) { ... terminal or nested null-guard } ; throw null;
                     if (IsNullCheck(ifs.Condition, expectNotNull: true)
-                        && ifs.FalseStatement.IsNull
+                        && ifs.FalseStatement is null
                         && ifs.NextSibling is ThrowStatement { Expression: NullReferenceExpression } trailingThrow
                         && i + 1 == stmts.Count - 1)
                     {
@@ -153,7 +153,7 @@ public static class NullGuardCleaner
     {
         if (block.Parent is not (MethodDeclaration or ConstructorDeclaration or Accessor))
             return;
-        if (block.Statements.LastOrDefault() is ReturnStatement ret && ret.Expression.IsNull)
+        if (block.Statements.LastOrDefault() is ReturnStatement ret && ret.Expression is null)
             ret.Remove();
     }
 
@@ -190,7 +190,7 @@ public static class NullGuardCleaner
     {
         var stmts = ExtractStatements(branch);
         if (stmts.Count == 0 || stmts[^1] is not IfElseStatement nested) return false;
-        if (!nested.FalseStatement.IsNull || !IsNullCheck(nested.Condition, expectNotNull: true)) return false;
+        if (nested.FalseStatement is not null || !IsNullCheck(nested.Condition, expectNotNull: true)) return false;
         return EndsWithTerminal(nested.TrueStatement) || EndsWithNestedNullGuard(nested.TrueStatement);
     }
 
