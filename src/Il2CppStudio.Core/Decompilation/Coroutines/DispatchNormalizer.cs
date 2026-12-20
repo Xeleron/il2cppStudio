@@ -14,11 +14,12 @@ public static class DispatchNormalizer
     {
         var stmts = block.Statements.ToList();
         var k = 0;
-        while (k < stmts.Count && stmts[k] is VariableDeclarationStatement) k++;   // alias declarations at the top
+        while (k < stmts.Count && stmts[k] is VariableDeclarationStatement or EmptyStatement) k++;   // alias declarations & comment-only statements at the top
         IfElseStatement? leadIf = null;
         var ifCount = 0;
         for (; k < stmts.Count; k++)
         {
+            if (stmts[k] is EmptyStatement) continue;
             if (AliasDelta(stmts[k], aliases) is { } d) { offset += d; stmts[k].Remove(); continue; }
             if (stmts[k] is VariableDeclarationStatement vd
                 && vd.Variables.All(v => DispatchLayout.IsTrivialZeroOrNullInit(v.Initializer))) continue;

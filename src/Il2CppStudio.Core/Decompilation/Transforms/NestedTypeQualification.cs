@@ -307,7 +307,23 @@ public static class AmbiguousTypeQualification
                         candidates.Add(fullName);
                 }
             }
-            if (candidates.Count == 1) continue;
+            var shadowedEnum = false;
+            if (candidates.Count == 1)
+            {
+                if (simple.Parent is TypeReferenceExpression treCheck
+                    && treCheck.Parent is MemberReferenceExpression mrCheck
+                    && mrCheck.Target == treCheck
+                    && index.ByFullName.TryGetValue(candidates[0], out var singleModel)
+                    && singleModel.Kind == "enum"
+                    && !singleModel.Fields.Any(f => f.Name == mrCheck.MemberName))
+                {
+                    shadowedEnum = true;
+                }
+                else
+                {
+                    continue;
+                }
+            }
             var resolved = simple.Annotation<TypeResolveResult>()?.Type?.GetDefinition()
                 ?? (simple.Parent as TypeReferenceExpression)?.Annotation<TypeResolveResult>()?.Type?.GetDefinition();
             string? resolvedFullName = resolved?.FullName;
@@ -360,7 +376,17 @@ public static class AmbiguousTypeQualification
             if (preferred is not null) resolvedFullName = preferred;
             if (resolvedFullName is null || resolved?.DeclaringTypeDefinition is not null) continue;
             string[] segments;
-            if (candidates.Count == 0)
+            if (shadowedEnum && !candidates.Contains(resolvedFullName))
+            {
+                var resolvedNs = resolvedFullName.Length == name.Length
+                    ? ""
+                    : resolvedFullName[..^(name.Length + 1)];
+                if (resolvedNs.Length == 0) continue;
+                segments = enclosing.Length > 0 && resolvedNs.StartsWith(enclosing + ".", StringComparison.Ordinal)
+                    ? resolvedNs[(enclosing.Length + 1)..].Split('.').Concat([name]).ToArray()
+                    : resolvedNs.Split('.').Concat([name]).ToArray();
+            }
+            else if (candidates.Count == 0)
             {
                 // No in-scope candidate: the simple name does not bind at all (CS0103)
                 // unless the resolved type is the unique same-named model type, in
@@ -382,7 +408,8 @@ public static class AmbiguousTypeQualification
             foreach (var ta in simple.TypeArguments.ToList())
             {
                 ta.Detach();
-                qualified.AddChild(ta, Slots.TypeArgument);
+                if (qualified is MemberType mt) mt.TypeArguments.Add(ta);
+                else if (qualified is SimpleType st) st.TypeArguments.Add(ta);
             }
             simple.ReplaceWith(qualified);
         }
@@ -398,7 +425,10 @@ public static class AmbiguousTypeQualification
             var idName = idExpr.Identifier;
             if (idName.Length == 0 || !byName.TryGetValue(idName, out var sameNamed)) continue;
             if (IsValueBoundName(mr, idName, model, declaringTypeFullName, scopeNames)) continue;
-            if (sameNamed.Any(t => scope.Contains(t.Namespace))) continue;
+            var inScope = sameNamed.Where(t => scope.Contains(t.Namespace)).ToList();
+            if (inScope.Count == 1
+                && (inScope[0].Kind != "enum" || inScope[0].Fields.Any(f => f.Name == mr.MemberName)))
+                continue;
             var declaring = sameNamed
                 .Where(t => t.Fields.Any(f => f.Name == mr.MemberName)
                     || t.Properties.Any(p => p.Name == mr.MemberName)

@@ -86,7 +86,7 @@ public static class InlinedCallReconstructor
         });
         AstWalk.Visit<VariableDeclarationStatement>(tree, vd =>
         {
-            var t = vd.Type.Annotation<TypeResolveResult>()?.Type ?? vd.Variables.FirstOrDefault()?.Initializer.Annotation<ResolveResult>()?.Type;
+            var t = vd.Type.Annotation<TypeResolveResult>()?.Type ?? vd.Variables.FirstOrDefault()?.Initializer?.Annotation<ResolveResult>()?.Type;
             if (t is not null)
                 AddSameAssemblyType(t, curModule, referencedTypes);
         });
@@ -186,8 +186,8 @@ public static class InlinedCallReconstructor
                     {
                         var p = paramList[pi];
                         var iParam = mdSym is not null && pi < mdSym.Parameters.Count ? mdSym.Parameters[pi] : null;
-                        pTypes.Add(iParam?.Type.FullName ?? p.Type.ToString());
-                        pShort.Add(iParam?.Type.Name ?? ExtractShortName(p.Type));
+                        pTypes.Add(iParam?.Type.FullName ?? p.Type?.ToString() ?? "");
+                        pShort.Add(iParam?.Type.Name ?? (p.Type is not null ? ExtractShortName(p.Type) : ""));
                     }
                     callerParamShortTypes = pShort;
                     callerSigKey = paramList.Count == 0 ? md.Name : $"{md.Name}({string.Join(',', pTypes)})";
@@ -1569,7 +1569,9 @@ public static class InlinedCallReconstructor
                     && MatchExpr(tcond.FalseExpression, ccond.FalseExpression, tmpl, caller, aliases, bindings, ref receiver, ref recvThis);
 
             case (DefaultValueExpression tdv, DefaultValueExpression cdv):
-                return TypesMatch(tdv.Type.ToString(), cdv.Type.ToString(), cdv.Type.ToString());
+                var tType = tdv.Type?.ToString() ?? "";
+                var cType = cdv.Type?.ToString() ?? "";
+                return TypesMatch(tType, cType, cType);
 
             default:
                 return false;

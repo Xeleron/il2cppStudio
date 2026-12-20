@@ -1212,7 +1212,7 @@ public static class UnityInlineRecognizer
         var set = new HashSet<string>(StringComparer.Ordinal);
         if (entity is MethodDeclaration md)
             foreach (var p in md.Parameters)
-                if (p.Type is PrimitiveType { Keyword: "float" } || p.Type.Annotation<TypeResolveResult>()?.Type?.IsKnownType(KnownTypeCode.Single) == true)
+                if (p.Type is PrimitiveType { Keyword: "float" } || p.Type?.Annotation<TypeResolveResult>()?.Type?.IsKnownType(KnownTypeCode.Single) == true)
                     set.Add(p.Name);
         foreach (var vd in AstWalk.Collect<VariableDeclarationStatement>(methodBody))
             if (vd.Type is PrimitiveType { Keyword: "float" } || vd.Type.Annotation<TypeResolveResult>()?.Type?.IsKnownType(KnownTypeCode.Single) == true)
@@ -1428,18 +1428,38 @@ public static class UnityInlineRecognizer
             ExpressionStatement es => es,
             _ => null,
         };
-        if (adjustStmt?.Expression is not AssignmentExpression adjAssign
-            || Unparen(adjAssign.Left) is not IdentifierExpression adjLeft
-            || adjLeft.Identifier != tieRes.Identifier)
-            return false;
         var expectedDelta = isCeiling ? -1.0 : 1.0;
-        var validDelta = adjAssign.Operator switch
+        var validDelta = adjustStmt?.Expression switch
         {
-            AssignmentOperatorType.Add => TryGetDoubleLiteral(adjAssign.Right, out var addVal) && addVal.Equals(expectedDelta),
-            AssignmentOperatorType.Subtract => TryGetDoubleLiteral(adjAssign.Right, out var subVal) && (-subVal).Equals(expectedDelta),
-            AssignmentOperatorType.Assign when Unparen(adjAssign.Right) is BinaryOperatorExpression { Operator: BinaryOperatorType.Add } addBin
-                && Unparen(addBin.Left) is IdentifierExpression bl && bl.Identifier == tieRes.Identifier
-                => TryGetDoubleLiteral(addBin.Right, out var binVal) && binVal.Equals(expectedDelta),
+            AssignmentExpression adjAssign
+                when Unparen(adjAssign.Left) is IdentifierExpression adjLeft
+                && adjLeft.Identifier == tieRes.Identifier
+                => adjAssign.Operator switch
+                {
+                    AssignmentOperatorType.Add => TryGetDoubleLiteral(adjAssign.Right, out var addVal) && addVal.Equals(expectedDelta),
+                    AssignmentOperatorType.Subtract => TryGetDoubleLiteral(adjAssign.Right, out var subVal) && (-subVal).Equals(expectedDelta),
+                    AssignmentOperatorType.Assign when Unparen(adjAssign.Right) is BinaryOperatorExpression { Operator: BinaryOperatorType.Add } addBin
+                        && Unparen(addBin.Left) is IdentifierExpression bl && bl.Identifier == tieRes.Identifier
+                        => TryGetDoubleLiteral(addBin.Right, out var binVal) && binVal.Equals(expectedDelta),
+                    AssignmentOperatorType.Assign when Unparen(adjAssign.Right) is BinaryOperatorExpression { Operator: BinaryOperatorType.Subtract } subBin
+                        && Unparen(subBin.Left) is IdentifierExpression sbl && sbl.Identifier == tieRes.Identifier
+                        => TryGetDoubleLiteral(subBin.Right, out var sbinVal) && (-sbinVal).Equals(expectedDelta),
+                    _ => false,
+                },
+            UnaryOperatorExpression
+            {
+                Operator: UnaryOperatorType.Increment or UnaryOperatorType.PostIncrement,
+                Expression: var incExpr
+            } when expectedDelta.Equals(1.0)
+                && Unparen(incExpr) is IdentifierExpression incId && incId.Identifier == tieRes.Identifier
+                => true,
+            UnaryOperatorExpression
+            {
+                Operator: UnaryOperatorType.Decrement or UnaryOperatorType.PostDecrement,
+                Expression: var decExpr
+            } when expectedDelta.Equals(-1.0)
+                && Unparen(decExpr) is IdentifierExpression decId && decId.Identifier == tieRes.Identifier
+                => true,
             _ => false,
         };
         if (!validDelta) return false;

@@ -222,6 +222,7 @@ public static class AccessRelaxer
             {
                 var param = md.Parameters.FirstOrDefault(p => p.Name == id.Identifier);
                 if (param is not null) return ResolveAst(param.Type);
+                if (md.Body is null) continue;
                 foreach (var vds in md.Body.Descendants.OfType<VariableDeclarationStatement>())
                     if (vds.Variables.Any(v => v.Name == id.Identifier))
                         return ResolveAst(vds.Type);

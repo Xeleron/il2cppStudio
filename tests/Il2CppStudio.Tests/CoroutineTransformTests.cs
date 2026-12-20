@@ -946,4 +946,36 @@ public sealed class CoroutineTransformTests
     [InlineData("cmp byte ptr [rax+18h],0", true)]
     public void StoresToCurrentField_MatchesOnlyTheCurrentSlotDisplacement(string asmText, bool expected) =>
         Assert.Equal(expected, YieldRewriter.StoresToCurrentField(asmText));
+
+    [Fact]
+    public void DispatchLayout_SkipsLeadingCommentOnlyEmptyStatements()
+    {
+        var leadingComment = new EmptyStatement();
+        leadingComment.AddLeadingTrivia(new Comment("IL_038f: Expected Obj, but got Ref", CommentType.SingleLine));
+        var body = new BlockStatement
+        {
+            leadingComment,
+            new VariableDeclarationStatement(new PrimitiveType("int"), "num", new IdentifierExpression("<>1__state")),
+            new IfElseStatement(
+                new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.Equality, new PrimitiveExpression(0)),
+                new BlockStatement
+                {
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(-1))),
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>2__current"), new NullReferenceExpression())),
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(1))),
+                    new ReturnStatement(new PrimitiveExpression(true)),
+                },
+                new BlockStatement
+                {
+                    new ReturnStatement(new PrimitiveExpression(false)),
+                }),
+        };
+        var labels = new Dictionary<long, string>();
+        var layout = DispatchLayout.Build(body, [1L], labels);
+
+        Assert.NotNull(layout);
+        var rendered = string.Join("\n", layout!.Select(s => s.ToString()));
+        Assert.DoesNotContain("num = <>1__state", rendered);
+        Assert.Contains(1L, labels.Keys);
+    }
 }

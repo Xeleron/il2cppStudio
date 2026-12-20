@@ -35,7 +35,7 @@ public static class BankersRoundRecognizer
                 Expression arg = floatArg.Clone();
                 Statement? argDecl = i > 0 && stmts[i - 1] is VariableDeclarationStatement { Variables.Count: 1 } prev
                     && prev.Variables.Single().Name == floatArg.Identifier ? prev : null;
-                if (argDecl is VariableDeclarationStatement vd) arg = vd.Variables.Single().Initializer.Clone();
+                if (argDecl is VariableDeclarationStatement vd && vd.Variables.Single().Initializer is { } vdInit) arg = vdInit.Clone();
 
                 var roundCall = new InvocationExpression(
                     new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("Mathf")), "RoundToInt"), arg);

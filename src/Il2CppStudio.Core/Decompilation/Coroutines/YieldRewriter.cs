@@ -26,7 +26,7 @@ public static class YieldRewriter
             if (ret.Expression is PrimitiveExpression { Value: false }) { ret.ReplaceWith(new YieldBreakStatement()); continue; }
             if (ret.Expression is not PrimitiveExpression { Value: true } || ret.Parent is not BlockStatement block)
             {
-                failure = $"MoveNext has a return that cannot be paired with a yield ({ret.Expression.GetType().Name})";
+                failure = $"MoveNext has a return that cannot be paired with a yield ({ret.Expression?.GetType().Name ?? "void"})";
                 return false;
             }
             var siblings = block.Statements.ToList();

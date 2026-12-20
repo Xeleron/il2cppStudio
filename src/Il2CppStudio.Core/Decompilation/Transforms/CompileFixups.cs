@@ -251,7 +251,9 @@ public static class CompileFixups
         TrimExcessBaseConstructorArguments(tree);
         DropBaseCastThisReceivers(tree);
         QualifyHiddenMemberReceivers(tree);
+        CastFixups.RepairUnboundGenericCasts(tree, compilation);
         CastFixups.RetargetInvalidValueCasts(tree, compilation);
+        CastFixups.RepairUnconstrainedTypeParameterNullComparisons(tree);
         RetargetDisjointFieldReceivers(tree);
         RepairDefaultRefValueTargets(tree);
         MaterializeRefArguments(tree, compilation: compilation);
@@ -260,6 +262,7 @@ public static class CompileFixups
         RetargetUnboundParameterCasts(tree, compilation);
         RepairPointerSubtraction(tree);
         RepairErasedAssignments(tree, model);
+        CastFixups.RetargetArrayStoreCasts(tree);
         ErasedCollectionRepairs.CastNarrowIntegralAssignments(tree);
         WrapThrowOperands(tree);
         FixNumericReferenceCasts(tree, compilation);
@@ -611,7 +614,10 @@ public static class CompileFixups
         DropZeroByteCopyBlockUnaligned(tree);
         SanitizeInaccessiblePointerAndByRefNodes(tree);
         StripRedundantZeroFieldStores(tree);
+        CastFixups.RepairUnboundGenericCasts(tree, compilation);
         CastFixups.RetargetInvalidValueCasts(tree, compilation);
+        CastFixups.RepairUnconstrainedTypeParameterNullComparisons(tree);
+        CastFixups.RetargetArrayStoreCasts(tree);
         DeclareUndeclaredAssignedLocals(tree);
         LocalTypeNarrowing.RetargetStateMachineInterfaceLocals(tree, compilation);
         LocalTypeNarrowing.RewriteStateMachineBackPointerReads(tree, compilation);
@@ -992,6 +998,7 @@ public static class CompileFixups
             var ownFieldNames = ctor.GetParent<TypeDeclaration>() is { } enclosingDecl
                 ? enclosingDecl.Members.OfType<FieldDeclaration>().SelectMany(f => f.Variables).Select(v => v.Name).ToHashSet(StringComparer.Ordinal)
                 : new HashSet<string>(StringComparer.Ordinal);
+            if (ctor.Body is null) continue;
             foreach (var stmt in ctor.Body.Statements.ToArray())
             {
                 if (stmt is ExpressionStatement { Expression: InvocationExpression
@@ -1503,7 +1510,7 @@ public static class CompileFixups
         if (target is DefaultValueExpression dve && dve.Type is not ComposedType { HasNullableSpecifier: true }
             && dve.Type is not SimpleType { Identifier: "Nullable" } && dve.Type is not MemberType { MemberName: "Nullable" })
         {
-            var dt = dve.Type.Annotation<TypeResolveResult>()?.Type;
+            var dt = dve.Type?.Annotation<TypeResolveResult>()?.Type;
             return dt is not null && dt.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter)
                 && dt.FullName != "System.Nullable" && !TypeSystemCache.TypeHasMember(dt, "Value");
         }
@@ -1974,7 +1981,7 @@ public static class CompileFixups
                 if (rlist is null || rlist.Count == 0 || wlist is null || wlist.Count == 0) continue;
                 var toDouble = rlist[0].IsDouble;
                 if (rlist.Any(r => r.IsDouble != toDouble)) continue;
-                if (init.Initializer is not ({ } or DefaultValueExpression or PrimitiveExpression { Value: 0 or 0L }))
+                if (init.Initializer is not (null or DefaultValueExpression or PrimitiveExpression { Value: 0 or 0L }))
                     continue;
 
                 if (!invalid.Contains(name))
@@ -3344,7 +3351,7 @@ public static class CompileFixups
             || t?.ToString() is "object" or "System.Object";
 
         static bool IsLeakedPlaceholderType(AstType? t) =>
-            t is not ComposedType && IsLeakedTypeName(t.ToString());
+            t is not null and not ComposedType && IsLeakedTypeName(t.ToString());
 
         static bool CandidateMatchesKeyword(IType candidate, string keyword) => keyword switch
         {
@@ -4062,7 +4069,7 @@ public static class CompileFixups
                 if (dir.FieldDirection == FieldDirection.In) dir.ReplaceWith(dir.Expression.Detach());
                 continue;
             }
-            Materialize(block, statement, dir, used, ref seq);
+            Materialize(block, statement, dir, used, ref seq, compilation);
         }
     }
 
@@ -4593,7 +4600,7 @@ public static class CompileFixups
             if (assign.Operator != AssignmentOperatorType.Assign) continue;
             var leftType = UnwrapParens(assign.Left).Annotation<ResolveResult>()?.Type;
             if (leftType is ByReferenceType brLeft) leftType = brLeft.ElementType;
-            if (RepairValue(leftType, assign.Right, preferLayout: false) is { } repaired) assign.Right = repaired;
+            if (RepairValue(assign, leftType, assign.Right, preferLayout: false) is { } repaired) assign.Right = repaired;
         }
 
         foreach (var vds in AstWalk.Collect<VariableDeclarationStatement>(tree))
@@ -4602,12 +4609,13 @@ public static class CompileFixups
             var variable = vds.Variables.Single();
             if (variable.Initializer is null) continue;
             var leftType = vds.Type.Annotation<TypeResolveResult>()?.Type;
-            if (RepairValue(leftType, variable.Initializer, preferLayout: true) is { } repaired) variable.Initializer = repaired;
+            if (RepairValue(vds, leftType, variable.Initializer, preferLayout: true) is { } repaired) variable.Initializer = repaired;
         }
 
-        Expression? RepairValue(IType? leftType, Expression value, bool preferLayout)
+        Expression? RepairValue(AstNode context, IType? leftType, Expression value, bool preferLayout)
         {
             if (leftType is null or ByReferenceType) return null;
+            if (ContainsOutOfScopeTypeParameter(leftType, context)) return null;
             var right = UnwrapParens(value);
             if (right is DirectionExpression) return null;
             var rightType = right.Annotation<ResolveResult>()?.Type ?? right.Annotation<LocalResolveResult>()?.Type
@@ -4632,6 +4640,39 @@ public static class CompileFixups
 
         static InvocationExpression ReinterpretAs(IType leftType, Expression right) =>
             NativeIntrinsicsAst.Reinterpret(new TypeSystemAstBuilder().ConvertType(leftType), right.Clone());
+
+        static bool ContainsOutOfScopeTypeParameter(IType type, AstNode context)
+        {
+            HashSet<string>? inScope = null;
+            bool Check(IType t)
+            {
+                if (t is ITypeParameter tp)
+                {
+                    if (inScope is null)
+                    {
+                        inScope = new HashSet<string>(StringComparer.Ordinal);
+                        for (var n = context; n is not null; n = n.Parent)
+                        {
+                            if (n is TypeDeclaration td)
+                                foreach (var p in td.TypeParameters) inScope.Add(p.Name);
+                            else if (n is MethodDeclaration md)
+                                foreach (var p in md.TypeParameters) inScope.Add(p.Name);
+                        }
+                    }
+                    return !inScope.Contains(tp.Name);
+                }
+                foreach (var arg in t.TypeArguments)
+                    if (Check(arg)) return true;
+                return t switch
+                {
+                    ArrayType at => Check(at.ElementType),
+                    PointerType pt => Check(pt.ElementType),
+                    ByReferenceType br => Check(br.ElementType),
+                    _ => false,
+                };
+            }
+            return Check(type);
+        }
 
         // Symmetric erasure: the left side's instantiation is the erased one
         // (`AsyncOperationBase<object>` local) while the right side carries the
@@ -5151,15 +5192,45 @@ public static class CompileFixups
             : null;
 
     private static void Materialize(BlockStatement block, Statement before, DirectionExpression argument,
-        HashSet<string> used, ref int seq)
+        HashSet<string> used, ref int seq, ICompilation? compilation = null)
     {
         string name;
         do { name = "__ref" + ++seq; } while (!used.Add(name));
         var init = argument.Expression.Detach();
         while (init is DirectionExpression nested && nested.Expression is { } nestedExpression)
             init = nestedExpression.Detach();
-        block.Statements.InsertBefore(before, new VariableDeclarationStatement(new SimpleType("var"), name, init));
+        AstType varType = new SimpleType("var");
+        if (init is DefaultValueExpression { Type: null } dve)
+        {
+            var resolved = ResolveMaterializedDefaultType(argument, dve, compilation);
+            varType = resolved is not null ? new TypeSystemAstBuilder().ConvertType(resolved) : new PrimitiveType("object");
+            dve.Type = varType.Clone();
+        }
+        block.Statements.InsertBefore(before, new VariableDeclarationStatement(varType, name, init));
         argument.Expression = new IdentifierExpression(name);
+    }
+
+    private static IType? ResolveMaterializedDefaultType(DirectionExpression argument, DefaultValueExpression dve, ICompilation? compilation)
+    {
+        if (dve.Annotation<ResolveResult>()?.Type is { Kind: not TypeKind.Unknown } dt)
+            return dt is ByReferenceType br0 ? br0.ElementType : dt;
+        var host = argument.Parent is NamedArgumentExpression nae ? nae.Parent : argument.Parent;
+        if (host is InvocationExpression inv)
+        {
+            var method = inv.Annotation<InvocationResolveResult>()?.Member as IMethod
+                ?? (inv.Target.GetSymbol() as IMethod);
+            if (method is not null && CompilePatterns.ArgumentType(inv, method, argument) is { Kind: not TypeKind.Unknown } pt)
+                return pt is ByReferenceType br1 ? br1.ElementType : pt;
+        }
+        else if (host is ObjectCreateExpression oce)
+        {
+            var ctor = oce.Annotation<InvocationResolveResult>()?.Member as IMethod
+                ?? (oce.GetSymbol() as IMethod);
+            if (ctor is not null && CompilePatterns.ArgumentType(oce.Arguments, ctor.Parameters, argument) is { Kind: not TypeKind.Unknown } pt)
+                return pt is ByReferenceType br2 ? br2.ElementType : pt;
+        }
+        _ = compilation;
+        return null;
     }
 
     private static bool IsReadonlyRooted(Expression expression, ICompilation? compilation)
@@ -5491,7 +5562,7 @@ public static class CompileFixups
                 VariableDeclarationStatement vd => vd.Variables.FirstOrDefault()?.Initializer,
                 _ => null,
             };
-            if (headExpr is null || headExpr is null) return false;
+            if (headExpr is null) return false;
             var ids = AstWalk.Collect<IdentifierExpression>(headExpr, id => id.Identifier == localName);
             return ids.Count == 1
                 && ids[0].Parent is DirectionExpression { FieldDirection: FieldDirection.Out };

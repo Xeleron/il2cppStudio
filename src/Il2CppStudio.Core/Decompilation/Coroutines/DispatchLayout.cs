@@ -20,6 +20,7 @@ public static class DispatchLayout
         var exitCounter = 0;
         while (i < stmts.Count)
         {
+            if (stmts[i] is EmptyStatement) { i++; continue; }
             if (stmts[i] is VariableDeclarationStatement { Variables.Count: 1 } v)
             {
                 var init = v.Variables.Single().Initializer;
@@ -167,6 +168,7 @@ public static class DispatchLayout
                 var gi = 0;
                 while (gi < gStmts.Count)
                 {
+                    if (gStmts[gi] is EmptyStatement) { gi++; continue; }
                     if (gStmts[gi] is VariableDeclarationStatement { Variables.Count: 1 } gv)
                     {
                         var gInit = gv.Variables.Single().Initializer;

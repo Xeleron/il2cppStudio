@@ -10,6 +10,7 @@ using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Decompilation;
 using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Decompilation.Transforms.Casts;
+using Il2CppStudio.Core.Decompilation.Transforms.Iterators;
 using Il2CppStudio.Core.Decompilation.Transforms.Reinterprets;
 
 namespace Il2CppStudio.Tests;
@@ -2965,6 +2966,43 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void FoldReinterpretFloatLocals_FoldsUninitializedAndZero_SkipsNonZeroInitializer()
+    {
+        static InvocationExpression ReinterpretFloat(string localName) => new(
+            new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret", new PrimitiveType("float")),
+            new IdentifierExpression(localName));
+
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("int"), "uninit"),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("uninit"), new PrimitiveExpression(0x3F800000))),
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Use"), ReinterpretFloat("uninit"))),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "zero", new PrimitiveExpression(0)),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("zero"), new PrimitiveExpression(0x40000000))),
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Use"), ReinterpretFloat("zero"))),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "def", new DefaultValueExpression(new PrimitiveType("int"))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("def"), new PrimitiveExpression(0x40400000))),
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Use"), ReinterpretFloat("def"))),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "nonZero", new InvocationExpression(new IdentifierExpression("ReadBits"))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("nonZero"), new PrimitiveExpression(0x40800000))),
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Use"), ReinterpretFloat("nonZero"))));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("float uninit;", output);
+        Assert.Contains("uninit = 1f;", output);
+        Assert.Contains("Use(uninit);", output);
+        Assert.Contains("float zero = 0f;", output);
+        Assert.Contains("zero = 2f;", output);
+        Assert.Contains("Use(zero);", output);
+        Assert.Contains("float def = default(float);", output);
+        Assert.Contains("def = 3f;", output);
+        Assert.Contains("Use(def);", output);
+        Assert.Contains("int nonZero = ReadBits();", output);
+        Assert.Contains("NativeIntrinsics.Reinterpret<float>(nonZero)", output);
+    }
+
+    [Fact]
     public void RepairErasedArguments_SkipsDummyShapeAndUsesPrintedConcreteArgument()
     {
         using var pe = new PEFile(typeof(ErasedArgumentsFixture).Assembly.Location);
@@ -3273,6 +3311,364 @@ public sealed class CompileFixupTests
         public DelegateCtorHolder(Action<int> callback) { }
     }
 
+    [Fact]
+    public void CastFixups_RetargetInvalidValueCasts_HandlesRoundTripStringIntCastWithoutThrowing()
+    {
+        using var pe = new PEFile(typeof(object).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var textRef = new IdentifierExpression("text");
+        textRef.AddAnnotation(new ResolveResult(compilation.FindType(KnownTypeCode.String)));
+
+        var concat = new BinaryOperatorExpression(
+            textRef,
+            BinaryOperatorType.Add,
+            new CastExpression(new PrimitiveType("char"), new IdentifierExpression("ch")));
+        var roundTrip = new CastExpression(
+            new PrimitiveType("string"),
+            new CastExpression(new PrimitiveType("int"), new ParenthesizedExpression(concat)));
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("string"), "text", new PrimitiveExpression("")),
+            new VariableDeclarationStatement(new PrimitiveType("char"), "ch", new PrimitiveExpression('a')),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("text"), roundTrip)));
+
+        var ex = Record.Exception(() => CastFixups.RetargetInvalidValueCasts(tree, compilation));
+        Assert.Null(ex);
+        var output = Render(tree);
+        Assert.Contains("text = text + (char)ch;", output);
+        Assert.DoesNotContain("(string)(int)", output);
+    }
+
+    [Fact]
+    public void CastFixups_RepairUnboundGenericCasts_DropsSameGenericCastAndMaterializesForeignCast()
+    {
+        using var pe = new PEFile(typeof(object).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var dictDef = compilation.FindType(typeof(Dictionary<,>)).GetDefinition()!;
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var stringType = compilation.FindType(KnownTypeCode.String);
+        var dictType = new ParameterizedType(dictDef, [intType, stringType]);
+
+        var dictId = new IdentifierExpression("dict");
+        dictId.AddAnnotation(new ResolveResult(dictType));
+        var unboundDict = new SimpleType("Dictionary", new SimpleType(""), new SimpleType(""));
+        var sameCast = new ParenthesizedExpression(new CastExpression(unboundDict, new CastExpression(new PrimitiveType("object"), dictId)));
+
+        var otherId = new IdentifierExpression("other");
+        otherId.AddAnnotation(new ResolveResult(stringType));
+        var unboundList = new SimpleType("List", new SimpleType(""));
+        var foreignCast = new ParenthesizedExpression(new CastExpression(unboundList, new CastExpression(new PrimitiveType("object"), otherId)));
+
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("a"), new MemberReferenceExpression(sameCast, "Count"))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("b"), new MemberReferenceExpression(foreignCast, "Count"))));
+
+        CastFixups.RepairUnboundGenericCasts(tree, compilation);
+        var output = Render(tree);
+        Assert.Contains("a = dict.Count;", output);
+        Assert.Contains("b = ((List<object>)(object)other).Count;", output);
+        Assert.DoesNotContain("<>", output);
+        Assert.DoesNotContain("<, >", output);
+    }
+
+    [Fact]
+    public void IteratorFixups_DropUnrecoveredArrayInitializers_DropsIlSpy11LdtokenCall()
+    {
+        var ldtokenCall = new InvocationExpression(
+            new IdentifierExpression("__ldtoken"),
+            new MemberReferenceExpression(new IdentifierExpression("_PrivateImplementationDetails_"), "_87425"));
+        var initCall = new InvocationExpression(
+            new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("RuntimeHelpers")), "InitializeArray"),
+            new IdentifierExpression("array"),
+            ldtokenCall);
+        var qualifiedInitCall = new InvocationExpression(
+            new MemberReferenceExpression(
+                new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("System"), "Runtime"), "CompilerServices") is var ns
+                    ? new MemberType(ns, "RuntimeHelpers")
+                    : new SimpleType("RuntimeHelpers")),
+                "InitializeArray"),
+            new IdentifierExpression("array2"),
+            ldtokenCall.Clone());
+        var tree = Tree(
+            new ExpressionStatement(initCall),
+            new ExpressionStatement(qualifiedInitCall),
+            new ExpressionStatement(Invoke("KeepMe")));
+
+        IteratorFixups.DropUnrecoveredArrayInitializers(tree);
+        var output = Render(tree);
+        Assert.DoesNotContain("InitializeArray", output);
+        Assert.DoesNotContain("__ldtoken", output);
+        Assert.Contains("Helper.KeepMe();", output);
+    }
+
+    [Fact]
+    public void CastFixups_RepairUnboundGenericCasts_AlignsUnsafeAs_MaterializesOutsideTypeOf_PreservesTypeOf()
+    {
+        using var pe = new PEFile(typeof(object).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+
+        var unsafeAs = new InvocationExpression(
+            new MemberReferenceExpression(
+                new IdentifierExpression("Unsafe"),
+                "As",
+                new SimpleType("Box", new SimpleType("T")),
+                new SimpleType("Box", new SimpleType(""))),
+            new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("arg")));
+        var reinterpretDict = new InvocationExpression(
+            new MemberReferenceExpression(
+                new IdentifierExpression("NativeIntrinsics"),
+                "Reinterpret",
+                new SimpleType("Dictionary", new SimpleType(""), new SimpleType(""))),
+            new IdentifierExpression("raw"));
+        var dictDecl = new VariableDeclarationStatement(
+            new SimpleType("Dictionary", new SimpleType(""), new SimpleType("")),
+            "d",
+            reinterpretDict);
+        var typeofDict = new TypeOfExpression(
+            new SimpleType("Dictionary", new SimpleType(""), new SimpleType("")));
+        var tree = Tree(
+            new ExpressionStatement(unsafeAs),
+            dictDecl,
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("t"), typeofDict)));
+
+        CastFixups.RepairUnboundGenericCasts(tree, compilation);
+        var output = Render(tree);
+        Assert.Contains("Unsafe.As<Box<T>, Box<T>>(ref arg);", output);
+        Assert.Contains("Dictionary<object, object> d = NativeIntrinsics.Reinterpret<Dictionary<object, object>>(raw);", output);
+        Assert.Contains("typeof(Dictionary<, >)", output);
+    }
+
+    [Fact]
+    public void MaterializeRefArguments_DoesNotEmitUntypedVarDefault()
+    {
+        var refArg = new DirectionExpression(FieldDirection.Ref, new DefaultValueExpression());
+        var call = new InvocationExpression(new IdentifierExpression("Internal_TRS"), refArg);
+        var tree = Tree(new ExpressionStatement(call));
+
+        CompileFixups.MaterializeRefArguments(tree);
+        var output = Render(tree);
+        Assert.DoesNotContain("var __ref1 = default;", output);
+        Assert.Contains("object __ref1 = default(object);", output);
+    }
+
+    [Fact]
+    public void SharedGenericRecovery_RecoversUnqualifiedGenericMethodConstraintToEnclosingTypeParameter()
+    {
+        using var pe = new PEFile(typeof(SingletonFixture<>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var singletonDef = compilation.FindType(typeof(SingletonFixture<>)).GetDefinition()!;
+        var baseDef = compilation.FindType(typeof(SingletonFixtureBase)).GetDefinition()!;
+        var findMethod = baseDef.Methods.First(m => m.Name == "FindObjectOfType");
+        var objectType = compilation.FindType(KnownTypeCode.Object);
+        var specialized = new ICSharpCode.Decompiler.TypeSystem.Implementation.SpecializedMethod(
+            findMethod,
+            new TypeParameterSubstitution(null, [objectType]));
+
+        var id = new IdentifierExpression("FindObjectOfType", new PrimitiveType("object"));
+        id.AddAnnotation(new ResolveResult(objectType));
+        var call = new InvocationExpression(id);
+        call.AddAnnotation(new InvocationResolveResult(new ResolveResult(singletonDef), specialized));
+        var method = new MethodDeclaration
+        {
+            Name = "GetInstance",
+            ReturnType = new SimpleType("T"),
+            Body = new BlockStatement { Statements = { new ExpressionStatement(call) } },
+        };
+        var type = new TypeDeclaration
+        {
+            Name = "SingletonFixture",
+            ClassType = ClassType.Class,
+            TypeParameters = { new TypeParameterDeclaration("T") },
+            Members = { method },
+        };
+        type.AddAnnotation(new TypeResolveResult(singletonDef));
+        var tree = new SyntaxTree { Members = { type } };
+
+        SharedGenericRecovery.Apply(tree, compilation);
+        var output = Render(tree);
+        Assert.Contains("FindObjectOfType<T>()", output);
+        Assert.DoesNotContain("FindObjectOfType<object>()", output);
+    }
+
+    [Fact]
+    public void DecompilerService_CreateSettings_DisablesAutoPropertiesAndDefaultLiterals()
+    {
+        var settings = DecompilerService.CreateSettings();
+        Assert.False(settings.AutomaticProperties);
+        Assert.False(settings.GetterOnlyAutomaticProperties);
+        Assert.False(settings.DefaultLiterals);
+    }
+
+    [Fact]
+    public void SharedGenericRecovery_NestedTypeInheritsOuterGenericScope()
+    {
+        var pairCtor = new ConstructorDeclaration
+        {
+            Name = "Pair",
+            Body = new BlockStatement
+            {
+                new ExpressionStatement(new AssignmentExpression(
+                    new MemberReferenceExpression(
+                        new ParenthesizedExpression(new CastExpression(
+                            new MemberType(new SimpleType("CommandInvoker", new PrimitiveType("object"), new PrimitiveType("object")), "Pair"),
+                            new CastExpression(new PrimitiveType("object"), new ThisReferenceExpression()))),
+                        "value"),
+                    new PrimitiveExpression(null))),
+            },
+        };
+        var pairType = new TypeDeclaration { Name = "Pair", ClassType = ClassType.Class, Members = { pairCtor } };
+        var outerType = new TypeDeclaration
+        {
+            Name = "CommandInvoker",
+            ClassType = ClassType.Class,
+            TypeParameters = { new TypeParameterDeclaration("Client"), new TypeParameterDeclaration("Arg") },
+            Members = { pairType },
+        };
+        var tree = new SyntaxTree { Members = { outerType } };
+
+        SharedGenericRecovery.Apply(tree);
+        var output = Render(tree);
+        Assert.Contains("CommandInvoker<Client, Arg>.Pair", output);
+        Assert.DoesNotContain("CommandInvoker<object, object>.Pair", output);
+    }
+
+    [Fact]
+    public void CastFixups_RetargetInvalidValueCasts_DropsOutOfScopeTypeParameterCast()
+    {
+        using var pe = new PEFile(typeof(OutOfScopePair<,>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var pairDef = compilation.FindType(typeof(OutOfScopePair<,>)).GetDefinition()!;
+        var uParam = pairDef.TypeParameters[1];
+
+        var castType = new SimpleType("U");
+        castType.AddAnnotation(new TypeResolveResult(uParam));
+        var cast = new CastExpression(castType, new CastExpression(new PrimitiveType("object"), new PrimitiveExpression(0)));
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("x"), cast)));
+
+        CastFixups.RetargetInvalidValueCasts(tree, compilation);
+        var output = Render(tree);
+        Assert.Contains("x = (object)0;", output);
+        Assert.DoesNotContain("(U)", output);
+    }
+
+    [Fact]
+    public void CastFixups_RetargetArrayStoreCasts_RetargetsReinterpretObjectArrayFromLocalDecl()
+    {
+        var itemsDecl = new VariableDeclarationStatement(
+            new SimpleType("List", new SimpleType("PairItem")),
+            "list",
+            new ObjectCreateExpression(new SimpleType("List", new SimpleType("PairItem"))));
+        var store = new ExpressionStatement(new AssignmentExpression(
+            new MemberReferenceExpression(new IdentifierExpression("list"), "_items"),
+            new InvocationExpression(
+                new MemberReferenceExpression(
+                    new IdentifierExpression("NativeIntrinsics"),
+                    "Reinterpret",
+                    new ComposedType { BaseType = new PrimitiveType("object"), ArraySpecifiers = { new ArraySpecifier() } }),
+                new IdentifierExpression("items"))));
+        var tree = Tree(itemsDecl, store);
+
+        CastFixups.RetargetArrayStoreCasts(tree);
+        var output = Render(tree);
+        Assert.Contains("NativeIntrinsics.Reinterpret<PairItem[]>(items)", output);
+        Assert.DoesNotContain("Reinterpret<object[]>", output);
+    }
+
+    [Fact]
+    public void CastFixups_RepairUnconstrainedTypeParameterNullComparisons_RewritesOnlyUnconstrained()
+    {
+        static MethodDeclaration MakeCmp(string name, bool constrained)
+        {
+            var m = new MethodDeclaration
+            {
+                Name = name,
+                ReturnType = new PrimitiveType("bool"),
+                TypeParameters = { new TypeParameterDeclaration("T") },
+                Body = new BlockStatement
+                {
+                    new ReturnStatement(new BinaryOperatorExpression(
+                        new IdentifierExpression("field"),
+                        BinaryOperatorType.Equality,
+                        new CastExpression(
+                            new SimpleType("T"),
+                            new CastExpression(new PrimitiveType("object"), new NullReferenceExpression())))),
+                },
+            };
+            if (constrained)
+                m.Constraints.Add(new Constraint { TypeParameter = new SimpleType("T"), BaseTypes = { new PrimitiveType("class") } });
+            return m;
+        }
+
+        var type = new TypeDeclaration
+        {
+            Name = "Holder",
+            ClassType = ClassType.Class,
+            Members = { MakeCmp("Unconstrained", false), MakeCmp("Constrained", true) },
+        };
+        var tree = new SyntaxTree { Members = { type } };
+
+        CastFixups.RepairUnconstrainedTypeParameterNullComparisons(tree);
+        var output = Render(tree);
+        Assert.Contains("return (object)field == null;", output);
+        Assert.Contains("return field == (T)(object)null;", output);
+    }
+
+    [Fact]
+    public void SharedGenericRecovery_RepairsViolatedTypeParameterConstraint()
+    {
+        using var pe = new PEFile(typeof(SingletonConstraintHolder<>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var monoDef = compilation.FindType(typeof(SingletonMonoBase)).GetDefinition()!;
+        var holderDef = compilation.FindType(typeof(SingletonConstraintHolder<>)).GetDefinition()!;
+        var concreteDef = compilation.FindType(typeof(SingletonConcreteManager)).GetDefinition()!;
+        var ownerDef = compilation.FindType(typeof(SingletonCaller<>)).GetDefinition()!;
+        var tParam = ownerDef.TypeParameters[0];
+
+        var badArg = new SimpleType("T");
+        var badRef = new SimpleType("SingletonConstraintHolder", badArg);
+        badRef.AddAnnotation(new TypeResolveResult(new ParameterizedType(holderDef, [tParam])));
+        var goodArg = new SimpleType("SingletonConcreteManager");
+        goodArg.AddAnnotation(new TypeResolveResult(concreteDef));
+        var goodRef = new SimpleType("SingletonConstraintHolder", goodArg);
+        goodRef.AddAnnotation(new TypeResolveResult(new ParameterizedType(holderDef, [concreteDef])));
+
+        var fieldId = new IdentifierExpression("_mgr");
+        fieldId.AddAnnotation(new ResolveResult(concreteDef));
+        var method = new MethodDeclaration
+        {
+            Name = "Call",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new ExpressionStatement(new MemberReferenceExpression(
+                    new ParenthesizedExpression(new CastExpression(badRef, new CastExpression(new PrimitiveType("object"), fieldId))),
+                    "Flag")),
+                new ExpressionStatement(new AssignmentExpression(
+                    new IdentifierExpression("_mgr"),
+                    new MemberReferenceExpression(new TypeReferenceExpression(goodRef), "Instance"))),
+            },
+        };
+        var type = new TypeDeclaration
+        {
+            Name = "SingletonCaller",
+            ClassType = ClassType.Class,
+            TypeParameters = { new TypeParameterDeclaration("T") },
+            Members = { method },
+        };
+        type.AddAnnotation(new TypeResolveResult(ownerDef));
+        var tree = new SyntaxTree { Members = { type } };
+
+        SharedGenericRecovery.Apply(tree, compilation);
+        var output = Render(tree);
+        Assert.Contains("SingletonConcreteManager", output);
+        Assert.DoesNotContain("SingletonConstraintHolder<T>", output);
+    }
+
     private static InvocationExpression Invoke(string name, params Expression[] arguments)
     {
         var call = new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Helper"), name));
@@ -3444,3 +3840,22 @@ internal struct ReadonlyRefShape
     public int Field;
     public ReadonlyRefShape() => Field = 0;
 }
+
+internal class SingletonFixtureComponent { }
+
+internal class SingletonFixtureBase
+{
+    public static T? FindObjectOfType<T>() where T : SingletonFixtureComponent => default;
+}
+
+internal class SingletonFixture<T> : SingletonFixtureBase where T : SingletonFixtureComponent { }
+
+internal class OutOfScopePair<T, U> { }
+
+internal class SingletonMonoBase { }
+
+internal class SingletonConcreteManager : SingletonMonoBase { }
+
+internal abstract class SingletonConstraintHolder<T> : SingletonMonoBase where T : SingletonMonoBase { }
+
+internal class SingletonCaller<T> where T : struct { }

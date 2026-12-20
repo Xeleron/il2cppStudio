@@ -377,7 +377,7 @@ public static class LocalDeclarationCleaner
             IfElseStatement ifs => ifs.Condition,
             _ => null,
         };
-        if (root is null || root is null) return false;
+        if (root is null) return false;
 
         var allRefs = AstWalk.Collect<IdentifierExpression>(stmt, id => id.Identifier == name);
         var inRootRefs = AstWalk.Collect<IdentifierExpression>(root, id => id.Identifier == name);

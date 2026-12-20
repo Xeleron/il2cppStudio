@@ -86,7 +86,7 @@ public static class LocalNameCollisionRepair
             if (parameters.Count > 0)
             {
                 var parameterTypes = new Dictionary<string, string>(StringComparer.Ordinal);
-                foreach (var p in parameters) parameterTypes[p.Name] = p.Type.ToString();
+                foreach (var p in parameters) parameterTypes[p.Name] = p.Type?.ToString() ?? "";
 
                 foreach (var declaration in AstWalk.Collect<VariableDeclarationStatement>(body))
                 {

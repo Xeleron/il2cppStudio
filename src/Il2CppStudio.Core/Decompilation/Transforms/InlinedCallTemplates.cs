@@ -180,7 +180,7 @@ public static class TemplateExtractor
                     else
                     {
                         var propGetter = pd.Getter!;
-                        if (propGetter.Body.Statements.Count != 1) continue;
+                        if (propGetter.Body is null || propGetter.Body.Statements.Count != 1) continue;
                         qualStmts = NormalizeBodyStatements(propGetter.Body)
                             .Select(s => QualifyDeclaringMembers(s, fullName, typeMemberAccess, isStatic, CollectEntityLocalAndParamNames(propGetter)))
                             .ToList();
@@ -728,7 +728,7 @@ public static class TemplateExtractor
                         info,
                         isStatic,
                         pNames.ToHashSet(StringComparer.Ordinal));
-                    if (qualifiedRetStmt is ReturnStatement qRet)
+                    if (qualifiedRetStmt is ReturnStatement { Expression: not null } qRet)
                         info.PureReadOnlyMethods[md.Name] = (pNames, (Expression)qRet.Expression.Clone());
                 }
             }
@@ -809,8 +809,8 @@ public static class TemplateExtractor
         {
             var iParam = methodSym is not null && idx < methodSym.Parameters.Count ? methodSym.Parameters[idx] : null;
             var pType = iParam?.Type;
-            var typeFullName = pType?.FullName ?? p.Type.ToString();
-            var shortName = pType?.Name ?? ExtractShortName(p.Type);
+            var typeFullName = pType?.FullName ?? p.Type?.ToString() ?? "";
+            var shortName = pType?.Name ?? (p.Type is not null ? ExtractShortName(p.Type) : "");
             var isBool = pType?.IsKnownType(KnownTypeCode.Boolean) ?? p.Type is PrimitiveType { Keyword: "bool" };
             var isEnum = pType?.Kind == TypeKind.Enum;
             Dictionary<long, string>? enumNames = null;

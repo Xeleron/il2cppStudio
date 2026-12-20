@@ -26,7 +26,7 @@ internal static class IteratorFixups
         {
             if (statement.Parent is null) continue;
             if (statement.Expression is not InvocationExpression { Target: MemberReferenceExpression { MemberName: "InitializeArray" } target, Arguments.Count: 2 } call) continue;
-            if (target.Target is not TypeReferenceExpression { Type: SimpleType { Identifier: "RuntimeHelpers" } }) continue;
+            if (target.Target is not TypeReferenceExpression { Type: SimpleType { Identifier: "RuntimeHelpers" } or MemberType { MemberName: "RuntimeHelpers" } }) continue;
             var handle = call.Arguments.ElementAt(1);
             if (!IsUnrecoveredFieldHandle(handle)) continue;
             var array = UnwrapParens(call.Arguments.First());
@@ -42,6 +42,7 @@ internal static class IteratorFixups
         return e switch
         {
             ErrorExpression => true,
+            InvocationExpression { Target: IdentifierExpression { Identifier: "__ldtoken" } } => true,
             TypeReferenceExpression { Type: SimpleType { Identifier: "RuntimeFieldHandle" } } => true,
             CastExpression { Type: SimpleType { Identifier: "RuntimeFieldHandle" } } c => IsUnrecoveredFieldHandle(c.Expression),
             _ => false,

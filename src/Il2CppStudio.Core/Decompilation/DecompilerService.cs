@@ -482,6 +482,12 @@ public sealed class DecompilerService : IDisposable
         UseDebugSymbols = false,
         AlwaysUseBraces = true,
         ObjectOrCollectionInitializers = false,
+        // ILSpy 11.3 collapses lifted properties into auto-properties and hides <Prop>k__BackingField
+        // even when constructors/callers still reference _Prop_k__BackingField, and emits bare `default`
+        // literals that fail target-typing (CS8716) / overload resolution (CS0121).
+        AutomaticProperties = false,
+        GetterOnlyAutomaticProperties = false,
+        DefaultLiterals = false,
     };
 
     public static DecompilerSettings CreateBclSettings()

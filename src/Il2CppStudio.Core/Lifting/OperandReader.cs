@@ -106,7 +106,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                };
     }
 
-    private static ValueKind? FloatMemoryKind(in Instruction ins)
+    internal static ValueKind? FloatMemoryKind(in Instruction ins)
     {
         if (ins.MemorySize == MemorySize.Float32) return ValueKind.R4;
         if (ins.MemorySize == MemorySize.Float64) return ValueKind.R8;
@@ -114,12 +114,10 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         {
             Mnemonic.Movss or Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss
                 or Mnemonic.Sqrtss or Mnemonic.Minss or Mnemonic.Maxss or Mnemonic.Comiss or Mnemonic.Ucomiss
-                or Mnemonic.Cvtss2si or Mnemonic.Cvttss2si or Mnemonic.Cvtss2sd
-                or Mnemonic.Cvtsi2ss or Mnemonic.Cvtdq2ps => ValueKind.R4,
+                or Mnemonic.Cvtss2si or Mnemonic.Cvttss2si or Mnemonic.Cvtss2sd => ValueKind.R4,
             Mnemonic.Movsd or Mnemonic.Addsd or Mnemonic.Subsd or Mnemonic.Mulsd or Mnemonic.Divsd
                 or Mnemonic.Sqrtsd or Mnemonic.Minsd or Mnemonic.Maxsd or Mnemonic.Comisd or Mnemonic.Ucomisd
-                or Mnemonic.Cvtsd2si or Mnemonic.Cvttsd2si or Mnemonic.Cvtsd2ss
-                or Mnemonic.Cvtsi2sd => ValueKind.R8,
+                or Mnemonic.Cvtsd2si or Mnemonic.Cvttsd2si or Mnemonic.Cvtsd2ss => ValueKind.R8,
             _ => null,
         };
     }

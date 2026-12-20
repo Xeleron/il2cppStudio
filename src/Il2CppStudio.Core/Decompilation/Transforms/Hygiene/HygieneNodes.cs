@@ -12,6 +12,6 @@ internal static class HygieneNodes
     // parameter are distinct legal C# members, so a key without them drops one as a duplicate.
     internal static string JoinTypes(AstNodeCollection<ParameterDeclaration> parameters) =>
         string.Join(",", parameters.Select(p => p.ParameterModifier == ReferenceKind.None
-            ? p.Type.ToString()
+            ? p.Type?.ToString() ?? ""
             : p.ParameterModifier + " " + p.Type));
 }

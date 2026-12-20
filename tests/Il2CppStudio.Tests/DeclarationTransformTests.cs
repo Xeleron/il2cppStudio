@@ -8,6 +8,7 @@ using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Decompilation.Transforms.ExplicitInterfaces;
 using Il2CppStudio.Core.Decompilation.Transforms.Hygiene;
+using Il2CppStudio.Core.Metadata;
 
 namespace Il2CppStudio.Tests;
 
@@ -547,6 +548,160 @@ public sealed class DeclarationTransformTests
         LocalTypeNarrowing.RetargetStateMachineInterfaceLocals(tree, null);
 
         Assert.Contains("Func<int, bool> callback", Render(tree));
+    }
+
+    [Fact]
+    public void AmbiguousTypeQualification_QualifiesGenericSimpleTypeWithoutThrowing()
+    {
+        using var pe = new PEFile(typeof(object).Assembly.Location);
+        var compilation = new DecompilerTypeSystem(pe, new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        var listDef = compilation.FindType(new TopLevelTypeName("System.Collections.Generic", "List", 1)).GetDefinition()!;
+
+        var stats = new MetadataStatistics("39", "6000.0", 0, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        var sysList = new TypeModel
+        {
+            Index = 0, Name = "List", Namespace = "System.Collections.Generic", Token = 0, Flags = 0, Raw = default,
+            GenericParameters = [], ImageName = "mscorlib.dll",
+        };
+        var otherList = new TypeModel
+        {
+            Index = 1, Name = "List", Namespace = "Other", Token = 0, Flags = 0, Raw = default,
+            GenericParameters = [], ImageName = "Other.dll",
+        };
+        var model = new MetadataModel(
+            [
+                new AssemblyModel(0, "mscorlib", "4.0.0.0", "", "", "mscorlib.dll", [],
+                    [
+                        new NamespaceModel("System.Collections.Generic", [sysList]),
+                        new NamespaceModel("Other", [otherList]),
+                    ], 2),
+            ], [sysList, otherList], stats);
+
+        var genericRef = new SimpleType("List", new PrimitiveType("int"));
+        genericRef.AddAnnotation(new TypeResolveResult(new ParameterizedType(listDef, [compilation.FindType(KnownTypeCode.Int32)])));
+        var tree = new SyntaxTree();
+        tree.Members.Add(new UsingDeclaration("System.Collections.Generic"));
+        tree.Members.Add(new UsingDeclaration("Other"));
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        type.Members.Add(Method("Run", new VariableDeclarationStatement(genericRef, "items", new DefaultValueExpression(new PrimitiveType("object")))));
+        tree.Members.Add(type);
+
+        AmbiguousTypeQualification.Apply(tree, compilation, model);
+
+        var output = Render(tree);
+        Assert.Contains("System.Collections.Generic.List<int> items", output);
+    }
+
+    [Fact]
+    public void AmbiguousTypeQualification_QualifiesShadowedEnumMember()
+    {
+        var stats = new MetadataStatistics("39", "6000.0", 0, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        var achEnum = new TypeModel
+        {
+            Index = 0, Name = "AchievementID", Namespace = "Achievement", Token = 0, Flags = 0,
+            Raw = new Il2CppTypeDefinition { Bitfield = 0x2 },
+            GenericParameters = [], ImageName = "Assembly-CSharp.dll",
+        };
+        achEnum.Fields.Add(new FieldModel(0, "None", 0, 0));
+        var p1Enum = new TypeModel
+        {
+            Index = 1, Name = "AchievementID", Namespace = "P1", Token = 0, Flags = 0,
+            Raw = new Il2CppTypeDefinition { Bitfield = 0x2 },
+            GenericParameters = [], ImageName = "Assembly-CSharp.dll",
+        };
+        p1Enum.Fields.Add(new FieldModel(0, "None", 0, 0));
+        p1Enum.Fields.Add(new FieldModel(1, "FirstMissionClear", 0, 0));
+        var model = new MetadataModel(
+            [
+                new AssemblyModel(0, "Assembly-CSharp", "0.0.0.0", "", "", "Assembly-CSharp.dll", [],
+                    [
+                        new NamespaceModel("Achievement", [achEnum]),
+                        new NamespaceModel("P1", [p1Enum]),
+                    ], 2),
+            ], [achEnum, p1Enum], stats);
+
+        var tree = new SyntaxTree();
+        var ns = new NamespaceDeclaration("Achievement");
+        var type = new TypeDeclaration { Name = "AchievementSteam", ClassType = ClassType.Class };
+        type.Members.Add(Method("Run", new ExpressionStatement(new InvocationExpression(
+            new IdentifierExpression("Check"),
+            new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("AchievementID")), "FirstMissionClear")))));
+        ns.Members.Add(type);
+        tree.Members.Add(ns);
+
+        AmbiguousTypeQualification.Apply(tree, compilation: null, model);
+
+        var output = Render(tree);
+        Assert.Contains("P1.AchievementID.FirstMissionClear", output);
+
+        // Also cover IdentifierExpression target when Achievement, P1, and P2 are all in scope.
+        var p2Enum = new TypeModel
+        {
+            Index = 2, Name = "AchievementID", Namespace = "P2", Token = 0, Flags = 0,
+            Raw = new Il2CppTypeDefinition { Bitfield = 0x2 },
+            GenericParameters = [], ImageName = "Assembly-CSharp.dll",
+        };
+        p2Enum.Fields.Add(new FieldModel(0, "None", 0, 0));
+        var multiModel = new MetadataModel(
+            [
+                new AssemblyModel(0, "Assembly-CSharp", "0.0.0.0", "", "", "Assembly-CSharp.dll", [],
+                    [
+                        new NamespaceModel("Achievement", [achEnum]),
+                        new NamespaceModel("P1", [p1Enum]),
+                        new NamespaceModel("P2", [p2Enum]),
+                    ], 3),
+            ], [achEnum, p1Enum, p2Enum], stats);
+        var idTree = new SyntaxTree();
+        idTree.Members.Add(new UsingDeclaration("P1"));
+        idTree.Members.Add(new UsingDeclaration("P2"));
+        var idNs = new NamespaceDeclaration("Achievement");
+        var idType = new TypeDeclaration { Name = "AchievementSteam", ClassType = ClassType.Class };
+        idType.Members.Add(Method("Run", new ExpressionStatement(new InvocationExpression(
+            new IdentifierExpression("Check"),
+            new MemberReferenceExpression(new IdentifierExpression("AchievementID"), "FirstMissionClear")))));
+        idNs.Members.Add(idType);
+        idTree.Members.Add(idNs);
+
+        AmbiguousTypeQualification.Apply(idTree, compilation: null, multiModel);
+
+        Assert.Contains("P1.AchievementID.FirstMissionClear", Render(idTree));
+    }
+
+    [Fact]
+    public void InlinedCallReconstructor_HandlesUninitializedLocalAndTargetTypedDefault()
+    {
+        var tree = new SyntaxTree();
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        var callee = new MethodDeclaration
+        {
+            Name = "Reset",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new ExpressionStatement(new AssignmentExpression(
+                    new MemberReferenceExpression(new ThisReferenceExpression(), "value"),
+                    new DefaultValueExpression(null))),
+            },
+        };
+        var caller = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(new PrimitiveType("int"), "uninit"),
+                new ExpressionStatement(new AssignmentExpression(
+                    new MemberReferenceExpression(new ThisReferenceExpression(), "value"),
+                    new DefaultValueExpression(null))),
+            },
+        };
+        type.Members.Add(callee);
+        type.Members.Add(caller);
+        tree.Members.Add(type);
+
+        // Must not throw NullReferenceException on null VariableInitializer.Initializer or null DefaultValueExpression.Type.
+        var ex = Record.Exception(() => InlinedCallReconstructor.Apply(tree, provider: null, declaringTypeFullName: "Target"));
+        Assert.Null(ex);
     }
 
     private static VariableDeclarationStatement Declare(string type, string name, Expression? initializer) => new()

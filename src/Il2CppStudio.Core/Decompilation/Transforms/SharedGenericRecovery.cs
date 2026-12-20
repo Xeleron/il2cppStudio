@@ -44,6 +44,18 @@ public static class SharedGenericRecovery
         {
             var annotated = type.Annotation<TypeResolveResult>()?.Type;
             if (annotated is { Kind: not TypeKind.Unknown }) return annotated;
+            if (type is SimpleType { TypeArguments.Count: 0 } tpSimple && !string.IsNullOrEmpty(tpSimple.Identifier))
+            {
+                for (AstNode? n = type.Parent; n is not null; n = n.Parent)
+                {
+                    if (n is MethodDeclaration md
+                        && (md.GetSymbol() as IMethod)?.TypeParameters.FirstOrDefault(p => p.Name == tpSimple.Identifier) is { } mtp)
+                        return mtp;
+                    if (n is TypeDeclaration td
+                        && (td.GetSymbol() as ITypeDefinition)?.TypeParameters.FirstOrDefault(p => p.Name == tpSimple.Identifier) is { } ttp)
+                        return ttp;
+                }
+            }
             return compilation is null ? null : CompileFixups.TypeFromPrinted(type, compilation, enclosingNs);
         }
 
@@ -85,13 +97,13 @@ public static class SharedGenericRecovery
             {
                 var param = parameters[i];
                 var argType = Resolve(args.ElementAt(i));
-                if (argType is null || argType.Kind is TypeKind.TypeParameter or TypeKind.Unknown) continue;
+                if (argType is null || argType.Kind == TypeKind.Unknown) continue;
                 if (!param.HasDefaultConstructorConstraint)
                 {
-                    if (!argType.IsKnownType(KnownTypeCode.Object) || !HasNonObjectConstraint(param)) continue;
+                    if ((!argType.IsKnownType(KnownTypeCode.Object) && argType.Kind != TypeKind.TypeParameter) || !HasNonObjectConstraint(param)) continue;
                 }
                 if (SatisfiesConstraints(argType, param)) continue;
-                if (argType.Kind != TypeKind.Interface && argType.GetDefinition()?.IsAbstract != true
+                if (argType.Kind is not (TypeKind.Interface or TypeKind.TypeParameter) && argType.GetDefinition()?.IsAbstract != true
                     && !argType.IsKnownType(KnownTypeCode.Object))
                     continue;
                 sites.Add((node, args, param, i, argType, node.GetParent<TypeDeclaration>()));
@@ -123,6 +135,22 @@ public static class SharedGenericRecovery
             var called = ResolveCalledMethod(mr);
             if (called is not null) CollectSite(mr, mr.TypeArguments, called.TypeParameters);
         }
+        foreach (var id in AstWalk.Collect<IdentifierExpression>(tree))
+        {
+            if (id.TypeArguments.Count == 0 || id.Parent is not InvocationExpression inv) continue;
+            var called = (id.GetSymbol() as IMethod)
+                ?? (inv.Annotation<InvocationResolveResult>()?.Member as IMethod)
+                ?? inv.Annotations.OfType<ICSharpCode.Decompiler.IL.CallInstruction>().FirstOrDefault()?.Method;
+            if (called is null && id.GetParent<TypeDeclaration>()?.GetSymbol() is IType enclosingType)
+            {
+                var candidates = enclosingType.GetMethods(m => m.Name == id.Identifier
+                    && m.TypeParameters.Count == id.TypeArguments.Count
+                    && m.Parameters.Count >= inv.Arguments.Count
+                    && m.Parameters.Skip(inv.Arguments.Count).All(p => p.IsOptional)).ToList();
+                if (candidates.Count == 1) called = candidates[0];
+            }
+            if (called is not null) CollectSite(id, id.TypeArguments, called.TypeParameters);
+        }
         if (sites.Count == 0) return;
 
         var builder = new TypeSystemAstBuilder { AlwaysUseGlobal = true };
@@ -134,6 +162,14 @@ public static class SharedGenericRecovery
             var candidateTypes = new List<IType>();
             if (scope is not null)
             {
+                if (scope.GetSymbol() is ITypeDefinition selfDefEarly)
+                {
+                    foreach (var tp in selfDefEarly.TypeParameters)
+                    {
+                        selfCandidates.Add(tp);
+                        candidateTypes.Add(tp);
+                    }
+                }
                 if (scope.GetSymbol() is IType selfType)
                 {
                     selfCandidates.Add(selfType);
@@ -162,15 +198,45 @@ public static class SharedGenericRecovery
                         VariableDeclarationStatement vds => vds.Type,
                         ParameterDeclaration pd => pd.Type,
                         FieldDeclaration fd => fd.ReturnType,
+                        TypeReferenceExpression tre => tre.Type,
+                        IdentifierExpression id => null,
                         _ => null,
                     };
+                    if (child is IdentifierExpression candId && candId.Annotation<ResolveResult>()?.Type is { } idType)
+                    {
+                        candidateTypes.Add(idType);
+                        if (idType is ParameterizedType idPt)
+                            candidateTypes.AddRange(idPt.TypeArguments);
+                    }
                     if (referenced is null) continue;
                     var resolved = Resolve(referenced);
-                    if (resolved is not null) candidateTypes.Add(resolved);
+                    if (resolved is not null)
+                    {
+                        candidateTypes.Add(resolved);
+                        if (resolved is ParameterizedType resPt)
+                            candidateTypes.AddRange(resPt.TypeArguments);
+                    }
                 }
             }
             foreach (var site in group)
             {
+                if (site.Node.Parent is CastExpression siteCast && siteCast.Type == site.Node)
+                {
+                    Expression inner = siteCast.Expression;
+                    while (inner is ParenthesizedExpression pe) inner = pe.Expression;
+                    if (inner is CastExpression { Type: PrimitiveType { Keyword: "object" }, Expression: { } unboxed })
+                    {
+                        inner = unboxed;
+                        while (inner is ParenthesizedExpression pe2) inner = pe2.Expression;
+                    }
+                    var castSrc = inner.Annotation<ResolveResult>()?.Type
+                        ?? inner.Annotation<LocalResolveResult>()?.Type;
+                    if (castSrc is not null && SatisfiesConstraints(castSrc, site.Param) && IsAssignableToBound(castSrc, site.ArgType))
+                    {
+                        replacements[(site.Node, site.Index)] = castSrc;
+                        continue;
+                    }
+                }
                 // The enclosing type (or a base type) is the strongest witness for a self-typed
                 // state machine or display class; prefer it over incidental local types.
                 var preferred = selfCandidates.FirstOrDefault(c =>
@@ -183,9 +249,12 @@ public static class SharedGenericRecovery
                 var matching = candidateTypes
                     .Where(c => SatisfiesConstraints(c, site.Param))
                     .Where(c => IsAssignableToBound(c, site.ArgType))
-                    .Distinct().Take(2).ToArray();
+                    .Distinct().ToArray();
                 if (matching is [var replacement])
                     replacements[(site.Node, site.Index)] = replacement;
+                else if (matching.Length > 1
+                    && matching.Where(c => c.Kind != TypeKind.Interface && c.GetDefinition()?.IsAbstract != true).ToArray() is [var concrete])
+                    replacements[(site.Node, site.Index)] = concrete;
             }
         }
         foreach (var site in sites)
@@ -195,12 +264,12 @@ public static class SharedGenericRecovery
             if (argNode.Parent is null) continue;
             argNode.ReplaceWith(builder.ConvertType(replacement));
             site.Node.RemoveAnnotations<TypeResolveResult>();
-            if (site.Node is MemberReferenceExpression methodRef) methodRef.RemoveAnnotations<ResolveResult>();
+            if (site.Node is MemberReferenceExpression or IdentifierExpression) site.Node.RemoveAnnotations<ResolveResult>();
         }
 
         static bool IsAssignableToBound(IType candidate, IType bound)
         {
-            if (bound.IsKnownType(KnownTypeCode.Object)) return true;
+            if (bound.IsKnownType(KnownTypeCode.Object) || bound.Kind == TypeKind.TypeParameter) return true;
             if (candidate.Equals(bound)) return false;
             if (bound.Kind == TypeKind.Interface || bound.GetDefinition()?.IsAbstract == true)
                 return candidate.GetAllBaseTypes().Any(bt => bt.Equals(bound)
@@ -875,8 +944,32 @@ public static class SharedGenericRecovery
 
     private static bool SatisfiesConstraints(IType candidate, ITypeParameter param)
     {
-        if (candidate.Kind is TypeKind.TypeParameter or TypeKind.Unknown || candidate.IsKnownType(KnownTypeCode.Object))
+        if (candidate.Kind == TypeKind.Unknown || candidate.IsKnownType(KnownTypeCode.Object))
             return false;
+        if (candidate is ITypeParameter tp)
+        {
+            if (param.HasReferenceTypeConstraint
+                && !tp.HasReferenceTypeConstraint
+                && !tp.DirectBaseTypes.Any(b => b.IsReferenceType == true && !b.IsKnownType(KnownTypeCode.Object)))
+                return false;
+            if (param.HasValueTypeConstraint && !tp.HasValueTypeConstraint)
+                return false;
+            if (param.HasDefaultConstructorConstraint
+                && !tp.HasDefaultConstructorConstraint
+                && !tp.HasValueTypeConstraint)
+                return false;
+            foreach (var b in param.DirectBaseTypes)
+            {
+                if (b.IsKnownType(KnownTypeCode.Object)) continue;
+                var closedBound = SubstituteTypeParameter(b, param, candidate);
+                if (!tp.GetAllBaseTypes().Any(bt => bt.Equals(closedBound)
+                    || bt.GetDefinition()?.Equals(closedBound.GetDefinition()) == true
+                        && TypeArgumentsEqual(bt, closedBound)
+                    || bt.FullName == closedBound.FullName && bt.TypeArguments.Count == 0))
+                    return false;
+            }
+            return true;
+        }
         // An uninstantiated generic definition cannot be spelled as a type argument.
         if (candidate is ITypeDefinition candDef && candDef.TypeParameters.Count > 0)
             return false;
@@ -963,14 +1056,30 @@ public static class SharedGenericRecovery
         };
     }
 
-    private static void VisitType(TypeDeclaration td)
+    private static void VisitType(TypeDeclaration td,
+        Dictionary<string, List<AstType>>? parentScope = null,
+        Dictionary<string, List<AstType>>? parentConstrainedScope = null)
     {
         var (scope, constrainedScope) = BuildScope(td);
+        if (parentScope is not null)
+        {
+            var merged = new Dictionary<string, List<AstType>>(parentScope, StringComparer.Ordinal);
+            if (scope is not null)
+                foreach (var kv in scope) merged[kv.Key] = kv.Value;
+            scope = merged;
+        }
+        if (parentConstrainedScope is not null)
+        {
+            var merged = new Dictionary<string, List<AstType>>(parentConstrainedScope, StringComparer.Ordinal);
+            if (constrainedScope is not null)
+                foreach (var kv in constrainedScope) merged[kv.Key] = kv.Value;
+            constrainedScope = merged;
+        }
         foreach (var child in td.Children)
         {
             if (child is TypeDeclaration nested)
             {
-                VisitType(nested);
+                VisitType(nested, scope, constrainedScope);
                 continue;
             }
             Walk(child, scope, constrainedScope);

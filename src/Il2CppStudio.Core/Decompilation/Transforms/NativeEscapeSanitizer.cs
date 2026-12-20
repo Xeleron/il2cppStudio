@@ -91,7 +91,7 @@ internal static class NativeEscapeSanitizer
             var localName = $"_outSlot{++slot}";
             var decl = new VariableDeclarationStatement(slotType, localName, new DefaultValueExpression(slotType.Clone()));
             var methodBody = dir.Ancestors.OfType<MethodDeclaration>().FirstOrDefault()?.Body;
-            if (methodBody is not null && methodBody is not null && methodBody.Statements.FirstOrDefault() is { } firstStmt)
+            if (methodBody is not null && methodBody.Statements.FirstOrDefault() is { } firstStmt)
                 methodBody.Statements.InsertBefore(firstStmt, decl);
             else
                 ((BlockStatement)insertBefore.Parent!).Statements.InsertBefore(insertBefore, decl);

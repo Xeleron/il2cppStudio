@@ -207,7 +207,7 @@ internal static class PatternBclRepair
             if (member.IsStatic || !(member.Accessibility == Accessibility.Protected || (crossAsm && member.Accessibility == Accessibility.ProtectedOrInternal))) continue;
             if (!CompilePatterns.IsStrictDerivedType(enclosingTd, declTd)) continue;
             var tgtT = mr.Target.Annotation<ResolveResult>()?.Type
-                ?? (mr.Target as DefaultValueExpression)?.Type.Annotation<TypeResolveResult>()?.Type;
+                ?? (mr.Target as DefaultValueExpression)?.Type?.Annotation<TypeResolveResult>()?.Type;
             if (tgtT is null || tgtT.Equals(enclosingTd) || CompilePatterns.IsStrictDerivedType(tgtT, enclosingTd)) continue;
             mr.Target = new ParenthesizedExpression(new CastExpression(
                 astBuilder.ConvertType(enclosingTd),

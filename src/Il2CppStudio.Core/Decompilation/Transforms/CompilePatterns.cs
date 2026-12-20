@@ -62,7 +62,7 @@ internal static class CompilePatterns
         var unwrapped = UnwrapParens(e);
         var direct = (e.Annotation<ResolveResult>() ?? unwrapped.Annotation<ResolveResult>())?.Type
             ?? (unwrapped as CastExpression)?.Type.Annotation<TypeResolveResult>()?.Type
-            ?? (unwrapped as DefaultValueExpression)?.Type.Annotation<TypeResolveResult>()?.Type
+            ?? (unwrapped as DefaultValueExpression)?.Type?.Annotation<TypeResolveResult>()?.Type
             ?? (unwrapped as TypeReferenceExpression)?.Type.Annotation<TypeResolveResult>()?.Type;
         if (direct is not null && direct.Kind != TypeKind.Unknown) return direct;
         if (unwrapped is MemberReferenceExpression innerMr && InferExprType(innerMr.Target) is { } parentT)

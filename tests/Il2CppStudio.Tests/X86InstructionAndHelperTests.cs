@@ -294,4 +294,22 @@ public sealed class X86InstructionAndHelperTests
         Assert.Equal(3.0, Assert.IsType<FloatExpr>(packed.Lane0).Value);
         Assert.Equal(4.0, Assert.IsType<FloatExpr>(packed.Lane1).Value);
     }
+
+    [Fact]
+    public void OperandReader_FloatMemoryKind_ExcludesIntegerConversionSources()
+    {
+        static Instruction Decode64(params byte[] bytes) =>
+            Decoder.Create(64, new ByteArrayCodeReader(bytes)).Decode();
+
+        // Integer-source conversions must NOT be classified as float/double memory reads.
+        Assert.Null(OperandReader.FloatMemoryKind(Decode64(0xF3, 0x0F, 0x2A, 0x00))); // cvtsi2ss xmm0, dword ptr [rax]
+        Assert.Null(OperandReader.FloatMemoryKind(Decode64(0xF2, 0x0F, 0x2A, 0x00))); // cvtsi2sd xmm0, dword ptr [rax]
+        Assert.Null(OperandReader.FloatMemoryKind(Decode64(0x0F, 0x5B, 0x00)));       // cvtdq2ps xmm0, xmmword ptr [rax]
+
+        // Float/double memory operands and float-source conversions keep R4 / R8 classification.
+        Assert.Equal(ValueKind.R4, OperandReader.FloatMemoryKind(Decode64(0xF3, 0x0F, 0x58, 0x00))); // addss xmm0, dword ptr [rax]
+        Assert.Equal(ValueKind.R8, OperandReader.FloatMemoryKind(Decode64(0xF2, 0x0F, 0x58, 0x00))); // addsd xmm0, qword ptr [rax]
+        Assert.Equal(ValueKind.R4, OperandReader.FloatMemoryKind(Decode64(0xF3, 0x0F, 0x2D, 0x00))); // cvtss2si eax, dword ptr [rax]
+        Assert.Equal(ValueKind.R8, OperandReader.FloatMemoryKind(Decode64(0xF2, 0x0F, 0x2D, 0x00))); // cvtsd2si eax, qword ptr [rax]
+    }
 }

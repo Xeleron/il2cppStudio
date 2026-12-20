@@ -520,6 +520,27 @@ public sealed class PackageAndParityTests
     }
 
     [Fact]
+    public void ProjectFileWriter_OmitsAllowsRefStructOnMono_AndEmitsOnCoreClr()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"il2cppstudio-shim-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            ProjectFileWriter.Write(tmp, "Assembly-CSharp", []);
+            var monoShim = File.ReadAllText(Path.Combine(tmp, "Il2CppStudio.Native.cs"));
+            Assert.DoesNotContain("allows ref struct", monoShim);
+
+            ProjectFileWriter.Write(tmp, "Assembly-CSharp", [typeof(object).Assembly.Location]);
+            var coreClrShim = File.ReadAllText(Path.Combine(tmp, "Il2CppStudio.Native.cs"));
+            Assert.Contains("allows ref struct", coreClrShim);
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
     public void CompileFixups_MaterializeRefArguments_HandlesNestedNonAssignableRefs()
     {
         var innerDiff = new BinaryOperatorExpression(
@@ -679,6 +700,113 @@ public sealed class PackageAndParityTests
         var output = sw.ToString();
 
         Assert.Contains("id = Mathf.RoundToInt(UnityEngine.Random.Range(0f, 28f));", output);
+        Assert.DoesNotContain("Math.Truncate", output);
+        Assert.DoesNotContain("Math.Ceiling", output);
+    }
+
+    [Fact]
+    public void UnityInlineRecognizer_CollapsesInlineTieBankersRoundWithPostIncrement()
+    {
+        var methodBody = new BlockStatement
+        {
+            new VariableDeclarationStatement(new PrimitiveType("float"), "num",
+                new InvocationExpression(
+                    new MemberReferenceExpression(
+                        new TypeReferenceExpression(new MemberType(new SimpleType("UnityEngine"), "Random")),
+                        "Range"),
+                    new PrimitiveExpression(1f), new PrimitiveExpression(15f))),
+            new VariableDeclarationStatement(new PrimitiveType("double"), "num2",
+                new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Math"), "Truncate"), new IdentifierExpression("num"))),
+            new VariableDeclarationStatement(new PrimitiveType("double"), "num3",
+                new BinaryOperatorExpression(
+                    new CastExpression(new PrimitiveType("double"), new IdentifierExpression("num")),
+                    BinaryOperatorType.Subtract,
+                    new IdentifierExpression("num2"))),
+            new IfElseStatement(
+                new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.LessThan, new PrimitiveExpression(0f)),
+                new BlockStatement
+                {
+                    new IfElseStatement(
+                        new BinaryOperatorExpression(new IdentifierExpression("num3"), BinaryOperatorType.Equality, new PrimitiveExpression(-0.5)),
+                        new BlockStatement
+                        {
+                            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("num3"), new IdentifierExpression("num2"))),
+                            new IfElseStatement(
+                                new BinaryOperatorExpression(
+                                    new BinaryOperatorExpression(
+                                        new CastExpression(new PrimitiveType("int"), new CastExpression(new PrimitiveType("long"), new IdentifierExpression("num2"))),
+                                        BinaryOperatorType.BitwiseAnd,
+                                        new PrimitiveExpression(1)),
+                                    BinaryOperatorType.InEquality,
+                                    new PrimitiveExpression(0)),
+                                new BlockStatement
+                                {
+                                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("num3"), AssignmentOperatorType.Add, new PrimitiveExpression(-1.0))),
+                                }),
+                        },
+                        new BlockStatement
+                        {
+                            new ExpressionStatement(new AssignmentExpression(
+                                new IdentifierExpression("num3"),
+                                new InvocationExpression(
+                                    new MemberReferenceExpression(new IdentifierExpression("Math"), "Ceiling"),
+                                    new BinaryOperatorExpression(new CastExpression(new PrimitiveType("double"), new IdentifierExpression("num")), BinaryOperatorType.Add, new PrimitiveExpression(-0.5))))),
+                        }),
+                },
+                new BlockStatement
+                {
+                    new IfElseStatement(
+                        new BinaryOperatorExpression(new IdentifierExpression("num3"), BinaryOperatorType.Equality, new PrimitiveExpression(0.5)),
+                        new BlockStatement
+                        {
+                            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("num3"), new IdentifierExpression("num2"))),
+                            new IfElseStatement(
+                                new BinaryOperatorExpression(
+                                    new BinaryOperatorExpression(
+                                        new CastExpression(new PrimitiveType("int"), new CastExpression(new PrimitiveType("long"), new IdentifierExpression("num2"))),
+                                        BinaryOperatorType.BitwiseAnd,
+                                        new PrimitiveExpression(1)),
+                                    BinaryOperatorType.InEquality,
+                                    new PrimitiveExpression(0)),
+                                new BlockStatement
+                                {
+                                    new ExpressionStatement(new UnaryOperatorExpression(UnaryOperatorType.PostIncrement, new IdentifierExpression("num3"))),
+                                }),
+                        },
+                        new BlockStatement
+                        {
+                            new ExpressionStatement(new AssignmentExpression(
+                                new IdentifierExpression("num3"),
+                                new InvocationExpression(
+                                    new MemberReferenceExpression(new IdentifierExpression("Math"), "Floor"),
+                                    new BinaryOperatorExpression(new CastExpression(new PrimitiveType("double"), new IdentifierExpression("num")), BinaryOperatorType.Add, new PrimitiveExpression(0.5))))),
+                        }),
+                }),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("id"),
+                new CastExpression(new PrimitiveType("int"), new IdentifierExpression("num3")))),
+        };
+
+        var tree = new SyntaxTree();
+        tree.Members.Add(new UsingDeclaration("UnityEngine"));
+        tree.Members.Add(new TypeDeclaration
+        {
+            Name = "AILocationSelectorScript",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new FieldDeclaration { ReturnType = new PrimitiveType("int"), Variables = { new VariableInitializer("id") } },
+                new MethodDeclaration { Name = "QuarterExclusive", Modifiers = Modifiers.Public, ReturnType = new PrimitiveType("void"), Body = methodBody },
+            },
+        });
+
+        UnityInlineRecognizer.Apply(tree);
+
+        using var sw = new StringWriter();
+        tree.AcceptVisitor(new CSharpOutputVisitor(sw, FormattingOptionsFactory.CreateAllman()));
+        var output = sw.ToString();
+
+        Assert.Contains("id = Mathf.RoundToInt(UnityEngine.Random.Range(1f, 15f));", output);
         Assert.DoesNotContain("Math.Truncate", output);
         Assert.DoesNotContain("Math.Ceiling", output);
     }

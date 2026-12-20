@@ -14,7 +14,7 @@ namespace Il2CppStudio.Core.Decompilation.Transforms.Casts;
 internal static class CastFixups
 {
     private static Expression UnwrapParens(Expression e) =>
-        e is ParenthesizedExpression p ? UnwrapParens(p.Expression) : e;
+        e is ParenthesizedExpression { Expression: { } inner } ? UnwrapParens(inner) : e;
 
     /// <summary>
     /// A shared generic body records a delegate argument at an all-<c>object</c> instantiation of the same delegate
@@ -125,8 +125,24 @@ internal static class CastFixups
         {
             if (assign.Operator != AssignmentOperatorType.Assign) continue;
             var left = UnwrapParens(assign.Left);
-            if (left.Annotation<ResolveResult>()?.Type is not { } leftType || leftType.Kind != TypeKind.Array) continue;
             var right = UnwrapParens(assign.Right);
+            if (right is InvocationExpression
+                {
+                    Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } reintMr,
+                    Arguments.Count: 1,
+                }
+                && reintMr.TypeArguments.Single() is ComposedType { BaseType: PrimitiveType { Keyword: "object" }, ArraySpecifiers.Count: > 0 } objArrType
+                && left is MemberReferenceExpression { MemberName: "_items" } itemsMr
+                && UnwrapParens(itemsMr.Target) is IdentifierExpression itemsRecv
+                && FindDeclaredSingleGenericArg(itemsRecv) is { } itemsElemArg)
+            {
+                var arrayAst = new ComposedType { BaseType = itemsElemArg.Clone() };
+                foreach (var spec in objArrType.ArraySpecifiers)
+                    arrayAst.ArraySpecifiers.Add((ArraySpecifier)spec.Clone());
+                reintMr.TypeArguments.Single().ReplaceWith(arrayAst);
+                continue;
+            }
+            if (left.Annotation<ResolveResult>()?.Type is not { } leftType || leftType.Kind != TypeKind.Array) continue;
             if (right is not CastExpression outer) continue;
             var inner = UnwrapParens(outer.Expression);
             if (inner is not CastExpression innerCast || innerCast.Type is not PrimitiveType { Keyword: "object" }) continue;
@@ -145,10 +161,28 @@ internal static class CastFixups
                 : null;
             var receiverType = receiver?.Annotation<ResolveResult>()?.Type
                 ?? receiver?.Annotation<LocalResolveResult>()?.Type;
+            var declaredArg = receiver is not null ? FindDeclaredSingleGenericArg(receiver) : null;
             var specializedFieldType = leftMember is not null
                 ? receiverType?.GetFields(f => f.Name == leftMember.MemberName).FirstOrDefault()?.ReturnType
                 : null;
-            if (specializedFieldType is { Kind: TypeKind.Array })
+            if (specializedFieldType is { Kind: TypeKind.Array } && leftType is ArrayType leftArr0 && !IsObjectArray(specializedFieldType))
+                astType = new TypeSystemAstBuilder().ConvertType(specializedFieldType);
+            else if (declaredArg is not null && leftType is ArrayType leftArrDecl && leftArrDecl.ElementType.IsKnownType(KnownTypeCode.Object))
+            {
+                var elemAst = declaredArg.Clone();
+                if (elemAst is ComposedType existing && existing.PointerRank == 0 && !existing.HasNullableSpecifier)
+                {
+                    existing.ArraySpecifiers.InsertAfter(null, new ArraySpecifier(leftArrDecl.Dimensions));
+                    astType = existing;
+                }
+                else
+                {
+                    var arrayAst = new ComposedType { BaseType = elemAst };
+                    arrayAst.ArraySpecifiers.Add(new ArraySpecifier(leftArrDecl.Dimensions));
+                    astType = arrayAst;
+                }
+            }
+            else if (specializedFieldType is { Kind: TypeKind.Array })
                 astType = new TypeSystemAstBuilder().ConvertType(specializedFieldType);
             else if (receiverType is ParameterizedType pt && pt.TypeArguments.Count == 1
                 && leftType is ArrayType leftArr && leftArr.ElementType.IsKnownType(KnownTypeCode.Object))
@@ -172,6 +206,38 @@ internal static class CastFixups
                 NativeIntrinsicsAst.ReinterpretReference(astType),
                 operand.Detach()));
         }
+
+        static bool IsObjectArray(IType t) =>
+            t is ArrayType arr && arr.ElementType.IsKnownType(KnownTypeCode.Object);
+
+        static AstType? FindDeclaredSingleGenericArg(IdentifierExpression id)
+        {
+            var body = id.GetParent<BlockStatement>();
+            if (body is null) return null;
+            for (var cur = id.Parent; cur is not null; cur = cur.Parent)
+            {
+                if (cur is BlockStatement block)
+                {
+                    foreach (var vds in block.Statements.OfType<VariableDeclarationStatement>())
+                    {
+                        if (!vds.Variables.Any(v => v.Name == id.Identifier)) continue;
+                        var args = vds.Type switch
+                        {
+                            SimpleType { TypeArguments.Count: 1 } st => st.TypeArguments,
+                            MemberType { TypeArguments.Count: 1 } mt => mt.TypeArguments,
+                            _ => null,
+                        };
+                        if (args is null) return null;
+                        var arg = args.Single();
+                        if (arg is PrimitiveType { Keyword: "object" } or SimpleType { Identifier: "Object", TypeArguments.Count: 0 })
+                            return null;
+                        return arg;
+                    }
+                }
+                if (cur is EntityDeclaration) break;
+            }
+            return null;
+        }
     }
 
     /// <summary>True for expressions built entirely from native fallbacks (see <see cref="RetargetOpaqueCasts"/>).</summary>
@@ -191,17 +257,146 @@ internal static class CastFixups
         }
     }
 
+    /// <summary>
+    /// Removes or materializes unbound generic casts emitted by shared-generic recovery
+    /// (e.g. <c>((Dictionary&lt;, &gt;)(object)dict).Count</c> or <c>((List&lt;&gt;)(object)other)._size</c>)
+    /// that would fail to compile with CS7003.
+    /// </summary>
+    internal static void RepairUnboundGenericCasts(SyntaxTree tree, ICompilation? compilation)
+    {
+        var enclosingNs = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree))
+        {
+            if (!AstWalk.IsAttachedTo(cast, tree) || cast.Expression is null || cast.Type is null) continue;
+            if (!TryFindUnboundGenericNode(cast.Type, out var castName, out var typeArgs)) continue;
+
+            var castArity = typeArgs.Count;
+            var raw = UnwrapParens(cast.Expression);
+            var inner = raw is CastExpression { Type: PrimitiveType { Keyword: "object" }, Expression: { } innerRaw }
+                ? UnwrapParens(innerRaw)
+                : raw;
+            if (inner is null) continue;
+
+            var innerType = inner.Annotation<ResolveResult>()?.Type
+                ?? inner.Annotation<LocalResolveResult>()?.Type
+                ?? (inner as MemberReferenceExpression)?.GetSymbol() switch
+                {
+                    IField f => f.ReturnType,
+                    IProperty p => p.ReturnType,
+                    _ => null,
+                }
+                ?? FindDeclaredMemberOrLocalType(inner, compilation, enclosingNs);
+
+            if (innerType is not null
+                && innerType.Name == castName
+                && innerType.TypeArguments.Count == castArity)
+            {
+                var replacement = inner.Detach();
+                if (cast.Parent is ParenthesizedExpression paren
+                    && replacement is IdentifierExpression or MemberReferenceExpression)
+                {
+                    paren.ReplaceWith(replacement);
+                }
+                else
+                {
+                    cast.ReplaceWith(replacement);
+                }
+                continue;
+            }
+
+            foreach (var ta in typeArgs.ToList())
+            {
+                if (ta is SimpleType { Identifier: null or "" })
+                    ta.ReplaceWith(new PrimitiveType("object"));
+            }
+        }
+
+        // Align Unsafe.As<Foo<T>, Foo<>>(ref x) -> Unsafe.As<Foo<T>, Foo<T>>(ref x) when the
+        // destination type is an unbound generic with the same definition name and arity as the source.
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (!AstWalk.IsAttachedTo(inv, tree)) continue;
+            if (inv.Target is not MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 } target) continue;
+            if (target.Target is not (IdentifierExpression { Identifier: "Unsafe" }
+                or MemberReferenceExpression { MemberName: "Unsafe" }
+                or TypeReferenceExpression { Type: SimpleType { Identifier: "Unsafe" } or MemberType { MemberName: "Unsafe" } }))
+                continue;
+            var fromType = target.TypeArguments.ElementAt(0);
+            var toType = target.TypeArguments.ElementAt(1);
+            if (!TryFindUnboundGenericNode(toType, out var toName, out var toArgs)) continue;
+            if (TryFindUnboundGenericNode(fromType, out _, out _)) continue;
+            var (fromName, fromArity) = fromType switch
+            {
+                SimpleType st => (st.Identifier ?? "", st.TypeArguments.Count),
+                MemberType mt => (mt.MemberName ?? "", mt.TypeArguments.Count),
+                _ => ("", -1),
+            };
+            if (fromName == toName && fromArity == toArgs.Count)
+                toType.ReplaceWith(fromType.Clone());
+        }
+
+        // Materialize any remaining unbound generic type arguments outside typeof(...).
+        foreach (var typeNode in AstWalk.Collect<AstType>(tree))
+        {
+            if (!AstWalk.IsAttachedTo(typeNode, tree)) continue;
+            if (typeNode.Ancestors.Any(static a => a is TypeOfExpression)) continue;
+            AstNodeCollection<AstType>? args = typeNode switch
+            {
+                SimpleType { TypeArguments.Count: > 0 } st => st.TypeArguments,
+                MemberType { TypeArguments.Count: > 0 } mt => mt.TypeArguments,
+                _ => null,
+            };
+            if (args is null) continue;
+            if (!args.Any(static a => a is SimpleType { Identifier: null or "", TypeArguments.Count: 0 })) continue;
+            var def = typeNode.Annotation<TypeResolveResult>()?.Type?.GetDefinition();
+            var idx = 0;
+            foreach (var ta in args.ToList())
+            {
+                if (ta is SimpleType { Identifier: null or "", TypeArguments.Count: 0 })
+                {
+                    var isValueType = def is not null && idx < def.TypeParameters.Count && def.TypeParameters[idx].HasValueTypeConstraint;
+                    ta.ReplaceWith(new PrimitiveType(isValueType ? "int" : "object"));
+                }
+                idx++;
+            }
+        }
+
+        static bool TryFindUnboundGenericNode(AstType type, out string name, out AstNodeCollection<AstType> typeArgs)
+        {
+            switch (type)
+            {
+                case SimpleType st when st.TypeArguments.Count > 0
+                    && st.TypeArguments.Any(static a => a is SimpleType { Identifier: null or "" }):
+                    name = st.Identifier ?? "";
+                    typeArgs = st.TypeArguments;
+                    return true;
+                case MemberType mt when mt.TypeArguments.Count > 0
+                    && mt.TypeArguments.Any(static a => a is SimpleType { Identifier: null or "" }):
+                    name = mt.MemberName ?? "";
+                    typeArgs = mt.TypeArguments;
+                    return true;
+                case MemberType mt when mt.Target is not null:
+                    return TryFindUnboundGenericNode(mt.Target, out name, out typeArgs);
+                default:
+                    name = "";
+                    typeArgs = null!;
+                    return false;
+            }
+        }
+    }
+
     public static void RetargetInvalidValueCasts(SyntaxTree tree, ICompilation? compilation = null)
     {
         var enclosingNs = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
         foreach (var cast in AstWalk.Collect<CastExpression>(tree))
         {
-            if (cast.Parent is null) continue;
+            if (!AstWalk.IsAttachedTo(cast, tree)) continue;
             if (cast.Annotations.OfType<CallInstruction>().Any(call => call.Method is { IsOperator: true, Name: "op_Implicit" or "op_Explicit" }))
                 continue;
-            if (cast.Type is ComposedType) continue;
+            if (cast.Type is null or ComposedType) continue;
             if (cast.Expression is null) continue;
             var operand = UnwrapParens(cast.Expression);
+            if (operand is null) continue;
             var target = cast.Type.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.Unknown } tt
                 ? tt
                 : CompileFixups.TypeFromPrinted(cast.Type, compilation, enclosingNs);
@@ -213,8 +408,8 @@ internal static class CastFixups
                     IProperty p => p.ReturnType,
                     _ => null,
                 }
-                ?? (operand is DefaultValueExpression dve
-                    ? dve.Type.Annotation<TypeResolveResult>()?.Type ?? CompileFixups.TypeFromPrinted(dve.Type, compilation, enclosingNs)
+                ?? (operand is DefaultValueExpression { Type: { } dveType }
+                    ? dveType.Annotation<TypeResolveResult>()?.Type ?? CompileFixups.TypeFromPrinted(dveType, compilation, enclosingNs)
                     : null)
                 ?? (operand is PrimitiveExpression pe ? ResolvePrimitiveLiteralType(pe.Value, compilation) : null)
                 ?? (operand is CastExpression ce ? ResolveCastTargetType(ce.Type, compilation, enclosingNs) : null)
@@ -329,6 +524,22 @@ internal static class CastFixups
             {
                 cast.ReplaceWith(new InvocationExpression(
                     NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()), cast.Expression.Detach()));
+                continue;
+            }
+
+            // Out-of-scope type parameter leaked from a generic member (e.g. `(U)(object)0`):
+            // drop the unbindable cast and keep the boxed/object representation.
+            if (target is ITypeParameter leakedTp
+                && !(cast.Ancestors.OfType<TypeDeclaration>()
+                        .SelectMany(td => td.TypeParameters.Select(tp => tp.Name))
+                        .Concat(cast.Ancestors.OfType<MethodDeclaration>()
+                            .SelectMany(md => md.TypeParameters.Select(tp => tp.Name))))
+                    .Contains(leakedTp.Name))
+            {
+                if (operand is CastExpression { Type: PrimitiveType { Keyword: "object" } })
+                    cast.ReplaceWith(cast.Expression.Detach());
+                else
+                    cast.ReplaceWith(new CastExpression(new PrimitiveType("object"), cast.Expression.Detach()));
                 continue;
             }
 
@@ -557,49 +768,50 @@ internal static class CastFixups
             return ret;
         }
 
-        static IType? FindDeclaredMemberOrLocalType(Expression expr, ICompilation? comp, string ns)
-        {
-            if (expr is not IdentifierExpression id) return null;
-            AstType? astType = null;
-            if (expr.GetParent<MethodDeclaration>() is { } md)
-            {
-                astType = md.Parameters.FirstOrDefault(p => p.Name == id.Identifier)?.Type
-                    ?? md.Body.Descendants.OfType<VariableDeclarationStatement>()
-                        .FirstOrDefault(v => v.Variables.Any(vi => vi.Name == id.Identifier))?.Type;
-            }
-            if (astType is null && expr.GetParent<TypeDeclaration>() is { } td)
-            {
-                astType = td.Members.OfType<FieldDeclaration>()
-                        .FirstOrDefault(f => f.Variables.Any(v => v.Name == id.Identifier))?.ReturnType
-                    ?? td.Members.OfType<PropertyDeclaration>()
-                        .FirstOrDefault(p => p.Name == id.Identifier)?.ReturnType;
-            }
-            return astType is null ? null
-                : astType.Annotation<TypeResolveResult>()?.Type
-                  ?? CompileFixups.TypeFromPrinted(astType, comp, ns);
-        }
-
-        static bool TryGetTupleFirstElement(IType? type, out IType first)
-        {
-            if (type is TupleType { ElementTypes.Length: >= 1 } tt)
-            {
-                first = tt.ElementTypes[0];
-                return true;
-            }
-            if (type is ParameterizedType { Namespace: "System", Name: "ValueTuple", TypeArguments.Count: >= 1 } vt)
-            {
-                first = vt.TypeArguments[0];
-                return true;
-            }
-            first = SpecialType.UnknownType;
-            return false;
-        }
-
-        static bool IsScalarOrEnum(IType t) =>
-            t.Kind == TypeKind.Enum
-            || t.Kind == TypeKind.Struct && (t.FullName is "System.IntPtr" or "System.UIntPtr"
-                || t.GetDefinition()?.KnownTypeCode is >= KnownTypeCode.Boolean and <= KnownTypeCode.Double);
     }
+
+    private static IType? FindDeclaredMemberOrLocalType(Expression expr, ICompilation? comp, string ns)
+    {
+        if (expr is not IdentifierExpression id) return null;
+        AstType? astType = null;
+        if (expr.GetParent<MethodDeclaration>() is { } md)
+        {
+            astType = md.Parameters.FirstOrDefault(p => p.Name == id.Identifier)?.Type
+                ?? md.Body?.Descendants.OfType<VariableDeclarationStatement>()
+                    .FirstOrDefault(v => v.Variables.Any(vi => vi.Name == id.Identifier))?.Type;
+        }
+        if (astType is null && expr.GetParent<TypeDeclaration>() is { } td)
+        {
+            astType = td.Members.OfType<FieldDeclaration>()
+                    .FirstOrDefault(f => f.Variables.Any(v => v.Name == id.Identifier))?.ReturnType
+                ?? td.Members.OfType<PropertyDeclaration>()
+                    .FirstOrDefault(p => p.Name == id.Identifier)?.ReturnType;
+        }
+        return astType is null ? null
+            : astType.Annotation<TypeResolveResult>()?.Type
+              ?? CompileFixups.TypeFromPrinted(astType, comp, ns);
+    }
+
+    private static bool TryGetTupleFirstElement(IType? type, out IType first)
+    {
+        if (type is TupleType { ElementTypes.Length: >= 1 } tt)
+        {
+            first = tt.ElementTypes[0];
+            return true;
+        }
+        if (type is ParameterizedType { Namespace: "System", Name: "ValueTuple", TypeArguments.Count: >= 1 } vt)
+        {
+            first = vt.TypeArguments[0];
+            return true;
+        }
+        first = SpecialType.UnknownType;
+        return false;
+    }
+
+    private static bool IsScalarOrEnum(IType t) =>
+        t.Kind == TypeKind.Enum
+        || t.Kind == TypeKind.Struct && (t.FullName is "System.IntPtr" or "System.UIntPtr"
+            || t.GetDefinition()?.KnownTypeCode is >= KnownTypeCode.Boolean and <= KnownTypeCode.Double);
 
     /// <summary>
     /// A cast of a struct value to its own pointer type has no conversion (<c>(Struct*)structValue</c> is CS0030):
@@ -806,4 +1018,85 @@ internal static class CastFixups
 
     private static bool AllObjectArguments(IType type) =>
         type.TypeArguments.Count > 0 && type.TypeArguments.All(a => a.IsKnownType(KnownTypeCode.Object));
+
+    /// <summary>
+    /// Unconstrained type-parameter equality against a cast null literal (<c>field == (T)(object)null</c>)
+    /// is illegal in C# (CS0019). Rewrites it to <c>(object)field == null</c> when <c>T</c> has no
+    /// reference-type (<c>class</c>) or concrete class base constraint.
+    /// </summary>
+    internal static void RepairUnconstrainedTypeParameterNullComparisons(SyntaxTree tree)
+    {
+        foreach (var bin in AstWalk.Collect<BinaryOperatorExpression>(tree))
+        {
+            if (bin.Operator is not (BinaryOperatorType.Equality or BinaryOperatorType.InEquality)) continue;
+            if (bin.Parent is null) continue;
+            if (TryMatchNullCastToTypeParam(bin.Right) is { } rightTp && IsUnconstrainedTypeParameter(bin, rightTp))
+            {
+                bin.Right.ReplaceWith(new NullReferenceExpression());
+                if (UnwrapParens(bin.Left) is not CastExpression { Type: PrimitiveType { Keyword: "object" } })
+                {
+                    var left = bin.Left;
+                    bin.Left = new CastExpression(new PrimitiveType("object"), left.Detach());
+                }
+            }
+            else if (TryMatchNullCastToTypeParam(bin.Left) is { } leftTp && IsUnconstrainedTypeParameter(bin, leftTp))
+            {
+                bin.Left.ReplaceWith(new NullReferenceExpression());
+                if (UnwrapParens(bin.Right) is not CastExpression { Type: PrimitiveType { Keyword: "object" } })
+                {
+                    var right = bin.Right;
+                    bin.Right = new CastExpression(new PrimitiveType("object"), right.Detach());
+                }
+            }
+        }
+
+        static string? TryMatchNullCastToTypeParam(Expression expr) => UnwrapParens(expr) switch
+        {
+            CastExpression
+            {
+                Type: SimpleType { TypeArguments.Count: 0 } tpAst,
+                Expression: CastExpression { Type: PrimitiveType { Keyword: "object" }, Expression: NullReferenceExpression },
+            } when !string.IsNullOrEmpty(tpAst.Identifier) => tpAst.Identifier,
+            CastExpression
+            {
+                Type: SimpleType { TypeArguments.Count: 0 } tpAst,
+                Expression: NullReferenceExpression,
+            } when !string.IsNullOrEmpty(tpAst.Identifier) => tpAst.Identifier,
+            _ => null,
+        };
+
+        static bool IsUnconstrainedTypeParameter(AstNode node, string name)
+        {
+            for (var n = node.Parent; n is not null; n = n.Parent)
+            {
+                if (n is MethodDeclaration md && md.TypeParameters.Any(p => p.Name == name))
+                    return !HasReferenceConstraint(md.Constraints, name, (md.GetSymbol() as IMethod)?.TypeParameters);
+                if (n is TypeDeclaration td && td.TypeParameters.Any(p => p.Name == name))
+                    return !HasReferenceConstraint(td.Constraints, name, (td.GetSymbol() as ITypeDefinition)?.TypeParameters);
+            }
+            return false;
+        }
+
+        static bool HasReferenceConstraint(AstNodeCollection<Constraint> constraints, string name, IReadOnlyList<ITypeParameter>? symbols)
+        {
+            if (symbols?.FirstOrDefault(tp => tp.Name == name) is { } sym)
+            {
+                if (sym.HasReferenceTypeConstraint) return true;
+                if (sym.DirectBaseTypes.Any(b => b.Kind == TypeKind.Class && !b.IsKnownType(KnownTypeCode.Object))) return true;
+            }
+            foreach (var c in constraints)
+            {
+                if (c.TypeParameter?.Identifier != name) continue;
+                foreach (var bt in c.BaseTypes)
+                {
+                    if (bt is PrimitiveType { Keyword: "class" }) return true;
+                    if (bt is SimpleType { Identifier: "class" }) return true;
+                    if (bt.Annotation<TypeResolveResult>()?.Type is { Kind: TypeKind.Class } cls
+                        && !cls.IsKnownType(KnownTypeCode.Object))
+                        return true;
+                }
+            }
+            return false;
+        }
+    }
 }

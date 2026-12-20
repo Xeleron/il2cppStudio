@@ -288,6 +288,7 @@ public static class LocalTypeNarrowing
     /// </summary>
     private static void RetargetDelegateLocalsFromField(MethodDeclaration method)
     {
+        if (method.Body is null) return;
         foreach (var decl in method.Body.Descendants.OfType<VariableDeclarationStatement>())
         {
             if (decl.Variables.Count != 1) continue;
@@ -393,6 +394,7 @@ public static class LocalTypeNarrowing
     /// </summary>
     private static void RetargetDowncastInitializers(MethodDeclaration method, ICompilation compilation, string ns)
     {
+        if (method.Body is null) return;
         foreach (var decl in method.Body.Descendants.OfType<VariableDeclarationStatement>())
         {
             if (decl.Variables.Count != 1) continue;
@@ -422,7 +424,7 @@ public static class LocalTypeNarrowing
                 ?? access.Target.Annotation<LocalResolveResult>()?.Type;
             if (targetType is null && access.Target is IdentifierExpression id)
             {
-                var targetDecl = method.Body.Descendants.OfType<VariableDeclarationStatement>()
+                var targetDecl = method.Body?.Descendants.OfType<VariableDeclarationStatement>()
                     .FirstOrDefault(v => v.Variables.Any(x => x.Name == id.Identifier));
                 if (targetDecl is not null) targetType = CompileFixups.TypeFromPrinted(targetDecl.Type, compilation, ns);
             }
