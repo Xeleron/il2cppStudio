@@ -562,6 +562,133 @@ public sealed class X86InstructionAndHelperTests
         }
         Assert.True(RuntimeHelperMap.IsSysVBoehmWriteBarrierInstructions(Decode64(barrier, baseVa)));
         Assert.False(RuntimeHelperMap.IsSysVBoehmWriteBarrierInstructions(Decode64(bad, baseVa + 0x40)));
+
+        // Unity 6000 Clang ChromeOS/SysV qword-indexed variant: shr edi, 0x12; and edi, 0x7FFF; lock or
+        byte[] clang6000Barrier =
+        [
+            0x83, 0x3D, 0x00, 0x01, 0x00, 0x00, 0x00,             // cmp dword ptr [rip+0x100], 0
+            0x74, 0x27,                                           // je +0x27
+            0x89, 0xF9,                                           // mov ecx, edi
+            0xC1, 0xE9, 0x0C,                                     // shr ecx, 0xC
+            0x48, 0xC1, 0xEF, 0x12,                               // shr rdi, 0x12
+            0x81, 0xE7, 0xFF, 0x7F, 0x00, 0x00,                   // and edi, 0x7FFF
+            0x48, 0x8D, 0x05, 0x40, 0x00, 0x00, 0x00,             // lea rax, [rip+0x40]
+            0xBA, 0x01, 0x00, 0x00, 0x00,                         // mov edx, 1
+            0x48, 0xD3, 0xE2,                                     // shl rdx, cl
+            0xF0, 0x48, 0x09, 0x94, 0xF8, 0xE0, 0x64, 0x04, 0x00, // lock or [rax+rdi*8+0x464E0], rdx
+            0xC3,                                                 // ret
+        ];
+        Assert.True(RuntimeHelperMap.IsSysVBoehmWriteBarrierInstructions(Decode64(clang6000Barrier, baseVa)));
+        var noLockOr = (byte[])clang6000Barrier.Clone();
+        noLockOr[39] = 0x90; // strip lock prefix -> must reject
+        Assert.False(RuntimeHelperMap.IsSysVBoehmWriteBarrierInstructions(Decode64(noLockOr, baseVa)));
+    }
+
+    [Fact]
+    public void ScalarIdioms_LiftsRoundsd_Movsldup_Haddps_Addps_Mulps()
+    {
+        var h = new MiniX86Harness();
+
+        // roundsd xmm0, xmm1, imm8 (0=Round, 1=Floor, 2=Ceiling, 3=Truncate)
+        h.Regs.Set(Register.XMM1, new NativeExpr("dval", ValueKind.R8));
+        foreach (var (imm, expected) in new[] { ((byte)0, "Round"), ((byte)1, "Floor"), ((byte)2, "Ceiling"), ((byte)3, "Truncate") })
+        {
+            var roundsd = Decode32(0x66, 0x0F, 0x3A, 0x0B, 0xC1, imm)[0];
+            Assert.True(h.Translators.Translate(h.Ctx, roundsd));
+            var call = Assert.IsType<MathCallExpr>(h.Regs.Get(Register.XMM0));
+            Assert.Equal(expected, call.Name);
+        }
+
+        // movsldup xmm0, xmm1 on [1, 2, 3, 4] -> [1, 1, 3, 3]
+        var v1 = new PackedFloat4Expr(new FloatExpr(1, true), new FloatExpr(2, true), new FloatExpr(3, true), new FloatExpr(4, true), h.CorLib.Single);
+        var v2 = new PackedFloat4Expr(new FloatExpr(10, true), new FloatExpr(20, true), new FloatExpr(30, true), new FloatExpr(40, true), h.CorLib.Single);
+        h.Regs.Set(Register.XMM1, v1);
+        var movsldup = Decode32(0xF3, 0x0F, 0x12, 0xC1)[0];
+        Assert.True(h.Translators.Translate(h.Ctx, movsldup));
+        var duped = Assert.IsType<PackedFloat4Expr>(h.Regs.Get(Register.XMM0));
+        Assert.Equal(1.0, Assert.IsType<FloatExpr>(duped.Lane0).Value);
+        Assert.Equal(1.0, Assert.IsType<FloatExpr>(duped.Lane1).Value);
+        Assert.Equal(3.0, Assert.IsType<FloatExpr>(duped.Lane2).Value);
+        Assert.Equal(3.0, Assert.IsType<FloatExpr>(duped.Lane3).Value);
+
+        // addps xmm0, xmm1 -> lane-wise Add
+        h.Regs.Set(Register.XMM0, v1);
+        h.Regs.Set(Register.XMM1, v2);
+        var addps = Decode32(0x0F, 0x58, 0xC1)[0];
+        Assert.True(h.Translators.Translate(h.Ctx, addps));
+        var added = Assert.IsType<PackedFloat4Expr>(h.Regs.Get(Register.XMM0));
+        Assert.Equal(CilOpCodes.Add, Assert.IsType<BinaryExpr>(added.Lane0).Op);
+        Assert.Equal(CilOpCodes.Add, Assert.IsType<BinaryExpr>(added.Lane3).Op);
+
+        // mulps xmm0, xmm1 -> lane-wise Mul
+        h.Regs.Set(Register.XMM0, v1);
+        h.Regs.Set(Register.XMM1, v2);
+        var mulps = Decode32(0x0F, 0x59, 0xC1)[0];
+        Assert.True(h.Translators.Translate(h.Ctx, mulps));
+        var mulled = Assert.IsType<PackedFloat4Expr>(h.Regs.Get(Register.XMM0));
+        Assert.Equal(CilOpCodes.Mul, Assert.IsType<BinaryExpr>(mulled.Lane1).Op);
+
+        // haddps xmm0, xmm1 -> [a0+a1, a2+a3, b0+b1, b2+b3]
+        h.Regs.Set(Register.XMM0, v1);
+        h.Regs.Set(Register.XMM1, v2);
+        var haddps = Decode32(0xF2, 0x0F, 0x7C, 0xC1)[0];
+        Assert.True(h.Translators.Translate(h.Ctx, haddps));
+        var hadded = Assert.IsType<PackedFloat4Expr>(h.Regs.Get(Register.XMM0));
+        Assert.Equal(1.0, Assert.IsType<FloatExpr>(Assert.IsType<BinaryExpr>(hadded.Lane0).Left).Value);
+        Assert.Equal(2.0, Assert.IsType<FloatExpr>(Assert.IsType<BinaryExpr>(hadded.Lane0).Right).Value);
+        Assert.Equal(30.0, Assert.IsType<FloatExpr>(Assert.IsType<BinaryExpr>(hadded.Lane3).Left).Value);
+        Assert.Equal(40.0, Assert.IsType<FloatExpr>(Assert.IsType<BinaryExpr>(hadded.Lane3).Right).Value);
+    }
+
+    [Fact]
+    public void Arm32HelperClassifier_BoehmWriteBarrier_ThunkUnwrap_And_Negative()
+    {
+        var buf = new byte[0x200];
+        const ulong baseVa = 0x10000;
+        // At 0x00: b #0x10020 (thunk wrapping the write barrier)
+        WriteU32(buf, 0x00, 0xEA000006); // b +0x20
+        // At 0x20: Boehm card-marking barrier (ubfx r2, r0, #12, #5; lsr r0, r0, #17; ldrex r1, [r0]; strex r1, r3, [r0]; bx lr)
+        WriteU32(buf, 0x20, 0xE7E42650); // ubfx r2, r0, #12, #5
+        WriteU32(buf, 0x24, 0xE1A008A0); // lsr r0, r0, #17
+        WriteU32(buf, 0x28, 0xE1901F9F); // ldrex r1, [r0]
+        WriteU32(buf, 0x2C, 0xE1801F93); // strex r1, r3, [r0]
+        WriteU32(buf, 0x30, 0xE12FFF1E); // bx lr
+        // At 0x60: negative — missing strex -> must not classify as WriteBarrier
+        WriteU32(buf, 0x60, 0xE7E42650); // ubfx r2, r0, #12, #5
+        WriteU32(buf, 0x64, 0xE1A008A0); // lsr r0, r0, #17
+        WriteU32(buf, 0x68, 0xE12FFF1E); // bx lr
+
+        var img = new FakeReadableBinaryImage(baseVa, buf);
+        var reader = new Il2CppStudio.Core.Binary.VirtualReader(img);
+        var classifier = new Il2CppStudio.Core.Lifting.Arm32.Arm32HelperClassifier(reader, new Il2CppStudio.Core.Disassembly.Arm32Disassembler());
+
+        Assert.Equal(Il2CppStudio.Core.Lifting.Arm32.Arm32HelperKind.WriteBarrier, classifier.Classify(baseVa));
+        Assert.Equal(Il2CppStudio.Core.Lifting.Arm32.Arm32HelperKind.WriteBarrier, classifier.Classify(baseVa + 0x20));
+        Assert.NotEqual(Il2CppStudio.Core.Lifting.Arm32.Arm32HelperKind.WriteBarrier, classifier.Classify(baseVa + 0x60));
+
+        static void WriteU32(byte[] dst, int off, uint val) => System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.AsSpan(off, 4), val);
+    }
+
+    [Fact]
+    public void Arm64_IsCompactClassInitStub_PositiveAndNegative()
+    {
+        // Positive: ldr w8, [x0, #220 (0xDC)]; cbnz w8, +8; b +0x100; ret
+        var pos = new byte[16];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pos.AsSpan(0, 4), 0xB940DC08);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pos.AsSpan(4, 4), 0x35000048);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pos.AsSpan(8, 4), 0x14000040);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pos.AsSpan(12, 4), 0xD65F03C0);
+        Assert.True(Il2CppStudio.Core.Lifting.Arm64.Arm64BlockTranslator.IsCompactArm64ClassInitStub(pos));
+
+        // Negative: unrelated offset 0x10
+        var negOff = (byte[])pos.Clone();
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(negOff.AsSpan(0, 4), 0xB9401008);
+        Assert.False(Il2CppStudio.Core.Lifting.Arm64.Arm64BlockTranslator.IsCompactArm64ClassInitStub(negOff));
+
+        // Negative: ends in add instead of ret
+        var negNoRet = (byte[])pos.Clone();
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(negNoRet.AsSpan(12, 4), 0x91000400);
+        Assert.False(Il2CppStudio.Core.Lifting.Arm64.Arm64BlockTranslator.IsCompactArm64ClassInitStub(negNoRet));
     }
 
     private sealed class FakeReadableBinaryImage(ulong imageBase, byte[] data) : Il2CppStudio.Core.Binary.IBinaryImage

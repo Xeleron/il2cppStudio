@@ -2196,6 +2196,9 @@ internal sealed class Arm64BlockTranslator
             }
         }
 
+        if (hasRetInBody && !storesKlassPtr && !hasCall && preRetInsns <= 6
+            && IsCompactArm64ClassInitStub(body))
+            return Arm64HelperKind.ClassInit;
         if (hasMetadataTagDecode)
             return Arm64HelperKind.ClassInit;
         if (hasAtomicLoad && hasAtomicStore && hasBitMask && !hasCall)
@@ -2216,6 +2219,31 @@ internal sealed class Arm64BlockTranslator
             && !storesKlassPtr && !checksCctorFlag)
             return Arm64HelperKind.MathfRoundToInt;
         return Arm64HelperKind.Unknown;
+    }
+
+    internal static bool IsCompactArm64ClassInitStub(ReadOnlySpan<byte> body)
+    {
+        if (body.Length < 16) return false;
+        var i0 = Arm64Instruction.Decode(BinaryPrimitives.ReadUInt32LittleEndian(body[..4]));
+        var i1 = Arm64Instruction.Decode(BinaryPrimitives.ReadUInt32LittleEndian(body[4..8]));
+        var i2 = Arm64Instruction.Decode(BinaryPrimitives.ReadUInt32LittleEndian(body[8..12]));
+        var i3 = Arm64Instruction.Decode(BinaryPrimitives.ReadUInt32LittleEndian(body[12..16]));
+        if (i0.Id == Arm64InstructionId.Invalid || i1.Id == Arm64InstructionId.Invalid
+            || i2.Id == Arm64InstructionId.Invalid || i3.Id == Arm64InstructionId.Invalid)
+            return false;
+        if (i0.Mnemonic != Arm64Mnemonic.LDR || i0.OperandCount < 2
+            || i0.GetOperand(0).Kind != Arm64OperandKind.Register
+            || ((Arm64RegisterOperand)i0.GetOperand(0)).Value.Kind != Arm64RegisterKind.W
+            || i0.GetOperand(1).Kind != Arm64OperandKind.Memory)
+            return false;
+        var acc = ((Arm64MemoryOperand)i0.GetOperand(1)).Accessor;
+        if (acc.BaseRegister.Kind != Arm64RegisterKind.X || acc.BaseRegister.Index != 0)
+            return false;
+        if (acc.Immediate is not (0xD8 or 0xDC or 0xE0 or 0xE4 or 0x12C or 0x12F or 0x130 or 0x134))
+            return false;
+        return i1.Mnemonic == Arm64Mnemonic.CBNZ
+            && i2.Mnemonic == Arm64Mnemonic.B
+            && i3.Mnemonic == Arm64Mnemonic.RET;
     }
 
     private static int FindStaticMethodIndex(MetadataModel md, string typeFullName, string methodName, int paramCount)

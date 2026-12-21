@@ -323,12 +323,42 @@ public sealed class CallEmitter(
         {
             var argSlots = ArgumentLocations.LocateAll(position);
             var wordIdx = argSlots.Count > 0 ? argSlots[0].StackIndex : position;
+            var rawSlot = regs.GetSlot(regs.SlotKey(4L * wordIdx));
+            if (type.FullName == "System.RuntimeTypeHandle"
+                && rawSlot is MarkerExpr { Marker: MarkerKind.Il2CppType, Usage: { Kind: MetadataUsageKind.Il2CppType } tu }
+                && stubs.ToSig(module, tu.Index) is { } typeSig)
+            {
+                ctx.IL.Add(CilOpCodes.Ldtoken, Expr.TypeToken(typeSig));
+                return;
+            }
+            if (type.FullName == "System.RuntimeFieldHandle"
+                && rawSlot is MarkerExpr { Marker: MarkerKind.FieldInfo, Usage: { Kind: MetadataUsageKind.FieldInfo or MetadataUsageKind.FieldRva } fu }
+                && mem.ResolveFieldRefDescriptor(fu.Index) is { } fieldRef)
+            {
+                ctx.IL.Add(CilOpCodes.Ldtoken, fieldRef);
+                return;
+            }
             var bound = binder.BindValue(ctx, new StackAddrPlaceholder(regs.SlotKey(4L * wordIdx)), type);
             Expr.EmitAs(ctx, bound, type);
             return;
         }
         var v = forwardedArgument ?? ArgumentLocations.Read(regs, position, MethodShape.IsFloat(type));
         if (v is StructChunkExpr { Offset: 0 } c && Expr.KindOf(type) == ValueKind.Struct) v = c.Source;
+        // Type.GetTypeFromHandle(RuntimeTypeHandle): an Il2CppType* marker becomes ldtoken <Type>.
+        if (type.FullName == "System.RuntimeTypeHandle" && v is MarkerExpr { Marker: MarkerKind.Il2CppType, Usage: { Kind: MetadataUsageKind.Il2CppType } tu2 }
+            && stubs.ToSig(module, tu2.Index) is { } typeSig2)
+        {
+            ctx.IL.Add(CilOpCodes.Ldtoken, Expr.TypeToken(typeSig2));
+            return;
+        }
+        // RuntimeHelpers.InitializeArray(..., RuntimeFieldHandle): FieldInfo/FieldRva marker becomes ldtoken <Field>.
+        if (type.FullName == "System.RuntimeFieldHandle"
+            && v is MarkerExpr { Marker: MarkerKind.FieldInfo, Usage: { Kind: MetadataUsageKind.FieldInfo or MetadataUsageKind.FieldRva } fu2 }
+            && mem.ResolveFieldRefDescriptor(fu2.Index) is { } fieldRef2)
+        {
+            ctx.IL.Add(CilOpCodes.Ldtoken, fieldRef2);
+            return;
+        }
         // Windows x64 passes small structs (<= 8 bytes) in a GPR: Vector2 via unpcklps/movsd, InputBinding/SimulatedKeyState via packed ints or constants.
         if (Expr.KindOf(type) == ValueKind.Struct && !MethodShape.PassedByPointer(type, mem)
             && (v is PackedFloatsExpr or PackedIntsExpr or PackedBytesExpr
@@ -342,21 +372,6 @@ public sealed class CallEmitter(
         if (Expr.KindOf(type) == ValueKind.Native && v is MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { } u } && FunctionPointer(u) is { } fn)
         {
             ctx.IL.Add(CilOpCodes.Ldftn, fn);
-            return;
-        }
-        // Type.GetTypeFromHandle(RuntimeTypeHandle): an Il2CppType* marker becomes ldtoken <Type>.
-        if (type.FullName == "System.RuntimeTypeHandle" && v is MarkerExpr { Marker: MarkerKind.Il2CppType, Usage: { Kind: MetadataUsageKind.Il2CppType } tu }
-            && stubs.ToSig(module, tu.Index) is { } typeSig)
-        {
-            ctx.IL.Add(CilOpCodes.Ldtoken, Expr.TypeToken(typeSig));
-            return;
-        }
-        // RuntimeHelpers.InitializeArray(..., RuntimeFieldHandle): FieldInfo/FieldRva marker becomes ldtoken <Field>.
-        if (type.FullName == "System.RuntimeFieldHandle"
-            && v is MarkerExpr { Marker: MarkerKind.FieldInfo, Usage: { Kind: MetadataUsageKind.FieldInfo or MetadataUsageKind.FieldRva } fu }
-            && mem.ResolveFieldRefDescriptor(fu.Index) is { } fieldRef)
-        {
-            ctx.IL.Add(CilOpCodes.Ldtoken, fieldRef);
             return;
         }
         if (Expr.KindOf(type) is ValueKind.I4 or ValueKind.R4 && v.Kind == ValueKind.Struct && v.Type is not null

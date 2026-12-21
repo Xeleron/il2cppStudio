@@ -103,6 +103,8 @@ public sealed class RuntimeHelperMap
                 map.Add(va, RuntimeHelperKind.WriteBarrier, $"{s.WriteBarrierShape}/{s.Sites} sites: store [B+D] then lea rcx,[B+D]", s.Sites);
             else if (abi == NativeAbi.SysV && s.FollowedByInt3 == 0 && IsSysVBoehmWriteBarrier(disasm, impl))
                 map.Add(va, RuntimeHelperKind.WriteBarrier, "SysV Boehm incremental GC card-marking write barrier", s.Sites);
+            else if (abi == NativeAbi.SysV && s.Sites >= 2 && s.RaxUsedAfter == 0 && IsSysVNoReturnThunk(disasm, impl))
+                map.Add(va, RuntimeHelperKind.ThrowHelper, "SysV push-rax noreturn call thunk", s.Sites);
             else if (s.Sites >= 2 && ((Ratio(s.RcxLeaUsage, s) >= 0.8 && (s.Sites >= 10 || s.FollowedByInitFlagWrite > 0 || s.RaxUsedAfter == 0))
                 || (s.FollowedByInitFlagWrite >= 2 && Ratio(s.FollowedByInitFlagWrite, s) >= 0.8 && s.RaxUsedAfter == 0)))
                 map.Add(va, RuntimeHelperKind.MetadataInit, $"{s.RcxLeaUsage}/{s.Sites} sites: lea rcx,[metadata usage] (init-flag writes {s.FollowedByInitFlagWrite})", s.Sites);
@@ -347,6 +349,17 @@ public sealed class RuntimeHelperMap
     /// contains no <c>ret</c> and no indirect jump, and ends in calls. Compilers without trap padding (Clang) need this,
     /// since call sites are not followed by <c>int3</c>.
     /// </summary>
+    private static bool IsSysVNoReturnThunk(X64Disassembler disasm, ulong va)
+    {
+        var fn = disasm.Disassemble(va, 0x20).Instructions;
+        if (fn.Count < 2) return false;
+        if (fn[0].Mnemonic != Mnemonic.Push || fn[0].Op0Kind != OpKind.Register || fn[0].Op0Register != Register.RAX)
+            return false;
+        if (fn[1].Mnemonic != Mnemonic.Call || fn[1].Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32))
+            return false;
+        return NeverReturns(disasm, fn[1].NearBranchTarget);
+    }
+
     private static bool NeverReturns(X64Disassembler disasm, ulong va)
     {
         for (var hop = 0; hop < 3; hop++)
@@ -650,7 +663,9 @@ public sealed class RuntimeHelperMap
         var hasJe = false;
         var hasShr12 = false;
         var hasShr15 = false;
+        var hasShr18 = false;
         var hasCardMask = false;
+        var hasQwordCardMask = false;
         var hasLockOr = false;
         var hasRet = false;
         foreach (var ins in fn)
@@ -667,8 +682,12 @@ public sealed class RuntimeHelperMap
                 hasShr12 = true;
             else if (ins.Mnemonic == Mnemonic.Shr && ins.Op1Kind == OpKind.Immediate8 && ins.Immediate8 == 0xF)
                 hasShr15 = true;
+            else if (ins.Mnemonic == Mnemonic.Shr && ins.Op1Kind == OpKind.Immediate8 && ins.Immediate8 == 0x12)
+                hasShr18 = true;
             else if (ins.Mnemonic == Mnemonic.And && ins.Op1Kind is OpKind.Immediate32 or OpKind.Immediate8to32 && ins.GetImmediate(1) == 0x3FFF8)
                 hasCardMask = true;
+            else if (ins.Mnemonic == Mnemonic.And && ins.Op1Kind is OpKind.Immediate32 or OpKind.Immediate8to32 && ins.GetImmediate(1) == 0x7FFF)
+                hasQwordCardMask = true;
             else if (ins.HasLockPrefix && ins.Mnemonic == Mnemonic.Or && ins.Op0Kind == OpKind.Memory)
                 hasLockOr = true;
             else if (ins.Mnemonic == Mnemonic.Ret)
@@ -677,7 +696,8 @@ public sealed class RuntimeHelperMap
                 break;
             }
         }
-        return hasGuardCmp && hasJe && hasShr12 && hasShr15 && hasCardMask && hasLockOr && hasRet;
+        var hasCardIndex = (hasShr15 && hasCardMask) || (hasShr18 && hasQwordCardMask);
+        return hasGuardCmp && hasJe && hasShr12 && hasCardIndex && hasLockOr && hasRet;
     }
 
     private static bool IsArrayElementStoreSysV(X64Disassembler disasm, ulong va, int arrayLenOffset, int arrayDataOffset)

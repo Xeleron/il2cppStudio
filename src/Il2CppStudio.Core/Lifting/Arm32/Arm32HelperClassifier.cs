@@ -99,6 +99,29 @@ internal sealed class Arm32HelperClassifier
         if (!visited.Add(va))
             return (Arm32HelperKind.None, directSym);
 
+        // Unwrap unconditional `b #target` and 2-instruction `mov r1, #0; b #target` thunks without incrementing depth.
+        for (var hop = 0; hop < 4; hop++)
+        {
+            var thunkMem = _reader.Slice(va, 16);
+            if (thunkMem.IsEmpty) break;
+            var thunkInsns = _disasm.DisassembleInstructions(thunkMem, va, out _, out _);
+            if (thunkInsns.Count == 0) break;
+            ulong nextVa = 0;
+            if (thunkInsns[0].Mnemonic == "b" && TryParseHexOrDec(thunkInsns[0].Operands, out var bt0))
+                nextVa = bt0 & ~1UL;
+            else if (thunkInsns.Count >= 2 && thunkInsns[0].Mnemonic == "mov"
+                && thunkInsns[0].Operands.Contains("#0", StringComparison.Ordinal)
+                && thunkInsns[1].Mnemonic == "b" && TryParseHexOrDec(thunkInsns[1].Operands, out var bt1))
+                nextVa = bt1 & ~1UL;
+            if (nextVa == 0 || nextVa == va) break;
+            var hopSym = ResolveSymbolName(nextVa);
+            if (ClassifyName(hopSym) is not Arm32HelperKind.None and var hopKind)
+                return (hopKind, hopSym);
+            if (!visited.Add(nextVa)) break;
+            va = nextVa;
+            directSym ??= hopSym;
+        }
+
         var mem = _reader.Slice(va, 192);
         if (mem.IsEmpty) return (Arm32HelperKind.None, directSym);
         var insns = _disasm.DisassembleInstructions(mem, va, out _, out _);
@@ -135,6 +158,12 @@ internal sealed class Arm32HelperClassifier
         var hasKlassCompare = false;
         var hasHierarchyDepthRead = false;
         var hasHierarchyPtrRead = false;
+        var hasUbfxCardBit = false;
+        var hasLsrCardWord = false;
+        var hasLdrex = false;
+        var hasStrex = false;
+        var hasDmb = false;
+        var hasStoreKlassToR0 = false;
         var hasMovw = false;
         var hasMovt = false;
         uint movwImm = 0;
@@ -160,7 +189,7 @@ internal sealed class Arm32HelperClassifier
                 {
                     var cname = ResolveSymbolName(cva);
                     var ckind = ClassifyName(cname);
-                    if (ckind == Arm32HelperKind.None && depth < 2 && !visited.Contains(cva))
+                    if (ckind == Arm32HelperKind.None && depth < 4 && !visited.Contains(cva))
                     {
                         var sub = ClassifyCore(cva, depth + 1, visited);
                         ckind = sub.Kind;
@@ -200,6 +229,12 @@ internal sealed class Arm32HelperClassifier
             if (mn == "ldrh" && ins.Operands.Contains("#0xac", StringComparison.OrdinalIgnoreCase)) hasValuetypeBitCheck = true;
             if (mn == "ldrb" && ins.Operands.Contains("#0xa8", StringComparison.OrdinalIgnoreCase)) hasHierarchyDepthRead = true;
             if (mn == "ldr" && ins.Operands.Contains("#0x58", StringComparison.OrdinalIgnoreCase)) hasHierarchyPtrRead = true;
+            if (mn == "ubfx" && (ins.Operands.Contains("#12", StringComparison.OrdinalIgnoreCase) || ins.Operands.Contains("#0xc", StringComparison.OrdinalIgnoreCase)) && ins.Operands.Contains("#5", StringComparison.OrdinalIgnoreCase)) hasUbfxCardBit = true;
+            if (mn == "lsr" && (ins.Operands.Contains("#17", StringComparison.OrdinalIgnoreCase) || ins.Operands.Contains("#0x11", StringComparison.OrdinalIgnoreCase))) hasLsrCardWord = true;
+            if (mn == "ldrex") hasLdrex = true;
+            if (mn == "strex") hasStrex = true;
+            if (mn == "dmb") hasDmb = true;
+            if (mn == "str" && ins.Operands.TrimEnd().EndsWith("[r0]", StringComparison.OrdinalIgnoreCase)) hasStoreKlassToR0 = true;
             if (mn == "cmp" && i >= 2 && insns[i - 1].Mnemonic is "ldr" or "mov") hasKlassCompare = true;
         }
 
@@ -270,12 +305,14 @@ internal sealed class Arm32HelperClassifier
             && !callees.Any(c => c.Kind == Arm32HelperKind.RaiseException)
             && !callees.Any(c => c.Name?.Contains("ArrayTypeMismatch", StringComparison.Ordinal) == true))
             return (Arm32HelperKind.IsInst, "IsInst");
+        if (hasElemSizeRead && hasStoreKlassToR0 && hasDmb && !hasIndirectCall && callees.Count >= 1)
+            return (Arm32HelperKind.ObjectNew, "Object::New");
         if (hasValuetypeBitCheck && callees.Any(c => c.Kind == Arm32HelperKind.Memset))
             return (Arm32HelperKind.InitObj, "il2cpp_codegen_initobj");
-        if (reachedEnd && scannedInsns <= 14 && !callees.Any(c => c.Kind == Arm32HelperKind.NullCheck)
+        if ((reachedEnd || insns.Count <= 28) && scannedInsns <= 28 && !callees.Any(c => c.Kind == Arm32HelperKind.NullCheck)
             && callees.Count >= 1 && !hasReturn && (callees[^1].Kind == Arm32HelperKind.RaiseException || hasThrowTrap))
             return (Arm32HelperKind.RaiseException, callees[^1].Name);
-        if (reachedEnd && scannedInsns <= 14 && !callees.Any(c => c.Kind == Arm32HelperKind.NullCheck)
+        if ((reachedEnd || insns.Count <= 28) && scannedInsns <= 28 && !callees.Any(c => c.Kind == Arm32HelperKind.NullCheck)
             && callees.Any(c => c.Kind == Arm32HelperKind.RaiseException) && !hasReturn)
             return (Arm32HelperKind.RaiseException, "Exception::Raise");
 
@@ -285,6 +322,8 @@ internal sealed class Arm32HelperClassifier
         // Leaf runtime helpers (no calls)
         if (callees.Count == 0 && !hasIndirectCall)
         {
+            if (hasReturn && hasUbfxCardBit && hasLsrCardWord && hasLdrex && hasStrex)
+                return (Arm32HelperKind.WriteBarrier, "GC_write_barrier");
             if (scannedInsns <= 10 && hasReturn && hasMovw && hasMovt && string.Equals(movReg, "r0", StringComparison.OrdinalIgnoreCase)
                 && insns.Take(scannedInsns).Any(i => i.Mnemonic is "vldr" or "vstr"))
             {

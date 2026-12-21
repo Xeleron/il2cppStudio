@@ -178,20 +178,7 @@ public static class CompileFixups
 
         // new D(target, (IntPtr)0) / new D(target, default(nint)) / new D(target, (nint)Asm("…")): the delegate's
         // target method could not be recovered. Keep it compilable and explicit; an Asm provenance keeps its text.
-        foreach (var oce in delegOces)
-        {
-            if (oce.Parent is null || oce.Arguments.Count != 2) continue;
-            var last = oce.Arguments.Last();
-            if (TryGetAsmDelegateTarget(last, out var asmTarget))
-            {
-                oce.ReplaceWith(NativeIntrinsicsAst.Reinterpret(oce.Type.Clone(), asmTarget.Detach()));
-                continue;
-            }
-            if (IsUnresolvedDelegatePtr(oce.Arguments.First(), last))
-                oce.ReplaceWith(new InvocationExpression(
-                    NativeIntrinsicsAst.ReinterpretReference(oce.Type.Clone()),
-                    new PrimitiveExpression("unresolved delegate target")));
-        }
+        RewriteUnresolvedDelegateCreations(delegOces);
 
         // new D(((T)(object)x).Member): a delegate target lifted through a type-parameter cast
         // cannot name a member the type parameter does not declare. Keep the target visible.
@@ -283,6 +270,7 @@ public static class CompileFixups
         PromoteMixedVectorBinaryOperands(tree);
         RepairConstrainedGenericObjectArgs(tree, compilation);
         CastFloatLiteralsAssignedToIntegrals(tree);
+        RewriteUnresolvedDelegateCreations(AstWalk.Collect<ObjectCreateExpression>(tree, static oce => oce.Arguments.Count == 2));
         FixDoubleToFloatAndThisAddress(tree, in flags);
         // Pointer receiver and cast lowering mints Reinterpret<T> for ref-like receivers after the first repair.
         ReinterpretFixups.FixByRefLikeTypeArguments(tree);
@@ -1726,12 +1714,37 @@ public static class CompileFixups
         _ => false,
     };
 
+    private static void RewriteUnresolvedDelegateCreations(IEnumerable<ObjectCreateExpression> delegOces)
+    {
+        foreach (var oce in delegOces)
+        {
+            if (oce.Parent is null || oce.Arguments.Count != 2) continue;
+            var last = oce.Arguments.Last();
+            if (TryGetAsmDelegateTarget(last, out var asmTarget))
+            {
+                oce.ReplaceWith(NativeIntrinsicsAst.Reinterpret(oce.Type.Clone(), asmTarget.Detach()));
+                continue;
+            }
+            if (IsUnresolvedDelegatePtr(oce.Arguments.First(), last))
+                oce.ReplaceWith(new InvocationExpression(
+                    NativeIntrinsicsAst.ReinterpretReference(oce.Type.Clone()),
+                    new PrimitiveExpression("unresolved delegate target")));
+        }
+    }
+
     private static bool TryGetAsmDelegateTarget(Expression last, out Expression target)
     {
         var core = UnwrapParens(last);
-        if (core is CastExpression cast && IsNintAstType(cast.Type) && IsAsmInvocation(UnwrapParens(cast.Expression)))
+        if (core is CastExpression cast && IsNintAstType(cast.Type) && IsAsmInvocation(Unwrap(cast.Expression)))
         {
             target = cast;
+            return true;
+        }
+        if (core is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } mr, Arguments.Count: 1 } reint
+            && IsNintAstType(mr.TypeArguments.FirstOrDefault())
+            && IsAsmInvocation(Unwrap(reint.Arguments.Single())))
+        {
+            target = reint;
             return true;
         }
         if (IsAsmInvocation(core))
@@ -6261,7 +6274,7 @@ public static class CompileFixups
                         if (IsKnownValueTypeExpr(inner))
                             rawArg.ReplaceWith(NativeIntrinsicsAst.Reinterpret(taAst.Clone(), inner.Detach()));
                         else
-                            rawArg.ReplaceWith(new CastExpression(taAst.Clone(), rawArg.Detach()));
+                            rawArg.ReplaceWith(e => new CastExpression(taAst.Clone(), (Expression)e));
                     }
                     else if (unwrapped is InvocationExpression { Arguments.Count: 1, Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } reintMr })
                     {
@@ -6304,13 +6317,13 @@ public static class CompileFixups
                     if (IsKnownValueTypeExpr(inner))
                         rawArg.ReplaceWith(NativeIntrinsicsAst.Reinterpret(constraintAst.Clone(), inner.Detach()));
                     else
-                        rawArg.ReplaceWith(new CastExpression(constraintAst.Clone(), rawArg.Detach()));
+                        rawArg.ReplaceWith(e => new CastExpression(constraintAst.Clone(), (Expression)e));
                 }
                 else
                 {
                     var argType = unwrapped.Annotation<ResolveResult>()?.Type ?? unwrapped.Annotation<LocalResolveResult>()?.Type;
                     if (argType is not null && argType.IsKnownType(KnownTypeCode.Object))
-                        rawArg.ReplaceWith(new CastExpression(constraintAst.Clone(), rawArg.Detach()));
+                        rawArg.ReplaceWith(e => new CastExpression(constraintAst.Clone(), (Expression)e));
                 }
                 if (typeArgs.Count > tp.Index && IsObjectTypeAst(typeArgs.ElementAt(tp.Index)))
                     typeArgs.ElementAt(tp.Index).ReplaceWith(constraintAst.Clone());

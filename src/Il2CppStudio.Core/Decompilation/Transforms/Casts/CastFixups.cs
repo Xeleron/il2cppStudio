@@ -772,6 +772,16 @@ internal static class CastFixups
 
     private static IType? FindDeclaredMemberOrLocalType(Expression expr, ICompilation? comp, string ns)
     {
+        if (expr is ThisReferenceExpression)
+        {
+            if (expr.GetParent<TypeDeclaration>() is { } enclosingTd)
+            {
+                if (enclosingTd.GetSymbol() is IType enclosingType && enclosingType.Kind != TypeKind.Unknown)
+                    return enclosingType;
+                return CompileFixups.TypeFromPrinted(new SimpleType(enclosingTd.Name), comp, ns);
+            }
+            return null;
+        }
         if (expr is not IdentifierExpression id) return null;
         AstType? astType = null;
         if (expr.GetParent<MethodDeclaration>() is { } md)

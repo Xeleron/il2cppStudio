@@ -4166,6 +4166,127 @@ public sealed class CompileFixupTests
         Assert.DoesNotContain("ToIntPtr", monoOut);
     }
 
+    [Fact]
+    public void RepairConstrainedGenericObjectArgs_ObjectLocalDoesNotThrowSelfChild()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var objType = compilation.FindType(KnownTypeCode.Object);
+        var helperType = compilation.FindType(typeof(GenericConstraintApi));
+        var genericMethod = helperType.GetMethods(m => m.Name == "Clone").Single();
+
+        var arg = new IdentifierExpression("obj");
+        arg.AddAnnotation(new ResolveResult(objType));
+        var call = new InvocationExpression(
+            new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("GenericConstraintApi")), "Clone"),
+            arg);
+        call.AddAnnotation(new InvocationResolveResult(null, genericMethod, []));
+
+        var arg2 = new IdentifierExpression("obj2");
+        arg2.AddAnnotation(new ResolveResult(objType));
+        var castObj = new CastExpression(new PrimitiveType("object"), arg2);
+        var call2 = new InvocationExpression(
+            new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("GenericConstraintApi")), "Clone"),
+            castObj);
+        call2.AddAnnotation(new InvocationResolveResult(null, genericMethod, []));
+
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("object"), "obj", new NullReferenceExpression()),
+            new ExpressionStatement(call),
+            new VariableDeclarationStatement(new PrimitiveType("object"), "obj2", new NullReferenceExpression()),
+            new ExpressionStatement(call2));
+        var flags = AstWalk.ScanFlags(tree);
+        CompileFixups.Apply(tree, in flags, visibleInReference: null, compilation: compilation);
+        var output = Render(tree);
+
+        Assert.Contains("(global::Il2CppStudio.Tests.GenericConstraintBase)obj", output);
+        Assert.Contains("(global::Il2CppStudio.Tests.GenericConstraintBase)(object)obj2", output);
+    }
+
+    [Fact]
+    public void RetargetInvalidValueCasts_StructThisCastToOtherStructOrPrimitive()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var selfStructType = compilation.FindType(typeof(StructCastSelf));
+        var otherStructType = compilation.FindType(typeof(StructCastOther));
+        var explicitStructType = compilation.FindType(typeof(StructCastWithExplicit));
+
+        static SyntaxTree MakeStructTree(IType selfType, IType targetType, string targetName, bool castPrimitive)
+        {
+            AstType castAst = castPrimitive ? new PrimitiveType("ushort") : new SimpleType(targetName);
+            if (!castPrimitive) castAst.AddAnnotation(new TypeResolveResult(targetType));
+            var td = new TypeDeclaration
+            {
+                Name = selfType.Name,
+                ClassType = ClassType.Struct,
+                Members =
+                {
+                    new MethodDeclaration
+                    {
+                        Name = "Get",
+                        ReturnType = new PrimitiveType("int"),
+                        Body = new BlockStatement
+                        {
+                            new ReturnStatement(new CastExpression(castAst, new ThisReferenceExpression())),
+                        },
+                    },
+                },
+            };
+            td.AddAnnotation(new TypeResolveResult(selfType));
+            var tree = new SyntaxTree();
+            tree.Members.Add(td);
+            return tree;
+        }
+
+        // Positive: struct -> unrelated struct without op_Explicit -> Reinterpret
+        var otherTree = MakeStructTree(selfStructType, otherStructType, nameof(StructCastOther), castPrimitive: false);
+        CastFixups.RetargetInvalidValueCasts(otherTree, compilation);
+        Assert.Contains("NativeIntrinsics.Reinterpret<StructCastOther>(this)", Render(otherTree));
+
+        // Positive: struct -> ushort without op_Explicit -> Reinterpret
+        var primTree = MakeStructTree(selfStructType, otherStructType, nameof(StructCastOther), castPrimitive: true);
+        CastFixups.RetargetInvalidValueCasts(primTree, compilation);
+        Assert.Contains("NativeIntrinsics.Reinterpret<ushort>(this)", Render(primTree));
+
+        // Negative: struct with op_Explicit ushort -> preserved
+        var explicitTree = MakeStructTree(explicitStructType, otherStructType, nameof(StructCastOther), castPrimitive: true);
+        CastFixups.RetargetInvalidValueCasts(explicitTree, compilation);
+        var explicitOut = Render(explicitTree);
+        Assert.Contains("(ushort)this", explicitOut);
+        Assert.DoesNotContain("Reinterpret", explicitOut);
+
+        // Negative: struct -> same struct -> preserved
+        var sameTree = MakeStructTree(selfStructType, selfStructType, nameof(StructCastSelf), castPrimitive: false);
+        CastFixups.RetargetInvalidValueCasts(sameTree, compilation);
+        var sameOut = Render(sameTree);
+        Assert.Contains("(StructCastSelf)this", sameOut);
+        Assert.DoesNotContain("Reinterpret", sameOut);
+    }
+
+    [Fact]
+    public void RewriteUnresolvedDelegateCreations_HandlesReinterpretIntPtrAfterCastFixups()
+    {
+        // new Action((object)(int)NativeIntrinsics.Asm("a"), (IntPtr)(int)NativeIntrinsics.Asm("b"))
+        var arg0 = new CastExpression(new PrimitiveType("object"),
+            new CastExpression(new PrimitiveType("int"),
+                new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Asm"),
+                    new PrimitiveExpression("*(LocalExpr+0x0)"))));
+        var arg1 = new CastExpression(new SimpleType("IntPtr"),
+            new CastExpression(new PrimitiveType("int"),
+                new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Asm"),
+                    new PrimitiveExpression("*(method.rgctx_data+0x10)"))));
+        var oce = new ObjectCreateExpression(new SimpleType("Action"), arg0, arg1);
+        var tree = Tree(new VariableDeclarationStatement(new SimpleType("Action"), "action", oce));
+        var flags = AstWalk.ScanFlags(tree);
+        CompileFixups.Apply(tree, in flags, visibleInReference: null);
+        var output = Render(tree);
+        Assert.DoesNotContain("new Action(", output);
+        Assert.Contains("NativeIntrinsics.Reinterpret<Action>(", output);
+    }
+
     private static string Render(SyntaxTree tree)
     {
         var writer = new StringWriter();
@@ -4344,4 +4465,14 @@ internal class GenericConstraintSub : GenericConstraintBase { }
 internal static class GenericConstraintApi
 {
     public static T Clone<T>(T original) where T : GenericConstraintBase => original;
+}
+
+internal struct StructCastSelf { public uint Value; }
+
+internal struct StructCastOther { public uint Value; }
+
+internal struct StructCastWithExplicit
+{
+    public ushort Value;
+    public static explicit operator ushort(StructCastWithExplicit s) => s.Value;
 }

@@ -172,24 +172,51 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                                   && f4.Type is not null && mem.ValueSize(f4.Type) == 4:
                 regs.Set(ins.Op0Register, f4);
                 return true;
-            case Mnemonic.Movshdup when ops.Read(ins, 1) is PackedFloatsExpr sp2:
-                writer.Write(ctx, ins, sp2.Lane1); return true;
             case Mnemonic.Movlhps when ins.Op0Kind == OpKind.Register:
                 return true;
             case Mnemonic.Movhlps when ins.Op0Kind == OpKind.Register && ops.Read(ins, 1) is VectorConstExpr vc && vc.Lanes.Count >= 4:
                 writer.Write(ctx, ins, new PackedFloatsExpr(vc.Lane(2), vc.Lane(3), f.Single)); return true;
             case Mnemonic.Addps or Mnemonic.Subps or Mnemonic.Mulps or Mnemonic.Divps or Mnemonic.Vaddps or Mnemonic.Vsubps or Mnemonic.Vmulps or Mnemonic.Vdivps:
-                var (a0, a1) = Split2(ops.Read(ins, ins.OpCount == 3 ? 1 : 0));
-                var (b0, b1) = Split2(ops.Read(ins, ins.OpCount - 1));
+            {
+                var bop = ins.Mnemonic is Mnemonic.Addps or Mnemonic.Vaddps ? CilOpCodes.Add
+                    : ins.Mnemonic is Mnemonic.Subps or Mnemonic.Vsubps ? CilOpCodes.Sub
+                    : ins.Mnemonic is Mnemonic.Mulps or Mnemonic.Vmulps ? CilOpCodes.Mul : CilOpCodes.Div;
+                var aOp = ReadVecOrOperand(ins, ins.OpCount == 3 ? 1 : 0);
+                var bOp = ReadVecOrOperand(ins, ins.OpCount - 1);
+                if (TryExtract4Lanes(aOp, out var p0, out var p1, out var p2, out var p3)
+                    && TryExtract4Lanes(bOp, out var q0, out var q1, out var q2, out var q3))
+                {
+                    writer.Write(ctx, ins, new PackedFloat4Expr(
+                        new BinaryExpr(bop, p0, q0, ValueKind.R4),
+                        new BinaryExpr(bop, p1, q1, ValueKind.R4),
+                        new BinaryExpr(bop, p2, q2, ValueKind.R4),
+                        new BinaryExpr(bop, p3, q3, ValueKind.R4), f.Single));
+                    return true;
+                }
+                var (a0, a1) = Split2(aOp);
+                var (b0, b1) = Split2(bOp);
                 if (a0 is not null && a1 is not null && b0 is not null && b1 is not null)
                 {
-                    var bop = ins.Mnemonic is Mnemonic.Addps or Mnemonic.Vaddps ? CilOpCodes.Add
-                        : ins.Mnemonic is Mnemonic.Subps or Mnemonic.Vsubps ? CilOpCodes.Sub
-                        : ins.Mnemonic is Mnemonic.Mulps or Mnemonic.Vmulps ? CilOpCodes.Mul : CilOpCodes.Div;
                     writer.Write(ctx, ins, new PackedFloatsExpr(new BinaryExpr(bop, a0, b0, ValueKind.R4), new BinaryExpr(bop, a1, b1, ValueKind.R4), f.Single));
                     return true;
                 }
+                if (TryExtract2Lanes(aOp, out var s0, out var s1)
+                    && TryExtract2Lanes(bOp, out var t0, out var t1))
+                {
+                    writer.Write(ctx, ins, new PackedFloatsExpr(
+                        new BinaryExpr(bop, s0, t0, ValueKind.R4),
+                        new BinaryExpr(bop, s1, t1, ValueKind.R4), f.Single));
+                    return true;
+                }
+                if (aOp.Kind == ValueKind.R4 && bOp.Kind == ValueKind.R4
+                    && aOp is not (PackedFloat4Expr or PackedFloatsExpr or VectorConstExpr)
+                    && bOp is not (PackedFloat4Expr or PackedFloatsExpr or VectorConstExpr))
+                {
+                    writer.Write(ctx, ins, new BinaryExpr(bop, aOp, bOp, ValueKind.R4));
+                    return true;
+                }
                 return false;
+            }
             case Mnemonic.Movlps or Mnemonic.Movhps:
                 writer.Write(ctx, ins, ops.Read(ins, 1)); return true;
             case Mnemonic.Cvtps2pd:
@@ -200,6 +227,82 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                 writer.Write(ctx, ins, new MathCallExpr("Sqrt", f.Double, ops.Read(ins, 1))); return true;
             case Mnemonic.Sqrtss:
                 writer.Write(ctx, ins, new ConvExpr(new MathCallExpr("Sqrt", f.Double, new ConvExpr(ops.Read(ins, 1), f.Double)), f.Single)); return true;
+            case Mnemonic.Roundsd or Mnemonic.Roundss when ins.OpCount >= 3 && ins.Op2Kind == OpKind.Immediate8:
+            {
+                var roundName = (ins.Immediate8 & 3) switch
+                {
+                    0 => "Round",
+                    1 => "Floor",
+                    2 => "Ceiling",
+                    _ => "Truncate",
+                };
+                var src = ops.Read(ins, 1);
+                Expr result = ins.Mnemonic == Mnemonic.Roundsd
+                    ? new MathCallExpr(roundName, f.Double, src)
+                    : new ConvExpr(new MathCallExpr(roundName, f.Double, new ConvExpr(src, f.Double)), f.Single);
+                writer.Write(ctx, ins, result);
+                return true;
+            }
+            case Mnemonic.Movsldup or Mnemonic.Movshdup when ins.OpCount >= 2:
+            {
+                var isHigh = ins.Mnemonic == Mnemonic.Movshdup;
+                var src = ReadVecOrOperand(ins, 1);
+                var l0 = SelectLane(src, 0);
+                var l1 = SelectLane(src, 1);
+                var l2 = SelectLane(src, 2);
+                var l3 = SelectLane(src, 3);
+                if (l0 is not null && l1 is not null && l2 is not null && l3 is not null)
+                {
+                    writer.Write(ctx, ins, isHigh
+                        ? new PackedFloat4Expr(l1, l1, l3, l3, f.Single)
+                        : new PackedFloat4Expr(l0, l0, l2, l2, f.Single));
+                    return true;
+                }
+                if (l0 is not null && l1 is not null)
+                {
+                    writer.Write(ctx, ins, isHigh
+                        ? new PackedFloatsExpr(l1, l1, f.Single)
+                        : new PackedFloatsExpr(l0, l0, f.Single));
+                    return true;
+                }
+                var pick = isHigh ? l1 : l0;
+                if (pick is not null)
+                {
+                    writer.Write(ctx, ins, pick);
+                    return true;
+                }
+                return false;
+            }
+            case Mnemonic.Haddps when ins.OpCount >= 2:
+            {
+                var a = ReadVecOrOperand(ins, 0);
+                var b = ReadVecOrOperand(ins, 1);
+                var ha0 = SelectLane(a, 0);
+                var ha1 = SelectLane(a, 1);
+                var ha2 = SelectLane(a, 2);
+                var ha3 = SelectLane(a, 3);
+                var hb0 = SelectLane(b, 0);
+                var hb1 = SelectLane(b, 1);
+                var hb2 = SelectLane(b, 2);
+                var hb3 = SelectLane(b, 3);
+                if (ha0 is not null && ha1 is not null)
+                {
+                    var zero = new FloatExpr(0, single: true);
+                    if (ha2 is null && ha3 is null && hb2 is null && hb3 is null
+                        && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op0Register == ins.Op1Register)
+                    {
+                        writer.Write(ctx, ins, new BinaryExpr(CilOpCodes.Add, ha0, ha1, ValueKind.R4));
+                        return true;
+                    }
+                    var r0 = new BinaryExpr(CilOpCodes.Add, ha0, ha1, ValueKind.R4);
+                    var r1 = new BinaryExpr(CilOpCodes.Add, ha2 ?? zero, ha3 ?? zero, ValueKind.R4);
+                    var r2 = new BinaryExpr(CilOpCodes.Add, hb0 ?? zero, hb1 ?? zero, ValueKind.R4);
+                    var r3 = new BinaryExpr(CilOpCodes.Add, hb2 ?? zero, hb3 ?? zero, ValueKind.R4);
+                    writer.Write(ctx, ins, new PackedFloat4Expr(r0, r1, r2, r3, f.Single));
+                    return true;
+                }
+                return false;
+            }
             case Mnemonic.Maxss or Mnemonic.Minss or Mnemonic.Maxsd or Mnemonic.Minsd:
                 var t = ins.Mnemonic is Mnemonic.Maxss or Mnemonic.Minss ? f.Single : f.Double;
                 var name = ins.Mnemonic is Mnemonic.Maxss or Mnemonic.Maxsd ? "Max" : "Min";
@@ -254,6 +357,49 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
         var divisor = ops.Read(ins, 0);
         regs.Set(wide ? Register.RAX : Register.EAX, new BinaryExpr(signed ? CilOpCodes.Div : CilOpCodes.Div_Un, x, divisor, kind));
         regs.Set(wide ? Register.RDX : Register.EDX, new BinaryExpr(signed ? CilOpCodes.Rem : CilOpCodes.Rem_Un, x, divisor, kind));
+        return true;
+    }
+
+    private Expr ReadVecOrOperand(in Instruction ins, int opIndex)
+    {
+        if (opIndex == 1 && TryStaticMemAddr(ins, out var addr))
+        {
+            var span = reader.SliceMemory(addr, 16).Span;
+            if (span.Length >= 16)
+            {
+                var l0 = new FloatExpr(BitConverter.UInt32BitsToSingle(reader.ReadU32(addr)), single: true);
+                var l1 = new FloatExpr(BitConverter.UInt32BitsToSingle(reader.ReadU32(addr + 4)), single: true);
+                var l2 = new FloatExpr(BitConverter.UInt32BitsToSingle(reader.ReadU32(addr + 8)), single: true);
+                var l3 = new FloatExpr(BitConverter.UInt32BitsToSingle(reader.ReadU32(addr + 12)), single: true);
+                return new PackedFloat4Expr(l0, l1, l2, l3, f.Single);
+            }
+        }
+        return ops.Read(ins, opIndex);
+    }
+
+    private bool TryExtract4Lanes(Expr e, out Expr l0, out Expr l1, out Expr l2, out Expr l3)
+    {
+        l0 = l1 = l2 = l3 = null!;
+        if (e is not (PackedFloat4Expr or VectorConstExpr { Lanes.Count: >= 4 } or { Kind: ValueKind.Struct, Type: not null }))
+            return false;
+        var s0 = SelectLane(e, 0);
+        var s1 = SelectLane(e, 1);
+        var s2 = SelectLane(e, 2);
+        var s3 = SelectLane(e, 3);
+        if (s0 is null || s1 is null || s2 is null || s3 is null) return false;
+        l0 = s0; l1 = s1; l2 = s2; l3 = s3;
+        return true;
+    }
+
+    private bool TryExtract2Lanes(Expr e, out Expr l0, out Expr l1)
+    {
+        l0 = l1 = null!;
+        if (e is not (PackedFloatsExpr or PackedFloat4Expr or VectorConstExpr { Lanes.Count: >= 2 } or { Kind: ValueKind.Struct, Type: not null }))
+            return false;
+        var s0 = SelectLane(e, 0);
+        var s1 = SelectLane(e, 1);
+        if (s0 is null || s1 is null) return false;
+        l0 = s0; l1 = s1;
         return true;
     }
 
