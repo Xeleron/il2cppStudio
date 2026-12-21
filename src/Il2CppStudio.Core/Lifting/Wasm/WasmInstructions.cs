@@ -482,6 +482,42 @@ internal sealed partial class WasmMethodEmit
             }
         }
 
+        // Defined no-return raise helper (e.g. wrapper calling __cxa_throw + unreachable).
+        if (owner.IsRaiseHelper(funcIdx))
+        {
+            if (args.Length >= 1 && args[0].Expr.Type is { IsValueType: false })
+                Expr.EmitAs(ctx, args[0].Expr, _f.Object);
+            else
+                ctx.IL.Add(CilOpCodes.Ldnull);
+            ctx.IL.Add(CilOpCodes.Throw);
+            _reachable = false;
+            return;
+        }
+
+        // Inline MetadataInit helper returning a runtime metadata usage pointer from a linear address.
+        if (args.Length == 1 && ft.ResultCount == 1 && ft.Result(0) == TI32 && ft.Parameters[0] == TI32
+            && args[0].Expr is ConstExpr { Value: > 0 and var rawAddr }
+            && owner.Symbolizer.TryGetUsage((ulong)(uint)rawAddr, out var initUsage))
+        {
+            Push(UsageExpr(initUsage), TI32);
+            return;
+        }
+
+        // Heuristic: non-metadata `(TypeInfo, &stackVal) -> i32` is il2cpp_value_box(klass, data).
+        if (args.Length == 2 && ft.ResultCount == 1 && ft.Result(0) == TI32
+            && args[0].Expr is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } bu }
+            && _stubs.ToSig(_module, bu.Index) is { IsValueType: true } boxSig
+            && args[1].Expr is FrameAddrExpr boxFrame
+            && TryReadFrameValue(boxFrame.Offset, boxSig, out var boxedVal))
+        {
+            Expr.EmitAs(ctx, boxedVal!, boxSig);
+            ctx.IL.Add(CilOpCodes.Box, boxSig.ToTypeDefOrRef());
+            var boxedLocal = NewLocal(_f.Object);
+            ctx.IL.Add(CilOpCodes.Stloc, boxedLocal);
+            Push(new LocalExpr(boxedLocal), TI32);
+            return;
+        }
+
         // Heuristic: non-metadata `(TypeInfo) -> i32` helper is il2cpp_codegen_object_new(klass).
         if (args.Length == 1 && ft.ResultCount == 1 && ft.Result(0) == TI32
             && args[0].Expr is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } u } tm

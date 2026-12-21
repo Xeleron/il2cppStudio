@@ -1099,4 +1099,261 @@ public sealed class SharedIrPassesTests
         Assert.DoesNotContain("Unsupported", cs);
         Assert.False(sink.HasErrors);
     }
+
+    private static List<Instruction> Assemble64(ulong baseVa, Action<Assembler> emit)
+    {
+        var asm = new Assembler(64);
+        emit(asm);
+        using var ms = new MemoryStream();
+        asm.Assemble(new StreamCodeWriter(ms), baseVa);
+        var code = ms.ToArray();
+        var dec = Decoder.Create(64, new ByteArrayCodeReader(code), baseVa);
+        var list = new List<Instruction>();
+        while (dec.IP < baseVa + (ulong)code.Length)
+        {
+            dec.Decode(out var ins);
+            if ((ins.Op0Kind == OpKind.Memory || ins.Op1Kind == OpKind.Memory)
+                && ins.MemoryBase == Register.None && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 >= 0x2000)
+            {
+                ins.MemoryBase = Register.RIP;
+                ins.MemoryDisplSize = 8;
+            }
+            list.Add(ins);
+        }
+        return list;
+    }
+
+    [Theory]
+    [InlineData(false)] // eax dead at join -> both chained barriers peel
+    [InlineData(true)]  // eax live at final join -> barriers decline elision of postReload
+    public void BlockGraph_InlineWriteBarrier_ChainedCachedFlagAndPostReload(bool keepFlagLiveAtEnd)
+    {
+        const ulong baseVa = 0x1000;
+        const ulong flagVa = 0x2000;
+        const ulong tableVa = 0x3000;
+
+        var instructions = Assemble64(baseVa, a =>
+        {
+            var retry1 = a.CreateLabel();
+            var skip1 = a.CreateLabel();
+            var retry2 = a.CreateLabel();
+            var skip2 = a.CreateLabel();
+
+            a.mov(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[flagVa]);
+            a.lea(AssemblerRegisters.rbx, AssemblerRegisters.__qword_ptr[tableVa]);
+            // Barrier 1: offset-0 mov [rcx], rdx; mov r10, rcx; test eax, eax; je skip1; mov r11, rcx ... postReload
+            a.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rcx], AssemblerRegisters.rdx);
+            a.mov(AssemblerRegisters.r10, AssemblerRegisters.rcx);
+            a.test(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            a.je(skip1);
+            a.mov(AssemblerRegisters.r11, AssemblerRegisters.rcx);
+            a.shr(AssemblerRegisters.r11, 12);
+            a.and(AssemblerRegisters.r11d, 0x1FFFFF);
+            a.mov(AssemblerRegisters.edx, AssemblerRegisters.r11d);
+            a.shr(AssemblerRegisters.rdx, 6);
+            a.and(AssemblerRegisters.r11d, 63);
+            a.prefetchw(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rbx + AssemblerRegisters.rdx * 8 + 0x100]);
+            a.Label(ref retry1);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rbx + AssemblerRegisters.rdx * 8 + 0x100]);
+            a.mov(AssemblerRegisters.rcx, AssemblerRegisters.rax);
+            a.bts(AssemblerRegisters.rcx, AssemblerRegisters.r11);
+            a.@lock.cmpxchg(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rbx + AssemblerRegisters.rdx * 8 + 0x100], AssemblerRegisters.rcx);
+            a.jne(retry1);
+            a.mov(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[flagVa]);
+            a.Label(ref skip1);
+            // Barrier 2: [r10+8], r8
+            a.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.r10 + 8], AssemblerRegisters.r8);
+            a.test(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            a.je(skip2);
+            a.lea(AssemblerRegisters.r8, AssemblerRegisters.__qword_ptr[AssemblerRegisters.r10 + 8]);
+            a.shr(AssemblerRegisters.r8, 12);
+            a.and(AssemblerRegisters.r8d, 0x1FFFFF);
+            a.mov(AssemblerRegisters.edx, AssemblerRegisters.r8d);
+            a.shr(AssemblerRegisters.rdx, 6);
+            a.and(AssemblerRegisters.r8d, 63);
+            a.prefetchw(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rbx + AssemblerRegisters.rdx * 8 + 0x100]);
+            a.Label(ref retry2);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rbx + AssemblerRegisters.rdx * 8 + 0x100]);
+            a.mov(AssemblerRegisters.rcx, AssemblerRegisters.rax);
+            a.bts(AssemblerRegisters.rcx, AssemblerRegisters.r8);
+            a.@lock.cmpxchg(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rbx + AssemblerRegisters.rdx * 8 + 0x100], AssemblerRegisters.rcx);
+            a.jne(retry2);
+            a.mov(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[flagVa]);
+            a.Label(ref skip2);
+            if (keepFlagLiveAtEnd)
+            {
+                a.test(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            }
+            else
+            {
+                a.xor(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            }
+            a.ret();
+        });
+
+        using var img = new TestCodeBinaryImage(baseVa, new byte[0x200], withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg, elideColdGuards: false);
+            if (keepFlagLiveAtEnd)
+                Assert.Equal(0, graph.ElidedGuards);
+            else
+                Assert.Equal(2, graph.ElidedGuards);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Fact]
+    public void BlockGraph_InlineWriteBarrier_StaticFieldReloadAndFlagsAcrossElidedGuard()
+    {
+        const ulong baseVa = 0x1000;
+        const ulong flagVa = 0x2000;
+        const ulong initFlagVa = 0x2100;
+        const ulong typeInfoVa = 0x2200;
+        const ulong tableVa = 0x3000;
+
+        var instructions = Assemble64(baseVa, a =>
+        {
+            var retry = a.CreateLabel();
+            var skip = a.CreateLabel();
+            var skipInit = a.CreateLabel();
+
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[typeInfoVa]);
+            a.lea(AssemblerRegisters.rdi, AssemblerRegisters.__qword_ptr[tableVa]);
+            a.mov(AssemblerRegisters.rcx, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rax + 0xB8]);
+            a.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rcx + 8], AssemblerRegisters.rbx);
+            a.cmp(AssemblerRegisters.__dword_ptr[flagVa], 0);
+            a.je(skip);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[typeInfoVa]);
+            a.mov(AssemblerRegisters.r8, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rax + 0xB8]);
+            a.add(AssemblerRegisters.r8, 8);
+            a.shr(AssemblerRegisters.r8, 12);
+            a.and(AssemblerRegisters.r8d, 0x1FFFFF);
+            a.mov(AssemblerRegisters.ecx, AssemblerRegisters.r8d);
+            a.shr(AssemblerRegisters.rcx, 6);
+            a.and(AssemblerRegisters.r8d, 63);
+            a.lea(AssemblerRegisters.rdx, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + AssemblerRegisters.rcx * 8 + 0x100]);
+            a.prefetchw(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdx]);
+            a.Label(ref retry);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdx]);
+            a.mov(AssemblerRegisters.rcx, AssemblerRegisters.rax);
+            a.bts(AssemblerRegisters.rcx, AssemblerRegisters.r8);
+            a.@lock.cmpxchg(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdx], AssemblerRegisters.rcx);
+            a.jne(retry);
+            a.Label(ref skip);
+            // Elided metadata init guard immediately after barrier join — flags must still die in successor!
+            a.cmp(AssemblerRegisters.__byte_ptr[initFlagVa], 0);
+            a.jne(skipInit);
+            a.mov(AssemblerRegisters.__byte_ptr[initFlagVa], 1);
+            a.Label(ref skipInit);
+            a.xor(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            a.ret();
+        });
+
+        using var img = new TestCodeBinaryImage(baseVa, new byte[0x200], withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg, elideColdGuards: false);
+            Assert.Equal(2, graph.ElidedGuards); // 1 metadata init guard + 1 static-field write barrier
+            Assert.Contains(instructions.FindIndex(ins => ins.Mnemonic == Mnemonic.Cmpxchg), graph.Elided);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]  // interleaved parameter movs + lock or [rsp],0 -> elides guard, keeps movs
+    [InlineData(false)] // interleaved flag-modifying sub -> declines elision
+    public void BlockGraph_MetadataInitGuard_InterleavedMovesAndMemoryFence(bool pureMoves)
+    {
+        const ulong baseVa = 0x1000;
+        const ulong flagVa = 0x2000;
+        const ulong usageVa = 0x2100;
+        const ulong initHelperVa = 0x1080;
+
+        var instructions = Assemble64(baseVa, a =>
+        {
+            var skip = a.CreateLabel();
+            a.cmp(AssemblerRegisters.__byte_ptr[flagVa], 0);
+            if (pureMoves)
+            {
+                a.mov(AssemblerRegisters.rbx, AssemblerRegisters.rcx);
+                a.mov(AssemblerRegisters.rsi, AssemblerRegisters.rdx);
+            }
+            else
+            {
+                a.sub(AssemblerRegisters.rbx, 1);
+            }
+            a.jne(skip);
+            a.lea(AssemblerRegisters.rcx, AssemblerRegisters.__qword_ptr[usageVa]);
+            a.call(initHelperVa);
+            a.@lock.or(AssemblerRegisters.__dword_ptr[AssemblerRegisters.rsp], 0);
+            a.mov(AssemblerRegisters.__byte_ptr[flagVa], 1);
+            a.Label(ref skip);
+            a.ret();
+        });
+
+        using var img = new TestCodeBinaryImage(baseVa, new byte[0x200], withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var metaUsages = new Dictionary<ulong, MetadataUsage> { [usageVa] = new(0, MetadataUsageKind.TypeInfo, 0) };
+        typeof(Il2CppRegistration).GetProperty(nameof(Il2CppRegistration.MetadataUsages))!.SetValue(reg, metaUsages);
+
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg, va => va == initHelperVa ? RuntimeHelperKind.MetadataInit : RuntimeHelperKind.Unknown, elideColdGuards: false);
+            Assert.Equal(pureMoves ? 1 : 0, graph.ElidedGuards);
+            if (pureMoves)
+            {
+                Assert.Contains(0, graph.Elided);     // cmp [flag], 0
+                Assert.DoesNotContain(1, graph.Elided); // mov rbx, rcx preserved
+                Assert.DoesNotContain(2, graph.Elided); // mov rsi, rdx preserved
+                Assert.Contains(3, graph.Elided);     // jne skip
+                Assert.Contains(6, graph.Elided);     // lock or [rsp], 0
+                Assert.Contains(7, graph.Elided);     // mov [flag], 1
+            }
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Fact]
+    public void Arm64_TryExtractArrayDataBase_HandlesPositiveAndNegativeCases()
+    {
+        var mod = CreateScratchModule(out _, out _, out _);
+        var arrSig = new SzArrayTypeSignature(mod.CorLibTypeFactory.Int32);
+        var arrLocal = new CilLocalVariable(arrSig);
+        var arrExpr = new LocalExpr(arrLocal);
+        var intLocal = new CilLocalVariable(mod.CorLibTypeFactory.Int64);
+        var intExpr = new LocalExpr(intLocal);
+
+        var arrPlus32 = new BinaryExpr(CilOpCodes.Add, arrExpr, new ConstExpr(32, ValueKind.I8), ValueKind.I8);
+        Assert.True(Il2CppStudio.Core.Lifting.Arm64.Arm64BlockTranslator.TryExtractArrayDataBase(arrPlus32, 32, out var extracted));
+        Assert.Same(arrExpr, extracted);
+
+        var commuted = new BinaryExpr(CilOpCodes.Add, new ConstExpr(32, ValueKind.I8), arrExpr, ValueKind.I8);
+        Assert.True(Il2CppStudio.Core.Lifting.Arm64.Arm64BlockTranslator.TryExtractArrayDataBase(commuted, 32, out var extractedComm));
+        Assert.Same(arrExpr, extractedComm);
+
+        // Wrong offset or non-array base must return false.
+        var arrPlus16 = new BinaryExpr(CilOpCodes.Add, arrExpr, new ConstExpr(16, ValueKind.I8), ValueKind.I8);
+        Assert.False(Il2CppStudio.Core.Lifting.Arm64.Arm64BlockTranslator.TryExtractArrayDataBase(arrPlus16, 32, out _));
+
+        var intPlus32 = new BinaryExpr(CilOpCodes.Add, intExpr, new ConstExpr(32, ValueKind.I8), ValueKind.I8);
+        Assert.False(Il2CppStudio.Core.Lifting.Arm64.Arm64BlockTranslator.TryExtractArrayDataBase(intPlus32, 32, out _));
+    }
 }

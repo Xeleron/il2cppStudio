@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
@@ -27,6 +28,7 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
 
     /// <summary>Function index → the function-table slots (IL2CPP method pointers) that reference it.</summary>
     private Dictionary<uint, List<ulong>>? _slotsByFunction;
+    private readonly ConcurrentDictionary<uint, bool> _raiseHelperCache = new();
 
     public bool SupportsParallelLifting => true;
 
@@ -186,6 +188,75 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
         if (!sawAdjust) return false;
         targetFunction = callTarget;
         return true;
+    }
+
+    internal bool IsRaiseHelper(uint funcIdx, int depth = 0, HashSet<uint>? visited = null)
+    {
+        if (depth == 0 && _raiseHelperCache.TryGetValue(funcIdx, out var cached))
+            return cached;
+        visited ??= [];
+        if (!visited.Add(funcIdx)) return false;
+        bool result;
+        try
+        {
+            result = ComputeIsRaiseHelper(funcIdx, depth, visited);
+        }
+        finally
+        {
+            visited.Remove(funcIdx);
+        }
+        if (depth == 0) _raiseHelperCache.TryAdd(funcIdx, result);
+        return result;
+    }
+
+    private static bool AllI32Params(WasmFuncType ft)
+    {
+        for (var p = 0; p < ft.ParameterCount; p++)
+            if (ft.Parameters[p] != 0x7F) return false;
+        return true;
+    }
+
+    private bool ComputeIsRaiseHelper(uint funcIdx, int depth, HashSet<uint> visited)
+    {
+        if (SymbolsFor(funcIdx).Count > 0) return false;
+        if (wasm.TryGetImportName(funcIdx, out _, out var importName))
+        {
+            if (depth == 0 && (!wasm.TryGetFunctionType(funcIdx, out var ift)
+                || ift.ResultCount != 0 || ift.ParameterCount is not (1 or 2) || !AllI32Params(ift)))
+                return false;
+            return importName.Contains("raise", StringComparison.OrdinalIgnoreCase)
+                || importName.Contains("__cxa_throw", StringComparison.OrdinalIgnoreCase);
+        }
+        if (!wasm.TryGetFunctionType(funcIdx, out var ft) || ft.ResultCount != 0)
+            return false;
+        if (depth == 0 && (ft.ParameterCount is not (1 or 2) || !AllI32Params(ft)))
+            return false;
+        if (depth >= 4) return false;
+        var body = wasm.FunctionBody(funcIdx);
+        if (body.IsEmpty || !WasmBinaryImage.TryReadLocals(body, out _, out var codeStart)) return false;
+        List<WasmInstruction> insns;
+        try { insns = Disassembler.Disassemble(body[codeStart..].ToArray(), (uint)codeStart); }
+        catch { return false; }
+        var maxInsns = depth == 0 ? 40 : 256;
+        if (insns.Count < 2 || insns.Count > maxInsns) return false;
+        if (insns[^1].Mnemonic != WasmMnemonic.End
+            || insns[^2].Mnemonic is not (WasmMnemonic.Unreachable or WasmMnemonic.Throw or WasmMnemonic.ThrowRef or WasmMnemonic.Rethrow))
+            return false;
+        var callsRaise = false;
+        for (var i = 0; i < insns.Count; i++)
+        {
+            var m = insns[i].Mnemonic;
+            if (m == WasmMnemonic.Return) return false;
+            if (m is WasmMnemonic.Throw or WasmMnemonic.ThrowRef or WasmMnemonic.Rethrow)
+                callsRaise = true;
+            else if (m == WasmMnemonic.Call && insns[i].Operands is { Length: > 0 } ops)
+            {
+                var callee = Convert.ToUInt32(ops[0]);
+                if (callee != funcIdx && IsRaiseHelper(callee, depth + 1, visited))
+                    callsRaise = true;
+            }
+        }
+        return callsRaise;
     }
 
     internal NativeSymbolizer Symbolizer => sym;

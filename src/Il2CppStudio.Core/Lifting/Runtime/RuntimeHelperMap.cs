@@ -101,6 +101,8 @@ public sealed class RuntimeHelperMap
                     $"null-checked IsInst of the stored value against [arr->klass+0x{elementClassOff:X}] (element_class), raising when it fails; writes nothing", s.Sites);
             else if (Agrees(s.WriteBarrierShape, s, 0.5) && s.FollowedByInt3 == 0)
                 map.Add(va, RuntimeHelperKind.WriteBarrier, $"{s.WriteBarrierShape}/{s.Sites} sites: store [B+D] then lea rcx,[B+D]", s.Sites);
+            else if (abi == NativeAbi.SysV && s.FollowedByInt3 == 0 && IsSysVBoehmWriteBarrier(disasm, impl))
+                map.Add(va, RuntimeHelperKind.WriteBarrier, "SysV Boehm incremental GC card-marking write barrier", s.Sites);
             else if (s.Sites >= 2 && ((Ratio(s.RcxLeaUsage, s) >= 0.8 && (s.Sites >= 10 || s.FollowedByInitFlagWrite > 0 || s.RaxUsedAfter == 0))
                 || (s.FollowedByInitFlagWrite >= 2 && Ratio(s.FollowedByInitFlagWrite, s) >= 0.8 && s.RaxUsedAfter == 0)))
                 map.Add(va, RuntimeHelperKind.MetadataInit, $"{s.RcxLeaUsage}/{s.Sites} sites: lea rcx,[metadata usage] (init-flag writes {s.FollowedByInitFlagWrite})", s.Sites);
@@ -638,6 +640,46 @@ public sealed class RuntimeHelperMap
     /// (<c>lock cmpxchg</c> setting the card bit) and a plain return. CIL's <c>stelem</c> performs
     /// the same store and barrier, so the call has no CIL of its own.
     /// </summary>
+    internal static bool IsSysVBoehmWriteBarrier(X64Disassembler disasm, ulong va) =>
+        IsSysVBoehmWriteBarrierInstructions(disasm.Disassemble(va, 0x80).Instructions);
+
+    internal static bool IsSysVBoehmWriteBarrierInstructions(IReadOnlyList<Instruction> fn)
+    {
+        if (fn.Count is < 8 or > 32) return false;
+        var hasGuardCmp = false;
+        var hasJe = false;
+        var hasShr12 = false;
+        var hasShr15 = false;
+        var hasCardMask = false;
+        var hasLockOr = false;
+        var hasRet = false;
+        foreach (var ins in fn)
+        {
+            if (ins.Mnemonic == Mnemonic.Int3) break;
+            if (ins.Mnemonic == Mnemonic.Call) return false;
+            if (ins is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, MemorySize: MemorySize.UInt32,
+                    IsIPRelativeMemoryOperand: true, Op1Kind: OpKind.Immediate8to32 or OpKind.Immediate32 }
+                && ins.GetImmediate(1) == 0)
+                hasGuardCmp = true;
+            else if (hasGuardCmp && ins.Mnemonic == Mnemonic.Je)
+                hasJe = true;
+            else if (ins.Mnemonic == Mnemonic.Shr && ins.Op1Kind == OpKind.Immediate8 && ins.Immediate8 == 0xC)
+                hasShr12 = true;
+            else if (ins.Mnemonic == Mnemonic.Shr && ins.Op1Kind == OpKind.Immediate8 && ins.Immediate8 == 0xF)
+                hasShr15 = true;
+            else if (ins.Mnemonic == Mnemonic.And && ins.Op1Kind is OpKind.Immediate32 or OpKind.Immediate8to32 && ins.GetImmediate(1) == 0x3FFF8)
+                hasCardMask = true;
+            else if (ins.HasLockPrefix && ins.Mnemonic == Mnemonic.Or && ins.Op0Kind == OpKind.Memory)
+                hasLockOr = true;
+            else if (ins.Mnemonic == Mnemonic.Ret)
+            {
+                hasRet = true;
+                break;
+            }
+        }
+        return hasGuardCmp && hasJe && hasShr12 && hasShr15 && hasCardMask && hasLockOr && hasRet;
+    }
+
     private static bool IsArrayElementStoreSysV(X64Disassembler disasm, ulong va, int arrayLenOffset, int arrayDataOffset)
     {
         var fn = disasm.Disassemble(va, 0x100).Instructions;

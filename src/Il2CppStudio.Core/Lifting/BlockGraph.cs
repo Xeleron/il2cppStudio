@@ -69,12 +69,17 @@ public sealed class BlockGraph
         FindInterfaceOffsetLoops(reg.Ptr);
         FindJumpTables(reg);
         BuildFlowAndLiveness();
-        if (ArgumentLocations.Abi == NativeAbi.Win64 && InlineWriteBarrier.Elide(this, reg.Reader) is > 0 and var barriers)
+        if (ArgumentLocations.Abi == NativeAbi.Win64)
         {
-            ElidedGuards += barriers;
-            Blocks.Clear();
-            _blockAt.Clear();
-            BuildFlowAndLiveness();
+            for (var pass = 0; pass < 16; pass++)
+            {
+                var barriers = InlineWriteBarrier.Elide(this, reg.Reader);
+                if (barriers <= 0) break;
+                ElidedGuards += barriers;
+                Blocks.Clear();
+                _blockAt.Clear();
+                BuildFlowAndLiveness();
+            }
         }
     }
 
@@ -116,6 +121,36 @@ public sealed class BlockGraph
         return 0;
     }
 
+    private static bool IsMemoryFenceOrNop(in Instruction ins) =>
+        ins.Mnemonic == Mnemonic.Nop
+        || (ins.Mnemonic == Mnemonic.Or && ins.HasLockPrefix && ins.Op0Kind == OpKind.Memory
+            && ins.MemoryBase == Register.RSP && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == 0
+            && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 && ins.GetImmediate(1) == 0);
+
+    private const RflagsBits ArithmeticFlags = RflagsBits.OF | RflagsBits.SF | RflagsBits.ZF
+        | RflagsBits.AF | RflagsBits.CF | RflagsBits.PF;
+
+    private static bool CanSkipBetweenCmpAndBranch(in Instruction ins) =>
+        (ins.RflagsModified & ArithmeticFlags) == 0
+        && ins.FlowControl == FlowControl.Next
+        && ins.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Movsxd
+            or Mnemonic.Lea or Mnemonic.Nop or Mnemonic.Push
+            or Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movss or Mnemonic.Movsd;
+
+    private int FindBranchAfterCmp(int cmpIndex)
+    {
+        var limit = Math.Min(Instructions.Count, cmpIndex + 9);
+        for (var b = cmpIndex + 1; b < limit; b++)
+        {
+            var ins = Instructions[b];
+            if (ins.FlowControl == FlowControl.ConditionalBranch)
+                return ins.Mnemonic is Mnemonic.Jne or Mnemonic.Je ? b : -1;
+            if (!CanSkipBetweenCmpAndBranch(ins))
+                return -1;
+        }
+        return -1;
+    }
+
     private void FindMetadataInitGuards(Il2CppRegistration reg)
     {
         for (var i = 0; i + 1 < Instructions.Count; i++)
@@ -125,36 +160,41 @@ public sealed class BlockGraph
                 continue;
             var flag = DirectGlobalAddr(c);
             if (flag == 0) continue;
+            var brIndex = FindBranchAfterCmp(i);
+            if (brIndex < 0) continue;
             if (c.Op1Kind == OpKind.Register && c.Op1Register.IsGPR8())
             {
-                if (TryElideMetadataGuardToBranchTarget(reg, i, flag))
+                if (TryElideMetadataGuardToBranchTarget(reg, i, brIndex, flag))
                     ElidedGuards++;
                 continue;
             }
             if (c.Op1Kind != OpKind.Immediate8 || c.Immediate8 != 0) continue;
             // A large method can initialize more metadata cells than fit in the legacy look-ahead window.
-            if (ArgumentLocations.Abi == NativeAbi.Win64 && TryElideMetadataGuardToBranchTarget(reg, i, flag))
+            if (ArgumentLocations.Abi == NativeAbi.Win64 && TryElideMetadataGuardToBranchTarget(reg, i, brIndex, flag))
             {
                 ElidedGuards++;
                 continue;
             }
-            var br = Instructions[i + 1];
-            if (_elideColdGuards && br.Mnemonic == Mnemonic.Je && _indexOfVa.TryGetValue(br.NearBranchTarget, out var coldStart) && coldStart > i + 1)
+            var br = Instructions[brIndex];
+            if (_elideColdGuards && br.Mnemonic == Mnemonic.Je && _indexOfVa.TryGetValue(br.NearBranchTarget, out var coldStart) && coldStart > brIndex)
             {
-                if (TryElideColdMetadataGuard(i, coldStart, flag))
+                if (TryElideColdMetadataGuard(i, brIndex, coldStart, flag))
                     ElidedGuards++;
                 continue;
             }
             if (br.Mnemonic != Mnemonic.Jne) continue;
-            var limit = Math.Min(Instructions.Count, i + 64);
-            if (_indexOfVa.TryGetValue(br.NearBranchTarget, out var skipEnd) && skipEnd > i + 1)
+            var limit = Math.Min(Instructions.Count, brIndex + 64);
+            if (_indexOfVa.TryGetValue(br.NearBranchTarget, out var skipEnd) && skipEnd > brIndex)
                 limit = Math.Min(limit, skipEnd);
-            for (var j = i + 2; j < limit; j++)
+            for (var j = brIndex + 1; j < limit; j++)
             {
                 var s = Instructions[j];
                 if (s.Mnemonic != Mnemonic.Mov || DirectGlobalAddr(s) != flag || s.Op0Kind != OpKind.Memory)
                     continue;
-                for (var k = i; k <= j; k++)
+                Elided.Add(i);
+                Elided.Add(brIndex);
+                Elided.Add(j);
+                for (var k = brIndex + 1; k < j; k++)
                 {
                     var x = Instructions[k];
                     var ga = DirectGlobalAddr(x);
@@ -163,7 +203,7 @@ public sealed class BlockGraph
                         ga = unchecked((uint)x.GetImmediate(0));
                     var isUsageLea = ga != 0 && reg.MetadataUsages.ContainsKey(ga)
                         && (x.Mnemonic == Mnemonic.Lea || ArgumentLocations.PointerSize == 4 && x.Mnemonic is Mnemonic.Push or Mnemonic.Mov);
-                    if (k == i || k == j || isUsageLea || x.FlowControl is FlowControl.ConditionalBranch or FlowControl.Call
+                    if (isUsageLea || IsMemoryFenceOrNop(x) || x.FlowControl is FlowControl.ConditionalBranch or FlowControl.Call
                         || ArgumentLocations.PointerSize == 4 && x.Mnemonic == Mnemonic.Add && x.Op0Kind == OpKind.Register && x.Op0Register == Register.ESP)
                         Elided.Add(k);
                 }
@@ -173,7 +213,7 @@ public sealed class BlockGraph
         }
     }
 
-    private bool TryElideColdMetadataGuard(int guardIndex, int coldStart, ulong flag)
+    private bool TryElideColdMetadataGuard(int guardIndex, int brIndex, int coldStart, ulong flag)
     {
         var coldLimit = Math.Min(Instructions.Count, coldStart + 128);
         var flagStore = -1;
@@ -205,13 +245,13 @@ public sealed class BlockGraph
             }
             if (x.FlowControl == FlowControl.UnconditionalBranch)
             {
-                if (_indexOfVa.TryGetValue(x.NearBranchTarget, out var back) && back > guardIndex + 1 && back < coldStart)
+                if (_indexOfVa.TryGetValue(x.NearBranchTarget, out var back) && back > brIndex && back < coldStart)
                     coldEnd = t;
                 break;
             }
             if (x.FlowControl == FlowControl.ConditionalBranch)
             {
-                if (!_indexOfVa.TryGetValue(x.NearBranchTarget, out var back) || back <= guardIndex + 1 || back >= coldStart)
+                if (!_indexOfVa.TryGetValue(x.NearBranchTarget, out var back) || back <= brIndex || back >= coldStart)
                     return false;
                 continue;
             }
@@ -219,32 +259,44 @@ public sealed class BlockGraph
         }
         if (coldEnd < coldStart) return false;
         Elided.Add(guardIndex);
-        Elided.Add(guardIndex + 1);
+        Elided.Add(brIndex);
         _elidedColdStarts.Add(coldStart);
         for (var k = coldStart; k <= coldEnd; k++) Elided.Add(k);
         return true;
     }
 
-    private bool TryElideMetadataGuardToBranchTarget(Il2CppRegistration reg, int start, ulong flag)
+    private bool TryElideMetadataGuardToBranchTarget(Il2CppRegistration reg, int start, int brIndex, ulong flag)
     {
-        var branch = Instructions[start + 1];
+        var branch = Instructions[brIndex];
         if (branch.Mnemonic != Mnemonic.Jne || !_indexOfVa.TryGetValue(branch.NearBranchTarget, out var end)
-            || end < start + 5)
+            || end < brIndex + 4)
             return false;
         var store = Instructions[end - 1];
         if (store.Mnemonic != Mnemonic.Mov || store.Op0Kind != OpKind.Memory || store.MemorySize != MemorySize.UInt8
             || DirectGlobalAddr(store) != flag || store.Op1Kind != OpKind.Immediate8 || store.Immediate8 != 1)
             return false;
 
-        for (var i = start + 2; i < end - 1; i += 2)
+        var pairs = 0;
+        var i = brIndex + 1;
+        while (i < end - 1)
         {
+            if (IsMemoryFenceOrNop(Instructions[i]))
+            {
+                i++;
+                continue;
+            }
             var load = Instructions[i];
             if (i + 1 >= end - 1 || load.Mnemonic != Mnemonic.Lea || load.Op0Kind != OpKind.Register
                 || load.Op0Register != ArgumentLocations.FirstIntRegister || !reg.MetadataUsages.ContainsKey(DirectGlobalAddr(load))
                 || CallKind(Instructions[i + 1]) != Runtime.RuntimeHelperKind.MetadataInit)
                 return false;
+            pairs++;
+            i += 2;
         }
-        for (var i = start; i < end; i++) Elided.Add(i);
+        if (pairs == 0) return false;
+        Elided.Add(start);
+        Elided.Add(brIndex);
+        for (var k = brIndex + 1; k < end; k++) Elided.Add(k);
         return true;
     }
 

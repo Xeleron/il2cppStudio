@@ -214,6 +214,12 @@ internal sealed class Arm64BlockTranslator
                 (_entryFloat4s.TryGetValue(block, out var f4m) ? f4m : _entryFloat4s[block] = [])[r] = qLocals;
                 continue;
             }
+            if (values.Count > 0 && allDone && values.All(v => TryExtractArrayDataBase(v!, _mem.ArrayDataOffset, out var a) && a is LocalExpr)
+                && values.Select(v => { TryExtractArrayDataBase(v!, _mem.ArrayDataOffset, out var a); return ((LocalExpr)a!).Local; }).Distinct().ToList() is [var singleArrLocal])
+            {
+                _regs[r] = new BinaryExpr(CilOpCodes.Add, new LocalExpr(singleArrLocal), new ConstExpr(_mem.ArrayDataOffset, ValueKind.I8), ValueKind.I8);
+                continue;
+            }
             if (values.Count > 0 && values[0] is { } first && IsRematerializable(first)
                 && (allDone || !RegisterTracker.IsStorable(first)) && values.All(v => SameValue(v!, first)))
                 _regs[r] = first;
@@ -2861,6 +2867,58 @@ internal sealed class Arm64BlockTranslator
                     new LocalExpr(quad.L2), new LocalExpr(quad.L3), single);
                 continue;
             }
+            if (!hasJoinSucc && block.Successors.All(s => _entryLocals.GetValueOrDefault(s)?.GetValueOrDefault(r) is null)
+                && TryExtractArrayDataBase(e, _mem.ArrayDataOffset, out var arrExpr)
+                && arrExpr!.Type is SzArrayTypeSignature arrBaseSig
+                && RegisterTracker.IsStorable(arrExpr))
+            {
+                var arrLocal = SpillLocalFor(r, arrBaseSig);
+                if (arrExpr is not LocalExpr ale || ale.Local != arrLocal)
+                {
+                    var clobbersArrLocal = (_flagLeft is not null && ContainsLocal(_flagLeft, arrLocal))
+                        || (_flagRight is not null && ContainsLocal(_flagRight, arrLocal))
+                        || (branchReadReg >= 0 && branchReadReg != r && _regs.TryGetValue(branchReadReg, out var brExprA) && ContainsLocal(brExprA, arrLocal))
+                        || Enumerable.Range(idx + 1, liveOutList.Count - idx - 1)
+                            .Any(j => _regs.TryGetValue(liveOutList[j], out var later) && ContainsLocal(later, arrLocal))
+                        || _slots.Values.Any(sv => ContainsLocal(sv, arrLocal));
+                    if (clobbersArrLocal)
+                    {
+                        var snap = NewLocal(arrLocal.VariableType);
+                        ctx.IL.Add(CilOpCodes.Ldloc, arrLocal);
+                        ctx.IL.Add(CilOpCodes.Stloc, snap);
+                        var snapExpr = new LocalExpr(snap);
+                        if (_flagLeft is not null) _flagLeft = RewriteLocal(_flagLeft, arrLocal, snapExpr);
+                        if (_flagRight is not null) _flagRight = RewriteLocal(_flagRight, arrLocal, snapExpr);
+                        if (branchReadReg >= 0 && branchReadReg != r && _regs.TryGetValue(branchReadReg, out var brValA))
+                            _regs[branchReadReg] = RewriteLocal(brValA, arrLocal, snapExpr);
+                        for (var j = idx + 1; j < liveOutList.Count; j++)
+                        {
+                            var lr = liveOutList[j];
+                            if (_regs.TryGetValue(lr, out var laterVal))
+                                _regs[lr] = RewriteLocal(laterVal, arrLocal, snapExpr);
+                        }
+                        foreach (var sk in _slots.Keys.ToList())
+                            _slots[sk] = RewriteLocal(_slots[sk], arrLocal, snapExpr);
+                    }
+                    Expr.EmitAs(ctx, arrExpr, arrBaseSig);
+                    ctx.IL.Add(CilOpCodes.Stloc, arrLocal);
+                }
+                var preserved = new BinaryExpr(CilOpCodes.Add, new LocalExpr(arrLocal), new ConstExpr(_mem.ArrayDataOffset, ValueKind.I8), ValueKind.I8);
+                exit[r] = _regs[r] = preserved;
+                if (_flagLeft is not null) _flagLeft = RewriteExact(_flagLeft, e, preserved);
+                if (_flagRight is not null) _flagRight = RewriteExact(_flagRight, e, preserved);
+                continue;
+            }
+            if (!hasJoinSucc && block.Successors.All(s => _entryLocals.GetValueOrDefault(s)?.GetValueOrDefault(r) is null)
+                && TryResolveEmbeddedArrayElementAddress(e, _mem.ArrayDataOffset) is AddressExpr { Target: ArrayElementExpr { Type: { } embElemType } } embAddr
+                && embElemType is not ByReferenceTypeSignature)
+            {
+                var byRefLocal = SpillLocalFor(r, embElemType.MakeByReferenceType());
+                embAddr.Emit(ctx);
+                ctx.IL.Add(CilOpCodes.Stloc, byRefLocal);
+                exit[r] = _regs[r] = new LocalExpr(byRefLocal);
+                continue;
+            }
             if (!RegisterTracker.IsStorable(e))
             {
                 if (e is StackAddrPlaceholder spAddr && hasJoinSucc
@@ -3465,6 +3523,57 @@ internal sealed class Arm64BlockTranslator
                 return (mi, -1);
         }
         return (uint)slot < (uint)def.MethodCount ? (def.MethodStart + slot, -1) : (-1, -1);
+    }
+
+    internal static bool TryExtractArrayDataBase(Expr expr, int arrayDataOffset, out Expr? arrayExpr)
+    {
+        arrayExpr = null;
+        if (expr is not BinaryExpr { Op.Code: CilCode.Add, Left: var left, Right: var right })
+            return false;
+        if (right is ConstExpr { Value: var rOff } && rOff == arrayDataOffset && left.Type is SzArrayTypeSignature)
+        {
+            arrayExpr = left;
+            return true;
+        }
+        if (left is ConstExpr { Value: var lOff } && lOff == arrayDataOffset && right.Type is SzArrayTypeSignature)
+        {
+            arrayExpr = right;
+            return true;
+        }
+        return false;
+    }
+
+    internal Expr? TryResolveEmbeddedArrayElementAddress(Expr expr, int arrayDataOffset)
+    {
+        if (expr is not BinaryExpr { Op.Code: CilCode.Add, Left: var left, Right: var right })
+            return null;
+        Expr? arrExpr;
+        Expr scaled;
+        if (TryExtractArrayDataBase(left, arrayDataOffset, out arrExpr))
+            scaled = right;
+        else if (TryExtractArrayDataBase(right, arrayDataOffset, out arrExpr))
+            scaled = left;
+        else
+            return null;
+        if (arrExpr!.Type is not SzArrayTypeSignature sz) return null;
+        var elemSize = _mem.ValueSize(sz.BaseType);
+        if (elemSize <= 0) return null;
+        Expr? idx = null;
+        if (scaled is ConstExpr { Value: var cv })
+        {
+            if (cv < 0 || cv % elemSize != 0) return null;
+            idx = new ConstExpr(cv / elemSize, ValueKind.I4);
+        }
+        else if (elemSize == 1)
+            idx = UnwrapIntConvLocal(scaled);
+        else if (scaled is BinaryExpr { Op.Code: CilCode.Shl, Left: var shL, Right: ConstExpr { Value: >= 1 and <= 5 and var sh } }
+            && (1 << (int)sh) == elemSize)
+            idx = UnwrapIntConvLocal(shL);
+        else if (scaled is BinaryExpr { Op.Code: CilCode.Mul, Left: var mulL, Right: ConstExpr { Value: var mv } } && mv == elemSize)
+            idx = UnwrapIntConvLocal(mulL);
+        else
+            idx = new BinaryExpr(CilOpCodes.Div, UnwrapIntConvLocal(scaled), new ConstExpr(elemSize, ValueKind.I8), ValueKind.I4);
+        return idx is null ? null : new AddressExpr(new ArrayElementExpr(arrExpr, idx, sz.BaseType));
     }
 
     private Expr? TryResolveArrayElementAddress(Expr baseExpr, long disp)

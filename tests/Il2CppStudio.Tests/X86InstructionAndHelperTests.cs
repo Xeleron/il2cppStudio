@@ -465,6 +465,128 @@ public sealed class X86InstructionAndHelperTests
         }
     }
 
+    [Fact]
+    public void RuntimeHelperAnchors_FollowsSysVStackCanaryThunk_AndRejectsMultiCall()
+    {
+        const ulong baseVa = 0x1000;
+        const ulong thunkVa = 0x1000;
+        const ulong implVa = 0x1080;
+        var buf = new byte[0x100];
+        // Thunk at 0x00 -> multiCall at 0x80: push rax; mov rax, fs:[28h]; mov [rsp], rax; call 0x1080; mov rax, fs:[28h]; cmp rax, [rsp]; jne +2; pop rax; ret; call 0x10C0
+        byte[] thunk =
+        [
+            0x50,
+            0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00,
+            0x48, 0x89, 0x04, 0x24,
+            0xE8, 0x6D, 0x00, 0x00, 0x00, // next=0x1013, target=0x1080
+            0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00,
+            0x48, 0x3B, 0x04, 0x24,
+            0x75, 0x02,
+            0x58,
+            0xC3,
+            0xE8, 0x97, 0x00, 0x00, 0x00, // next=0x1029, target=0x10C0
+        ];
+        thunk.CopyTo(buf, 0x00);
+        // Thunk at 0x40 -> leaf at 0xC0: push rax; mov rax, fs:[28h]; mov [rsp], rax; call 0x10C0; mov rax, fs:[28h]; cmp rax, [rsp]; jne +2; pop rax; ret
+        byte[] thunkToLeaf =
+        [
+            0x50,
+            0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00,
+            0x48, 0x89, 0x04, 0x24,
+            0xE8, 0x6D, 0x00, 0x00, 0x00, // next=0x1053, target=0x10C0
+            0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00,
+            0x48, 0x3B, 0x04, 0x24,
+            0x75, 0x02,
+            0x58,
+            0xC3,
+        ];
+        thunkToLeaf.CopyTo(buf, 0x40);
+        // Non-thunk at 0x80: push rax; mov rax, fs:[28h]; mov [rsp], rax; call 0x10C0; call 0x10D0; ret
+        byte[] multiCall =
+        [
+            0x50,
+            0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00,
+            0x48, 0x89, 0x04, 0x24,
+            0xE8, 0x2D, 0x00, 0x00, 0x00, // next=0x1093, target=0x10C0
+            0xE8, 0x38, 0x00, 0x00, 0x00, // next=0x1098, target=0x10D0
+            0xC3,
+        ];
+        multiCall.CopyTo(buf, 0x80);
+        // Leaf target at 0xC0: ret
+        buf[0xC0] = 0xC3;
+
+        using var img = new FakeReadableBinaryImage(baseVa, buf);
+        var reader = new Il2CppStudio.Core.Binary.VirtualReader(img);
+        // Thunk -> multiCall stops at multiCall (0x1080); thunk -> leaf resolves to leaf (0x10C0).
+        Assert.Equal(0x1080UL, RuntimeHelperAnchors.ResolveImplementation(reader, thunkVa));
+        Assert.Equal(0x10C0UL, RuntimeHelperAnchors.ResolveImplementation(reader, baseVa + 0x40));
+        Assert.Equal(0x1080UL, RuntimeHelperAnchors.ResolveImplementation(reader, implVa));
+    }
+
+    [Fact]
+    public void RuntimeHelperMap_IsSysVBoehmWriteBarrier_MatchesAndRejects()
+    {
+        const ulong baseVa = 0x1000;
+        var buf = new byte[0x80];
+        // Boehm barrier: cmp dword [rip+0x50], 0; je +24; mov rcx, rdi; shr rcx, 0Ch; shr rdi, 0Fh; and edi, 3FFF8h; lea rax, [rip+0x40]; mov edx, 1; shl rdx, cl; lock or [rdi+rax], rdx; ret
+        byte[] barrier =
+        [
+            0x83, 0x3D, 0x50, 0x00, 0x00, 0x00, 0x00,
+            0x74, 0x24,
+            0x48, 0x89, 0xF9,
+            0x48, 0xC1, 0xE9, 0x0C,
+            0x48, 0xC1, 0xEF, 0x0F,
+            0x81, 0xE7, 0xF8, 0xFF, 0x03, 0x00,
+            0x48, 0x8D, 0x05, 0x40, 0x00, 0x00, 0x00,
+            0xBA, 0x01, 0x00, 0x00, 0x00,
+            0x48, 0xD3, 0xE2,
+            0xF0, 0x48, 0x09, 0x14, 0x07,
+            0xC3,
+        ];
+        barrier.CopyTo(buf, 0);
+        // Same but with a call inside: must reject.
+        var bad = (byte[])barrier.Clone();
+        bad[9] = 0xE8; bad[10] = 0x00; bad[11] = 0x00; bad[12] = 0x00; bad[13] = 0x00;
+        bad.CopyTo(buf, 0x40);
+
+        static List<Instruction> Decode64(byte[] bytes, ulong startVa)
+        {
+            var dec = Decoder.Create(64, new ByteArrayCodeReader(bytes), startVa);
+            var list = new List<Instruction>();
+            while (dec.IP < startVa + (ulong)bytes.Length)
+            {
+                dec.Decode(out var ins);
+                list.Add(ins);
+            }
+            return list;
+        }
+        Assert.True(RuntimeHelperMap.IsSysVBoehmWriteBarrierInstructions(Decode64(barrier, baseVa)));
+        Assert.False(RuntimeHelperMap.IsSysVBoehmWriteBarrierInstructions(Decode64(bad, baseVa + 0x40)));
+    }
+
+    private sealed class FakeReadableBinaryImage(ulong imageBase, byte[] data) : Il2CppStudio.Core.Binary.IBinaryImage
+    {
+        public string Path => "fake.so";
+        public Il2CppStudio.Core.Binary.BinaryFormat Format => Il2CppStudio.Core.Binary.BinaryFormat.Elf;
+        public Il2CppStudio.Core.Binary.CpuArchitecture Architecture => Il2CppStudio.Core.Binary.CpuArchitecture.X64;
+        public bool Is64Bit => true;
+        public ulong ImageBase => imageBase;
+        public IReadOnlyList<Il2CppStudio.Core.Binary.BinarySection> Sections { get; } =
+            [new Il2CppStudio.Core.Binary.BinarySection(".text", 0, (ulong)data.Length, 0, (long)data.Length, true, true, false)];
+        public ReadOnlyMemory<byte> Data => data;
+        public bool TryRvaToFileOffset(ulong rva, out long fileOffset)
+        {
+            if (rva < (ulong)data.Length) { fileOffset = (long)rva; return true; }
+            fileOffset = 0; return false;
+        }
+        public bool TryFileOffsetToRva(long fileOffset, out ulong rva)
+        {
+            if (fileOffset >= 0 && fileOffset < data.Length) { rva = (ulong)fileOffset; return true; }
+            rva = 0; return false;
+        }
+        public void Dispose() { }
+    }
+
     private sealed class FakeWritableBinaryImage(ulong imageBase, IReadOnlyList<Il2CppStudio.Core.Binary.BinarySection> sections) : Il2CppStudio.Core.Binary.IBinaryImage
     {
         public string Path => "fake.dll";

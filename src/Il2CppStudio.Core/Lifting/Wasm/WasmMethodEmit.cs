@@ -386,6 +386,29 @@ internal sealed partial class WasmMethodEmit(
         return new LocalExpr(state.Local);
     }
 
+    private bool TryReadFrameValue(int offset, TypeSignature boxSig, out Expr? value)
+    {
+        value = null;
+        if (!_slots.TryGetValue(offset, out var slot) || slot.Local is null) return false;
+        if (slot.StructType is not null)
+        {
+            if (!SignatureComparer.Default.Equals(slot.StructType, boxSig)) return false;
+            value = new LocalExpr(slot.Local);
+            return true;
+        }
+        var expectedSize = _mem.ValueSize(boxSig);
+        if (slot.Size != expectedSize) return false;
+        var targetKind = Expr.KindOf(boxSig);
+        if (slot.ConstBits is { } cb)
+        {
+            if (targetKind == ValueKind.R4) { value = new FloatExpr(BitConverter.Int32BitsToSingle(cb), true); return true; }
+            if (targetKind == ValueKind.I4) { value = new ConstExpr(cb, ValueKind.I4); return true; }
+        }
+        if (Expr.KindOf(slot.Local.VariableType) != targetKind) return false;
+        value = new LocalExpr(slot.Local);
+        return true;
+    }
+
     private Expr FrameLoad(int offset, int size, byte wasm)
     {
         if (StructSlotCovering(offset) is { } covering)

@@ -61,24 +61,35 @@ public static class RuntimeHelperAnchors
 
     private static ulong? ThunkTarget(VirtualReader reader, ulong va)
     {
-        var mem = reader.SliceMemory(va, 40);
+        var mem = reader.SliceMemory(va, 48);
         if (mem.IsEmpty) return null;
         var is32 = reader.PointerSize == 4;
         var decoder = Decoder.Create(is32 ? 32 : 64, new MemoryCodeReader(mem), va);
-        for (var i = 0; i < (is32 ? 6 : 4); i++)
+        var sawStackCanary = false;
+        var baseLimit = is32 ? 6 : 4;
+        for (var i = 0; i < 6; i++)
         {
+            if (i >= baseLimit && !sawStackCanary) return null;
             decoder.Decode(out var ins);
             if (ins.IsInvalid) return null;
             switch (ins.Mnemonic)
             {
                 case Mnemonic.Jmp when ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32:
+                    return ins.NearBranchTarget;
                 case Mnemonic.Call when ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32 && i > 0:
+                    if (sawStackCanary && !HasPureStackCanaryEpilogue(decoder))
+                        return null;
                     return ins.NearBranchTarget;
                 case Mnemonic.Sub when ins.Op0Register is Register.RSP or Register.ESP:
                 case Mnemonic.Push or Mnemonic.Pop:
                 case Mnemonic.Mov or Mnemonic.Xor when ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register:
                 case Mnemonic.Mov when is32 && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
                                        && ins.MemoryBase is Register.EBP or Register.ESP && ins.MemoryIndex == Register.None:
+                case Mnemonic.Mov when !is32 && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
+                                       && ins.SegmentPrefix == Register.FS && ins.MemoryDisplacement64 == 0x28:
+                    if (!is32 && ins.SegmentPrefix == Register.FS && ins.MemoryDisplacement64 == 0x28)
+                        sawStackCanary = true;
+                    continue;
                 // Single store (stack-slot init, or the write a wrapper performs before jumping to its impl)
                 // and address materialisation inside a thunk prologue.
                 case Mnemonic.Mov when ins.Op0Kind == OpKind.Memory && ins.MemoryIndex == Register.None:
@@ -89,5 +100,50 @@ public static class RuntimeHelperAnchors
             }
         }
         return null;
+    }
+
+    private static bool HasPureStackCanaryEpilogue(Decoder decoder)
+    {
+        var sawCanaryRead = false;
+        var sawStackRead = false;
+        var sawCmp = false;
+        var sawJne = false;
+        for (var i = 0; i < 8; i++)
+        {
+            decoder.Decode(out var ins);
+            if (ins.IsInvalid) return false;
+            var readsCanary = ins.Op1Kind == OpKind.Memory
+                && ins.SegmentPrefix == Register.FS && ins.MemoryDisplacement64 == 0x28;
+            var readsStack = ins.Op1Kind == OpKind.Memory
+                && ins.SegmentPrefix == Register.None && ins.MemoryBase == Register.RSP && ins.MemoryIndex == Register.None;
+            switch (ins.Mnemonic)
+            {
+                case Mnemonic.Mov when !sawCmp && ins.Op0Kind == OpKind.Register && readsCanary:
+                    sawCanaryRead = true;
+                    continue;
+                case Mnemonic.Mov when !sawCmp && ins.Op0Kind == OpKind.Register && readsStack:
+                    sawStackRead = true;
+                    continue;
+                case Mnemonic.Cmp or Mnemonic.Sub or Mnemonic.Xor when !sawCmp && ins.Op0Kind == OpKind.Register && readsStack && sawCanaryRead:
+                    sawStackRead = true;
+                    sawCmp = true;
+                    continue;
+                case Mnemonic.Cmp or Mnemonic.Sub or Mnemonic.Xor when !sawCmp && ins.Op0Kind == OpKind.Register && readsCanary && sawStackRead:
+                    sawCanaryRead = true;
+                    sawCmp = true;
+                    continue;
+                case Mnemonic.Jne when sawCmp && ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32:
+                    sawJne = true;
+                    continue;
+                case Mnemonic.Pop or Mnemonic.Nop when sawJne:
+                case Mnemonic.Add when sawJne && ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.RSP:
+                    continue;
+                case Mnemonic.Ret when sawCanaryRead && sawStackRead && sawCmp && sawJne:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+        return false;
     }
 }

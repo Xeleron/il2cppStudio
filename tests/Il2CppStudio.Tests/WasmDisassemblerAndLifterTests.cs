@@ -431,4 +431,17 @@ public sealed class WasmDisassemblerAndLifterTests
         var principalCs = ws.Decompiler.DecompileType(principal!);
         Assert.Contains("agent.Warp(", principalCs, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Unity6000_7_WebGl_EliminatesRaiseHelpersInEndlessTextScript()
+    {
+        var dir = RequireWebGlTarget("6000700f1");
+        using var ws = Il2CppWorkspace.Load(dir, NullDiagnosticSink.Instance, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        WorkspaceSetup.Attach(ws);
+
+        var endless = ws.Model.Types.FirstOrDefault(t => t.FullName == "EndlessTextScript");
+        Assert.NotNull(endless);
+        var cs = ws.Decompiler.DecompileType(endless!);
+        Assert.DoesNotContain("wasm_fn_2628", cs, StringComparison.Ordinal);
+    }
 }
