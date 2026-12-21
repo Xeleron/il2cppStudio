@@ -56,30 +56,33 @@ public sealed class BclReferenceProvider
         {
             string MonoDir(string hub, string version) => Path.Combine(hub, version, "Editor", "Data", "MonoBleedingEdge", "lib", "mono");
             var aotProfile = OperatingSystem.IsWindows() ? "unityaot-win32" : OperatingSystem.IsMacOS() ? "unityaot-macos" : "unityaot-linux";
+            // Editors older than 2018 ship the Mono 2.0 / unity profile instead of MonoBleedingEdge.
+            var preferLegacyMono = IsLegacyUnityVersion(unityVersion);
+            if (preferLegacyMono)
+                AddLegacyMonoDirs(dirs, hubRoots, exact);
 
             // The UnityAOT profile is the class library IL2CPP actually compiles against: it carries Mono/Unity
             // additions (System.Linq.Expressions.Interpreter, System.Buffers, System.Threading.Tasks.Sources, ...)
             // that the version-agnostic 4.7.1 reference assemblies lack, so prefer it for every installed editor.
             // Editors are tried closest-first by version, then newest, so the closest BCL surface wins.
+            void AddMonoBleedingEdgeProfiles(string hub, string version)
+            {
+                var mono = MonoDir(hub, version);
+                dirs.Add(Path.Combine(mono, aotProfile));
+                dirs.Add(Path.Combine(mono, "unityaot"));
+                dirs.Add(Path.Combine(mono, "unity_aot"));
+                dirs.Add(Path.Combine(mono, "4.7.1-api"));
+            }
+
             if (exact is not null)
                 foreach (var hub in hubRoots)
-                {
-                    dirs.Add(Path.Combine(MonoDir(hub, exact), aotProfile));
-                    dirs.Add(Path.Combine(MonoDir(hub, exact), "4.7.1-api"));
-                }
+                    AddMonoBleedingEdgeProfiles(hub, exact);
             foreach (var hub in hubRoots)
                 if (Directory.Exists(hub))
                     foreach (var version in OrderEditors(Directory.EnumerateDirectories(hub).Select(Path.GetFileName).OfType<string>(), exact))
                         if (!string.Equals(version, exact, StringComparison.OrdinalIgnoreCase))
-                        {
-                            dirs.Add(Path.Combine(MonoDir(hub, version), aotProfile));
-                            dirs.Add(Path.Combine(MonoDir(hub, version), "4.7.1-api"));
-                        }
+                            AddMonoBleedingEdgeProfiles(hub, version);
 
-            // Editors older than 2018 ship the Mono 2.0 / unity profile instead of MonoBleedingEdge.
-            var preferLegacyMono = IsLegacyUnityVersion(unityVersion);
-            if (preferLegacyMono)
-                AddLegacyMonoDirs(dirs, hubRoots, exact);
             if (backupManagedFolder is not null) dirs.Add(backupManagedFolder);
             if (OperatingSystem.IsMacOS())
             {

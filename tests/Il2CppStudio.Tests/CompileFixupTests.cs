@@ -3925,6 +3925,247 @@ public sealed class CompileFixupTests
         return tree;
     }
 
+    [Fact]
+    public void DefiniteAssignment_SplitsSelfReferencingInitializer_LeavesPlainAssign()
+    {
+        var selfInit = new VariableDeclarationStatement(
+            new PrimitiveType("int"), "num11",
+            new InvocationExpression(new IdentifierExpression("F"), new IdentifierExpression("num11")));
+        var selfConcat = new VariableDeclarationStatement(
+            new PrimitiveType("string"), "text",
+            new BinaryOperatorExpression(new IdentifierExpression("a"), BinaryOperatorType.Add, new IdentifierExpression("text")));
+        var plain = new VariableDeclarationStatement(new PrimitiveType("int"), "other", new PrimitiveExpression(5));
+        var tree = Tree(selfInit, selfConcat, plain);
+
+        DefiniteAssignment.Apply(tree);
+        var output = Render(tree);
+        Assert.Contains("int num11 = default(int);", output);
+        Assert.Contains("num11 = F(num11);", output);
+        Assert.Contains("string text = default(string);", output);
+        Assert.Contains("text = a + text;", output);
+        Assert.Contains("int other = 5;", output);
+    }
+
+    [Fact]
+    public void CompileFixups_HandlesFloatPointerZeroIndexerThrowThisAndFloatToInt()
+    {
+        var fpPtrZero = new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("p"),
+            new CastExpression(new ComposedType { BaseType = new SimpleType("Vector3"), PointerRank = 1 }, new PrimitiveExpression(0f))));
+        var fpPtrNonZero = new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("p2"),
+            new CastExpression(new ComposedType { BaseType = new SimpleType("Vector3"), PointerRank = 1 }, new PrimitiveExpression(1.5f))));
+        var zeroIdx = new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("x"),
+            new IndexerExpression(new PrimitiveExpression(0), new IdentifierExpression("i"))));
+        var throwThis = new ThrowStatement(new ThisReferenceExpression());
+        var intDecl = new VariableDeclarationStatement(new PrimitiveType("int"), "n", new PrimitiveExpression(0));
+        var intFromFloat = new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("n"), new PrimitiveExpression(0f)));
+        var tree = Tree(fpPtrZero, fpPtrNonZero, zeroIdx, throwThis, intDecl, intFromFloat);
+
+        // Annotate `throw this` with a non-Exception type so WrapThrowOperands wraps it.
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var selfType = compilation.FindType(typeof(CompileFixupTests));
+        throwThis.Expression.AddAnnotation(new ResolveResult(selfType));
+
+        var flags = AstWalk.ScanFlags(tree);
+        CompileFixups.Apply(tree, in flags, visibleInReference: null, compilation: compilation);
+        var output = Render(tree);
+        Assert.Contains("(Vector3*)0", output);
+        Assert.Contains("NativeIntrinsics.Reinterpret<nint>(1.5f)", output);
+        Assert.Contains("((object[])null)[i]", output);
+        Assert.Contains("throw new System.Exception();", output);
+        Assert.Contains("n = 0;", output);
+        Assert.DoesNotContain("n = 0f;", output);
+    }
+
+    [Fact]
+    public void CompileFixups_HandlesMixedVectorReinterpret_FloatBitwiseAnd_AndDoubleStructDeref()
+    {
+        // Mixed Vector2 - NativeIntrinsics.Reinterpret<Vector3>(v2)
+        var v1Decl = new VariableDeclarationStatement(new SimpleType("Vector2"), "a", new DefaultValueExpression(new SimpleType("Vector2")));
+        var v2Decl = new VariableDeclarationStatement(new SimpleType("Vector2"), "b", new DefaultValueExpression(new SimpleType("Vector2")));
+        var reintV3 = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret")
+            {
+                TypeArguments = { new SimpleType("Vector3") },
+            },
+            new IdentifierExpression("b"));
+        var vecSub = new VariableDeclarationStatement(new SimpleType("Vector3"), "diff",
+            new BinaryOperatorExpression(new IdentifierExpression("a"), BinaryOperatorType.Subtract, reintV3));
+
+        // Bitwise & on float literals: (0f & 1f) == 0
+        var floatBitAnd = new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("flag"),
+            new BinaryOperatorExpression(
+                new ParenthesizedExpression(new BinaryOperatorExpression(new PrimitiveExpression(0f), BinaryOperatorType.BitwiseAnd, new PrimitiveExpression(1f))),
+                BinaryOperatorType.Equality,
+                new PrimitiveExpression(0))));
+
+        // Double struct pointer dereference: *(Vector4*)(*(Vector4*)NativeIntrinsics.Reinterpret<nint>(plane))
+        var innerCast = new CastExpression(
+            new ComposedType { BaseType = new SimpleType("Vector4"), PointerRank = 1 },
+            new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret")
+                {
+                    TypeArguments = { new SimpleType("nint") },
+                },
+                new IdentifierExpression("plane")));
+        var innerDeref = new UnaryOperatorExpression(UnaryOperatorType.Dereference, innerCast);
+        var outerDeref = new UnaryOperatorExpression(UnaryOperatorType.Dereference,
+            new CastExpression(
+                new ComposedType { BaseType = new SimpleType("Vector4"), PointerRank = 1 },
+                new ParenthesizedExpression(innerDeref)));
+        var derefStmt = new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("w"), outerDeref));
+
+        var tree = Tree(v1Decl, v2Decl, vecSub, floatBitAnd, derefStmt);
+        var flags = AstWalk.ScanFlags(tree);
+        CompileFixups.Apply(tree, in flags, visibleInReference: null);
+        var output = Render(tree);
+
+        Assert.Contains("(global::UnityEngine.Vector3)a -", output);
+        Assert.DoesNotContain("0f & 1f", output);
+        Assert.Contains("default(int) & Il2CppStudio.Native.NativeIntrinsics.Reinterpret<int>(1f)", output);
+        Assert.DoesNotContain("*(Vector4*)(*", output);
+        Assert.Contains("*Il2CppStudio.Native.NativeIntrinsics.AsPointer<Vector4>(plane)", output);
+    }
+
+    [Fact]
+    public void RepairConstrainedGenericObjectArgs_RewritesObjectCastsAndBaseReinterpret()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var baseType = compilation.FindType(typeof(GenericConstraintBase));
+        var subType = compilation.FindType(typeof(GenericConstraintSub));
+        var helperType = compilation.FindType(typeof(GenericConstraintApi));
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var genericMethod = helperType.GetMethods(m => m.Name == "Clone").Single();
+
+        // Clone<GenericConstraintSub>((object)num)
+        var numDecl = new VariableDeclarationStatement(new PrimitiveType("int"), "num", new PrimitiveExpression(0));
+        var numExpr = new IdentifierExpression("num");
+        numExpr.AddAnnotation(new ResolveResult(intType));
+        var objCast = new CastExpression(new PrimitiveType("object"), numExpr);
+        var target1 = new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("GenericConstraintApi")), "Clone")
+        {
+            TypeArguments = { new SimpleType("GenericConstraintSub") },
+        };
+        target1.TypeArguments.First().AddAnnotation(new TypeResolveResult(subType));
+        var call1 = new InvocationExpression(target1, objCast);
+        call1.AddAnnotation(new InvocationResolveResult(null, genericMethod, []));
+
+        // Clone<GenericConstraintSub>(NativeIntrinsics.Reinterpret<GenericConstraintBase>(x))
+        var reintBase = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret")
+            {
+                TypeArguments = { new SimpleType("GenericConstraintBase") },
+            },
+            new IdentifierExpression("x"));
+        ((MemberReferenceExpression)reintBase.Target).TypeArguments.First().AddAnnotation(new TypeResolveResult(baseType));
+        var target2 = new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("GenericConstraintApi")), "Clone")
+        {
+            TypeArguments = { new SimpleType("GenericConstraintSub") },
+        };
+        target2.TypeArguments.First().AddAnnotation(new TypeResolveResult(subType));
+        var call2 = new InvocationExpression(target2, reintBase);
+        call2.AddAnnotation(new InvocationResolveResult(null, genericMethod, []));
+
+        // GenericConstraintApi.Clone((object)num2)
+        var num2Decl = new VariableDeclarationStatement(new PrimitiveType("int"), "num2", new PrimitiveExpression(0));
+        var num2Expr = new IdentifierExpression("num2");
+        num2Expr.AddAnnotation(new ResolveResult(intType));
+        var target3 = new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("GenericConstraintApi")), "Clone");
+        var call3 = new InvocationExpression(target3, new CastExpression(new PrimitiveType("object"), num2Expr));
+        call3.AddAnnotation(new InvocationResolveResult(null, genericMethod, []));
+
+        var tree = Tree(numDecl, new ExpressionStatement(call1), new ExpressionStatement(call2), num2Decl, new ExpressionStatement(call3));
+        var flags = AstWalk.ScanFlags(tree);
+        CompileFixups.Apply(tree, in flags, visibleInReference: null, compilation: compilation);
+        var output = Render(tree);
+
+        Assert.Contains("NativeIntrinsics.Reinterpret<GenericConstraintSub>(num)", output);
+        Assert.Contains("NativeIntrinsics.Reinterpret<GenericConstraintSub>(x)", output);
+        Assert.Contains("NativeIntrinsics.Reinterpret<global::Il2CppStudio.Tests.GenericConstraintBase>(num2)", output);
+    }
+
+    [Fact]
+    public void RetargetDisjointFieldReceivers_RetargetsInstanceMethodOnWrongReceiver()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var typeType = compilation.FindType(typeof(Type));
+        var dictType = compilation.FindType(typeof(Dictionary<object, object>));
+        var tryGetValue = dictType.GetMethods(m => m.Name == "TryGetValue").First();
+
+        var recv = new IdentifierExpression("typeHandle");
+        recv.AddAnnotation(new ResolveResult(typeType));
+        var mr = new MemberReferenceExpression(new ParenthesizedExpression(recv), "TryGetValue");
+        var inv = new InvocationExpression(mr, new PrimitiveExpression("k"), new DirectionExpression(FieldDirection.Out, new IdentifierExpression("v")));
+        inv.AddAnnotation(new InvocationResolveResult(null, tryGetValue, []));
+
+        var tree = Tree(new ExpressionStatement(inv));
+        CompileFixups.RetargetDisjointFieldReceivers(tree);
+        var output = Render(tree);
+
+        Assert.Contains("NativeIntrinsics.Reinterpret<System.Collections.Generic.Dictionary<object, object>>(typeHandle).TryGetValue(", output);
+    }
+
+    [Fact]
+    public void RewriteRuntimeTypeHandleValueField_RewritesForNullOrCoreClr_SkipsForMonoModel()
+    {
+        static SyntaxTree MakeRthTree()
+        {
+            var rthDecl = new VariableDeclarationStatement(new SimpleType("RuntimeTypeHandle"), "h", new DefaultValueExpression(new SimpleType("RuntimeTypeHandle")));
+            var assignVal = new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("h"), "value"),
+                new IdentifierExpression("ptr")));
+            var readVal = new VariableDeclarationStatement(new SimpleType("nint"), "p",
+                new MemberReferenceExpression(new IdentifierExpression("h"), "value"));
+            return Tree(rthDecl, assignVal, readVal);
+        }
+
+        // Null model (default/CoreCLR behavior): rewrites .value to FromIntPtr/ToIntPtr.
+        var coreTree = MakeRthTree();
+        var coreFlags = AstWalk.ScanFlags(coreTree);
+        CompileFixups.Apply(coreTree, in coreFlags, visibleInReference: null, model: null);
+        var coreOut = Render(coreTree);
+        Assert.Contains("global::System.RuntimeTypeHandle.FromIntPtr(ptr)", coreOut);
+        Assert.Contains("global::System.RuntimeTypeHandle.ToIntPtr(h)", coreOut);
+
+        // CoreCLR MetadataModel: rewrites .value to FromIntPtr/ToIntPtr.
+        var emptyStats = new Il2CppStudio.Core.Metadata.MetadataStatistics(
+            "39", "6000.3+", 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        var coreModel = new Il2CppStudio.Core.Metadata.MetadataModel(
+            [new Il2CppStudio.Core.Metadata.AssemblyModel(0, "System.Private.CoreLib", "8.0.0.0", "", "", "System.Private.CoreLib.dll", [], [], 1)],
+            [],
+            emptyStats);
+        var coreModelTree = MakeRthTree();
+        var coreModelFlags = AstWalk.ScanFlags(coreModelTree);
+        CompileFixups.Apply(coreModelTree, in coreModelFlags, visibleInReference: null, model: coreModel);
+        var coreModelOut = Render(coreModelTree);
+        Assert.Contains("global::System.RuntimeTypeHandle.FromIntPtr(ptr)", coreModelOut);
+        Assert.Contains("global::System.RuntimeTypeHandle.ToIntPtr(h)", coreModelOut);
+
+        // Mono MetadataModel: keeps RuntimeTypeHandle.value untouched (Mono mscorlib lacks FromIntPtr/ToIntPtr).
+        var monoModel = new Il2CppStudio.Core.Metadata.MetadataModel(
+            [new Il2CppStudio.Core.Metadata.AssemblyModel(0, "mscorlib", "4.0.0.0", "", "", "mscorlib.dll", [], [], 1)],
+            [],
+            emptyStats);
+        var monoTree = MakeRthTree();
+        var monoFlags = AstWalk.ScanFlags(monoTree);
+        CompileFixups.Apply(monoTree, in monoFlags, visibleInReference: null, model: monoModel);
+        var monoOut = Render(monoTree);
+        Assert.Contains("h.value = ptr;", monoOut);
+        Assert.Contains("nint p = h.value;", monoOut);
+        Assert.DoesNotContain("FromIntPtr", monoOut);
+        Assert.DoesNotContain("ToIntPtr", monoOut);
+    }
+
     private static string Render(SyntaxTree tree)
     {
         var writer = new StringWriter();
@@ -4094,4 +4335,13 @@ internal class SingletonCaller<T> where T : struct { }
 internal interface AccessorFixture<T> where T : struct
 {
     ref T Value { get; }
+}
+
+internal class GenericConstraintBase { }
+
+internal class GenericConstraintSub : GenericConstraintBase { }
+
+internal static class GenericConstraintApi
+{
+    public static T Clone<T>(T original) where T : GenericConstraintBase => original;
 }

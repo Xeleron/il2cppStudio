@@ -220,4 +220,77 @@ public sealed class Unity530Tests
         Assert.True(net48Index >= 0);
         Assert.True(legacyIndex < 0 || net48Index < legacyIndex);
     }
+
+    [Fact]
+    public void BclReferenceProvider_PrefersUnityAotOver471ApiFor2018To2020()
+    {
+        var hub = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Unity", "Hub", "Editor");
+        var mono2020 = Path.Combine(hub, "2020.3.49f1", "Editor", "Data", "MonoBleedingEdge", "lib", "mono");
+        var unityAot = Path.Combine(mono2020, "unityaot");
+        var api471 = Path.Combine(mono2020, "4.7.1-api");
+        if (!File.Exists(Path.Combine(unityAot, "mscorlib.dll")) || !File.Exists(Path.Combine(api471, "mscorlib.dll")))
+            Assert.Skip("Requires Unity 2020.3.49f1 MonoBleedingEdge unityaot and 4.7.1-api.");
+
+        var provider = new BclReferenceProvider(null, "2020.3.49f1", null, NullDiagnosticSink.Instance);
+        var list = provider.SearchDirectories.ToList();
+        var aotIdx = list.FindIndex(d => string.Equals(d, unityAot, StringComparison.OrdinalIgnoreCase));
+        var apiIdx = list.FindIndex(d => string.Equals(d, api471, StringComparison.OrdinalIgnoreCase));
+        Assert.True(aotIdx >= 0);
+        Assert.True(apiIdx >= 0 && aotIdx < apiIdx);
+    }
+
+    [Fact]
+    public void AsmJsBinaryImage_LoadsUncompressedUnityWebPair()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), "Il2CppStudio_AsmJsTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var jsPath = Path.Combine(tmp, "game.asm.code.unityweb");
+            var memPath = Path.Combine(tmp, "game.asm.memory.unityweb");
+            File.WriteAllText(jsPath, "var STATIC_BASE = 8; (function(global,env,buffer){ \"use asm\";function f0(){ return 0; } var FUNCTION_TABLE = [f0]; return { f0: f0 }; }) EMSCRIPTEN_END_ASM");
+            File.WriteAllBytes(memPath, new byte[64]);
+
+            Assert.True(AsmJsBinaryImage.CanLoad(jsPath));
+            var sink = Sink();
+            var img = AsmJsBinaryImage.TryLoad(jsPath, sink);
+            Assert.True(img is not null, string.Join(" | ", sink.Snapshot().Select(e => e.Message)));
+            Assert.True(img!.FunctionCount >= 1);
+            Assert.Equal(8, img.StaticBase);
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Il2CppType_ByRefBitShift_V27UsesBit30AndV29UsesBit29()
+    {
+        var dir20 = TargetDir("template", "2020349f1", "windows", "64");
+        var dir22 = TargetDir("template", "2022330f1", "windows", "64");
+
+        using (var ws20 = Il2CppWorkspace.Load(dir20, NullDiagnosticSink.Instance, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = false }))
+        {
+            Assert.Equal(27, ws20.Metadata.Version.Major);
+            var dict = ws20.Model.Types.First(t => t.Name.StartsWith("Dictionary", StringComparison.Ordinal) && t.Methods.Any(m => m.Name == "TryGetValue"));
+            var tgv = dict.Methods.First(m => m.Name == "TryGetValue");
+            var mdef = ws20.Metadata.Methods[tgv.Index];
+            var p1 = ws20.Metadata.Parameters[mdef.ParameterStart + 1];
+            Assert.True(ws20.Registration!.TryGetType(p1.TypeIndex, out var tr));
+            Assert.True(tr.ByRef);
+            Assert.False(tr.Pinned);
+        }
+        using (var ws22 = Il2CppWorkspace.Load(dir22, NullDiagnosticSink.Instance, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = false }))
+        {
+            Assert.Equal(29, ws22.Metadata.Version.Major);
+            var dict = ws22.Model.Types.First(t => t.Name.StartsWith("Dictionary", StringComparison.Ordinal) && t.Methods.Any(m => m.Name == "TryGetValue"));
+            var tgv = dict.Methods.First(m => m.Name == "TryGetValue");
+            var mdef = ws22.Metadata.Methods[tgv.Index];
+            var p1 = ws22.Metadata.Parameters[mdef.ParameterStart + 1];
+            Assert.True(ws22.Registration!.TryGetType(p1.TypeIndex, out var tr));
+            Assert.True(tr.ByRef);
+            Assert.False(tr.Pinned);
+        }
+    }
 }

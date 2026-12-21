@@ -160,7 +160,7 @@ public sealed partial class Il2CppRegistration
     public Il2CppTypeRecord GetTypeAt(ulong va)
     {
         if (_typeCache.TryGetValue(va, out var t)) return t;
-        t = new Il2CppTypeRecord(va, P(va), _md.Version.IsPreV27 ? NormalizeTypeBitsV24(Reader.ReadU32(va + (ulong)Ptr)) : Reader.ReadU32(va + (ulong)Ptr));
+        t = new Il2CppTypeRecord(va, P(va), _md.Version.Major < 29 ? NormalizeTypeBitsV24(Reader.ReadU32(va + (ulong)Ptr)) : Reader.ReadU32(va + (ulong)Ptr));
         _typeCache[va] = t;
         return t;
     }

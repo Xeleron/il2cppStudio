@@ -40,6 +40,23 @@ public static class DefiniteAssignment
                 continue;
             }
             if (decl.Modifiers.HasFlag(Modifiers.Const) || decl.Type is SimpleType { Identifier: "var" }) continue;
+            // Self-referencing initializers (`int n = F(n);` or `string s = a + s;`) trigger CS0165 when
+            // lifted control flow leaves the local declared at its first write. Split into default init + assign.
+            if (decl.Parent is BlockStatement parentBlock
+                && decl.Variables.Count == 1
+                && decl.Variables.Single() is { Initializer: not null and not IdentifierExpression } sv
+                && AstWalk.HasAny(sv.Initializer, n =>
+                    n is IdentifierExpression id
+                    && id.Identifier == sv.Name
+                    && !(id.Parent is MemberReferenceExpression mr && !ReferenceEquals(mr.Target, id))
+                    && id.Parent is not NamedArgumentExpression { Expression: not IdentifierExpression }))
+            {
+                var initExpr = sv.Initializer.Detach();
+                sv.Initializer = new DefaultValueExpression(decl.Type.Clone());
+                parentBlock.Statements.InsertAfter(decl,
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression(sv.Name), initExpr)));
+                continue;
+            }
             foreach (var v in decl.Variables)
                 if (v.Initializer is null) v.Initializer = new DefaultValueExpression(decl.Type.Clone());
             if (decl.Variables.Count == 1 && decl.Variables.Single() is { Initializer: DefaultValueExpression } dv

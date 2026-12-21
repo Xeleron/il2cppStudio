@@ -459,8 +459,17 @@ public sealed partial class AsmJsBinaryImage : IBinaryImage
         try
         {
             var raw = File.ReadAllBytes(jsPath);
+            var isGzip = raw.Length >= 2 && raw[0] == 0x1F && raw[1] == 0x8B;
+            if (!isGzip && jsPath.EndsWith(".unityweb", StringComparison.OrdinalIgnoreCase))
+            {
+                var probeLen = Math.Min(raw.Length, 1024 * 1024);
+                var rawText = Encoding.UTF8.GetString(raw, 0, probeLen);
+                if (rawText.Contains("\"use asm\"", StringComparison.Ordinal) || rawText.Contains("'use asm'", StringComparison.Ordinal))
+                    return true;
+            }
+
             using var ms = new MemoryStream(raw);
-            Stream stream = raw.Length >= 2 && raw[0] == 0x1F && raw[1] == 0x8B
+            Stream stream = isGzip
                 ? new GZipStream(ms, CompressionMode.Decompress)
                 : IsBrotliPath(jsPath)
                     ? new BrotliStream(ms, CompressionMode.Decompress)
@@ -480,6 +489,10 @@ public sealed partial class AsmJsBinaryImage : IBinaryImage
                 return text.Contains("\"use asm\"", StringComparison.Ordinal) || text.Contains("'use asm'", StringComparison.Ordinal);
             }
         }
+        catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException)
+        {
+            return false;
+        }
         catch
         {
             return false;
@@ -497,13 +510,28 @@ public sealed partial class AsmJsBinaryImage : IBinaryImage
             gz.CopyTo(outMs);
             return outMs.ToArray();
         }
+        if (path.EndsWith(".asm.code.unityweb", StringComparison.OrdinalIgnoreCase))
+        {
+            var probeLen = Math.Min(raw.Length, 1024 * 1024);
+            var rawText = Encoding.UTF8.GetString(raw, 0, probeLen);
+            if (rawText.Contains("\"use asm\"", StringComparison.Ordinal) || rawText.Contains("'use asm'", StringComparison.Ordinal))
+                return raw;
+        }
         if (IsBrotliPath(path))
         {
-            using var ms = new MemoryStream(raw);
-            using var br = new BrotliStream(ms, CompressionMode.Decompress);
-            using var outMs = new MemoryStream();
-            br.CopyTo(outMs);
-            return outMs.ToArray();
+            var isUnityWeb = path.EndsWith(".unityweb", StringComparison.OrdinalIgnoreCase);
+            try
+            {
+                using var ms = new MemoryStream(raw);
+                using var br = new BrotliStream(ms, CompressionMode.Decompress);
+                using var outMs = new MemoryStream();
+                br.CopyTo(outMs);
+                return outMs.ToArray();
+            }
+            catch (Exception ex) when (isUnityWeb && ex is InvalidDataException or InvalidOperationException)
+            {
+                return raw;
+            }
         }
         return raw;
     }

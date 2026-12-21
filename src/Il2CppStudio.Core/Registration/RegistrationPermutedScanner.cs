@@ -554,7 +554,7 @@ public sealed partial class Il2CppRegistration
         foreach (var p in ptrs)
         {
             if (p == 0 || !Reader.IsMapped(p)) return false;
-            var bits = _md.Version.IsPreV27 ? NormalizeTypeBitsV24(Reader.ReadU32(p + (ulong)Ptr)) : Reader.ReadU32(p + (ulong)Ptr);
+            var bits = _md.Version.Major < 29 ? NormalizeTypeBitsV24(Reader.ReadU32(p + (ulong)Ptr)) : Reader.ReadU32(p + (ulong)Ptr);
             var t = (Il2CppTypeEnum)((bits >> 16) & 0xFF);
             var numMods = (bits >> 24) & 0x1F;
             if (!IsKnownTypeEnum(t) || numMods > 8) return false;

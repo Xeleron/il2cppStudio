@@ -842,9 +842,35 @@ internal static class CastFixups
             // address reinterpretation when the operand holds an address (e.g. an int local).
             var parent = cast.Parent;
             while (parent is ParenthesizedExpression) parent = parent.Parent;
-            if (parent is not PointerReferenceExpression) continue;
+            var parentPtrRef = parent as PointerReferenceExpression;
+            var parentDeref = parent is UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference } derefNode ? derefNode : null;
+            if (parentPtrRef is null && parentDeref is null) continue;
             if (cast.Expression is null) continue;
             var operand = UnwrapParens(cast.Expression);
+            if (parentDeref is not null
+                && operand is UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference, Expression: var innerPtr })
+            {
+                var innerUnwrapped = UnwrapParens(innerPtr);
+                AstType? innerBaseAst = innerUnwrapped switch
+                {
+                    CastExpression { Type: ComposedType { PointerRank: 1, ArraySpecifiers.Count: 0 } innerPtrType } => innerPtrType.BaseType,
+                    InvocationExpression { Target: MemberReferenceExpression { MemberName: "AsPointer", TypeArguments.Count: 1 } asPtrMr } => asPtrMr.TypeArguments.First(),
+                    _ => null,
+                };
+                if (innerBaseAst is not null)
+                {
+                    var outerBase = pointer.BaseType.Annotation<TypeResolveResult>()?.Type;
+                    var innerBase = innerBaseAst.Annotation<TypeResolveResult>()?.Type;
+                    var sameBase = outerBase is not null && innerBase is not null
+                        ? outerBase.GetDefinition() is { } outerDef && innerBase.GetDefinition() is { } innerDef && outerDef.Equals(innerDef)
+                        : pointer.BaseType.ToString() == innerBaseAst.ToString();
+                    if (sameBase)
+                    {
+                        parentDeref.ReplaceWith(operand.Detach());
+                        continue;
+                    }
+                }
+            }
             var source = operand.Annotation<ResolveResult>()?.Type ?? operand.Annotation<LocalResolveResult>()?.Type;
             if (source is null || source.Kind != TypeKind.Struct) continue;
             // Primitive types are also Struct-kind in this type system; their pointer casts are legal.
@@ -862,18 +888,28 @@ internal static class CastFixups
                 ? sourceDef is not null && target.GetDefinition() is { } targetDef && sourceDef.Equals(targetDef)
                 : pointer.BaseType.ToString() == source.Name
                     || pointer.BaseType.ToString() == new TypeSystemAstBuilder().ConvertType(source).ToString();
+            if (parentDeref is not null)
+            {
+                if (matches)
+                    parentDeref.ReplaceWith(operand.Detach());
+                else
+                    parentDeref.ReplaceWith(new InvocationExpression(
+                        NativeIntrinsicsAst.ReinterpretReference(pointer.BaseType.Clone()),
+                        operand.Detach()));
+                continue;
+            }
             if (!matches) continue;
             var repl = new InvocationExpression(
                 NativeIntrinsicsAst.ReinterpretReference(pointer.BaseType.Clone()),
                 operand.Detach());
             cast.ReplaceWith(repl);
-            if (parent is PointerReferenceExpression ptrRef)
+            if (parentPtrRef is not null)
             {
                 repl.Detach();
-                var memberRef = new MemberReferenceExpression(repl, ptrRef.MemberName);
-                foreach (var ta in ptrRef.TypeArguments)
+                var memberRef = new MemberReferenceExpression(repl, parentPtrRef.MemberName);
+                foreach (var ta in parentPtrRef.TypeArguments)
                     memberRef.TypeArguments.Add((AstType)ta.Clone());
-                ptrRef.ReplaceWith(memberRef);
+                parentPtrRef.ReplaceWith(memberRef);
             }
         }
     }
