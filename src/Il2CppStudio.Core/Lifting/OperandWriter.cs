@@ -111,7 +111,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
         long? key = TryStackSlotKey(ins, extra);
         if (key is { } k)
         {
-            ClearEarlierOverlaps(k);
+            ClearEarlierOverlaps(k, value);
             if (size != ArgumentLocations.PointerSize && RegisterTracker.IsPointerSlotValue(value))
                 value = new NativeExpr($"{size}-byte store of {value.Describe()}", size <= 4 ? ValueKind.I4 : ValueKind.I8);
             if (value is not StructChunkExpr
@@ -149,7 +149,12 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
             slots.Forget(k);
             // A wide store (movsd/movq 8 bytes, movaps 16) overwrites every narrower value inside it: drop them, or a
             // later struct bind replays a stale field (EnvMapAnimator: scale.y = euler.y after movsd [rsp+30h]).
-            for (var inner = k + 1; inner < k + size; inner++) { regs.ClearSlot(inner); slots.Forget(inner); }
+            for (var inner = k + 1; inner < k + size; inner++)
+            {
+                if (IsAlignedSameLocalChunk(value, regs.GetSlot(inner), inner - k)) continue;
+                regs.ClearSlot(inner);
+                slots.Forget(inner);
+            }
             regs.SetSlot(k, value, size);
             if (value is StructChunkExpr { Source: LocalExpr srcLocal } ch)
             {
@@ -194,12 +199,21 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
         EmitNativeStore(ctx, ins, value);
     }
 
-    private void ClearEarlierOverlaps(long key)
+    private static bool IsAlignedSameLocalChunk(Expr? earlier, Expr? later, long delta) =>
+        earlier is StructChunkExpr prevChunk
+        && later is StructChunkExpr nextChunk
+        && prevChunk.Source is LocalExpr prevLocal
+        && nextChunk.Source is LocalExpr nextLocal
+        && prevLocal.Local == nextLocal.Local
+        && prevChunk.Offset + delta == nextChunk.Offset;
+
+    private void ClearEarlierOverlaps(long key, Expr? incoming = null)
     {
         regs.ClearOverlappingPointerSlots(key);
         for (var delta = 1; delta < 16; delta++)
         {
             var earlier = key - delta;
+            if (IsAlignedSameLocalChunk(regs.GetSlot(earlier), incoming, delta)) continue;
             if (regs.GetSlotWidth(earlier) > delta
                 || regs.GetSlot(earlier) is LocalExpr { Kind: ValueKind.Struct } local
                     && mem.ValueSize(local.Type!) > delta)

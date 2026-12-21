@@ -198,6 +198,66 @@ public sealed class PackedLanesTests
         Assert.Same(updated, regs.GetSlot(key + 4));
     }
 
+    [Fact]
+    public void Write_OverlappingAlignedStructChunksFromSameLocal_PreservesBothChunks()
+    {
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var (module, _, regs, slots, _, _, _, ctx) = NewFixture();
+            var valueTypeRef = new TypeReference(module, module.CorLibTypeFactory.CorLibScope, "System", "ValueType");
+            var structDef = new TypeDefinition("Sample", "Keyframe28",
+                AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Public | AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.SequentialLayout,
+                valueTypeRef);
+            module.TopLevelTypes.Add(structDef);
+            var structSig = structDef.ToTypeSignature(true);
+            var localA = regs.NewLocal(structSig);
+            var localB = regs.NewLocal(structSig);
+            // pointerSize=28 keeps ValueSize(structSig) > 16 without needing full metadata registration.
+            var mem = new MemoryResolver(null!, null!, null!, null!, null!, module, [], pointerSize: 28);
+            var writer = new OperandWriter(regs, slots, mem);
+
+            var key20 = regs.SlotKey(0x20);
+            var chunk0 = new StructChunkExpr(new LocalExpr(localA), 0, 16);
+            var chunk12 = new StructChunkExpr(new LocalExpr(localA), 12, 16);
+
+            // Forward order: movaps [rsp+20h], xmm0 ; movups [rsp+2Ch], xmm1
+            writer.Write(ctx, Decode(0x0F, 0x29, 0x44, 0x24, 0x20), chunk0);
+            writer.Write(ctx, Decode(0x0F, 0x11, 0x4C, 0x24, 0x2C), chunk12);
+            Assert.Same(chunk0, regs.GetSlot(key20));
+            Assert.Same(chunk12, regs.GetSlot(key20 + 12));
+
+            // Reverse order: movups [rsp+4Ch], xmm1 ; movaps [rsp+40h], xmm0
+            var key40 = regs.SlotKey(0x40);
+            var revChunk12 = new StructChunkExpr(new LocalExpr(localA), 12, 16);
+            var revChunk0 = new StructChunkExpr(new LocalExpr(localA), 0, 16);
+            writer.Write(ctx, Decode(0x0F, 0x11, 0x4C, 0x24, 0x4C), revChunk12);
+            writer.Write(ctx, Decode(0x0F, 0x29, 0x44, 0x24, 0x40), revChunk0);
+            Assert.Same(revChunk0, regs.GetSlot(key40));
+            Assert.Same(revChunk12, regs.GetSlot(key40 + 12));
+
+            // Misaligned chunk offset (8 instead of 12 at +0xC) still invalidates [rsp+20h].
+            writer.Write(ctx, Decode(0x0F, 0x29, 0x44, 0x24, 0x20), chunk0);
+            writer.Write(ctx, Decode(0x0F, 0x11, 0x4C, 0x24, 0x2C), new StructChunkExpr(new LocalExpr(localA), 8, 16));
+            Assert.Null(regs.GetSlot(key20));
+
+            // Chunk from a different local still invalidates [rsp+20h].
+            writer.Write(ctx, Decode(0x0F, 0x29, 0x44, 0x24, 0x20), chunk0);
+            writer.Write(ctx, Decode(0x0F, 0x11, 0x4C, 0x24, 0x2C), new StructChunkExpr(new LocalExpr(localB), 12, 16));
+            Assert.Null(regs.GetSlot(key20));
+
+            // Scalar overwrite inside [rsp+20h..2Fh] still invalidates [rsp+20h].
+            writer.Write(ctx, Decode(0x0F, 0x29, 0x44, 0x24, 0x20), chunk0);
+            writer.Write(ctx, Decode(0x89, 0x44, 0x24, 0x2C), new ConstExpr(123, ValueKind.I4));
+            Assert.Null(regs.GetSlot(key20));
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
     [Theory]
     [InlineData(0, 8)]
     [InlineData(4, 8)]
