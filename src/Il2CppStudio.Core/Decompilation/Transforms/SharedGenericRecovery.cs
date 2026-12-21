@@ -29,6 +29,21 @@ public static class SharedGenericRecovery
         RewriteSharedCallSites(tree);
         RecoverConstrainedInstantiations(tree);
         RecoverViolatedConstraintTypeArguments(tree, compilation);
+        // Late B12 sweep: the earlier sub-passes (in particular the receiver-cast
+        // and erased-cast restorations above, and passes inside CompileFixups
+        // that concretize a Reinterpret carrier) can mint the concrete carrier
+        // instantiation only after the first RepairErasedArguments call has run.
+        // Re-run the first-half alignment on every remaining Unsafe.As so the
+        // concretized carrier can supply TFrom. Idempotent: a repaired first
+        // half is no longer object, so the gate skips it.
+        {
+            var enclosingNsLate = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
+            foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+            {
+                if (inv.Target is MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 })
+                    AlignUnsafeAsTypeArguments(inv, compilation, enclosingNsLate);
+            }
+        }
     }
 
     /// <summary>
@@ -1275,9 +1290,88 @@ public static class SharedGenericRecovery
     /// real arguments. Align the shared generic arguments (up to the shorter arity) when the result is used as
     /// a member receiver. Non-receiver reinterpretations are left untouched.
     /// </summary>
-    internal static AstType? AlignUnsafeAsTypeArguments(InvocationExpression inv)
+    internal static AstType? AlignUnsafeAsTypeArguments(InvocationExpression inv, ICompilation? compilation = null, string enclosingNs = "")
     {
         if (inv.Target is not MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 } target) return null;
+        // B12: TFrom := type of the ref argument, when the argument expression resolves
+        // to a concrete type and the printed half is erased object. Independent of the
+        // receiver use below — a non-receiver As still needs a well-typed first half.
+        if (inv.Arguments.Count == 1
+            && inv.Arguments[0] is DirectionExpression { Expression: var refArg }
+            && IsObject(target.TypeArguments.ElementAt(0)))
+        {
+
+            // First concrete (non-object, non-type-parameter) witness wins; an
+            // erased object or open type-parameter annotation on one source must
+            // not short-circuit the others. The printed Reinterpret carrier is
+            // checked before the member symbol: on a generic interface the
+            // symbol's return is still the open definition's T, while the
+            // printed carrier names the concrete instantiation.
+            IType? argType = null;
+            foreach (var cand in new IType?[]
+            {
+                refArg.Annotation<ResolveResult>()?.Type,
+                refArg.Annotation<LocalResolveResult>()?.Type,
+                // Reinterpret<Carrier<T>>(…).Member-by-generic-interface: the member's
+                // ref-return substitutes to the carrier's first type argument.
+                refArg is MemberReferenceExpression { Target: InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } reT } }
+                    ? (reT.TypeArguments.Single().Annotation<TypeResolveResult>()?.Type as ParameterizedType)?.TypeArguments.FirstOrDefault()
+                    : null,
+                // Printed carrier: the annotation may still be the open definition
+                // while the printed node already names the concrete generic.
+                refArg is MemberReferenceExpression { Target: InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } reT2 } }
+                    ? (CompileFixups.TypeFromPrinted(reT2.TypeArguments.Single(), compilation, enclosingNs) as ParameterizedType)?.TypeArguments.FirstOrDefault()
+                    : null,
+                refArg is MemberReferenceExpression mrte ? mrte.GetSymbol() switch
+                    {
+                        IField f => f.ReturnType,
+                        IProperty p => p.ReturnType,
+                        _ => null,
+                    } : null,
+                // Last resort: the carrier annotation is the open definition and the
+                // printed node shows an empty placeholder argument; the concrete
+                // instantiation only exists in the rendered text (resolved later).
+                refArg is MemberReferenceExpression { Target: InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } reT3 } }
+                    ? PrintedCarrierTypeArgument(reT3, compilation, enclosingNs)
+                    : null,
+            })
+            {
+                if (cand is null) continue;
+                var core = cand is ByReferenceType br ? br.ElementType : cand;
+                if (core.IsKnownType(KnownTypeCode.Object)) continue;
+                if (core.Kind is TypeKind.TypeParameter or TypeKind.Unknown) continue;
+                argType = core;
+                break;
+            }
+            if (argType is not null)
+            {
+                target.TypeArguments.ElementAt(0).ReplaceWith(new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(argType));
+                inv.RemoveAnnotations<ResolveResult>();
+                inv.RemoveAnnotations<InvocationResolveResult>();
+            }
+        }
+        static IType? PrintedCarrierTypeArgument(MemberReferenceExpression reTarget, ICompilation? compilation, string enclosingNs)
+        {
+            if (compilation is null) return null;
+            var carrierAst = reTarget.TypeArguments.Single();
+            // The member symbol is the open generic definition's property; its
+            // declaring type's first type parameter corresponds to the carrier's
+            // first printed type argument. Read the printed argument name and
+            // resolve it against the compilation.
+            var firstArg = carrierAst switch
+            {
+                SimpleType { TypeArguments.Count: > 0 } st => st.TypeArguments.First(),
+                MemberType { TypeArguments.Count: > 0 } mt => mt.TypeArguments.First(),
+                _ => null,
+            };
+            if (firstArg is null) return null;
+            var resolved = CompileFixups.TypeFromPrinted(firstArg, compilation, enclosingNs);
+            if (resolved is not null && resolved.Kind != TypeKind.TypeParameter && resolved.Kind != TypeKind.Unknown) return resolved;
+            // Fall back to the printed text of the argument node.
+            var text = firstArg.ToString();
+            return CompileFixups.TypeFromPrintedText(text, compilation, enclosingNs);
+        }
+
         if (inv.Parent is not MemberReferenceExpression receiver || !ReferenceEquals(receiver.Target, inv)) return null;
         var real = target.TypeArguments.ElementAt(0);
         var shared = target.TypeArguments.ElementAt(1);

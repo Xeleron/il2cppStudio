@@ -56,6 +56,8 @@ public static class LocalCleanup
         {
             var v = decl.Variables.Single();
             if (v.Initializer is null || decl.NextSibling is not Statement next) continue;
+            if (v.Initializer.DescendantsAndSelf.Any(static node => node is OutVarDeclarationExpression
+                or DirectionExpression { FieldDirection: FieldDirection.Out or FieldDirection.Ref })) continue;
             var uses = body.Descendants.OfType<IdentifierExpression>().Where(i => i.Identifier == v.Name).ToList();
             if (uses.Count != 1 || !uses[0].Ancestors.Contains(next)) continue;
             // Everything in the next statement other than the temp must be pure: then evaluating the initializer at the
