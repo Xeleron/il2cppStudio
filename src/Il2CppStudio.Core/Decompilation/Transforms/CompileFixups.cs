@@ -1517,7 +1517,7 @@ public static class CompileFixups
         return false;
     }
 
-    private static PrimitiveType ReplacementForTypeArgument(SimpleType st)
+    internal static PrimitiveType ReplacementForTypeArgument(SimpleType st)
     {
         ITypeDefinition? def = null;
         int argIndex = -1;
@@ -2385,6 +2385,15 @@ public static class CompileFixups
                     {
                         deref.ReplaceWith(NativeIntrinsicsAst.Reinterpret(pointer.BaseType.Clone(), addrInner.Detach()));
                     }
+                    else if (castAnchor.Parent is CastExpression { Type: PrimitiveType { Keyword: "object" } } objectCast
+                        && (objectCast.Parent is MemberReferenceExpression or CastExpression))
+                    {
+                        // (T)(object)(&field).Member: the object cast of a managed pointer cannot
+                        // bind (CS0030). AsRef<T>(field) supplies the managed reference the outer
+                        // cast and member access need; the (object) wrapper is dropped.
+                        var asRef = NativeIntrinsicsAst.AsRef(pointer.BaseType.Clone(), addrInner.Detach());
+                        objectCast.ReplaceWith(asRef);
+                    }
                     else
                     {
                         cast.ReplaceWith(NativeIntrinsicsAst.AsPointer(pointer.BaseType.Clone(), addrInner.Detach()));
@@ -2572,9 +2581,11 @@ public static class CompileFixups
         });
         foreach (var inv in invocations)
         {
-            if (inv.Target is MemberReferenceExpression { Target: var rawReceiver }
+            if (inv.Target is MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 })
+                SharedGenericRecovery.AlignUnsafeAsTypeArguments(inv, compilation, enclosingNs);
+            else if (inv.Target is MemberReferenceExpression { Target: var rawReceiver }
                 && UnwrapParens(rawReceiver) is InvocationExpression asInv)
-                SharedGenericRecovery.AlignUnsafeAsTypeArguments(asInv);
+                SharedGenericRecovery.AlignUnsafeAsTypeArguments(asInv, compilation, enclosingNs);
             var method = (inv.Target.Annotation<MemberResolveResult>()?.Member ?? inv.Target.GetSymbol()) as IMethod
                 ?? ResolveMethodFallback(inv, compilation, enclosingNs, usings);
             var candidates = method is null
@@ -3252,7 +3263,7 @@ public static class CompileFixups
                             MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } reMrt3
                                 => reMrt3.TypeArguments.First(),
                             MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 } asMrt3
-                                => SharedGenericRecovery.AlignUnsafeAsTypeArguments(recvInv) ?? asMrt3.TypeArguments.ElementAt(1),
+                                => SharedGenericRecovery.AlignUnsafeAsTypeArguments(recvInv, compilation, enclosingNs) ?? asMrt3.TypeArguments.ElementAt(1),
                             _ => null,
                         };
                         var recvArgAsts = recvArgAst switch
@@ -3457,7 +3468,7 @@ public static class CompileFixups
                     => GenericArgumentAst(reMrt.TypeArguments.FirstOrDefault()),
                 MemberReferenceExpression mrtAs when UnwrapParens(mrtAs.Target) is InvocationExpression asInv
                     && asInv.Target is MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 } asMrt
-                    => GenericArgumentAst(SharedGenericRecovery.AlignUnsafeAsTypeArguments(asInv) ?? asMrt.TypeArguments.ElementAt(1)),
+                    => GenericArgumentAst(SharedGenericRecovery.AlignUnsafeAsTypeArguments(asInv, compilation, enclosingNs) ?? asMrt.TypeArguments.ElementAt(1)),
                 PointerReferenceExpression prt when UnwrapParens(prt.Target) is CastExpression cast
                     => GenericArgumentAst((cast.Type as ComposedType)?.BaseType ?? cast.Type),
                 _ => null,
@@ -3641,7 +3652,7 @@ public static class CompileFixups
                 if (TypeFromPrinted(reAst, compilation, enclosingNs) is { Kind: not TypeKind.Unknown } rePrinted) return rePrinted;
                 return StaticTypeOfExpr(recvExpr);
             case InvocationExpression { Target: MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 } asTarget } asInv:
-                var aligned = SharedGenericRecovery.AlignUnsafeAsTypeArguments(asInv) ?? asTarget.TypeArguments.ElementAt(1);
+                var aligned = SharedGenericRecovery.AlignUnsafeAsTypeArguments(asInv, compilation, enclosingNs) ?? asTarget.TypeArguments.ElementAt(1);
                 if (aligned.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.Unknown } asAnn) return asAnn;
                 if (TypeFromPrinted(aligned, compilation, enclosingNs) is { Kind: not TypeKind.Unknown } asPrinted) return asPrinted;
                 return StaticTypeOfExpr(recvExpr);
@@ -4303,7 +4314,7 @@ public static class CompileFixups
             var exceptionType = new MemberType(new SimpleType("System"), "Exception");
             if (type.IsKnownType(KnownTypeCode.String))
                 ts.Expression = new ObjectCreateExpression(exceptionType, operand.Detach());
-            else if (operand is IdentifierExpression or MemberReferenceExpression)
+            else if (operand is IdentifierExpression or MemberReferenceExpression or ThisReferenceExpression)
                 ts.Expression = new ObjectCreateExpression(exceptionType);
         }
     }
@@ -4486,6 +4497,92 @@ public static class CompileFixups
         }
         var type = target.Annotation<ResolveResult>()?.Type ?? target.Annotation<LocalResolveResult>()?.Type;
         return type is not null && IsLoose(type);
+    }
+
+    internal static IType? TypeFromPrintedText(string text, ICompilation? compilation, string enclosingNs)
+    {
+        if (string.IsNullOrWhiteSpace(text) || compilation is null) return null;
+        var trimmed = text.Trim();
+        if (trimmed.StartsWith("global::")) trimmed = trimmed["global::".Length..];
+        if (PrimitiveKnownTypeCode(trimmed) is { } primitiveCode && primitiveCode != KnownTypeCode.None)
+            return compilation.FindType(primitiveCode);
+        // Generic form: Name<Arg1, Arg2>
+        var lt = trimmed.IndexOf('<');
+        if (lt >= 0 && trimmed.EndsWith(">"))
+        {
+            var head = trimmed[..lt];
+            var inner = trimmed[(lt + 1)..^1];
+            var argTexts = SplitTopLevelCommas(inner);
+            if (argTexts is { } args && args.Length > 0)
+            {
+                var def = FindSimpleForText(head, args.Length, compilation, enclosingNs);
+                if (def is ITypeDefinition typeDef && typeDef.TypeParameterCount == args.Length)
+                {
+                    var resolved = new List<IType>(args.Length);
+                    foreach (var argText in args)
+                    {
+                        var argType = TypeFromPrintedText(argText, compilation, enclosingNs);
+                        if (argType is null || argType.Kind == TypeKind.Unknown) return null;
+                        resolved.Add(argType);
+                    }
+                    return new ParameterizedType(typeDef, resolved.ToArray());
+                }
+                return def;
+            }
+            return null;
+        }
+        return FindSimpleForText(trimmed, 0, compilation, enclosingNs);
+    }
+
+    private static string[]? SplitTopLevelCommas(string inner)
+    {
+        var parts = new List<string>();
+        var depth = 0;
+        var start = 0;
+        for (var i = 0; i < inner.Length; i++)
+        {
+            var c = inner[i];
+            if (c == '<') depth++;
+            else if (c == '>') depth--;
+            else if (c == ',' && depth == 0)
+            {
+                parts.Add(inner[start..i]);
+                start = i + 1;
+            }
+        }
+        parts.Add(inner[start..]);
+        return parts.Select(p => p.Trim()).Where(p => p.Length > 0).ToArray();
+    }
+
+    private static IType? FindSimpleForText(string name, int arity, ICompilation compilation, string enclosingNs)
+    {
+        var dotted = name.StartsWith("global::") ? name["global::".Length..] : name;
+        var segments = dotted.Split('.');
+        IType? TryNs(string ns, string typeName)
+        {
+            if (arity > 0)
+            {
+                var generic = compilation.FindType(new TopLevelTypeName(ns, typeName, arity));
+                if (generic.Kind != TypeKind.Unknown) return generic;
+            }
+            var plain = compilation.FindType(new TopLevelTypeName(ns, typeName));
+            return plain.Kind == TypeKind.Unknown ? null : plain;
+        }
+        for (var split = segments.Length - 1; split >= 1; split--)
+        {
+            if (TryNs(string.Join(".", segments.Take(split)), segments[^1]) is { } found) return found;
+        }
+        if (TryNs(enclosingNs, dotted) is { } inNs) return inNs;
+        if (segments.Length == 1)
+        {
+            for (var ns = enclosingNs; ns.Length > 0;)
+            {
+                var cut = ns.LastIndexOf('.');
+                ns = cut < 0 ? "" : ns[..cut];
+                if (ns.Length > 0 && TryNs(ns, dotted) is { } found) return found;
+            }
+        }
+        return TryNs("", dotted);
     }
 
     internal static IType? TypeFromPrinted(AstType printed, ICompilation? compilation, string enclosingNs)

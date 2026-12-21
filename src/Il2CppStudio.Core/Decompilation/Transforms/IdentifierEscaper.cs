@@ -14,6 +14,11 @@ public static class IdentifierEscaper
     {
         AstWalk.Visit<Identifier>(tree, static id =>
         {
+            if (id.Name == "?" && id.Parent is SimpleType type && type.Slot?.Kind == Slots.TypeArgument)
+            {
+                type.ReplaceWith(CompileFixups.ReplacementForTypeArgument(type));
+                return;
+            }
             if (id.Parent is SimpleType && id.Name.Contains('.')) return;   // explicit-implementation interface type (see ExplicitImplementationFixer)
             var escaped = Escape(id.Name);
             if (!ReferenceEquals(escaped, id.Name)) id.Name = escaped;

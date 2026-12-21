@@ -386,6 +386,96 @@ public sealed class F1F2SyntheticTests
     }
 
 
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    public void LabeledFieldReceiver_PreservesLoadedGenericReferenceForInterfaceDispatch(
+        bool interfaceDispatchLayout, bool isValueType, bool expectFieldLoad)
+    {
+        var module = new ModuleDefinition("Synthetic");
+        var corlib = module.CorLibTypeFactory;
+        var genericType = new TypeDefinition("Demo", "Receiver`1", TypeAttributes.Public);
+        var fieldType = new GenericInstanceTypeSignature(genericType, isValueType, [corlib.Int32]);
+        var dispatchType = new GenericInstanceTypeSignature(genericType, false, [corlib.Int64]);
+        var body = new CilMethodBody();
+        var local = new CilLocalVariable(corlib.Object);
+        body.LocalVariables.Add(local);
+        var field = new FieldDefinition("Receiver", FieldAttributes.Public, new FieldSignature(fieldType));
+        var load = new FieldExpr(new LocalExpr(local), field, fieldType);
+        var receiver = CallDispatcher.DeriveLabeledFieldReceiver(load, interfaceDispatchLayout);
+        var context = new EmitContext(body.Instructions, module, StubAssemblyBuilder.CreateIntrinsics(module));
+
+        if (expectFieldLoad)
+        {
+            Assert.Same(load, receiver);
+            new InterfaceCastExpr(receiver, dispatchType).Emit(context);
+            Assert.Equal(new[] { CilOpCodes.Ldloc, CilOpCodes.Ldfld, CilOpCodes.Castclass },
+                body.Instructions.Select(instruction => instruction.OpCode));
+            Assert.Same(field, body.Instructions[1].Operand);
+        }
+        else
+        {
+            Assert.Same(load, Assert.IsType<AddressExpr>(receiver).Target);
+            receiver.Emit(context);
+            Assert.Equal(CilOpCodes.Ldflda, body.Instructions[^1].OpCode);
+        }
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void LabeledFieldReceiver_PreservesLoadedPlainReferenceForInterfaceDispatch(
+        bool interfaceDispatchLayout, bool expectFieldLoad)
+    {
+        var module = new ModuleDefinition("Synthetic");
+        var corlib = module.CorLibTypeFactory;
+        var fieldType = corlib.Object;
+        var dispatchType = new GenericInstanceTypeSignature(
+            new TypeDefinition("Demo", "Receiver`1", TypeAttributes.Public), false, [corlib.Int64]);
+        var body = new CilMethodBody();
+        var local = new CilLocalVariable(corlib.Object);
+        body.LocalVariables.Add(local);
+        var field = new FieldDefinition("Receiver", FieldAttributes.Public, new FieldSignature(fieldType));
+        var load = new FieldExpr(new LocalExpr(local), field, fieldType);
+        var receiver = CallDispatcher.DeriveLabeledFieldReceiver(load, interfaceDispatchLayout);
+        var context = new EmitContext(body.Instructions, module, StubAssemblyBuilder.CreateIntrinsics(module));
+
+        if (expectFieldLoad)
+        {
+            Assert.Same(load, receiver);
+            new InterfaceCastExpr(receiver, dispatchType).Emit(context);
+            Assert.Equal(new[] { CilOpCodes.Ldloc, CilOpCodes.Ldfld, CilOpCodes.Castclass },
+                body.Instructions.Select(instruction => instruction.OpCode));
+            Assert.Same(field, body.Instructions[1].Operand);
+        }
+        else
+        {
+            Assert.Same(load, Assert.IsType<AddressExpr>(receiver).Target);
+            receiver.Emit(context);
+            Assert.Equal(CilOpCodes.Ldflda, body.Instructions[^1].OpCode);
+        }
+    }
+
+    [Fact]
+    public void LabeledFieldReceiver_KeepsAddressForPlainValueTypeInInterfaceDispatch()
+    {
+        var module = new ModuleDefinition("Synthetic");
+        var corlib = module.CorLibTypeFactory;
+        var fieldType = corlib.Int32;
+        var body = new CilMethodBody();
+        var local = new CilLocalVariable(fieldType);
+        body.LocalVariables.Add(local);
+        var field = new FieldDefinition("Receiver", FieldAttributes.Public, new FieldSignature(fieldType));
+        var load = new FieldExpr(new LocalExpr(local), field, fieldType);
+        var receiver = CallDispatcher.DeriveLabeledFieldReceiver(load, interfaceDispatchLayout: true);
+        var context = new EmitContext(body.Instructions, module, StubAssemblyBuilder.CreateIntrinsics(module));
+
+        Assert.Same(load, Assert.IsType<AddressExpr>(receiver).Target);
+        receiver.Emit(context);
+        Assert.Equal(CilOpCodes.Ldflda, body.Instructions[^1].OpCode);
+    }
+
     [Fact]
     public void StubBuilder_WidensNestedTypeNamedByExposedSignature()
     {

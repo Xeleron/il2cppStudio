@@ -22,6 +22,68 @@ namespace Il2CppStudio.Tests;
 /// </summary>
 public sealed class CompileFixupTests
 {
+    [Theory]
+    [InlineData(typeof(StringBuilder), "throw new System.Exception();")]
+    [InlineData(typeof(Exception), "throw this;")]
+    [InlineData(typeof(InvalidOperationException), "throw this;")]
+    public void WrapThrowOperands_RepairsOnlyNonExceptionThis(Type receiverType, string expected)
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var receiver = new ThisReferenceExpression();
+        receiver.AddAnnotation(new ResolveResult(compilation.FindType(receiverType)));
+        var tree = Tree(new ThrowStatement(receiver));
+
+        CompileFixups.Apply(tree);
+
+        Assert.Contains(expected, Render(tree));
+    }
+
+    [Theory]
+    [InlineData("?", "object")]
+    [InlineData("_", "_")]
+    public void RepairsOnlyUnresolvedGenericArgumentPlaceholder(string placeholder, string expected)
+    {
+        var castType = new MemberType(new SimpleType("Library"), "Holder")
+        {
+            TypeArguments = { new PrimitiveType("int"), new SimpleType(placeholder) },
+        };
+        var call = new IdentifierExpression("Read") { TypeArguments = { new SimpleType(placeholder) } };
+        var tree = Tree(new ExpressionStatement(new InvocationExpression(call,
+            new CastExpression(castType, new IdentifierExpression("value")))));
+
+        IdentifierEscaper.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains($"Read<{expected}>", output);
+        Assert.Contains($"Library.Holder<int, {expected}>", output);
+    }
+
+    [Fact]
+    public void PreservesPointerFallbackForUnresolvedBaseType()
+    {
+        var pointerType = new ComposedType { BaseType = new SimpleType("?"), PointerRank = 1 };
+        var tree = Tree(new ExpressionStatement(Invoke("Use", new CastExpression(pointerType, new IdentifierExpression("value")))));
+
+        CompileFixups.Apply(tree);
+        IdentifierEscaper.Apply(tree);
+
+        Assert.Contains("(void*)value", Render(tree));
+    }
+
+    [Fact]
+    public void PreservesUnboundTypeOfArgument()
+    {
+        var placeholder = new SimpleType();
+        var openType = new SimpleType("Holder") { TypeArguments = { placeholder } };
+        var tree = Tree(new ExpressionStatement(Invoke("Use", new TypeOfExpression(openType))));
+
+        IdentifierEscaper.Apply(tree);
+
+        Assert.Same(placeholder, openType.TypeArguments.Single());
+    }
+
     [Fact]
     public void DropsTheOnlyStaleLabel()
     {
@@ -494,6 +556,32 @@ public sealed class CompileFixupTests
         Assert.Contains("NativeIntrinsics.Reinterpret<Quaternion>(this)", output);
         Assert.Contains(".eulerAngles", output);
         Assert.DoesNotContain("Quaternion*", output);
+    }
+
+    [Fact]
+    public void Apply_RetargetsAddressOfCastThroughObjectToAsRef()
+    {
+        // Shape: ((IFoo)(object)(&writer._accessor)).Value
+        // The (object)(&field) step is unbindable (CS0030); AsRef<fieldType>(field)
+        // supplies the managed reference the outer cast then member-accesses.
+        var fieldAccess = new MemberReferenceExpression(new IdentifierExpression("writer"), "_accessor");
+        var pointerCast = new CastExpression(
+            new ComposedType { BaseType = new SimpleType("Accessor"), PointerRank = 1 },
+            new ParenthesizedExpression(new UnaryOperatorExpression(UnaryOperatorType.AddressOf, fieldAccess)));
+        var objectCast = new CastExpression(new PrimitiveType("object"), pointerCast);
+        var outerCastType = new SimpleType("IFoo");
+        var outerCast = new CastExpression(outerCastType, objectCast);
+        var assign = new AssignmentExpression(
+            new MemberReferenceExpression(outerCast, "_Value_k__BackingField"),
+            new PrimitiveExpression("99"));
+        var tree = Tree(new ExpressionStatement(assign));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("AsRef<Accessor>(writer._accessor)", output);
+        Assert.DoesNotContain("(object)", output);
+        Assert.DoesNotContain("Accessor*", output);
     }
 
     [Fact]
@@ -2046,6 +2134,122 @@ public sealed class CompileFixupTests
         CompileFixups.RepairErasedArguments(tree);
 
         Assert.Contains("Unsafe.As<NativeMap<int, long>, SharedMap<int, int>>", Render(tree));
+    }
+
+    [Fact]
+    public void RepairErasedArguments_SetsUnsafeAsFromTypeFromRefArgument()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var asTarget = new MemberReferenceExpression(new IdentifierExpression("Unsafe"), "As");
+        asTarget.TypeArguments.Add(new PrimitiveType("object"));
+        asTarget.TypeArguments.Add(new PrimitiveType("object"));
+        var arg = new IdentifierExpression("value");
+        arg.AddAnnotation(new ResolveResult(intType));
+        var asInvocation = new InvocationExpression(asTarget,
+            new DirectionExpression(FieldDirection.Ref, arg));
+        var call = new InvocationExpression(new MemberReferenceExpression(asInvocation, "Add"),
+            new IdentifierExpression("key"));
+        var tree = Tree(new ExpressionStatement(call));
+
+        CompileFixups.RepairErasedArguments(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("Unsafe.As<int, object>", output);
+        Assert.DoesNotContain("Unsafe.As<object, object>", output);
+    }
+
+    [Fact]
+    public void RepairErasedArguments_SetsUnsafeAsFromTypeFromReinterpretMemberAccess()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var accessorDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name.StartsWith("AccessorFixture"));
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var accessorInt = new ParameterizedType(accessorDef, [intType]);
+
+        // Corpus shape: Unsafe.As<object, object>(ref Reinterpret<AccessorFixture<int>>(Asm(...)).Value)
+        // The only witness candidates are the Reinterpret type argument's annotation
+        // and (unannotated) member symbol; the member access itself carries nothing.
+        var reinterpretTarget = new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret");
+        var accessorAst = CollectionType("AccessorFixture", new PrimitiveType("int"));
+        accessorAst.AddAnnotation(new TypeResolveResult(accessorInt));
+        reinterpretTarget.TypeArguments.Add(accessorAst);
+        var asmTarget = new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Asm");
+        var reinterpretCall = new InvocationExpression(reinterpretTarget,
+            new InvocationExpression(asmTarget, new PrimitiveExpression("stack[0x0]")));
+        var valueAccess = new MemberReferenceExpression(reinterpretCall, "Value");
+        var asTarget = new MemberReferenceExpression(new IdentifierExpression("Unsafe"), "As");
+        asTarget.TypeArguments.Add(new PrimitiveType("object"));
+        asTarget.TypeArguments.Add(new PrimitiveType("object"));
+        var asInvocation = new InvocationExpression(asTarget,
+            new DirectionExpression(FieldDirection.Ref, valueAccess));
+        var assignment = new AssignmentExpression(asInvocation, new IdentifierExpression("someValue"));
+        var tree = Tree(new ExpressionStatement(assignment));
+
+        CompileFixups.RepairErasedArguments(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("Unsafe.As<int, object>", output);
+        Assert.DoesNotContain("Unsafe.As<object, object>", output);
+    }
+
+    [Fact]
+    public void RepairErasedArguments_SetsUnsafeAsFromTypeFromPrintedReinterpretTypeArgument()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+
+        // Same corpus shape, but the Reinterpret type argument carries no
+        // TypeResolveResult annotation — only the printed type node exists.
+        // The printed name is fully qualified, as the lifter emits it.
+        var reinterpretTarget = new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret");
+        var printedAccessor = CollectionType("Il2CppStudio.Tests.AccessorFixture", new PrimitiveType("int"));
+        reinterpretTarget.TypeArguments.Add(printedAccessor);
+        var asmTarget = new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Asm");
+        var reinterpretCall = new InvocationExpression(reinterpretTarget,
+            new InvocationExpression(asmTarget, new PrimitiveExpression("stack[0x0]")));
+        var valueAccess = new MemberReferenceExpression(reinterpretCall, "Value");
+        var asTarget = new MemberReferenceExpression(new IdentifierExpression("Unsafe"), "As");
+        asTarget.TypeArguments.Add(new PrimitiveType("object"));
+        asTarget.TypeArguments.Add(new PrimitiveType("object"));
+        var asInvocation = new InvocationExpression(asTarget,
+            new DirectionExpression(FieldDirection.Ref, valueAccess));
+        var assignment = new AssignmentExpression(asInvocation, new IdentifierExpression("someValue"));
+        var tree = Tree(new ExpressionStatement(assignment));
+        tree.Members.Add(new UsingDeclaration("Il2CppStudio.Tests"));
+
+        CompileFixups.RepairErasedArguments(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("Unsafe.As<int, object>", output);
+        Assert.DoesNotContain("Unsafe.As<object, object>", output);
+    }
+
+    [Fact]
+    public void RepairErasedArguments_KeepsUnsafeAsFromTypeWhenRefArgumentErased()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var asTarget = new MemberReferenceExpression(new IdentifierExpression("Unsafe"), "As");
+        asTarget.TypeArguments.Add(new PrimitiveType("object"));
+        asTarget.TypeArguments.Add(new PrimitiveType("object"));
+        var arg = new IdentifierExpression("value");
+        arg.AddAnnotation(new ResolveResult(compilation.FindType(KnownTypeCode.Object)));
+        var asInvocation = new InvocationExpression(asTarget,
+            new DirectionExpression(FieldDirection.Ref, arg));
+        var call = new InvocationExpression(new MemberReferenceExpression(asInvocation, "Add"),
+            new IdentifierExpression("key"));
+        var tree = Tree(new ExpressionStatement(call));
+
+        CompileFixups.RepairErasedArguments(tree, compilation);
+
+        Assert.Contains("Unsafe.As<object, object>", Render(tree));
     }
 
     [Fact]
@@ -3886,3 +4090,8 @@ internal class SingletonConcreteManager : SingletonMonoBase { }
 internal abstract class SingletonConstraintHolder<T> : SingletonMonoBase where T : SingletonMonoBase { }
 
 internal class SingletonCaller<T> where T : struct { }
+
+internal interface AccessorFixture<T> where T : struct
+{
+    ref T Value { get; }
+}

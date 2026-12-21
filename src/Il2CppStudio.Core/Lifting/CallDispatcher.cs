@@ -980,7 +980,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         {
             var recvPos = interfaceDispatchLayout ? 2 : 0;
             if (!ArgumentLocations.TryReadHelperArg(regs, recvPos, out var recvArg)) return false;
-            receiver = DeriveLabeledReceiver(recvArg);
+            receiver = DeriveLabeledReceiver(recvArg, interfaceDispatchLayout);
             if (receiver is null) return false;
             var recvType = receiver is AddressExpr { Target: var recvTarget } ? recvTarget.Type : receiver.Type;
             if (recvType is ByReferenceTypeSignature recvByRef) recvType = recvByRef.BaseType;
@@ -1041,15 +1041,20 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         _ => false,
     };
 
+    internal static Expr DeriveLabeledFieldReceiver(FieldExpr field, bool interfaceDispatchLayout) =>
+        interfaceDispatchLayout && field.Kind == ValueKind.Ref
+            ? field
+            : new AddressExpr(field);
+
     /// <summary>The managed receiver behind a thunk's first argument: the value itself, or the field at
     /// <c>base + offset</c> when the thunk received the field's address (<c>this + 8</c> for a builder field).</summary>
-    private Expr? DeriveLabeledReceiver(Expr arg)
+    private Expr? DeriveLabeledReceiver(Expr arg, bool interfaceDispatchLayout)
     {
         while (arg is ConvExpr conv) arg = conv.Operand;
         switch (arg)
         {
             case FieldExpr field:
-                return new AddressExpr(field);
+                return DeriveLabeledFieldReceiver(field, interfaceDispatchLayout);
             case AddressExpr { Target: FieldExpr }:
                 return arg;
             case AddressExpr { Target: LocalExpr local }:
@@ -1085,7 +1090,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                 {
                     if (f.IsStatic || f.Offset != offset) continue;
                     return emitter.Mem.FieldRef(f, ownerType) is { } fr
-                        ? new AddressExpr(new FieldExpr(baseExpr, fr, emitter.Mem.FieldType(f, ownerType)))
+                        ? DeriveLabeledFieldReceiver(new FieldExpr(baseExpr, fr, emitter.Mem.FieldType(f, ownerType)), interfaceDispatchLayout)
                         : null;
                 }
                 return null;

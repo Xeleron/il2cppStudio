@@ -14,14 +14,16 @@ public static class FactoryCallSites
     public static int Collapse(TypeDeclaration outer, string machineName, MethodDeclaration factory)
     {
         var parameters = factory.Parameters.Select(p => p.Name).ToList();
+        var typeArity = factory.TypeParameters.Count;
         var count = 0;
 
         foreach (var decl in outer.Descendants.OfType<VariableDeclarationStatement>().ToList())
         {
             if (decl.Parent is not BlockStatement block) continue;
             if (decl.Variables.Count != 1 || decl.Variables.First() is not { } v
-                || v.Initializer is not ObjectCreateExpression oce || !oce.Type.ToString().Contains(machineName, StringComparison.Ordinal)) continue;
-            if (TryCollapseAt(outer, factory, parameters, block, decl, v.Name, oce))
+                || v.Initializer is not ObjectCreateExpression oce
+                || FactoryTypeArguments(oce.Type, machineName, typeArity) is not { } typeArguments) continue;
+            if (TryCollapseAt(outer, factory, parameters, block, decl, v.Name, oce, typeArguments))
                 count++;
         }
 
@@ -36,9 +38,9 @@ public static class FactoryCallSites
                     Left: IdentifierExpression lhs,
                     Right: ObjectCreateExpression oce,
                 }
-                || !oce.Type.ToString().Contains(machineName, StringComparison.Ordinal))
+                || FactoryTypeArguments(oce.Type, machineName, typeArity) is not { } typeArguments)
                 continue;
-            if (!TryCollapseAt(outer, factory, parameters, block, assignStmt, lhs.Identifier, oce))
+            if (!TryCollapseAt(outer, factory, parameters, block, assignStmt, lhs.Identifier, oce, typeArguments))
                 continue;
             count++;
 
@@ -59,18 +61,34 @@ public static class FactoryCallSites
             foreach (var oce in outer.Descendants.OfType<ObjectCreateExpression>().ToList())
             {
                 if (oce.Parent is null || oce.Parent is VariableInitializer or AssignmentExpression) continue;
-                if (!oce.Type.ToString().Contains(machineName, StringComparison.Ordinal)) continue;
+                if (FactoryTypeArguments(oce.Type, machineName, typeArity) is not { } typeArguments) continue;
                 if (oce.Arguments.Count > 1) continue;
                 if (oce.Arguments.Count == 1 && oce.Arguments.Single() is not PrimitiveExpression { Value: 0 }) continue;
                 if (oce.Ancestors.OfType<TypeDeclaration>().FirstOrDefault() != outer) continue;
                 if (!factoryIsStatic && oce.Ancestors.OfType<MethodDeclaration>().FirstOrDefault()?.Modifiers.HasFlag(Modifiers.Static) == true)
                     continue;
-                oce.ReplaceWith(new InvocationExpression(new IdentifierExpression(factory.Name)));
+                oce.ReplaceWith(new InvocationExpression(new IdentifierExpression(factory.Name, typeArguments)));
                 count++;
             }
         }
 
         return count;
+    }
+
+    private static AstType[]? FactoryTypeArguments(AstType machineType, string machineName, int arity)
+    {
+        if (arity == 0)
+            return machineType.ToString().Contains(machineName, StringComparison.Ordinal) ? [] : null;
+
+        var arguments = machineType switch
+        {
+            SimpleType simple when simple.Identifier == machineName => simple.TypeArguments,
+            MemberType member when member.MemberName == machineName => member.TypeArguments,
+            _ => null,
+        };
+        return arguments is not null && arguments.Count == arity
+            ? arguments.Select(argument => argument.Clone()).ToArray()
+            : null;
     }
 
     private static bool TryCollapseAt(
@@ -80,7 +98,8 @@ public static class FactoryCallSites
         BlockStatement block,
         Statement allocStmt,
         string varName,
-        ObjectCreateExpression oce)
+        ObjectCreateExpression oce,
+        AstType[] typeArguments)
     {
         var args = new Dictionary<string, Expression>();
         var setup = new List<Statement>();
@@ -206,8 +225,8 @@ public static class FactoryCallSites
             return false;
 
         Expression target = receiver is null or ThisReferenceExpression
-            ? new IdentifierExpression(factory.Name)
-            : new MemberReferenceExpression(receiver.Clone(), factory.Name);
+            ? new IdentifierExpression(factory.Name, typeArguments)
+            : new MemberReferenceExpression(receiver.Clone(), factory.Name, typeArguments);
         var call = new InvocationExpression(target, parameters.Select(p => args[p].Clone()));
         uses[0].ReplaceWith(call);
         foreach (var s in setup) s.Remove();

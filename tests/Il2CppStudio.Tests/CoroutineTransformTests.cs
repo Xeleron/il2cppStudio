@@ -1056,6 +1056,78 @@ public sealed class CoroutineTransformTests
         Assert.DoesNotContain("_FadeOff_d__4", caller.Body.ToString());
     }
 
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public void FactoryCallSites_ForwardsTypeArgumentsFromAllocation(bool direct, bool hasWitness)
+    {
+        AstType[] arguments = hasWitness ? [new SimpleType("TSource")] : [];
+        var factory = new MethodDeclaration
+        {
+            Name = "Iterate",
+            ReturnType = new SimpleType("IEnumerator"),
+            TypeParameters = { new TypeParameterDeclaration { Name = "TItem" } },
+            Body = new BlockStatement(),
+        };
+        AstType machineType = direct
+            ? new MemberType(new SimpleType("Container"), "Iterator", arguments)
+            : new SimpleType("Iterator", arguments);
+        var allocation = new ObjectCreateExpression(machineType, new PrimitiveExpression(0));
+        var consume = new InvocationExpression(new IdentifierExpression("Consume"), direct ? allocation : new IdentifierExpression("iterator"));
+        var caller = new MethodDeclaration
+        {
+            Name = "Start",
+            ReturnType = new PrimitiveType("void"),
+            TypeParameters = { new TypeParameterDeclaration { Name = "TSource" } },
+            Body = new BlockStatement(),
+        };
+        if (!direct)
+        {
+            factory.Parameters.Add(new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "argument" });
+            caller.Body.Statements.Add(new VariableDeclarationStatement(new SimpleType("var"), "iterator", allocation));
+            caller.Body.Statements.Add(new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("iterator"), "argument"), new PrimitiveExpression(7))));
+        }
+        caller.Body.Statements.Add(new ExpressionStatement(consume));
+        var outer = new TypeDeclaration { Name = "Container", ClassType = ClassType.Class, Members = { factory, caller } };
+
+        Assert.Equal(hasWitness ? 1 : 0, FactoryCallSites.Collapse(outer, "Iterator", factory));
+
+        if (hasWitness)
+        {
+            var call = Assert.IsType<InvocationExpression>(Assert.Single(consume.Arguments));
+            var target = Assert.IsType<IdentifierExpression>(call.Target);
+            Assert.Equal("Iterate", target.Identifier);
+            Assert.Equal("TSource", Assert.IsType<SimpleType>(Assert.Single(target.TypeArguments)).Identifier);
+            if (direct) Assert.Empty(call.Arguments);
+            else Assert.Equal(7, Assert.IsType<PrimitiveExpression>(Assert.Single(call.Arguments)).Value);
+        }
+        else Assert.Contains(allocation, caller.Body.Descendants);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LocalCleanup_PreservesLookupBeforeReadingItsOutput(bool declaresLocal)
+    {
+        Expression argument = declaresLocal
+            ? new OutVarDeclarationExpression(new SimpleType("var"), "value")
+            : new DirectionExpression(FieldDirection.Out, new IdentifierExpression("value"));
+        var lookup = new InvocationExpression(new IdentifierExpression("Lookup"), argument);
+        var declaration = new VariableDeclarationStatement(new PrimitiveType("bool"), "found", lookup);
+        var condition = new BinaryOperatorExpression(new IdentifierExpression("value"), BinaryOperatorType.BitwiseAnd,
+            new IdentifierExpression("found"));
+        var body = new BlockStatement { declaration, new IfElseStatement(condition, new YieldBreakStatement()) };
+
+        LocalCleanup.Run(body);
+
+        Assert.Same(declaration, body.Statements.First());
+        Assert.Same(lookup, declaration.Variables.Single().Initializer);
+        Assert.Equal("found", Assert.IsType<IdentifierExpression>(condition.Right).Identifier);
+    }
+
     [Fact]
     public void YieldRewriter_RenamesLocalShadowingCoroutineParameter()
     {
