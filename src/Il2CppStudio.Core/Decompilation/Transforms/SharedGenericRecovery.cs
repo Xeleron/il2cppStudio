@@ -1293,6 +1293,9 @@ public static class SharedGenericRecovery
     internal static AstType? AlignUnsafeAsTypeArguments(InvocationExpression inv, ICompilation? compilation = null, string enclosingNs = "")
     {
         if (inv.Target is not MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 } target) return null;
+        if (!CompileFixups.IsUnsafeTarget(target.Target)
+            && target.GetSymbol() is not IMethod { DeclaringType: { Name: "Unsafe", Namespace: "System.Runtime.CompilerServices" } })
+            return null;
         // B12: TFrom := type of the ref argument, when the argument expression resolves
         // to a concrete type and the printed half is erased object. Independent of the
         // receiver use below — a non-receiver As still needs a well-typed first half.
@@ -1300,48 +1303,38 @@ public static class SharedGenericRecovery
             && inv.Arguments[0] is DirectionExpression { Expression: var refArg }
             && IsObject(target.TypeArguments.ElementAt(0)))
         {
-
             // First concrete (non-object, non-type-parameter) witness wins; an
             // erased object or open type-parameter annotation on one source must
-            // not short-circuit the others. The printed Reinterpret carrier is
-            // checked before the member symbol: on a generic interface the
-            // symbol's return is still the open definition's T, while the
-            // printed carrier names the concrete instantiation.
+            // not short-circuit the others. For Reinterpret<Carrier<...>>(...).Member,
+            // resolve the actual member's return type on the carrier (substituting
+            // the matching type parameter index when open) instead of blindly
+            // picking the carrier's first type argument.
             IType? argType = null;
-            foreach (var cand in new IType?[]
+            static IType? Concrete(IType? cand)
             {
-                refArg.Annotation<ResolveResult>()?.Type,
-                refArg.Annotation<LocalResolveResult>()?.Type,
-                // Reinterpret<Carrier<T>>(…).Member-by-generic-interface: the member's
-                // ref-return substitutes to the carrier's first type argument.
-                refArg is MemberReferenceExpression { Target: InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } reT } }
-                    ? (reT.TypeArguments.Single().Annotation<TypeResolveResult>()?.Type as ParameterizedType)?.TypeArguments.FirstOrDefault()
-                    : null,
-                // Printed carrier: the annotation may still be the open definition
-                // while the printed node already names the concrete generic.
-                refArg is MemberReferenceExpression { Target: InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } reT2 } }
-                    ? (CompileFixups.TypeFromPrinted(reT2.TypeArguments.Single(), compilation, enclosingNs) as ParameterizedType)?.TypeArguments.FirstOrDefault()
-                    : null,
-                refArg is MemberReferenceExpression mrte ? mrte.GetSymbol() switch
+                if (cand is null) return null;
+                var core = cand is ByReferenceType br ? br.ElementType : cand;
+                if (core.IsKnownType(KnownTypeCode.Object)) return null;
+                if (core.Kind is TypeKind.TypeParameter or TypeKind.Unknown) return null;
+                return core;
+            }
+            argType = Concrete(refArg.Annotation<ResolveResult>()?.Type)
+                ?? Concrete(refArg.Annotation<LocalResolveResult>()?.Type);
+            if (argType is null && refArg is MemberReferenceExpression mrte)
+            {
+                if (mrte.Target is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } reTarget })
+                {
+                    argType = Concrete(ResolveReinterpretMemberType(mrte, reTarget, compilation, enclosingNs));
+                }
+                else
+                {
+                    argType = Concrete(mrte.GetSymbol() switch
                     {
                         IField f => f.ReturnType,
                         IProperty p => p.ReturnType,
                         _ => null,
-                    } : null,
-                // Last resort: the carrier annotation is the open definition and the
-                // printed node shows an empty placeholder argument; the concrete
-                // instantiation only exists in the rendered text (resolved later).
-                refArg is MemberReferenceExpression { Target: InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } reT3 } }
-                    ? PrintedCarrierTypeArgument(reT3, compilation, enclosingNs)
-                    : null,
-            })
-            {
-                if (cand is null) continue;
-                var core = cand is ByReferenceType br ? br.ElementType : cand;
-                if (core.IsKnownType(KnownTypeCode.Object)) continue;
-                if (core.Kind is TypeKind.TypeParameter or TypeKind.Unknown) continue;
-                argType = core;
-                break;
+                    });
+                }
             }
             if (argType is not null)
             {
@@ -1350,6 +1343,88 @@ public static class SharedGenericRecovery
                 inv.RemoveAnnotations<InvocationResolveResult>();
             }
         }
+
+        static IType? ResolveReinterpretMemberType(MemberReferenceExpression mrte, MemberReferenceExpression reTarget, ICompilation? compilation, string enclosingNs)
+        {
+            var carrierAst = reTarget.TypeArguments.Single();
+            var annotatedCarrier = carrierAst.Annotation<TypeResolveResult>()?.Type;
+            var printedCarrier = CompileFixups.TypeFromPrinted(carrierAst, compilation, enclosingNs);
+            var textCarrier = CompileFixups.TypeFromPrintedText(carrierAst.ToString(), compilation, enclosingNs);
+            IType? carrierType = null;
+            foreach (var cand in new[] { annotatedCarrier, printedCarrier, textCarrier })
+            {
+                if (cand is ParameterizedType pt && pt.TypeArguments.All(a => !a.IsKnownType(KnownTypeCode.Object) && a.Kind is not (TypeKind.TypeParameter or TypeKind.Unknown)))
+                {
+                    carrierType = pt;
+                    break;
+                }
+            }
+            carrierType ??= new[] { annotatedCarrier, printedCarrier, textCarrier }.FirstOrDefault(c => c is ParameterizedType)
+                ?? new[] { annotatedCarrier, printedCarrier, textCarrier }.FirstOrDefault(c => c is not null && c.Kind != TypeKind.Unknown);
+
+            var carrierMember = carrierType is not null ? FindCarrierMember(carrierType, mrte.MemberName) : null;
+            var rawMember = mrte.GetSymbol() switch
+            {
+                IField f => (IMember)f,
+                IProperty p => p,
+                _ => null,
+            };
+            var defMember = carrierType?.GetDefinition() is { } def ? FindCarrierMember(def, mrte.MemberName) : null;
+            var resolvedMember = carrierMember ?? rawMember ?? defMember;
+
+            if (resolvedMember is not null)
+            {
+                var ret = resolvedMember.ReturnType is ByReferenceType br ? br.ElementType : resolvedMember.ReturnType;
+                if (!ret.IsKnownType(KnownTypeCode.Object) && ret.Kind is not (TypeKind.TypeParameter or TypeKind.Unknown))
+                    return ret;
+
+                var openRet = ret is ITypeParameter
+                    ? ret
+                    : (defMember?.ReturnType is ByReferenceType defBr ? defBr.ElementType : defMember?.ReturnType);
+                if (openRet is ITypeParameter { OwnerType: SymbolKind.TypeDefinition } tp)
+                {
+                    if (carrierType is ParameterizedType cPt && tp.Index < cPt.TypeArguments.Count)
+                    {
+                        var arg = cPt.TypeArguments[tp.Index];
+                        if (!arg.IsKnownType(KnownTypeCode.Object) && arg.Kind is not (TypeKind.TypeParameter or TypeKind.Unknown))
+                            return arg;
+                    }
+                    var printedArgs = GenericTypeArguments(carrierAst);
+                    if (printedArgs is not null && tp.Index < printedArgs.Count && compilation is not null)
+                    {
+                        var printedArg = printedArgs.ElementAt(tp.Index);
+                        var resolvedArg = CompileFixups.TypeFromPrinted(printedArg, compilation, enclosingNs)
+                            ?? CompileFixups.TypeFromPrintedText(printedArg.ToString(), compilation, enclosingNs);
+                        if (resolvedArg is not null && !resolvedArg.IsKnownType(KnownTypeCode.Object) && resolvedArg.Kind is not (TypeKind.TypeParameter or TypeKind.Unknown))
+                            return resolvedArg;
+                    }
+                }
+                return null;
+            }
+
+            // Last resort when the member cannot be resolved on the carrier at all:
+            // preserve first-type-argument fallback for synthetic/stubbed carriers.
+            return (carrierType as ParameterizedType)?.TypeArguments.FirstOrDefault()
+                ?? PrintedCarrierTypeArgument(reTarget, compilation, enclosingNs);
+        }
+
+        static IMember? FindCarrierMember(IType type, string memberName)
+        {
+            static IMember? PickSingle(IEnumerable<IMember> members)
+            {
+                IMember? found = null;
+                foreach (var m in members)
+                {
+                    if (m is not (IField or IProperty)) continue;
+                    if (found is not null) return null;
+                    found = m;
+                }
+                return found;
+            }
+            return PickSingle(type.GetMembers(m => m.Name == memberName, GetMemberOptions.IgnoreInheritedMembers))
+                ?? PickSingle(type.GetMembers(m => m.Name == memberName));
+        }
+
         static IType? PrintedCarrierTypeArgument(MemberReferenceExpression reTarget, ICompilation? compilation, string enclosingNs)
         {
             if (compilation is null) return null;

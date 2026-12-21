@@ -2253,6 +2253,84 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void RepairErasedArguments_ResolvesActualCarrierMemberTypeAndGuardsUnsafeTarget()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var pairDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name.StartsWith("PairFixture"));
+        var stringType = compilation.FindType(KnownTypeCode.String);
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var pairInst = new ParameterizedType(pairDef, [stringType, intType]);
+
+        SyntaxTree BuildCall(string targetTypeName, string memberName, bool annotateCarrier, IType? carrierAnnotation = null)
+        {
+            var reTarget = new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret");
+            var carrierAst = CollectionType(
+                annotateCarrier ? "PairFixture" : "Il2CppStudio.Tests.PairFixture",
+                new PrimitiveType("string"),
+                new PrimitiveType("int"));
+            if (annotateCarrier)
+                carrierAst.AddAnnotation(new TypeResolveResult(carrierAnnotation ?? pairInst));
+            reTarget.TypeArguments.Add(carrierAst);
+            var reCall = new InvocationExpression(reTarget, new IdentifierExpression("raw"));
+            var memberAccess = new MemberReferenceExpression(reCall, memberName);
+            var asTarget = new MemberReferenceExpression(new IdentifierExpression(targetTypeName), "As");
+            asTarget.TypeArguments.Add(new PrimitiveType("object"));
+            asTarget.TypeArguments.Add(new PrimitiveType("object"));
+            var asCall = new InvocationExpression(asTarget, new DirectionExpression(FieldDirection.Ref, memberAccess));
+            var tree = Tree(new ExpressionStatement(new AssignmentExpression(asCall, new IdentifierExpression("v"))));
+            tree.Members.Add(new UsingDeclaration("Il2CppStudio.Tests"));
+            return tree;
+        }
+
+        // Concrete non-T0 member (Count: int) on PairFixture<string, int> must resolve to int, not string.
+        var countTree = BuildCall("Unsafe", "Count", annotateCarrier: true);
+        CompileFixups.RepairErasedArguments(countTree, compilation);
+        Assert.Contains("Unsafe.As<int, object>", Render(countTree));
+        Assert.DoesNotContain("Unsafe.As<string, object>", Render(countTree));
+
+        // Second type parameter member (Second: T2) on PairFixture<string, int> must resolve to int, not string.
+        var secondTree = BuildCall("Unsafe", "Second", annotateCarrier: true);
+        CompileFixups.RepairErasedArguments(secondTree, compilation);
+        Assert.Contains("Unsafe.As<int, object>", Render(secondTree));
+        Assert.DoesNotContain("Unsafe.As<string, object>", Render(secondTree));
+
+        // Open-definition annotation with printed <string, int> must still substitute T2 (index 1 -> int).
+        var openSecondTree = BuildCall("Unsafe", "Second", annotateCarrier: true, carrierAnnotation: pairDef);
+        CompileFixups.RepairErasedArguments(openSecondTree, compilation);
+        Assert.Contains("Unsafe.As<int, object>", Render(openSecondTree));
+        Assert.DoesNotContain("Unsafe.As<string, object>", Render(openSecondTree));
+
+        // Genuinely object-typed member (Obj: object) must NOT fall back to T0 (string).
+        var objTree = BuildCall("Unsafe", "Obj", annotateCarrier: true);
+        CompileFixups.RepairErasedArguments(objTree, compilation);
+        Assert.Contains("Unsafe.As<object, object>", Render(objTree));
+        Assert.DoesNotContain("Unsafe.As<string, object>", Render(objTree));
+
+        // Printed-only (unannotated) List<string>._size must resolve to int, not string.
+        var listReTarget = new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret");
+        var listAst = CollectionType("System.Collections.Generic.List", new PrimitiveType("string"));
+        listReTarget.TypeArguments.Add(listAst);
+        var listSize = new MemberReferenceExpression(new InvocationExpression(listReTarget, new IdentifierExpression("raw")), "_size");
+        var listAsTarget = new MemberReferenceExpression(new IdentifierExpression("Unsafe"), "As");
+        listAsTarget.TypeArguments.Add(new PrimitiveType("object"));
+        listAsTarget.TypeArguments.Add(new PrimitiveType("object"));
+        var listTree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new InvocationExpression(listAsTarget, new DirectionExpression(FieldDirection.Ref, listSize)),
+            new IdentifierExpression("v"))));
+        CompileFixups.RepairErasedArguments(listTree, compilation);
+        Assert.Contains("Unsafe.As<int, object>", Render(listTree));
+        Assert.DoesNotContain("Unsafe.As<string, object>", Render(listTree));
+
+        // Unrelated Helper.As<object, object>(...) must NOT be rewritten.
+        var helperTree = BuildCall("Helper", "Second", annotateCarrier: true);
+        CompileFixups.RepairErasedArguments(helperTree, compilation);
+        Assert.Contains("Helper.As<object, object>", Render(helperTree));
+        Assert.DoesNotContain("Helper.As<int, object>", Render(helperTree));
+    }
+
+    [Fact]
     public void RepairErasedArguments_RetargetsObjectOutLocalFromMethodParameter()
     {
         using var pe = new PEFile(typeof(ErasedArgumentsFixture).Assembly.Location);
@@ -4456,6 +4534,14 @@ internal class SingletonCaller<T> where T : struct { }
 internal interface AccessorFixture<T> where T : struct
 {
     ref T Value { get; }
+}
+
+internal sealed class PairFixture<T1, T2>
+{
+    public T1 First = default!;
+    public T2 Second = default!;
+    public int Count = 0;
+    public object Obj = null!;
 }
 
 internal class GenericConstraintBase { }

@@ -1800,7 +1800,7 @@ public static class CompileFixups
         _ => false,
     };
 
-    private static bool IsUnsafeTarget(Expression expr) => expr switch
+    internal static bool IsUnsafeTarget(Expression expr) => expr switch
     {
         TypeReferenceExpression { Type: SimpleType { TypeArguments.Count: 0, Identifier: var id } } => id.EndsWith("Unsafe", StringComparison.Ordinal),
         TypeReferenceExpression { Type: MemberType { TypeArguments.Count: 0, MemberName: var mn } } => mn.EndsWith("Unsafe", StringComparison.Ordinal),
