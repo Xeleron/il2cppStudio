@@ -294,7 +294,8 @@ public sealed class DecompilerService : IDisposable
             if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.Apply")) Transforms.CallBindingRepair.Apply(tree);
             // CompileFixups mints new member/type references (casts, enum sugar, restored receivers); the
             // qualification passes below and the late AmbiguousTypeQualification call in Finish qualify them.
-            if (Transforms.PassSwitch.IsEnabled("CompileFixups.Apply")) Transforms.CompileFixups.Apply(tree, in flags, IsVisibleInReference, compilation, _model);
+            if (Transforms.PassSwitch.IsEnabled("CompileFixups.Apply")) Transforms.CompileFixups.Apply(tree, in flags,
+                ReferenceDirectory is null ? null : IsVisibleInReference, compilation, _model);
             // A `value:` label can only come from a property setter the lifter resolved the call through (CS1739).
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.DropUnmatchedArgumentLabels")) Transforms.CompileFixups.DropUnmatchedArgumentLabels(tree);
             if (Transforms.PassSwitch.IsEnabled("SharedGenericRecovery.Apply")) Transforms.SharedGenericRecovery.Apply(tree, compilation);

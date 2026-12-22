@@ -49,7 +49,9 @@ internal sealed class PInvokeStubIndex(NativeSymbolizer sym)
                 if (md.Methods[i].GenericContainerIndex >= 0) continue;   // generic methods have no single body to read
                 var va = sym.Map.GetMethodVa(i);
                 if (va == 0) continue;
-                if (PInvokeStubReader.TryRead(reader, va, sym.Describe, out var resolverAddress) is not { } import) continue;
+                if (PInvokeStubReader.TryRead(reader, va, sym.Describe, out var resolverAddress,
+                        PInvokeStubReader.TailArgumentMask(md, sym.Registration, i, ArgumentLocations.Abi, out var stackArrays),
+                        stackArrays) is not { } import) continue;
                 if (_resolverVa == 0) _resolverVa = resolverAddress;
                 table.TryAdd((import.Module, import.EntryPoint), i);   // first method wins: stable across runs
             }

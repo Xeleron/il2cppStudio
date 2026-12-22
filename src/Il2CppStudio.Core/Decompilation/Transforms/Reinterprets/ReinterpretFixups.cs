@@ -12,6 +12,8 @@ namespace Il2CppStudio.Core.Decompilation.Transforms.Reinterprets;
 /// </summary>
 internal static class ReinterpretFixups
 {
+    private const string RuntimeUnsafeType = "System.Runtime.CompilerServices.Unsafe";
+
     private static bool IsReinterpretCall(Expression e) =>
         e is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } };
 
@@ -33,6 +35,61 @@ internal static class ReinterpretFixups
     public static void FoldEnums(SyntaxTree tree) => FoldReinterpretEnums(tree);
 
     public static void FoldZeroes(SyntaxTree tree) => FoldZeroReinterpretArguments(tree);
+
+    internal static void RewriteUnsafePointerCall(InvocationExpression call, Expression target, Expression argument,
+        ICompilation? compilation, Func<IMember, bool>? visibleInReference)
+    {
+        Expression anchor = call;
+        while (anchor.Parent is ParenthesizedExpression parens) anchor = parens;
+        if (argument is DirectionExpression { FieldDirection: FieldDirection.Ref }
+            && IsVoidPointerArgument(anchor) && IsRuntimeUnsafe(target)
+            && compilation is not null && CanCallRuntimeAsPointer(compilation, visibleInReference))
+            return;
+
+        while (anchor.Parent is CastExpression midCast && CompileFixups.IsNintAstType(midCast.Type))
+        {
+            Expression next = midCast;
+            while (next.Parent is ParenthesizedExpression parens) next = parens;
+            if (next.Parent is CastExpression outer && outer.Type is not ComposedType { PointerRank: > 0 })
+                anchor = next;
+            else
+                break;
+        }
+        var raw = argument is DirectionExpression direction ? direction.Expression.Detach() : argument.Detach();
+        if (anchor.Parent is CastExpression outerCast && outerCast.Type is not ComposedType { PointerRank: > 0 })
+            outerCast.ReplaceWith(NativeIntrinsicsAst.Reinterpret(outerCast.Type.Clone(), raw));
+        else
+            call.ReplaceWith(NativeIntrinsicsAst.Reinterpret(new SimpleType("nint"), raw));
+    }
+
+    private static bool IsVoidPointerArgument(Expression argument)
+    {
+        if (argument.Parent is NamedArgumentExpression named) argument = named;
+        if (argument.Parent is not InvocationExpression consumer || consumer.Target == argument
+            || consumer.Annotation<InvocationResolveResult>() is not { Member: IMethod method } binding
+            || binding is CSharpInvocationResolveResult { IsExtensionMethodInvocation: true }) return false;
+        return CompilePatterns.ArgumentParameter(consumer.Arguments, method.Parameters, argument) is
+            { ReferenceKind: ReferenceKind.None, Type: var type } && IsVoidPointer(type);
+    }
+
+    private static bool IsVoidPointer(IType type) =>
+        type is PointerType pointer && pointer.ElementType.IsKnownType(KnownTypeCode.Void);
+
+    private static bool CanCallRuntimeAsPointer(ICompilation compilation, Func<IMember, bool>? visibleInReference) =>
+        compilation.FindType(new FullTypeName(RuntimeUnsafeType))
+            .GetMethods(method => method is { Name: "AsPointer", IsStatic: true, TypeParameters.Count: 1, Parameters.Count: 1 }
+                && method.Parameters[0].ReferenceKind is ReferenceKind.Ref or ReferenceKind.RefReadOnly
+                && IsVoidPointer(method.ReturnType))
+            .Any(method => visibleInReference?.Invoke(method) != false);
+
+    private static bool IsRuntimeUnsafe(Expression target) =>
+        target.Annotation<TypeResolveResult>() is { } resolved
+            ? resolved.Type.FullName == RuntimeUnsafeType
+            : target is TypeReferenceExpression { Type: MemberType
+                { MemberName: "Unsafe", Target: MemberType
+                    { MemberName: "CompilerServices", Target: MemberType
+                        { MemberName: "Runtime", Target: SimpleType { Identifier: "System" }
+                            or MemberType { MemberName: "System", IsDoubleColon: true, Target: SimpleType { Identifier: "global" } } } } } };
 
     /// <summary>
     /// <c>NativeIntrinsics.Reinterpret&lt;T&gt;(object)</c> takes the value itself, so an address taken only to satisfy that
@@ -287,12 +344,33 @@ internal static class ReinterpretFixups
         {
             if (inv.Parent is null || !IsReinterpretCall(inv) || inv.Arguments.Count != 1) continue;
             if (inv.Target is not MemberReferenceExpression { TypeArguments.Count: 1 } target) continue;
-            if (target.TypeArguments.First() is not PrimitiveType { Keyword: "sbyte" or "byte" or "short" or "ushort" or "int" or "uint" or "long" or "ulong" or "nint" or "nuint" } targetType) continue;
+            if (target.TypeArguments.First() is not PrimitiveType targetType) continue;
             if (inv.Parent is DirectionExpression or PointerReferenceExpression) continue;
+            // Nested same-width fold, piggybacking this existing collect loop (no new scan/pass):
+            // Reinterpret<uint>(Reinterpret<int>(x)) — the inner placeholder already produced the
+            // same-width integral bits; the outer conversion is a plain modulo-2^n cast (IL conv.u4/
+            // conv.i4 never throw), so it needs no second placeholder. Only equal-width integral pairs
+            // fold (int/uint, long/ulong, short/ushort, sbyte/byte); pointer-sized and float types are
+            // bitcasts, not conversions. The inner call is reused verbatim, so its argument is still
+            // evaluated exactly once.
+            if (UnwrapParens(inv.Arguments.Single()) is InvocationExpression inner
+                && IsReinterpretCall(inner) && inner.Arguments.Count == 1
+                && inner.Target is MemberReferenceExpression { TypeArguments.Count: 1 } innerTarget
+                && innerTarget.TypeArguments.First() is PrimitiveType innerType
+                && SameWidthIntegralPair(targetType.Keyword, innerType.Keyword))
+            {
+                inv.ReplaceWith(new UncheckedExpression(new CastExpression(targetType.Clone(), inner.Detach())));
+                continue;
+            }
+            if (targetType.Keyword is not ("sbyte" or "byte" or "short" or "ushort" or "int" or "uint" or "long" or "ulong" or "nint" or "nuint")) continue;
             if (EnumTypeOf(inv.Arguments.Single()) is null) continue;
             inv.ReplaceWith(new CastExpression(targetType.Clone(), inv.Arguments.Single().Detach()));
         }
     }
+
+    private static bool SameWidthIntegralPair(string outer, string inner) => (outer, inner) is
+        ("uint", "int") or ("int", "uint") or ("ulong", "long") or ("long", "ulong")
+        or ("ushort", "short") or ("short", "ushort") or ("byte", "sbyte") or ("sbyte", "byte");
 
     /// <summary>
     /// <c>Reinterpret&lt;T&gt;(0)</c> is a bitcast of an all-zero value, which is <c>default(T)</c> for every T: null for a

@@ -85,13 +85,13 @@ public sealed class BlockGraph
 
     private void BuildFlowAndLiveness()
     {
-        BuildBlocks();
+        var hasUnresolvedIndirectBranch = BuildBlocks();
         MarkTraps();
-        if (_elideColdGuards)
-            PruneUnreachableColdBlocks();
         foreach (var b in Blocks)
             foreach (var s in b.Successors.Distinct())
                 s.Predecessors.Add(b);
+        if (_elideColdGuards)
+            PruneUnreachableColdBlocks(skipAlignmentNops: !hasUnresolvedIndirectBranch);
         ComputeLiveness();
     }
 
@@ -660,7 +660,7 @@ public sealed class BlockGraph
         if (movzxIdx >= 0) Elided.Add(movzxIdx);
     }
 
-    private void BuildBlocks()
+    private bool BuildBlocks()
     {
         // Branches to trap blocks (call ThrowHelper; int3, optionally with Win32 `push`) are NullCheck / bounds
         // checks: they do not split blocks, so symbolic state flows straight through the guarded code.
@@ -713,6 +713,7 @@ public sealed class BlockGraph
             _blockAt[b.Va] = b;
         }
 
+        var hasUnresolvedIndirectBranch = false;
         foreach (var b in Blocks)
         {
             var last = LastLive(b);
@@ -734,13 +735,17 @@ public sealed class BlockGraph
                     if (jt.DefaultTargetVa != 0 && _blockAt.TryGetValue(jt.DefaultTargetVa, out var db) && !b.Successors.Contains(db))
                         b.Successors.Add(db);
                     break;
-                case FlowControl.Return or FlowControl.Interrupt or FlowControl.IndirectBranch:
+                case FlowControl.IndirectBranch:
+                    hasUnresolvedIndirectBranch = true;
+                    break;
+                case FlowControl.Return or FlowControl.Interrupt:
                     break;
                 default:
                     AddFallthrough(b);
                     break;
             }
         }
+        return hasUnresolvedIndirectBranch;
     }
 
     private void AddFallthrough(NativeBlock b)
@@ -804,7 +809,7 @@ public sealed class BlockGraph
         }
     }
 
-    private void PruneUnreachableColdBlocks()
+    private void PruneUnreachableColdBlocks(bool skipAlignmentNops)
     {
         if (Blocks.Count == 0) return;
         var reachable = new HashSet<NativeBlock> { Blocks[0] };
@@ -819,8 +824,12 @@ public sealed class BlockGraph
         foreach (var b in Blocks)
         {
             if (reachable.Contains(b)) continue;
-            if (LastLive(b) < 0 || _elidedColdStarts.Contains(b.Start))
+            if (LastLive(b) < 0 || _elidedColdStarts.Contains(b.Start)
+                || (skipAlignmentNops && b.Predecessors.Count == 0 && b.End == b.Start + 1
+                    && Instructions[b.Start].Mnemonic == Mnemonic.Nop))
             {
+                foreach (var successor in b.Successors)
+                    successor.Predecessors.Remove(b);
                 b.Successors.Clear();
                 b.IsPadding = true;
             }

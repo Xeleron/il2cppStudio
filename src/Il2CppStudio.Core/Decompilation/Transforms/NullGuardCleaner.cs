@@ -201,6 +201,8 @@ public static class NullGuardCleaner
         _ => false,
     };
 
+    internal static bool IsNullCheckPublic(Expression cond, bool expectNotNull) => IsNullCheck(cond, expectNotNull);
+
     private static bool IsNullCheck(Expression cond, bool expectNotNull)
     {
         cond = Unparen(cond);

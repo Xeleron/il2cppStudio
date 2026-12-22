@@ -44,7 +44,7 @@ public sealed class BlockLifter(
         && helperKind(ins.NearBranchTarget) is Runtime.RuntimeHelperKind.WriteBarrier or Runtime.RuntimeHelperKind.MetadataInit
             or Runtime.RuntimeHelperKind.ObjectNew or Runtime.RuntimeHelperKind.ArrayNew or Runtime.RuntimeHelperKind.Box or Runtime.RuntimeHelperKind.Cast
             or Runtime.RuntimeHelperKind.Unbox or Runtime.RuntimeHelperKind.InterfaceLookup or Runtime.RuntimeHelperKind.ScopeCleanup
-            or Runtime.RuntimeHelperKind.Win64StackProbe;
+            or Runtime.RuntimeHelperKind.Win64StackProbe or Runtime.RuntimeHelperKind.NullCheck;
 
     /// <summary>True when the call's result is null-tested right away (`test rax,rax`) — isinst rather than castclass.</summary>
     private bool NextTestsRax(NativeBlock block, int i)
@@ -168,7 +168,8 @@ public sealed class BlockLifter(
                     return true;
                 case FlowControl.IndirectBranch when graph.IsRegisterTailCandidate(i) && regs.RspDelta == 0
                     && (calls.TryEmitDelegateInvocation(ctx, ins, (r, _) => regs.Get(r), tailReturnType: returns.ReturnType)
-                        || calls.TryEmitRgctxTailCall(ctx, ins, returns.ReturnType)):
+                        || calls.TryEmitRgctxTailCall(ctx, ins, returns.ReturnType)
+                        || calls.TryEmitInlinedPInvokeTail(ctx, ins, returns.ReturnType)):
                     returns.Emit(ctx);
                     return true;
                 case FlowControl.Interrupt:

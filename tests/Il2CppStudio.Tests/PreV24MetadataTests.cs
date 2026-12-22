@@ -14,9 +14,11 @@ using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.IO;
 using Il2CppStudio.Core.Lifting;
+using Il2CppStudio.Core.Lifting.Runtime;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Registration;
 using Il2CppStudio.Core.Workspace;
+using BindingFlags = System.Reflection.BindingFlags;
 using Decoder = Iced.Intel.Decoder;
 
 namespace Il2CppStudio.Tests;
@@ -290,6 +292,114 @@ public sealed class PreV24MetadataTests
         Assert.Same(stubs.GetFieldDef(0), field.Field);
         Assert.Same(aggregate, field.Instance);
         Assert.Same(aggregate, reader.Read(wide, 1));
+    }
+
+    [Theory]
+    [InlineData(29, "488B81B8000000C3", "488B8198000000C3")]
+    [InlineData(108, "488B8198000000C3", "488B81B8000000C3")]
+    public void StaticFieldsHelperClassifiesAndEmitsWithTheSameVersionLayout(int major, string expectedBody, string wrongBody)
+    {
+        var version = new MetadataVersion(major);
+        var metadata = new byte[MetadataHeader.SizeFor(version)];
+        BinaryPrimitives.WriteUInt32LittleEndian(metadata, MetadataHeader.ExpectedSanity);
+        BinaryPrimitives.WriteInt32LittleEndian(metadata.AsSpan(4), major);
+        var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+        using var md = GlobalMetadata.Load(VirtualFileBuffer.FromArray("global-metadata.dat", metadata), sink);
+        Assert.Equal(major, md.Version.Major);
+        var model = MetadataModel.Build(md, sink);
+        var names = new TypeNameService(md, model, null);
+        var module = new ModuleDefinition("LayoutFixture", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var memory = new MemoryResolver(md, model, null!, names, null!, module, [], pointerSize: 8);
+
+        static Instruction[] DecodeBody(string hex)
+        {
+            var decoder = Decoder.Create(64, new ByteArrayCodeReader(Convert.FromHexString(hex)));
+            return [decoder.Decode(), decoder.Decode()];
+        }
+
+        var offset = MemoryResolver.StaticFieldsOffsetFor(8, major);
+        Assert.True(RuntimeHelperMap.IsStaticFieldsLoadInstructions(DecodeBody(expectedBody), offset));
+        Assert.False(RuntimeHelperMap.IsStaticFieldsLoadInstructions(DecodeBody(wrongBody), offset));
+
+        const ulong helper = 0x1000;
+        var map = new RuntimeHelperMap();
+        typeof(RuntimeHelperMap).GetMethod("Add", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(map, [helper, RuntimeHelperKind.StaticFieldsLoad, "fixture", 2]);
+        var body = new CilMethodBody();
+        var registers = new RegisterTracker(body, module.CorLibTypeFactory);
+        var emitter = new RuntimeHelperEmitter(map, null!, module, registers, null!, mem: memory);
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            registers.Set(Register.RCX, new MarkerExpr(MarkerKind.TypeInfo, 0, "TypeInfo"));
+            var context = new EmitContext(body.Instructions, module, StubAssemblyBuilder.CreateIntrinsics(module));
+            Assert.Equal(HelperOutcome.Handled, emitter.Emit(context, helper, resultNullTested: false));
+            var fields = Assert.IsType<MarkerExpr>(registers.Get(Register.RAX));
+            Assert.Equal(MarkerKind.StaticFields, fields.Marker);
+            Assert.Equal(0, fields.Index);
+            Assert.Empty(body.Instructions);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData(0x08u, 0x12, Il2CppTypeEnum.U2, 0, true)]
+    [InlineData(0x08u, 0x14, Il2CppTypeEnum.U2, 0, false)]
+    [InlineData(0x10u, 0x11, Il2CppTypeEnum.U2, 0, false)]
+    [InlineData(0x08u, 0x12, Il2CppTypeEnum.I2, 0, false)]
+    [InlineData(0x08u, -1, Il2CppTypeEnum.U2, 0, false)]
+    [InlineData(0x08u, 0x12, Il2CppTypeEnum.U2, 1, false)]
+    public void DwordLoadCombinesOnlyAnExactPairOfUnsignedWordFields(uint flags, int secondOffset, Il2CppTypeEnum secondType,
+        int displacement, bool expectPair)
+    {
+        var metadata = BuildSyntheticMetadata(new MetadataVersion(23), out _, secondField: true);
+        var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+        using var md = GlobalMetadata.Load(VirtualFileBuffer.FromArray("global-metadata.dat", metadata), sink);
+        md.TypeDefinitions[0] = md.TypeDefinitions[0] with { Flags = flags, Bitfield = 1 };
+        var model = MetadataModel.Build(md, sink);
+        using var image = BuildSyntheticBinary(md, true, true, out _, out _, out _, 0x10, Il2CppTypeEnum.U2,
+            secondFieldOffset: secondOffset, secondFieldType: secondType);
+        var registration = Il2CppRegistration.Load(image, md, sink);
+        Assert.True(registration.IsComplete);
+        var names = new TypeNameService(md, model, registration);
+        var stubs = new StubAssemblyBuilder(md, model, registration, names, sink);
+        var module = stubs.GetModule(0).Module;
+        var memory = new MemoryResolver(md, model, registration, names, stubs, module, MemoryResolver.BuildTypeIndex(model))
+        {
+            RecoverStructMemory = true,
+        };
+        var body = new CilMethodBody();
+        var registers = new RegisterTracker(body, module.CorLibTypeFactory);
+        var owner = new LocalExpr(registers.NewLocal(stubs.GetTypeDef(0)!.ToTypeSignature(true)));
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var value = memory.Load(new AddressExpr(owner), null, 1, displacement, 4);
+            if (!expectPair)
+            {
+                Assert.False(value is BinaryExpr { Op.Code: CilCode.Or });
+                return;
+            }
+
+            var packed = Assert.IsType<BinaryExpr>(value);
+            Assert.Equal(ValueKind.I4, packed.Kind);
+            Assert.Equal(CilCode.Or, packed.Op.Code);
+            Assert.Same(stubs.GetFieldDef(0), Assert.IsType<FieldExpr>(packed.Left).Field);
+            var shifted = Assert.IsType<BinaryExpr>(packed.Right);
+            Assert.Equal(CilCode.Shl, shifted.Op.Code);
+            Assert.Same(stubs.GetFieldDef(1), Assert.IsType<FieldExpr>(shifted.Left).Field);
+            Assert.Equal(16, Assert.IsType<ConstExpr>(shifted.Right).Value);
+            Assert.Same(stubs.GetFieldDef(0), Assert.IsType<FieldExpr>(memory.Load(new AddressExpr(owner), null, 1, 0, 2)).Field);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
     }
 
     [Theory]
@@ -975,7 +1085,8 @@ public sealed class PreV24MetadataTests
         out ulong expectedUsageGlobalVa,
         int fieldOffset = 0x18,
         Il2CppTypeEnum fieldType = Il2CppTypeEnum.Class,
-        int? secondFieldOffset = null)
+        int? secondFieldOffset = null,
+        Il2CppTypeEnum secondFieldType = Il2CppTypeEnum.I4)
     {
         var ptrSize = is64Bit ? 8 : 4;
         const ulong imageBase = 0x100000;
@@ -1016,7 +1127,7 @@ public sealed class PreV24MetadataTests
         if (secondFieldOffset.HasValue)
         {
             var typeOffset = Alloc(ptrSize + 8);
-            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(typeOffset + ptrSize, 4), (uint)Il2CppTypeEnum.I4 << 16);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(typeOffset + ptrSize, 4), (uint)secondFieldType << 16);
             WritePtr(typesArrOff + ptrSize, imageBase + (ulong)typeOffset);
         }
 

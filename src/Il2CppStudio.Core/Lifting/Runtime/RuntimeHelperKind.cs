@@ -29,6 +29,13 @@ public enum RuntimeHelperKind
     MetadataInit,
     /// <summary>il2cpp_runtime_class_init(Il2CppClass*) — static constructor trigger; implicit in CIL.</summary>
     ClassInit,
+    /// <summary><c>mov rax,[rcx+static_fields]</c> getter: returns the TypeInfo's static-fields block for the
+    /// klass passed in rcx (proven body: one load + ret). Distinct from MetadataInit — the RCX is a klass
+    /// pointer, not a metadata-usage pointer, and RAX must become the static_fields marker so downstream
+    /// field loads resolve to static fields instead of degrading through <c>->klass</c>/vtable markers.</summary>
+    StaticFieldsLoad,
+    /// <summary>Checked inline-add thunk <c>lea eax,[rcx+rdx]; ret</c> — 32-bit add of the first two args.</summary>
+    CheckedAdd,
     /// <summary>il2cpp_object_unbox(Il2CppObject*) — returns pointer to boxed value data at obj+0x10.</summary>
     Unbox,
     /// <summary>GetInterfaceInvokeDataFromVTableSlowPath(obj, iface, slot) — resolves VirtualInvokeData* for interface dispatch.</summary>
@@ -45,6 +52,12 @@ public enum RuntimeHelperKind
     ArrayElementStore,
     /// <summary>Out-of-line Win32 <c>VirtFuncInvoker/VirtActionInvoker(slot, obj, …)</c> virtual dispatch thunk.</summary>
     VirtSlotCall,
+    /// <summary>Win64 virtual-slot tail thunk: receiver in rdx→rcx, slot either passed in rcx
+    /// (<c>movzx edx,cx; add rdx,rdx; mov rax,[r9]; mov r8,[rax+rdx*8+vtable]; jmp r8</c>) or baked in as a
+    /// fixed displacement (<c>mov rcx,rdx; mov rdx,[rdx]; mov rax,[rdx+disp]; jmp rax</c>). The register
+    /// layout at the call site is (slot, receiver) or (receiver) respectively, and the tail jump passes
+    /// the remaining caller registers (MethodInfo in rdx after the shuffle) through unchanged.</summary>
+    VirtSlotTailCall,
     /// <summary>Out-of-line Win32 <c>InterfaceFuncInvoker/InterfaceActionInvoker(slot, iface, obj, …)</c> interface dispatch thunk.</summary>
     IfaceSlotCall,
     /// <summary>
@@ -68,6 +81,13 @@ public enum RuntimeHelperKind
     ResolveInternalCall,
     /// <summary>A two-argument wrapper around <c>memset(dst, 0, byteCount)</c>.</summary>
     MemZeroThunk,
+    /// <summary>
+    /// Null-check gate: <c>if (arg == null) ThrowNullRef(); return;</c> — no return value of its own; the checked
+    /// value stays in its register. The following non-null dereference performs the same check in CIL, but the
+    /// argument itself must still be evaluated (it may have side effects), so this is not a free elision.
+    /// </summary>
+    NullCheck,
+    ArrayElementStoreByte,
 }
 
 /// <summary>Classification of one helper address with the evidence used (logged for verification).</summary>

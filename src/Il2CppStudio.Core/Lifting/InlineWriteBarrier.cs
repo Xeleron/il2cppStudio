@@ -55,7 +55,18 @@ internal static class InlineWriteBarrier
             var address = instructions[cursor];
             if (address is { Mnemonic: Mnemonic.Lea, Op1Kind: OpKind.Memory, IsIPRelativeMemoryOperand: false }
                 && VolatileScratch(address.Op0Register)
+                && (tableBaseInSetup == Register.None || address.MemoryBase != tableBaseInSetup && address.MemoryIndex != tableBaseInSetup)
                 && HasMatchingGuardStore(instructions, guard.Start, cmpIndex, branchIndex, address))
+            {
+                bit = address.Op0Register;
+                cursor++;
+            }
+            else if (address is { Mnemonic: Mnemonic.Add, Op0Kind: OpKind.Register, Op1Kind: OpKind.Immediate8to64 or OpKind.Immediate32to64 }
+                && address.Op0Register.IsGPR64()
+                && (NonvolatileBase(address.Op0Register) || VolatileScratch(address.Op0Register))
+                && address.Op0Register != tableBaseInSetup
+                && HasMatchingGuardStore(instructions, guard.Start, cmpIndex, branchIndex, address.Op0Register,
+                    Register.None, 1, address.GetImmediate(1)))
             {
                 bit = address.Op0Register;
                 cursor++;
@@ -67,6 +78,17 @@ internal static class InlineWriteBarrier
             {
                 bit = movBit.Op0Register;
                 cursor++;
+            }
+            else if (address is { Mnemonic: Mnemonic.Shr, Op0Kind: OpKind.Register, Op1Kind: OpKind.Immediate8 }
+                && NonvolatileBase(address.Op0Register) && address.Op0Register != tableBaseInSetup
+                && address.GetImmediate(1) == 12
+                && HasMatchingGuardStore(instructions, guard.Start, cmpIndex, branchIndex, address.Op0Register,
+                    Register.None, 1, 0))
+            {
+                // In-place field address: the guard already held the field address in a nonvolatile register
+                // (`lea rdi,[rbx+80h]; cmp [rdi],rbp; ...; mov [rdi],rbp`), so the barrier shifts that register
+                // directly instead of recomputing the address in a scratch register.
+                bit = address.Op0Register;
             }
             else if (TryMatchStaticFieldAddressReload(instructions, setup.End, guard.Start, cmpIndex, branchIndex,
                 ref cursor, TryConsumeInterleavedTableBase, out var sfBit, out var sfTmp))
@@ -93,14 +115,18 @@ internal static class InlineWriteBarrier
             TryConsumeInterleavedTableBase();
             if (cursor >= setup.End || !Immediate(instructions[cursor++], Mnemonic.Shr, word, 6)) continue;
             TryConsumeInterleavedTableBase();
-            if (cursor >= setup.End || !Immediate(instructions[cursor++], Mnemonic.And, Low32(bit), 63)) continue;
-            TryConsumeInterleavedTableBase();
+            var bitMasked = cursor < setup.End && Immediate(instructions[cursor], Mnemonic.And, Low32(bit), 63);
+            if (bitMasked)
+            {
+                cursor++;
+                TryConsumeInterleavedTableBase();
+            }
 
             Register ptrReg = Register.None;
             Instruction prefetch;
             ulong cardTableAddr;
             int retryIndex;
-            if (cursor < setup.End && instructions[cursor].Mnemonic == Mnemonic.Prefetchw)
+            if (bitMasked && cursor < setup.End && instructions[cursor].Mnemonic == Mnemonic.Prefetchw)
             {
                 // Variant A: prefetchw [baseReg + word*8 (+ disp)] where baseReg resolves to a RIP-relative address
                 // (ImageBase or a writable card-table global).
@@ -117,29 +143,44 @@ internal static class InlineWriteBarrier
                 cardTableAddr = unchecked(baseAddr + prefetch.MemoryDisplacement64);
                 retryIndex = cursor + 1;
             }
-            else if (cursor + 1 < setup.End
+            else if (cursor < setup.End
                 && instructions[cursor] is { Mnemonic: Mnemonic.Lea, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory, MemoryIndexScale: 8, IsIPRelativeMemoryOperand: false } leaPtr
                 && leaPtr.SegmentPrefix == Register.None
                 && leaPtr.MemoryIndex == word
                 && WordScratch(leaPtr.Op0Register)
-                && leaPtr.Op0Register != bit
-                && NonvolatileOrScratchBase(leaPtr.MemoryBase)
-                && instructions[cursor + 1].Mnemonic == Mnemonic.Prefetchw)
+                && leaPtr.Op0Register != bit)
             {
                 // Variant B (MSVC): lea ptr, [tableBase + word*8 (+ disp1)]; prefetchw [ptr + disp2]
                 ptrReg = leaPtr.Op0Register;
-                prefetch = instructions[cursor + 1];
-                if (prefetch is not { Op0Kind: OpKind.Memory, MemoryIndex: Register.None }
+                var baseReg = leaPtr.MemoryBase;
+                cursor++;
+                if (baseReg == Register.None)
+                {
+                    if (cursor >= setup.End || instructions[cursor] is not
+                        { Mnemonic: Mnemonic.Add, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register } addBase
+                        || addBase.Op0Register != ptrReg || addBase.Op1Register == ptrReg
+                        || (!NonvolatileBase(addBase.Op1Register) && addBase.Op1Register != tableBaseInSetup))
+                        continue;
+                    baseReg = addBase.Op1Register;
+                    cursor++;
+                }
+                if (!NonvolatileOrScratchBase(baseReg) || baseReg == bit || baseReg == word || baseReg == tempInSetup)
+                    continue;
+                if (!bitMasked && (cursor >= setup.End || !Immediate(instructions[cursor++], Mnemonic.And, Low32(bit), 63)))
+                    continue;
+                if (cursor >= setup.End) continue;
+                prefetch = instructions[cursor];
+                if (prefetch is not { Mnemonic: Mnemonic.Prefetchw, Op0Kind: OpKind.Memory, MemoryIndex: Register.None }
                     || prefetch.SegmentPrefix != Register.None
                     || prefetch.MemoryBase != ptrReg)
                     continue;
                 ulong baseAddr;
-                if (tableBaseInSetup != Register.None && leaPtr.MemoryBase == tableBaseInSetup)
+                if (tableBaseInSetup != Register.None && baseReg == tableBaseInSetup)
                     baseAddr = tableBaseAddr;
-                else if (!TryResolveRipBase(graph, guard, branchIndex, leaPtr.MemoryBase, out baseAddr))
+                else if (!TryResolveRipBase(graph, guard, branchIndex, baseReg, out baseAddr))
                     continue;
                 cardTableAddr = unchecked(baseAddr + leaPtr.MemoryDisplacement64 + prefetch.MemoryDisplacement64);
-                retryIndex = cursor + 2;
+                retryIndex = cursor + 1;
             }
             else
             {
@@ -223,6 +264,16 @@ internal static class InlineWriteBarrier
                 flagAddr = ins.IPRelativeMemoryAddress;
                 return i;
             }
+            if (ins is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, MemorySize: MemorySize.UInt32,
+                    IsIPRelativeMemoryOperand: true, SegmentPrefix: Register.None, Op1Kind: OpKind.Register }
+                && ins.Op1Register is var zeroRegister && zeroRegister.IsGPR32()
+                && TryResolveRegisterDefinition(graph, guard, i, zeroRegister,
+                    definition => Registers(definition, Mnemonic.Xor, zeroRegister, zeroRegister)
+                        ? 0UL : null, out _))
+            {
+                flagAddr = ins.IPRelativeMemoryAddress;
+                return i;
+            }
             if (ins is { Mnemonic: Mnemonic.Test, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
                 && ins.Op0Register == ins.Op1Register && ins.Op0Register.IsGPR32()
                 && TryResolveRipFlagLoad(graph, guard, i, ins.Op0Register, reader, out var resolvedAddr))
@@ -244,41 +295,42 @@ internal static class InlineWriteBarrier
         && ins.IPRelativeMemoryAddress == flagAddr;
 
     private static bool TryResolveRipFlagLoad(BlockGraph graph, NativeBlock startBlock, int beforeIndex,
-        Register reg32, VirtualReader reader, out ulong flagAddr)
+        Register reg32, VirtualReader reader, out ulong flagAddr) =>
+        TryResolveRegisterDefinition(graph, startBlock, beforeIndex, reg32,
+            ins => IsRipFlagLoad(ins, reg32, ins.IPRelativeMemoryAddress) && reader.IsWritableData(ins.IPRelativeMemoryAddress)
+                ? ins.IPRelativeMemoryAddress : null, out flagAddr);
+
+    private static bool TryResolveRegisterDefinition(BlockGraph graph, NativeBlock startBlock, int beforeIndex,
+        Register register, Func<Instruction, ulong?> resolve, out ulong value)
     {
-        flagAddr = 0;
-        var fullReg = reg32.GetFullRegister();
+        value = 0;
+        var fullReg = register.GetFullRegister();
         var pending = new Stack<(NativeBlock Block, int Limit)>();
-        var visited = new HashSet<NativeBlock>();
+        var visited = new HashSet<(NativeBlock, int)>();
         var factory = new InstructionInfoFactory();
         var found = false;
         pending.Push((startBlock, beforeIndex));
         while (pending.TryPop(out var item))
         {
             var (block, limit) = item;
-            if (!visited.Add(block)) continue;
+            if (!visited.Add(item)) continue;
             if (visited.Count > 64) return false;
             var defined = false;
             for (var index = Math.Min(block.End, limit) - 1; index >= block.Start; index--)
             {
                 if (graph.Elided.Contains(index)) continue;
                 var ins = graph.Instructions[index];
-                foreach (var use in factory.GetInfo(ins).GetUsedRegisters())
+                if (!NonvolatileBase(fullReg) && ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                    return false;
+                if (WritesRegister(factory, ins, fullReg))
                 {
-                    if (use.Register.GetFullRegister() != fullReg || use.Access is not
-                        (OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)) continue;
-                    if (ins is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory,
-                            MemorySize: MemorySize.UInt32, IsIPRelativeMemoryOperand: true, SegmentPrefix: Register.None }
-                        || ins.Op0Register != reg32)
-                        return false;
-                    var addr = ins.IPRelativeMemoryAddress;
-                    if (!reader.IsWritableData(addr)) return false;
-                    if (!found) { flagAddr = addr; found = true; }
-                    else if (flagAddr != addr) return false;
+                    if (resolve(ins) is not { } resolved) return false;
+                    if (found && value != resolved) return false;
+                    value = resolved;
+                    found = true;
                     defined = true;
                     break;
                 }
-                if (defined) break;
             }
             if (defined) continue;
             if (block.Start == 0 || block.Predecessors.Count == 0) return false;
@@ -408,17 +460,37 @@ internal static class InlineWriteBarrier
     }
 
     private static bool HasMatchingGuardStore(IReadOnlyList<Instruction> instructions, int blockStart, int cmpIndex, int branchIndex, Instruction address)
+        => address.SegmentPrefix == Register.None && HasMatchingGuardStore(instructions, blockStart, cmpIndex,
+            branchIndex, address.MemoryBase, address.MemoryIndex, address.MemoryIndexScale, address.MemoryDisplacement64);
+
+    private static bool HasMatchingGuardStore(IReadOnlyList<Instruction> instructions, int blockStart, int cmpIndex,
+        int branchIndex, Register memoryBase, Register memoryIndex, int scale, ulong displacement)
     {
         var min = Math.Max(blockStart, cmpIndex - 4);
+        var factory = new InstructionInfoFactory();
         for (var i = branchIndex - 1; i >= min; i--)
         {
             if (i == cmpIndex) continue;
             var ins = instructions[i];
             if (ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Memory, MemorySize: MemorySize.UInt64,
-                    Op1Kind: OpKind.Register or OpKind.Immediate8to64 or OpKind.Immediate32to64 }
-                && SameAddress(address, ins))
+                    SegmentPrefix: Register.None, Op1Kind: OpKind.Register or OpKind.Immediate8to64 or OpKind.Immediate32to64 }
+                && ins.MemoryBase == memoryBase && ins.MemoryIndex == memoryIndex && ins.MemoryIndexScale == scale
+                && ins.MemoryDisplacement64 == displacement)
                 return true;
+            if (ins.FlowControl != FlowControl.Next || WritesRegister(factory, ins, memoryBase)
+                || WritesRegister(factory, ins, memoryIndex))
+                return false;
         }
+        return false;
+    }
+
+    private static bool WritesRegister(InstructionInfoFactory factory, in Instruction ins, Register register)
+    {
+        if (register == Register.None) return false;
+        foreach (var use in factory.GetInfo(ins).GetUsedRegisters())
+            if (use.Register.GetFullRegister() == register && use.Access is
+                OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)
+                return true;
         return false;
     }
 
@@ -494,41 +566,8 @@ internal static class InlineWriteBarrier
         }
     }
 
-    private static bool TryResolveRipBase(BlockGraph graph, NativeBlock startBlock, int beforeIndex, Register register, out ulong baseAddr)
-    {
-        baseAddr = 0;
-        var pending = new Stack<(NativeBlock Block, int Limit)>();
-        var visited = new HashSet<NativeBlock>();
-        var factory = new InstructionInfoFactory();
-        var found = false;
-        pending.Push((startBlock, beforeIndex));
-        while (pending.TryPop(out var item))
-        {
-            var (block, limit) = item;
-            if (!visited.Add(block)) continue;
-            if (visited.Count > 64) return false;
-            var defined = false;
-            for (var index = Math.Min(block.End, limit) - 1; index >= block.Start; index--)
-            {
-                var ins = graph.Instructions[index];
-                foreach (var use in factory.GetInfo(ins).GetUsedRegisters())
-                {
-                    if (use.Register.GetFullRegister() != register || use.Access is not
-                        (OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)) continue;
-                    if (ins is not { Mnemonic: Mnemonic.Lea, Op0Register: var dst, IsIPRelativeMemoryOperand: true }
-                        || dst != register) return false;
-                    var addr = ins.IPRelativeMemoryAddress;
-                    if (!found) { baseAddr = addr; found = true; }
-                    else if (baseAddr != addr) return false;
-                    defined = true;
-                    break;
-                }
-                if (defined) break;
-            }
-            if (defined) continue;
-            if (block.Start == 0 || block.Predecessors.Count == 0) return false;
-            foreach (var pred in block.Predecessors) pending.Push((pred, pred.End));
-        }
-        return found;
-    }
+    private static bool TryResolveRipBase(BlockGraph graph, NativeBlock startBlock, int beforeIndex, Register register, out ulong baseAddr) =>
+        TryResolveRegisterDefinition(graph, startBlock, beforeIndex, register,
+            ins => ins is { Mnemonic: Mnemonic.Lea, IsIPRelativeMemoryOperand: true, SegmentPrefix: Register.None }
+                && ins.Op0Register == register ? ins.IPRelativeMemoryAddress : null, out baseAddr);
 }

@@ -3,6 +3,7 @@ using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
 using Il2CppStudio.Core.Registration;
+using ElementType = AsmResolver.PE.DotNet.Metadata.Tables.ElementType;
 
 namespace Il2CppStudio.Core.Lifting.Runtime;
 
@@ -29,19 +30,79 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
         {
             case RuntimeHelperKind.Win64StackProbe:
                 return HelperOutcome.Handled;
+            case RuntimeHelperKind.NullCheck:
+                // Proven body: `test rcx,rcx; je trap; ret`, trap = a ThrowHelper-style never-return
+                // chain ending in il2cpp_raise_exception. Registers are preserved on the
+                // success path (only rsp is adjusted and restored), so no volatile clobber applies.
+                // Audit (correctness over count): emit+pop alone silently deletes the NRE when the
+                // following use is not a CIL dereference (opaque call/store/return) — proven at sites
+                // where the next use is an opaque virtual-dispatch thunk call.
+                // But an unconditional explicit `if (x==0) throw null` for every site degrades the
+                // already-noisy opaque sites into dozens of new `throw null` locals with no fidelity
+                // gain vs the original managed code, which has no such checks.
+                // Compromise that is both correct and clean: elide only when the checked value provably
+                // cannot be null here (non-zero constant) or is a plain local/arg/field load whose
+                // following lifted dereference/call re-checks it in CIL; otherwise decline to the
+                // visible opaque call (honest residue) rather than fabricate a throw.
+                // A non-zero constant can never take the trap path, so evaluating it is dead.
+                if (rcx is ConstExpr { Value: not 0 })
+                    return HelperOutcome.Handled;
+                if (!TryEmitNullCheck(ctx, rcx))
+                {
+                    Handled--;
+                    return HelperOutcome.NotHandled;
+                }
+                return HelperOutcome.Handled;
+            case RuntimeHelperKind.StaticFieldsLoad:
+            {
+                // mov rax,[rcx+static_fields]; ret. rcx arrives as the klass marker (TypeInfo), so RAX
+                // becomes that type's static_fields block — NOT the marker itself. Previously this body
+                // was classified MetadataInit and RAX was set to rcx verbatim, so every [rax+disp] read
+                // degraded through `->klass` / vtable markers instead of resolving to static fields.
+                var sf = mem?.Load(rcx, null, 1, mem.StaticFieldsOffset, mem.PointerSize);
+                if (sf is null) { Handled--; return HelperOutcome.NotHandled; }
+                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.Set(Register.RAX, sf);
+                return HelperOutcome.Handled;
+            }
+            case RuntimeHelperKind.CheckedAdd when rcx is not null && rdx is not null
+                && rcx.Kind is ValueKind.I4 or ValueKind.I8 && rdx.Kind is ValueKind.I4 or ValueKind.I8:
+            {
+                // lea eax,[rcx+rdx]; ret — overflow is the caller's checked-add semantics; plain add in CIL.
+                var sum = new BinaryExpr(CilOpCodes.Add, rcx, rdx, ValueKind.I4);
+                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.Set(Register.RAX, sum);
+                return HelperOutcome.Handled;
+            }
             case RuntimeHelperKind.WriteBarrier or RuntimeHelperKind.MetadataInit or RuntimeHelperKind.ClassInit
                  or RuntimeHelperKind.ScopeCleanup or RuntimeHelperKind.ArrayStoreCheck:
                 regs.ClobberVolatiles(CallEmitter.Volatile);
                 // Some init helpers return the initialized metadata (lea rcx,[usage]; call; mov rcx,rax): RAX = that value.
                 if (kind is RuntimeHelperKind.MetadataInit or RuntimeHelperKind.ClassInit && rcx is MarkerExpr or StringExpr) regs.Set(Register.RAX, rcx);
                 return HelperOutcome.Handled;
-            case RuntimeHelperKind.ArrayElementAddress when rcx.Type is SzArrayTypeSignature elemArr && rdx.Kind is ValueKind.I4 or ValueKind.I8:
+            case RuntimeHelperKind.ArrayElementAddress when rcx is not null && rdx is not null
+                && (rcx.Type is SzArrayTypeSignature || rcx.Kind == ValueKind.Ref || rcx is MarkerExpr or NativeExpr)
+                && rdx.Kind is ValueKind.I4 or ValueKind.I8:
             {
-                var elemExpr = new ArrayElementExpr(rcx, rdx, elemArr.BaseType);
+                // The receiver's array type is lost upstream when it arrives through a static-fields load
+                // or a Reinterpret slot (many sites carry an opaque marker). With no
+                // typed array signature the element type is unknown, so keep the bounds-checked access
+                // as an ArrayElementExpr over object rather than dropping to an opaque native call —
+                // later field resolution on the result still works.
+                var elemType = (rcx.Type as SzArrayTypeSignature)?.BaseType ?? module.CorLibTypeFactory.Object;
+                var elemExpr = new ArrayElementExpr(rcx, rdx, elemType);
                 regs.ClobberVolatiles(CallEmitter.Volatile);
-                regs.Set(Register.RAX, Expr.KindOf(elemArr.BaseType) == ValueKind.Struct ? new AddressExpr(elemExpr) : elemExpr);
+                regs.Set(Register.RAX, Expr.KindOf(elemType) == ValueKind.Struct ? new AddressExpr(elemExpr) : elemExpr);
                 return HelperOutcome.Handled;
             }
+            case RuntimeHelperKind.ArrayElementStoreByte:
+                if (TryEmitByteArrayStore(ctx, rcx, rdx, ArgumentLocations.ReadHelperArg(regs, 2)))
+                {
+                    regs.ClobberVolatiles(CallEmitter.Volatile);
+                    return HelperOutcome.Handled;
+                }
+                Handled--;
+                return HelperOutcome.NotHandled;
             case RuntimeHelperKind.ArrayElementStore:
             {
                 var arrExpr = regs.Get(Register.RCX);
@@ -54,12 +115,16 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                     idxExpr = ArgumentLocations.ReadHelperArg(regs, 1);
                     valExpr = ArgumentLocations.ReadHelperArg(regs, 2);
                 }
-                if (arrExpr?.Type is SzArrayTypeSignature storeArr && idxExpr is not null && valExpr is not null)
+                if (arrExpr is not null && (arrExpr.Type is SzArrayTypeSignature || arrExpr.Kind == ValueKind.Ref || arrExpr is MarkerExpr or NativeExpr)
+                    && idxExpr is not null && valExpr is not null)
                 {
+                    // Untyped receiver (type lost upstream): fall back to an object-element store so the
+                    // bounds check and assignment survive instead of an opaque native call.
+                    var elemType = (arrExpr.Type as SzArrayTypeSignature)?.BaseType ?? module.CorLibTypeFactory.Object;
                     arrExpr.Emit(ctx);
                     Expr.EmitAs(ctx, idxExpr, module.CorLibTypeFactory.Int32);
-                    Expr.EmitAs(ctx, valExpr, storeArr.BaseType);
-                    ctx.IL.Add(CilOpCodes.Stelem, storeArr.BaseType.ToTypeDefOrRef());
+                    Expr.EmitAs(ctx, valExpr, elemType);
+                    ctx.IL.Add(CilOpCodes.Stelem, elemType.ToTypeDefOrRef());
                     if (ArgumentLocations.Abi == NativeAbi.Win32) regs.RspDelta -= 8;
                     regs.ClobberVolatiles(CallEmitter.Volatile);
                     return HelperOutcome.Handled;
@@ -236,6 +301,46 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 Handled--;
                 return HelperOutcome.NotHandled;   // operand shape not recognised: fall back to a visible native call
         }
+    }
+
+    internal static bool TryEmitByteArrayStore(EmitContext ctx, Expr array, Expr index, Expr value)
+    {
+        if (array is NativeExpr || array.Type is not SzArrayTypeSignature { BaseType: CorLibTypeSignature element }
+            || index is not ConstExpr { Value: >= 0 and <= int.MaxValue }
+            || (element.ElementType, value) is not ((ElementType.Boolean, CompareExpr or ConstExpr { Value: 0 or 1 })
+                or (ElementType.U1 or ElementType.I1, ConstExpr or { Type.ElementType: ElementType.U1 or ElementType.I1 }))) return false;
+
+        array.Emit(ctx);
+        Expr.EmitAs(ctx, index, ctx.Module.CorLibTypeFactory.Int32);
+        Expr.EmitAs(ctx, value, element);
+        ctx.IL.Add(CilOpCodes.Stelem, element.ToTypeDefOrRef());
+        return true;
+    }
+
+    /// <summary>
+    /// Emits the explicit null-check for a <see cref="RuntimeHelperKind.NullCheck"/> argument, or declines
+    /// (returns false, emitting nothing) when the argument is not a proven managed reference/native value.
+    /// Shape: evaluate once, dup, brtrue over <c>ldnull; throw</c>, pop the duplicate — so a null throws
+    /// even when the following use is a store, return, or opaque call that would not dereference it.
+    /// </summary>
+    internal static bool TryEmitNullCheck(EmitContext ctx, Expr? value)
+    {
+        // Ref only: an I8/native value here is a reference tracked through a Reinterpret<long> slot or
+        // an opaque call result. Emitting an explicit check for
+        // those spills a fresh local and surfaces `if (x == 0) throw null`
+        // with no original-managed-code gain, so they decline to the visible opaque call instead. Struct/float/
+        // void shapes likewise decline.
+        if (value is null or MarkerExpr or NativeExpr
+            || value.Kind is not ValueKind.Ref)
+            return false;
+        value.Emit(ctx);
+        ctx.IL.Add(CilOpCodes.Dup);
+        var nonNull = new CilInstructionLabel();
+        ctx.IL.Add(CilOpCodes.Brtrue, nonNull);
+        ctx.IL.Add(CilOpCodes.Ldnull);
+        ctx.IL.Add(CilOpCodes.Throw);
+        nonNull.Instruction = ctx.IL.Add(CilOpCodes.Pop);
+        return true;
     }
 
     private HelperOutcome Result(EmitContext ctx, TypeSignature type)

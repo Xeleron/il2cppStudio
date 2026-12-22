@@ -4,6 +4,7 @@ using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Diagnostics;
+using Il2CppStudio.Core.Disassembly;
 using Il2CppStudio.Core.Metadata;
 using ElementType = AsmResolver.PE.DotNet.Metadata.Tables.ElementType;
 
@@ -35,7 +36,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     /// True for a callee whose only product is a pointer the caller no longer reads: the marshalling resolver of a
     /// P/Invoke stub that was inlined into this body, whose native call is now the recovered declaration's call.
     /// </summary>
-    public Func<ulong, bool>? ElidedCall { get; init; }
+    public Func<ulong, ulong, bool>? ElidedCall { get; init; }
 
     /// <summary>Metadata index of the calling method currently being lifted, or -1.</summary>
     public int CurrentMethodIndex { get; init; } = -1;
@@ -417,7 +418,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         if (ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32 or OpKind.NearBranch16)
         {
             var target = ResolveThunkChain(ins.NearBranchTarget);
-            if (ElidedCall?.Invoke(target) == true) { Elided++; return false; }
+            if (ElidedCall?.Invoke(target, ins.IP) == true) { Elided++; return false; }
             if (sym.Map.SymbolAt(target) is { } primary)
             {
                 var candidates = sym.Map.CandidatesAt(target);
@@ -434,12 +435,16 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                         continue;
                     var exactBody = sym.Map.GetMethodSpecVa(usage.Index) == target;
                     var existingCandidate = candidates.Count > 1 && candidates.Any(c => c.MethodIndex == methodIndex);
-                    if (!exactBody && !existingCandidate && (primary.MethodSpecIndex < 0
-                        || !MatchesGenericBody(methodIndex, usage.Index, target))) continue;
+                    // A fingerprint-proven spec body is exact proof even when the address map's primary symbol
+                    // at the target is a non-generic [inline copy] (MethodSpecIndex < 0): the hidden MethodInfo
+                    // identifies the instantiation and the spec body is token-identical to the call target.
+                    var genericBody = !exactBody && !existingCandidate
+                        && MatchesGenericBody(methodIndex, usage.Index, target);
+                    if (!exactBody && !existingCandidate && !genericBody) continue;
                     var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module, methodIndex, usage.Index);
                     if (pos == shape.FirstParameterPosition + shape.Parameters.Count
                         && (existingCandidate || HasCompatibleReceiver(shape)
-                            || exactBody && ArgumentLocations.ReadHelperArg(regs, shape.ThisPosition) is StackAddrPlaceholder)
+                            || (exactBody || genericBody) && ArgumentLocations.ReadHelperArg(regs, shape.ThisPosition) is StackAddrPlaceholder)
                         && emitter.Emit(ctx, methodIndex, usage.Index, null)) return false;
                 }
                 var recv = ArgumentLocations.Abi == NativeAbi.Win32 ? emitter.Win32ThisCandidate() : regs.Get(ArgumentLocations.IntArg(0));
@@ -547,10 +552,46 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     private bool MatchesGenericBody(int methodIndex, int specIndex, ulong target)
     {
         var va = sym.Map.GetMethodSpecVa(specIndex);
-        if (va != 0) return va == target;
+        if (va != 0 && va == target) return true;
         // Some closed instantiations have no function-table entry of their own. Verify that the method's
         // registered shared body is at this address before treating the hidden argument as the call target.
-        return sym.Map.TryGetGenericDonor(methodIndex, out var sharedVa, out _) && sharedVa == target;
+        if (sym.Map.TryGetGenericDonor(methodIndex, out var sharedVa, out _) && sharedVa == target) return true;
+        // An [inline copy] alias can sit at the call target while the spec's own body (and donor) live
+        // elsewhere: all three are ICF copies of the same 4-byte struct ctor. The hidden MethodInfo is
+        // exact proof of the managed target, so accept when the spec body is fingerprint-identical to
+        // the call target (same exact-match standard as InlineCopyMatcher).
+        return FingerprintMatchesSpecBody(specIndex, target);
+    }
+
+    private string? _fingerprintTarget;
+    private string? _fingerprintTargetPrint;
+
+    private string? FingerprintOf(ulong va)
+    {
+        if (va == 0) return null;
+        var reader = sym.Registration.Reader;
+        if (reader.PointerSize != 8) return null;
+        var (start, end) = sym.Map.GetFunctionBounds(va, 0x2000);
+        if (end <= start || end - start > 0x2000) return null;
+        var mem = reader.SliceMemory(start, (int)(end - start));
+        if (mem.IsEmpty) return null;
+        var fn = X64Disassembler.DisassembleBytes(mem, start, reader.ImageBase, 64);
+        if (fn.Truncated || fn.Instructions.Count < 1) return null;
+        return Runtime.FunctionFingerprint.Compute(fn.Instructions, fn.StartVa, fn.EndVa);
+    }
+
+    private bool FingerprintMatchesSpecBody(int specIndex, ulong target)
+    {
+        if (ArgumentLocations.Abi != NativeAbi.Win64) return false;
+        if (_fingerprintTargetPrint is null || _fingerprintTarget != target.ToString("X"))
+        {
+            _fingerprintTarget = target.ToString("X");
+            _fingerprintTargetPrint = FingerprintOf(target);
+        }
+        if (_fingerprintTargetPrint is null) return false;
+        var bodyVa = sym.Map.GetMethodSpecVa(specIndex);
+        if (bodyVa == 0) return false;
+        return string.Equals(FingerprintOf(bodyVa), _fingerprintTargetPrint, StringComparison.Ordinal);
     }
 
     private bool HasCompatibleReceiver(MethodShape shape)
@@ -586,7 +627,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             return false;
         if (helperMap is not null
             && helperMap.KindOf(target) is Runtime.RuntimeHelperKind.IfaceSlotTailCall or Runtime.RuntimeHelperKind.VirtSlotCall
-                or Runtime.RuntimeHelperKind.IfaceSlotCall)
+                or Runtime.RuntimeHelperKind.IfaceSlotCall or Runtime.RuntimeHelperKind.VirtSlotTailCall)
         {
             var hk = helperMap.KindOf(target);
             if (hk == Runtime.RuntimeHelperKind.IfaceSlotTailCall)
@@ -606,6 +647,27 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                         && sym.Metadata.Methods[tailDef.MethodStart + tailSlot] is { ParameterCount: 0 }
                         && tailReceiver is not (ConstExpr or FloatExpr)
                         && emitter.Emit(ctx, tailDef.MethodStart + tailSlot, -1, tailReceiver)) return false;
+                }
+            }
+            if (hk == Runtime.RuntimeHelperKind.VirtSlotTailCall && ArgumentLocations.Abi == NativeAbi.Win64)
+            {
+                // Slot-arg thunk: (slot in rcx, receiver in rdx). Fixed-slot thunk: (receiver in rcx).
+                // The tail jump forwards the remaining caller registers, MethodInfo included.
+                var slotExpr = ArgumentLocations.ReadHelperArg(regs, 0);
+                var receiverExpr = ArgumentLocations.ReadHelperArg(regs, 1);
+                int? slot = slotExpr is ConstExpr { Value: >= 0 and var sv } ? (int)sv : null;
+                if (slot is null)
+                {
+                    receiverExpr = slotExpr;
+                    slot = helperMap.FixedVirtSlot(target);
+                }
+                if (slot is >= 0 && receiverExpr is not null && receiverExpr is not (ConstExpr or FloatExpr))
+                {
+                    var td = emitter.Mem.TypeDefOf(receiverExpr.Type);
+                    if (td >= 0 && VTableResolver.Resolve(sym.Metadata, td, slot.Value, sym.Registration, sym.Names) is { } vt)
+                    {
+                        if (emitter.Emit(ctx, vt.MethodIndex, vt.SpecIndex, receiverExpr)) return false;
+                    }
                 }
             }
             if (ArgumentLocations.Abi == NativeAbi.Win32
@@ -888,6 +950,29 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         if (!emitter.Emit(ctx, methodIndex, -1, null)) return false;
         Elided++;
         return true;
+    }
+
+    /// <summary>An inlined P/Invoke stub whose native call is a tail jump (<c>jmp rax</c> /
+    /// <c>jmp qword [rip+CELL]</c> in the epilogue) instead of a call: the recovered declaration at this
+    /// address is the call the source had, provided the wrapper returns what the declaration returns.</summary>
+    internal bool TryEmitInlinedPInvokeTail(EmitContext ctx, in Instruction ins, TypeSignature returnType)
+    {
+        if (InlinedImport?.Invoke(ins.IP) is not (>= 0 and var importMethod)) return false;
+        var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
+            importMethod, -1);
+        if (!CanForwardPInvokeResult(shape.ReturnType, returnType)) return false;
+        if (!emitter.Emit(ctx, importMethod, -1, null)) return false;
+        Elided++;
+        return true;
+    }
+
+    internal static bool CanForwardPInvokeResult(TypeSignature importType, TypeSignature wrapperType)
+    {
+        if (SignatureComparer.Default.Equals(importType, wrapperType)) return true;
+        return importType is CorLibTypeSignature { ElementType: ElementType.I4 or ElementType.U4 or ElementType.I8 or ElementType.U8 }
+            && wrapperType is TypeDefOrRefSignature { Type: TypeDefinition { IsEnum: true } definition }
+            && definition.Fields.FirstOrDefault(field => !field.IsStatic && field.Name == "value__")?.Signature?.FieldType is { } backing
+            && SignatureComparer.Default.Equals(importType, backing);
     }
 
     /// <summary>

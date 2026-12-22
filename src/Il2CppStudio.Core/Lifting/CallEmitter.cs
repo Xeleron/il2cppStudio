@@ -97,7 +97,7 @@ public sealed class CallEmitter(
         var retPtr = shape.HasReturnBuffer ? explicitReturnBuffer ?? ArgumentLocations.Read(regs, 0, false) : null;
         var thisValue = shape.IsStatic ? null : explicitThis ?? ArgumentLocations.Read(regs, shape.ThisPosition, false);
 
-        thisValue = PointerReceiver(thisValue, shape) ?? thisValue;
+        thisValue = PointerReceiver(thisValue, shape, target) ?? thisValue;
         var stackOwner = thisValue is StackAddrPlaceholder stack
             && target.DeclaringType is TypeSpecification { Signature: GenericInstanceTypeSignature sharedOwner }
             ? binder.CopiedGenericOwner(stack.Key, sharedOwner) : null;
@@ -110,7 +110,7 @@ public sealed class CallEmitter(
                 ArgumentLocations.Abi == NativeAbi.Win32 ? shape.Win32Layout(mem) : null);
             retPtr = shape.HasReturnBuffer ? explicitReturnBuffer ?? ArgumentLocations.Read(regs, 0, false) : null;
             thisValue = shape.IsStatic ? null : explicitThis ?? ArgumentLocations.Read(regs, shape.ThisPosition, false);
-            thisValue = PointerReceiver(thisValue, shape) ?? thisValue;
+            thisValue = PointerReceiver(thisValue, shape, target) ?? thisValue;
         }
 
         if (thisValue is StackAddrPlaceholder slot
@@ -231,7 +231,7 @@ public sealed class CallEmitter(
     // A word loaded from a one-pointer struct is the pointer field when the callee
     // consumes it as the address of that exact value type. Its pointee also supplies
     // the class instantiation for shared generic methods.
-    private Expr? PointerReceiver(Expr? receiver, MethodShape shape)
+    private Expr? PointerReceiver(Expr? receiver, MethodShape shape, IMethodDescriptor target)
     {
         if (!shape.DeclaringIsValueType || receiver is not (FieldExpr or LocalExpr or ArgExpr or StaticFieldExpr)
             || receiver.Type is not { IsValueType: true } carrier || receiver.Kind != ValueKind.Struct)
@@ -240,10 +240,14 @@ public sealed class CallEmitter(
         var td = mem.TypeDefOf(carrier);
         if (td < 0 || td == owner || mem.ValueSize(carrier) != mem.PointerSize) return null;
         var fields = mem.FieldsOf(td, carrier).Where(f => !f.IsStatic).ToArray();
-        if (fields is not [var field] || mem.FieldType(field, carrier) is not PointerTypeSignature ptr
-            || mem.TypeDefOf(ptr.BaseType) != owner || mem.FieldRef(field, carrier) is not { } member)
-            return null;
-        return new FieldExpr(receiver, member, ptr);
+        if (fields is [var field] && mem.FieldType(field, carrier) is PointerTypeSignature ptr
+            && mem.TypeDefOf(ptr.BaseType) == owner && mem.FieldRef(field, carrier) is { } member)
+            return new FieldExpr(receiver, member, ptr);
+        if (ArgumentLocations.Abi != NativeAbi.Win64 || !mem.RecoverStructMemory || receiver is not ArgExpr argument
+            || target.DeclaringType is not ITypeDefOrRef declaringType) return null;
+        var declaringSignature = declaringType is TypeSpecification specification
+            ? specification.Signature : declaringType.ToTypeSignature(true);
+        return declaringSignature is null ? null : mem.ProjectPointerCarrier(argument, declaringSignature);
     }
 
     private void EmitThis(EmitContext ctx, MethodShape shape, IMethodDescriptor target, Expr value)

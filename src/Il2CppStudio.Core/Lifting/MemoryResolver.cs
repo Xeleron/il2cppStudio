@@ -60,7 +60,7 @@ public readonly record struct ResolvedField(int FieldIndex, int DeclaringTypeDef
 /// arrays (max_length at 0x18, data at 0x20), strings (length at 0x10), the klass pointer at [obj+0] and the
 /// vtable (VirtualInvokeData[] at klass+0x138).
 /// </summary>
-public sealed class MemoryResolver
+public sealed partial class MemoryResolver
 {
     public const int StaticFieldsOffset64 = 0xB8;
     public const int StaticFieldsOffset64V108 = 0x98;
@@ -79,9 +79,10 @@ public sealed class MemoryResolver
     public int PointerSize => _ptr;
 
     // Il2CppClass/Il2CppObject/Il2CppArray/Il2CppString layouts differ with pointer width (and v108 reordered Il2CppClass).
-    public int StaticFieldsOffset => _ptr == 8
-        ? (_md.Version.Major >= 108 ? StaticFieldsOffset64V108 : StaticFieldsOffset64)
-        : (_md.Version.Major >= 108 ? 0x4C : _md.Version.Major < 21 ? 0x50 : 0x5C);
+    public int StaticFieldsOffset => StaticFieldsOffsetFor(_ptr, _md.Version.Major);
+    internal static int StaticFieldsOffsetFor(int pointerSize, int majorVersion) => pointerSize == 8
+        ? (majorVersion >= 108 ? StaticFieldsOffset64V108 : StaticFieldsOffset64)
+        : (majorVersion >= 108 ? 0x4C : majorVersion < 21 ? 0x50 : 0x5C);
     public int RgctxDataOffset => StaticFieldsOffset + _ptr;
     public int MethodInfoKlassOffset => _ptr == 8
         ? (_md.Version.Major >= 29 ? 0x20 : 0x18)
@@ -976,6 +977,7 @@ public sealed class MemoryResolver
         if (baseExpr is AddressExpr { Target: var addrTarget } && TypeDefOf(addrTarget.Type) is var std and >= 0)
         {
             if (index is not null) return null;
+            if (TryLoadPackedWordPair(addrTarget, std, disp, size, desiredKind) is { } wordPair) return wordPair;
             var field = StructField(addrTarget, std, disp, desiredSize: size, desiredKind: desiredKind);
             if (field is not null && (size <= ValueSize(field.Type!) || size <= 4))
             {
@@ -999,6 +1001,7 @@ public sealed class MemoryResolver
             if (TypeDefOf(elem) is var btd and >= 0 && Expr.KindOf(elem) == ValueKind.Struct && !IsEnumType(elem))
             {
                 var indStruct = new IndirectStructExpr(elem, baseExpr);
+                if (TryLoadPackedWordPair(indStruct, btd, disp, size, desiredKind) is { } wordPair) return wordPair;
                 var field = StructField(indStruct, btd, disp, desiredSize: size, desiredKind: desiredKind);
                 if (field is not null && (size <= ValueSize(field.Type!) || size <= 4)) return field;
                 return new StructChunkExpr(indStruct, (int)disp, size);
@@ -1006,6 +1009,7 @@ public sealed class MemoryResolver
         }
         if (baseExpr is IndirectStructExpr indirect && index is null && TypeDefOf(indirect.Type) is var itd and >= 0)
         {
+            if (TryLoadPackedWordPair(indirect, itd, disp, size, desiredKind) is { } wordPair) return wordPair;
             var field = StructField(indirect, itd, disp, desiredSize: size, desiredKind: desiredKind);
             if (field is not null && (size <= ValueSize(field.Type!) || size <= 4)) return field;
             return new StructChunkExpr(indirect, (int)disp, size);
@@ -1179,8 +1183,33 @@ public sealed class MemoryResolver
     private Expr StructFieldOrChunk(Expr structValue, TypeSignature structType, int offset, int size)
     {
         var td = TypeDefOf(structType);
+        if (TryLoadPackedWordPair(structValue, td, offset, size, null) is { } wordPair) return wordPair;
         if (td >= 0 && StructField(structValue, td, offset, desiredSize: size) is { } f && size <= Math.Max(4, ValueSize(f.Type!))) return f;
         return new StructChunkExpr(structValue, offset, size);
+    }
+
+    private BinaryExpr? TryLoadPackedWordPair(Expr instance, int typeDef, long offset, int size, ValueKind? desiredKind)
+    {
+        if (!RecoverStructMemory || ArgumentLocations.Abi != NativeAbi.Win64 || size != 4
+            || desiredKind is not (null or ValueKind.I4) || offset is < 0 or > int.MaxValue - 4
+            || instance.Type is not TypeDefOrRefSignature { IsValueType: true } owner
+            || (uint)typeDef >= (uint)_md.TypeDefinitions.Length
+            || _md.TypeDefinitions[typeDef] is not { IsValueType: true, IsEnum: false, GenericContainerIndex: < 0 })
+            return null;
+
+        var (fields, needsNaturalLayout) = DeclaredFields(typeDef);
+        if (needsNaturalLayout
+            || UniqueFieldCoveringOffset(fields, owner, offset) is not { } low || low.Offset != offset
+            || UniqueFieldCoveringOffset(fields, owner, offset + 2) is not { } high || high.Offset != offset + 2
+            || UniqueFieldCoveringOffset(fields, owner, offset + 1) != low
+            || UniqueFieldCoveringOffset(fields, owner, offset + 3) != high
+            || FieldType(low, owner) is not CorLibTypeSignature { ElementType: ElementType.U2 } lowType
+            || FieldType(high, owner) is not CorLibTypeSignature { ElementType: ElementType.U2 } highType
+            || FieldRef(low, owner) is not { } lowRef || FieldRef(high, owner) is not { } highRef)
+            return null;
+
+        var upperBits = new BinaryExpr(CilOpCodes.Shl, new FieldExpr(instance, highRef, highType), new ConstExpr(16, ValueKind.I4), ValueKind.I4);
+        return new BinaryExpr(CilOpCodes.Or, new FieldExpr(instance, lowRef, lowType), upperBits, ValueKind.I4);
     }
 
     public PackedFloatsExpr? TryLoadFloatPair(Expr baseExpr, long disp)

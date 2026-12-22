@@ -3,6 +3,7 @@ using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
+using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Lifting.Runtime;
 using Il2CppStudio.Core.Registration;
@@ -293,6 +294,104 @@ public sealed class X86InstructionAndHelperTests
         var packed = Assert.IsType<PackedFloatsExpr>(h.Regs.Get(Register.XMM1));
         Assert.Equal(3.0, Assert.IsType<FloatExpr>(packed.Lane0).Value);
         Assert.Equal(4.0, Assert.IsType<FloatExpr>(packed.Lane1).Value);
+    }
+
+    private static Instruction Decode64One(params byte[] bytes) =>
+        Decoder.Create(64, new ByteArrayCodeReader(bytes)).Decode();
+
+    [Fact]
+    public void Setcc_AfterDistinctRegisterTest_MapsToMaskedComparison()
+    {
+        // test ecx,edx; seta al  =>  AL = ((ecx & edx) != 0), not an opaque native capture.
+        var h = new MiniX86Harness();
+        var ecx = new LocalExpr(h.Regs.NewLocal(h.CorLib.Int32));
+        var edx = new LocalExpr(h.Regs.NewLocal(h.CorLib.Int32));
+        h.Regs.Set(Register.ECX, ecx);
+        h.Regs.Set(Register.EDX, edx);
+        Assert.True(h.Branch.Observe(Decode64One(0x85, 0xD1))); // test ecx,edx
+        h.Branch.EmitSet(Decode64One(0x0F, 0x97, 0xC0)); // seta al
+        var captured = h.Regs.Get(Register.AL);
+        var compare = Assert.IsType<CompareExpr>(captured);
+        Assert.Equal(Condition.Ne, compare.Condition);
+        var mask = Assert.IsType<BinaryExpr>(compare.Left);
+        Assert.Equal(CilOpCodes.And, mask.Op);
+        Assert.Equal(0, (compare.Right as ConstExpr)?.Value);
+
+        // Complement: test ecx,edx; setbe al  =>  AL = ((ecx & edx) == 0).
+        var h2 = new MiniX86Harness();
+        h2.Regs.Set(Register.ECX, new LocalExpr(h2.Regs.NewLocal(h2.CorLib.Int32)));
+        h2.Regs.Set(Register.EDX, new LocalExpr(h2.Regs.NewLocal(h2.CorLib.Int32)));
+        Assert.True(h2.Branch.Observe(Decode64One(0x85, 0xD1)));
+        h2.Branch.EmitSet(Decode64One(0x0F, 0x96, 0xC0)); // setbe al
+        var beCompare = Assert.IsType<CompareExpr>(h2.Regs.Get(Register.AL));
+        Assert.Equal(Condition.Eq, beCompare.Condition);
+    }
+
+    [Fact]
+    public void Setcc_AfterSameRegisterTest_StaysZeroTest()
+    {
+        // test eax,eax; seta al => CF=0 and ZF=(eax==0), so seta is never set: the zero test folds
+        // through the mapper (Eq/Ne on eax itself), never a masked comparison of eax with itself.
+        var h = new MiniX86Harness();
+        var eax = new LocalExpr(h.Regs.NewLocal(h.CorLib.Int32));
+        h.Regs.Set(Register.EAX, eax);
+        Assert.True(h.Branch.Observe(Decode64One(0x85, 0xC0))); // test eax,eax
+        h.Branch.EmitSet(Decode64One(0x0F, 0x94, 0xC0)); // sete al
+        var captured = h.Regs.Get(Register.AL);
+        var compare = Assert.IsType<CompareExpr>(captured);
+        Assert.Equal(Condition.Eq, compare.Condition);
+        Assert.Same(eax, compare.Left);
+    }
+
+    [Fact]
+    public void ScalarIdioms_LiftsBswap32_ToExactByteSwap()
+    {
+        var h = new MiniX86Harness();
+        h.Regs.Set(Register.EAX, new NativeExpr("x", ValueKind.I4));
+
+        // bswap eax (0F C8)
+        var bswap = Decode32(0x0F, 0xC8)[0];
+        Assert.True(h.Translators.Translate(h.Ctx, bswap));
+
+        var swapped = Assert.IsType<BinaryExpr>(h.Regs.Get(Register.EAX));
+        Assert.Equal(CilOpCodes.Or, swapped.Op);
+        // The swap is built by folding bytes from the bottom up, so the outermost Or's right
+        // operand is the last-folded term: ((x >> 0) & 0xFF) << 24 — the low byte moved to the top.
+        var topAnd = Assert.IsType<BinaryExpr>(Assert.IsType<BinaryExpr>(swapped.Right).Left);
+        Assert.Equal(CilOpCodes.And, topAnd.Op);
+        var topShift = Assert.IsType<BinaryExpr>(topAnd.Left);
+        Assert.Equal(CilOpCodes.Shr_Un, topShift.Op);
+        Assert.Equal(0L, Assert.IsType<ConstExpr>(topShift.Right).Value);
+        Assert.Equal(0xFFL, Assert.IsType<ConstExpr>(topAnd.Right).Value);
+    }
+
+    [Fact]
+    public void ScalarIdioms_LiftsBswap64_ConstantFolds()
+    {
+        var h = new MiniX86Harness();
+        h.Regs.Set(Register.RAX, new ConstExpr(0x0102030405060708L, ValueKind.I8));
+
+        // bswap rax (48 0F C8) — decoded as 32-bit here, so use the 64-bit decoder path.
+        static Instruction Decode64(params byte[] code) =>
+            Decoder.Create(64, new ByteArrayCodeReader(code), 0x1000_0000).Decode();
+        var bswap = Decode64(0x48, 0x0F, 0xC8);
+        Assert.True(h.Translators.Translate(h.Ctx, bswap));
+
+        var folded = Assert.IsType<ConstExpr>(h.Regs.Get(Register.RAX));
+        Assert.Equal(unchecked((long)0x0807060504030201UL), folded.Value);
+    }
+
+    [Fact]
+    public void ScalarIdioms_DeclinesBswap16BitRegister()
+    {
+        var h = new MiniX86Harness();
+        h.Regs.Set(Register.AX, new NativeExpr("x", ValueKind.I4));
+
+        // 66 0F C8 — bswap ax: still a register form, but a 16-bit `bswap` leaves the upper
+        // bits of the register untouched in a way the managed value does not model, so the
+        // idiom declines it and the instruction stays honest residue.
+        var bswap16 = Decode32(0x66, 0x0F, 0xC8)[0];
+        Assert.False(h.Idioms.TryTranslate(h.Ctx, bswap16));
     }
 
     [Fact]
@@ -689,6 +788,86 @@ public sealed class X86InstructionAndHelperTests
         var negNoRet = (byte[])pos.Clone();
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(negNoRet.AsSpan(12, 4), 0x91000400);
         Assert.False(Il2CppStudio.Core.Lifting.Arm64.Arm64BlockTranslator.IsCompactArm64ClassInitStub(negNoRet));
+    }
+
+    [Theory]
+    [InlineData(-1, 0, true)]
+    [InlineData(0x107, 0x72, false)]
+    [InlineData(0x108, 0x05, false)]
+    [InlineData(0x10A, 0x89, false)]
+    [InlineData(0x118, 0xC3, false)]
+    [InlineData(0x20D, 0xC9, false)]
+    [InlineData(0x250, 0x4F, false)]
+    [InlineData(0x289, 0x0F, false)]
+    [InlineData(0x29C, 0x22, false)]
+    [InlineData(0x36F, 0x49, false)]
+    public void Win64ByteArrayStoreRequiresExactChecksAndAnchoredException(int mutationOffset, byte mutationByte, bool matched)
+    {
+        const ulong imageBase = 0x140000000;
+        var data = new byte[0x400];
+        Write(0x100, "4883EC283B5118730A4488440A204883C428C3E800000000CC");
+        Write(0x190, "4883EC28E800000000CC");
+        Write(0x200, "4883EC28E800000000488BC833D2E800000000CC");
+        Write(0x250, "496E6465784F75744F6652616E6765457863657074696F6E00");
+        Write(0x270, "53797374656D00");
+        Write(0x280, "40534883EC20488B0D000000004C8D0500000000488D1500000000E800000000488BC8E80000000033D2488BC8488BD8E800000000488BC34883C4205BC3");
+        Write(0x31B, "C3");
+        Write(0x32C, "C3");
+        Write(0x33D, "C3");
+        Write(0x34E, "E900000000");
+        Write(0x360, "C3");
+        Write(0x36C, "488B0500000000C3");
+        Rel(0x114, 0x190);
+        Rel(0x195, 0x200);
+        Rel(0x205, 0x280);
+        Rel(0x20F, 0x360);
+        Rel(0x289, 0x390);
+        Rel(0x290, 0x250);
+        Rel(0x297, 0x270);
+        Rel(0x29C, 0x31B);
+        Rel(0x2A4, 0x32C);
+        Rel(0x2B1, 0x33D);
+        Rel(0x34F, 0x360);
+        Rel(0x36F, 0x390);
+        if (mutationOffset >= 0) data[mutationOffset] = mutationByte;
+        using var image = new FakeReadableBinaryImage(imageBase, data);
+        var exports = new Dictionary<ulong, string>
+        {
+            [imageBase + 0x31B] = "il2cpp_class_from_name",
+            [imageBase + 0x32C] = "il2cpp_object_new",
+            [imageBase + 0x33D] = "il2cpp_runtime_object_init_exception",
+            [imageBase + 0x34E] = "il2cpp_raise_exception",
+            [imageBase + 0x36C] = "il2cpp_get_corlib",
+        };
+        Assert.Equal(matched, RuntimeHelperMap.IsWin64ByteArrayStore(new VirtualReader(image), imageBase + 0x100, 0x18, 0x20, exports));
+
+        void Write(int offset, string bytes) => Convert.FromHexString(bytes).CopyTo(data, offset);
+        void Rel(int offset, int target) => System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(offset), target - offset - 4);
+    }
+
+    [Theory]
+    [InlineData("bool", 0, true)]
+    [InlineData("byte", 1, true)]
+    [InlineData("unknown", 0, false)]
+    [InlineData("wide", 0, false)]
+    [InlineData("bool", -1, false)]
+    [InlineData("bool-uncanonical", 0, false)]
+    public void Win64ByteArrayStoreEmitsOnlyWithMatchingManagedOperands(string shape, int index, bool emitted)
+    {
+        var harness = new MiniX86Harness();
+        var element = shape switch
+        {
+            "byte" => harness.CorLib.Byte,
+            "wide" => harness.CorLib.Int32,
+            _ => harness.CorLib.Boolean,
+        };
+        Expr array = shape == "unknown" ? new NativeExpr("array")
+            : new LocalExpr(harness.Regs.NewLocal(new SzArrayTypeSignature(element)));
+        var zero = new ConstExpr(0, ValueKind.I4);
+        Expr value = shape == "bool" ? new CompareExpr(Condition.Ne, zero, zero) : new ConstExpr(255, ValueKind.I4);
+        Assert.Equal(emitted, RuntimeHelperEmitter.TryEmitByteArrayStore(harness.Ctx, array, new ConstExpr(index, ValueKind.I4), value));
+        Assert.Equal(emitted, harness.Body.Instructions.Any(instruction => instruction.OpCode == CilOpCodes.Stelem));
+        if (!emitted) Assert.Empty(harness.Body.Instructions);
     }
 
     private sealed class FakeReadableBinaryImage(ulong imageBase, byte[] data) : Il2CppStudio.Core.Binary.IBinaryImage

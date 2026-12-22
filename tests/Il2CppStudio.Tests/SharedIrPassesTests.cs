@@ -116,6 +116,51 @@ public sealed class SharedIrPassesTests
         Assert.Null(JoinPhiHelpers.ZeroBranchFact(new ConstExpr(5, ValueKind.I4), isZeroBranch: false));
     }
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void SignExtendedSpillReadsTheIncomingLocalBeforeItIsOverwritten(bool aliasesDestination, bool overwriteFirst)
+    {
+        var module = CreateScratchModule(out _, out _, out _);
+        var body = new CilMethodBody();
+        var context = new EmitContext(body.Instructions, module, null!);
+        var registers = new RegisterTracker(body, module.CorLibTypeFactory);
+        var narrow = registers.SpillLocalFor(Register.RDI, module.CorLibTypeFactory.Int32);
+        var wide = registers.SpillLocalFor(Register.R12, module.CorLibTypeFactory.Int64);
+        var source = aliasesDestination ? narrow : registers.NewLocal(narrow.VariableType);
+        var block = new NativeBlock();
+        if (overwriteFirst)
+            block.LiveOut.UnionWith([Register.RDI, Register.R12]);
+        else
+            block.LiveOut.UnionWith([Register.R12, Register.RDI]);
+
+        registers.Set(Register.RDI, new ConstExpr(0, ValueKind.I4));
+        registers.Set(Register.R12, new ConvExpr(new LocalExpr(source), wide.VariableType));
+        registers.SpillLiveOut(context, block);
+
+        var instructions = body.Instructions.ToList();
+        var sourceRead = instructions.FindIndex(instruction => instruction.OpCode == CilOpCodes.Ldloc && instruction.Operand == source);
+        var overwrite = instructions.FindIndex(instruction => instruction.OpCode == CilOpCodes.Stloc && instruction.Operand == narrow);
+        Assert.True(sourceRead >= 0 && overwrite >= 0);
+        if (aliasesDestination)
+            Assert.True(sourceRead < overwrite);
+        var wideStore = instructions.FindIndex(instruction => instruction.OpCode == CilOpCodes.Stloc && instruction.Operand == wide);
+        Assert.True(wideStore >= 2);
+        Assert.Equal(CilOpCodes.Conv_I8, instructions[wideStore - 1].OpCode);
+        Assert.Equal(CilOpCodes.Ldloc, instructions[wideStore - 2].OpCode);
+        if (aliasesDestination && overwriteFirst)
+        {
+            var snapshot = Assert.IsType<CilLocalVariable>(instructions[sourceRead + 1].Operand);
+            Assert.NotSame(source, snapshot);
+            Assert.Same(snapshot, instructions[wideStore - 2].Operand);
+        }
+        else
+        {
+            Assert.Same(source, instructions[wideStore - 2].Operand);
+        }
+    }
+
     [Fact]
     public void Win64StackJoin_PreservesScalarStoresOnBothPaths()
     {
@@ -241,6 +286,153 @@ public sealed class SharedIrPassesTests
 
         Assert.Equal(matches, RuntimeHelperMap.IsInterfaceMethodInfoLookup(code));
         Assert.False(RuntimeHelperMap.IsInterfaceMethodInfoLookup(code.AsSpan(0, code.Length - 1)));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Win64NullCheckGate_RequiresTestJeRetAndNoReturnTrap(bool trapNeverReturns)
+    {
+        // sub rsp,28h; test rcx,rcx; je trap; add rsp,28h; ret; trap: call noreturn; int3
+        var code = Convert.FromHexString("4883EC28" + "4885C9" + "7405" + "4883C428" + "C3" + "E83DC92400" + "CC");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), 0x1000);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length + 0x1000)
+        {
+            decoder.Decode(out var instruction);
+            instructions.Add(instruction);
+        }
+
+        Assert.Equal(trapNeverReturns,
+            RuntimeHelperMap.IsWin64NullCheckGateInstructions(instructions, _ => trapNeverReturns));
+    }
+
+    [Fact]
+    public void Win64NullCheckGate_RejectsWrongTestRegisterAndReturningTrapShape()
+    {
+        // test rax,rax instead of rcx,rcx — a different gate, not this helper.
+        var wrongReg = Convert.FromHexString("4883EC28" + "4885C0" + "7405" + "4883C428" + "C3" + "E83DC92400" + "CC");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(wrongReg), 0x1000);
+        var wrong = new List<Instruction>();
+        while (decoder.IP < (ulong)wrongReg.Length + 0x1000) { decoder.Decode(out var i); wrong.Add(i); }
+        Assert.False(RuntimeHelperMap.IsWin64NullCheckGateInstructions(wrong, _ => true));
+
+        // Conditional return whose failure path is a plain ret — not a trap.
+        var returning = Convert.FromHexString("4885C9" + "7403" + "C3" + "4883C428" + "C3");
+        decoder = Decoder.Create(64, new ByteArrayCodeReader(returning), 0x1000);
+        var ret = new List<Instruction>();
+        while (decoder.IP < (ulong)returning.Length + 0x1000) { decoder.Decode(out var i); ret.Add(i); }
+        Assert.False(RuntimeHelperMap.IsWin64NullCheckGateInstructions(ret, _ => true));
+    }
+
+    [Fact]
+    public void NullCheckEmission_ThrowsOnNullEvenWithoutFollowingDereference()
+    {
+        // sub_4180 sites may feed a following opaque call/store instead of a dereference, so the check
+        // must be explicit: evaluate, dup, brtrue over ldnull;throw, pop. Declined shapes emit nothing.
+        var module = new ModuleDefinition("NullCheckFixture", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var body = new CilMethodBody();
+        var ctx = new EmitContext(body.Instructions, module, StubAssemblyBuilder.CreateIntrinsics(module));
+        var local = new CilLocalVariable(module.CorLibTypeFactory.Object);
+        Assert.True(RuntimeHelperEmitter.TryEmitNullCheck(ctx, new LocalExpr(local)));
+        Assert.Equal(
+            [CilOpCodes.Ldloc, CilOpCodes.Dup, CilOpCodes.Brtrue, CilOpCodes.Ldnull, CilOpCodes.Throw, CilOpCodes.Pop],
+            body.Instructions.Select(i => i.OpCode).ToArray());
+
+        var declinedBody = new CilMethodBody();
+        var declinedCtx = new EmitContext(declinedBody.Instructions, module, StubAssemblyBuilder.CreateIntrinsics(module));
+        Assert.False(RuntimeHelperEmitter.TryEmitNullCheck(declinedCtx,
+            new MarkerExpr(MarkerKind.Klass, 0, "TypeInfo")));
+        Assert.False(RuntimeHelperEmitter.TryEmitNullCheck(declinedCtx, null));
+        // I8 (reference through a Reinterpret<long> slot / opaque call result) declines to honest
+        // residue rather than spilling `if (x == 0) throw null`; floats likewise decline.
+        Assert.False(RuntimeHelperEmitter.TryEmitNullCheck(declinedCtx, new ConstExpr(1, ValueKind.I8)));
+        Assert.False(RuntimeHelperEmitter.TryEmitNullCheck(declinedCtx, new FloatExpr(1.0, single: false)));
+        Assert.Empty(declinedBody.Instructions);
+    }
+
+    [Theory]
+    [InlineData("4883EC28" + "3B5118" + "730A" + "664489445120" + "4883C428" + "C3" + "E800000000" + "CC", true)]   // ushort store, scale 2
+    [InlineData("4883EC28" + "3B5118" + "730A" + "4488440A20" + "4883C428" + "C3" + "E800000000" + "CC", true)]    // byte store, scale 1 (mov [rdx+rcx+0x20])
+    [InlineData("4883EC28" + "3B5118" + "730A" + "4489449120" + "4883C428" + "C3" + "E800000000" + "CC", true)]    // int store, scale 4
+    [InlineData("4883EC28" + "3B5118" + "730A" + "4C8944D120" + "4883C428" + "C3" + "E800000000" + "CC", true)]    // ref store, scale 8
+    [InlineData("4883EC28" + "3B5118" + "730A" + "4883C428" + "C3" + "E800000000" + "CC", false)]                  // no store
+    [InlineData("4883EC28" + "488944D120" + "4883C428" + "C3" + "CC", false)]                                        // no bounds cmp
+    public void Win64ArrayElementStore_AcceptsAnyElementWidth(string hex, bool expected)
+    {
+        var code = Convert.FromHexString(hex);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), 0x1000);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length + 0x1000) { decoder.Decode(out var i); instructions.Add(i); }
+        Assert.Equal(expected, RuntimeHelperMap.IsWin64ArrayElementStoreInstructions(instructions, 0x18, 0x20));
+    }
+
+    [Theory]
+    [InlineData("488B81B8000000" + "C3", 0xB8, true)]       // mov rax,[rcx+0xB8]; ret
+    [InlineData("488B81B8000000" + "C3", 0x18, false)]      // wrong offset (array length)
+    [InlineData("488B81B8000000" + "90" + "C3", 0xB8, false)] // nop between load and ret
+    [InlineData("488B81B8000000" + "E800000000", 0xB8, false)] // tail call, not a ret
+    public void StaticFieldsLoad_RequiresExactLoadAndRet(string hex, int offset, bool expected)
+    {
+        var code = Convert.FromHexString(hex);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), 0x1000);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length + 0x1000) { decoder.Decode(out var i); instructions.Add(i); }
+        Assert.Equal(expected, RuntimeHelperMap.IsStaticFieldsLoadInstructions(instructions, offset));
+    }
+
+    [Theory]
+    [InlineData("8D0411" + "C3", true)]        // lea eax,[rcx+rdx]; ret
+    [InlineData("8D441101" + "C3", false)]     // lea eax,[rcx+rdx+1] — non-zero displacement
+    [InlineData("8D0408" + "C3", false)]       // lea eax,[rax+rcx]
+    [InlineData("8D0411" + "90" + "C3", false)]
+    public void CheckedAdd_RequiresExactLeaAndRet(string hex, bool expected)
+    {
+        var code = Convert.FromHexString(hex);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), 0x1000);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length + 0x1000) { decoder.Decode(out var i); instructions.Add(i); }
+        Assert.Equal(expected, RuntimeHelperMap.IsCheckedAddInstructions(instructions));
+    }
+
+    [Theory]
+    // sub_2230: mov r9,rdx; movzx edx,cx; add rdx,rdx; mov rcx,r9; mov rax,[r9]; mov r8,[rax+rdx*8+138h]; mov rdx,[rax+rdx*8+140h]; jmp r8
+    [InlineData("4C8BCA" + "0FB7D1" + "4803D2" + "498BC9" + "498B01" + "4C8B84D038010000" + "488B94D040010000" + "49FFE0", 0x138, true, -1)]
+    // wrong vtable offset
+    [InlineData("4C8BCA" + "0FB7D1" + "4803D2" + "498BC9" + "498B01" + "4C8B84D038010000" + "488B94D040010000" + "49FFE0", 0x130, false, -1)]
+    // direct ret instead of the indirect tail jump
+    [InlineData("4C8BCA" + "0FB7D1" + "4803D2" + "498BC9" + "498B01" + "4C8B84D038010000" + "488B94D040010000" + "C3", 0x138, false, -1)]
+    public void Win64VirtSlotTailCall_RequiresSlotArgThunkShape(string hex, int vtableOffset, bool expected, int expectedSlot)
+    {
+        var code = Convert.FromHexString(hex);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), 0x1000);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length + 0x1000) { decoder.Decode(out var i); instructions.Add(i); }
+        var ok = RuntimeHelperMap.IsWin64VirtSlotTailCallInstructions(instructions, vtableOffset, out var slotPos);
+        Assert.Equal(expected, ok);
+        Assert.Equal(expectedSlot, slotPos == 0 && ok ? -1 : slotPos);
+    }
+
+    [Theory]
+    // sub_20DB0: mov rcx,rdx; mov rdx,[rdx]; mov rax,[rdx+218h]; mov rdx,[rdx+220h]; jmp rax → slot (0x218-0x138)/16 = 0xE0/16 = 14
+    [InlineData("488BCA" + "488B12" + "488B8218020000" + "488B9220020000" + "48FFE0", 0x138, true, 14)]
+    // sub_7BE0: disp 0x208 → slot (0x208-0x138)/16 = 13
+    [InlineData("488BCA" + "488B12" + "488B8208020000" + "488B9210020000" + "48FFE0", 0x138, true, 13)]
+    // misaligned displacement (not a vtable entry boundary)
+    [InlineData("488BCA" + "488B12" + "488B821A020000" + "488B9222020000" + "48FFE0", 0x138, false, -1)]
+    // second load displacement does not follow the first
+    [InlineData("488BCA" + "488B12" + "488B8218020000" + "488B9224020000" + "48FFE0", 0x138, false, -1)]
+    // ret instead of jmp rax
+    [InlineData("488BCA" + "488B12" + "488B8218020000" + "488B9220020000" + "C3", 0x138, false, -1)]
+    public void Win64FixedSlotTailCall_RequiresExactThunkAndReportsSlot(string hex, int vtableOffset, bool expected, int expectedSlot)
+    {
+        var code = Convert.FromHexString(hex);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), 0x1000);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length + 0x1000) { decoder.Decode(out var i); instructions.Add(i); }
+        var ok = RuntimeHelperMap.IsWin64FixedSlotTailCallInstructions(instructions, vtableOffset, out var slot);
+        Assert.Equal(expected, ok);
+        Assert.Equal(expectedSlot, ok ? slot : -1);
     }
 
     [Fact]
@@ -870,6 +1062,61 @@ public sealed class SharedIrPassesTests
     }
 
     [Theory]
+    [InlineData("EB080F1F84000000000085C07402EBFAC3", true)]
+    [InlineData("EB000F1F84000000000085C07402EBFAC3", false)]
+    [InlineData("EB080F1F84000000000085C07402FFE0C3", false)]
+    [InlineData("EB080F1F84000000000085C07402EBFAC3EBEF", false)]
+    public void BlockGraph_AlignmentNopMustNotInventAnEmptyLoopPredecessor(string bytes, bool pruned)
+    {
+        const ulong start = 0x1000;
+        const long slot = -8;
+        var code = Convert.FromHexString(bytes);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        decoder.IP = start;
+        var instructions = new List<Instruction>();
+        while (decoder.IP < start + (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            instructions.Add(ins);
+        }
+
+        using var image = new TestCodeBinaryImage(start, code);
+        var registration = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(image));
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, registration);
+            var entry = Assert.IsType<NativeBlock>(graph.BlockAt(start));
+            var padding = Assert.IsType<NativeBlock>(graph.BlockAt(start + 2));
+            var header = Assert.IsType<NativeBlock>(graph.BlockAt(start + 10));
+            Assert.Equal(pruned, padding.IsPadding);
+            Assert.Equal(!pruned, header.Predecessors.Contains(padding));
+            if (!pruned) return;
+
+            var backEdge = Assert.IsType<NativeBlock>(graph.BlockAt(start + 14));
+            Assert.Equal(new[] { entry, backEdge }, header.Predecessors);
+            var module = CreateScratchModule(out _, out _, out _);
+            var body = new CilMethodBody();
+            var context = new EmitContext(body.Instructions, module, null!);
+            var regs = new RegisterTracker(body, module.CorLibTypeFactory) { RspDelta = 32 };
+            var receiver = new CilLocalVariable(module.CorLibTypeFactory.String);
+            body.LocalVariables.Add(receiver);
+            body.Instructions.Add(CilOpCodes.Nop);
+            regs.SetSlot(slot, new LocalExpr(receiver));
+            regs.SpillLiveOut(context, entry);
+
+            regs.EnterBlock(header, isEntry: false);
+
+            Assert.Same(receiver, Assert.IsType<LocalExpr>(regs.GetSlot(slot)).Local);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
+    [Theory]
     [InlineData(MetadataUsageKind.MethodRef, 2, 1, "", true)]
     [InlineData(MetadataUsageKind.MethodDef, 2, 1, "", false)]
     [InlineData(MetadataUsageKind.MethodRef, 1, 1, "", false)]
@@ -1121,6 +1368,123 @@ public sealed class SharedIrPassesTests
             list.Add(ins);
         }
         return list;
+    }
+
+    [Theory]
+    [InlineData("exact", true)]
+    [InlineData("wrong-scale", false)]
+    [InlineData("unproven-base", false)]
+    [InlineData("wrong-bit-mask", false)]
+    [InlineData("live-pointer", false)]
+    [InlineData("register-zero", true)]
+    [InlineData("register-nonzero", false)]
+    [InlineData("register-zero-overwritten", false)]
+    [InlineData("register-zero-volatile", true)]
+    [InlineData("register-zero-volatile-partial", false)]
+    [InlineData("register-zero-volatile-called", false)]
+    [InlineData("in-place-address", true)]
+    [InlineData("in-place-wrong-offset", false)]
+    [InlineData("in-place-live", false)]
+    [InlineData("volatile-in-place-address", true)]
+    [InlineData("volatile-in-place-live", false)]
+    [InlineData("shr-first-offset0", true)]
+    [InlineData("shr-first-wrong-offset", false)]
+    [InlineData("shr-first-live", false)]
+    [InlineData("slot-base-overwritten", false)]
+    public void BlockGraph_InlineWriteBarrier_SplitCardTableAddress(string shape, bool elides)
+    {
+        const ulong baseVa = 0x1000;
+        const ulong flagVa = 0x2000;
+        const ulong tableVa = 0x3000;
+        var instructions = Assemble64(baseVa, assembler =>
+        {
+            var retry = assembler.CreateLabel();
+            var join = assembler.CreateLabel();
+            var shrFirst = shape.StartsWith("shr-first", StringComparison.Ordinal);
+            var inPlace = shape.StartsWith("in-place", StringComparison.Ordinal)
+                || shape.StartsWith("volatile-in-place", StringComparison.Ordinal);
+            var bit = shape.StartsWith("volatile-in-place", StringComparison.Ordinal)
+                ? AssemblerRegisters.r8
+                : inPlace || shrFirst ? AssemblerRegisters.rdi : AssemblerRegisters.r8;
+            var bitLow = shape.StartsWith("volatile-in-place", StringComparison.Ordinal)
+                ? AssemblerRegisters.r8d
+                : inPlace || shrFirst ? AssemblerRegisters.edi : AssemblerRegisters.r8d;
+            var compareRegister = shape.StartsWith("register-", StringComparison.Ordinal);
+            var volatileZero = shape is "register-zero-volatile" or "register-zero-volatile-partial" or "register-zero-volatile-called";
+            if (compareRegister && !volatileZero) assembler.xor(AssemblerRegisters.ebp, AssemblerRegisters.ebp);
+            if (volatileZero)
+            {
+                assembler.xor(AssemblerRegisters.eax, AssemblerRegisters.eax);
+                if (shape == "register-zero-volatile-partial") assembler.mov(AssemblerRegisters.al, 1);
+                if (shape == "register-zero-volatile-called") assembler.call(0x100u);
+            }
+            if (shape is "register-nonzero" or "register-zero-overwritten")
+            {
+                var testFlag = assembler.CreateLabel();
+                if (shape == "register-zero-overwritten")
+                {
+                    assembler.test(AssemblerRegisters.r9, AssemblerRegisters.r9);
+                    assembler.je(testFlag);
+                }
+                assembler.mov(AssemblerRegisters.bpl, 1);
+                assembler.Label(ref testFlag);
+            }
+            if (volatileZero) assembler.cmp(AssemblerRegisters.__dword_ptr[flagVa], AssemblerRegisters.eax);
+            else if (compareRegister) assembler.cmp(AssemblerRegisters.__dword_ptr[flagVa], AssemblerRegisters.ebp);
+            else assembler.mov(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[flagVa]);
+            assembler.lea(AssemblerRegisters.rbx, AssemblerRegisters.__qword_ptr[tableVa]);
+            if (shape.StartsWith("volatile-in-place", StringComparison.Ordinal))
+                assembler.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.r8 + 0x28], AssemblerRegisters.rsi);
+            else if (shrFirst)
+                assembler.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + (shape == "shr-first-wrong-offset" ? 0x28 : 0)], AssemblerRegisters.rsi);
+            else
+                assembler.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + 0x28], AssemblerRegisters.rsi);
+            if (shape == "slot-base-overwritten") assembler.mov(AssemblerRegisters.rdi, AssemblerRegisters.rsi);
+            if (!compareRegister) assembler.test(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            assembler.je(join);
+            if (shrFirst) { /* offset-0: rdi already holds the field address; barrier starts with shr edi,12 */ }
+            else if (inPlace) assembler.add(bit, shape == "in-place-wrong-offset" ? 0x30 : 0x28);
+            // volatile in-place guard store targets [r8+0x28] like the lea arm's [rdi+0x28] below
+            else assembler.lea(bit, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + 0x28]);
+            assembler.shr(bit, 12);
+            assembler.and(bitLow, 0x1FFFFF);
+            assembler.mov(AssemblerRegisters.eax, bitLow);
+            assembler.shr(AssemblerRegisters.rax, 6);
+            assembler.lea(AssemblerRegisters.rdx, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rax * (shape == "wrong-scale" ? 4 : 8)]);
+            assembler.add(AssemblerRegisters.rdx, shape == "unproven-base" ? AssemblerRegisters.rsi : AssemblerRegisters.rbx);
+            assembler.and(bitLow, shape == "wrong-bit-mask" ? 31 : 63);
+            var card = AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdx + 0x100];
+            assembler.prefetchw(card);
+            assembler.nop();
+            assembler.Label(ref retry);
+            assembler.mov(AssemblerRegisters.rax, card);
+            assembler.mov(AssemblerRegisters.rcx, AssemblerRegisters.rax);
+            assembler.bts(AssemblerRegisters.rcx, bit);
+            assembler.@lock.cmpxchg(card, AssemblerRegisters.rcx);
+            assembler.jne(retry);
+            assembler.Label(ref join);
+            if (shape == "live-pointer") assembler.mov(AssemblerRegisters.rax, AssemblerRegisters.rdx);
+            else if (shape == "volatile-in-place-live") assembler.mov(AssemblerRegisters.rax, AssemblerRegisters.r8);
+            else if (shape == "in-place-live" || shape == "shr-first-live") assembler.mov(AssemblerRegisters.rax, AssemblerRegisters.rdi);
+            else assembler.xor(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            assembler.ret();
+        });
+
+        using var img = new TestCodeBinaryImage(baseVa, new byte[0x100], withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg, elideColdGuards: false);
+            Assert.Equal(elides ? 1 : 0, graph.ElidedGuards);
+            Assert.Equal(elides, graph.Elided.Contains(instructions.FindIndex(ins => ins.Mnemonic == Mnemonic.Cmpxchg)));
+            Assert.DoesNotContain(instructions.FindIndex(ins => ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Memory }), graph.Elided);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
     }
 
     [Theory]
