@@ -51,7 +51,15 @@ internal static class CodeCommands
                 var summary = ExportService.ExportAll(ws, outDir, !pr.GetValue(noIl), filter,
                     new Progress<string>(m => Console.Error.WriteLine(m)), includeScripts: pr.GetValue(exportScripts));
                 if (pr.GetValue(json)) CliHost.WriteJson(summary, CliHost.JsonContext.ExportSummary);
-                else Console.WriteLine($"Exported {summary.Assemblies.Count} assemblies to {outDir} in {summary.Elapsed.TotalSeconds:F1}s.");
+                else
+                {
+                    Console.WriteLine($"Exported {summary.Assemblies.Count} assemblies to {outDir} in {summary.Elapsed.TotalSeconds:F1}s.");
+                    if (summary.Cleanliness is { TotalFiles: > 0 } cleanliness)
+                    {
+                        foreach (var line in cleanliness.FormatSummaryLines())
+                            Console.WriteLine(line);
+                    }
+                }
             }
             else if (pr.GetValue(json)) CliHost.WriteJson(new CliLoadOutput(ws.ModeLabel, CliGameFiles.From(ws.Files), s, ws.Environment, ws.Toolchain), CliHost.JsonContext.CliLoadOutput);
             return sink.HasErrors ? 1 : 0;

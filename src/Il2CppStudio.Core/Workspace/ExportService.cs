@@ -13,7 +13,7 @@ public sealed record ExportedAssembly(string Name, bool Substituted, int Types, 
 
 public sealed record ExportSummary(
     string OutputDirectory, string Mode, bool SubstituteBcl, IReadOnlyList<ExportedAssembly> Assemblies, SerializationSummary Artifacts,
-    int Warnings, int Errors, TimeSpan Elapsed);
+    int Warnings, int Errors, TimeSpan Elapsed, ExportCleanlinessReport? Cleanliness = null);
 
 /// <summary>
 /// "Export All": for each assembly writes the lifted stub DLL, C# per top-level type, IL per type and one C++
@@ -179,6 +179,7 @@ public static class ExportService
         }
 
         var failedInTry = false;
+        var cleanliness = new ExportCleanlinessAccumulator();
         try
         {
             var parallelOpts = new ParallelOptions { CancellationToken = ct };
@@ -230,6 +231,7 @@ public static class ExportService
                 requests.Add(new DecompilerService.BatchImageRequest(
                     p.Image, p.Asm.ImageName, p.TopLevel, includeIl && !p.Substituted, p.Substituted));
             }
+            var unityScripts = ExportCleanlinessAnalyzer.BuildUnityScriptLookup(ws);
             if (requests.Count > 0)
             {
                 ws.Decompiler.DecompileImagesBatch(requests, (reqIdx, type, cs, il) =>
@@ -237,6 +239,11 @@ public static class ExportService
                     var plan = batchPlans[reqIdx];
                     var rel = Path.Combine(type.Namespace.Length == 0 ? "-" : WorkspaceSerializer.Sanitize(type.Namespace), WorkspaceSerializer.Sanitize(type.Name));
                     if (cs.Contains(ProjectFileWriter.UnscopedRefUsage, StringComparison.Ordinal)) Volatile.Write(ref plan.UsesUnscopedRef, true);
+                    if (!plan.Substituted)
+                    {
+                        var isUnityScript = (uint)type.Index < (uint)unityScripts.Length && unityScripts[type.Index];
+                        cleanliness.Record(Path.Combine(WorkspaceSerializer.Sanitize(plan.Asm.Name), rel + ".cs"), cs, isUnityScript);
+                    }
                     EnqueueWrite(Path.Combine(plan.CsDir, rel + ".cs"), cs);
                     if (il.Length > 0) EnqueueWrite(Path.Combine(plan.IlDir, rel + ".il"), il);
                 }, ct);
@@ -297,9 +304,10 @@ public static class ExportService
         if (collector is not null)
             WorkspaceSerializer.WriteJson(Path.Combine(outDir, "diagnostics.json"), collector.Snapshot(), WorkspaceSerializer.JsonContext.IReadOnlyListDiagnostic);
 
+        var cleanlinessReport = cleanliness.Build();
         var summary = new ExportSummary(outDir, ws.ModeLabel, ws.SubstituteBcl, results, artifacts,
             collector?.CountOf(DiagnosticSeverity.Warning) ?? 0, (collector?.CountOf(DiagnosticSeverity.Error) ?? 0) + (collector?.CountOf(DiagnosticSeverity.Fatal) ?? 0),
-            sw.Elapsed);
+            sw.Elapsed, cleanlinessReport.TotalFiles > 0 ? cleanlinessReport : null);
         WorkspaceSerializer.WriteJson(Path.Combine(outDir, "export-summary.json"), summary, WorkspaceSerializer.JsonContext.ExportSummary);
         ws.Sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExportCompleted,
             $"Exported {results.Count} assemblies to '{outDir}' in {sw.Elapsed.TotalSeconds:F1}s.", new() { File = outDir });

@@ -200,6 +200,9 @@ internal sealed record McpStringRefItem(
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     UseStringEnumConverter = true)]
 [JsonSerializable(typeof(ExportSummary))]
+[JsonSerializable(typeof(ExportCleanlinessReport))]
+[JsonSerializable(typeof(DirtyFileEntry))]
+[JsonSerializable(typeof(IReadOnlyList<DirtyFileEntry>))]
 [JsonSerializable(typeof(ScriptExportSummary))]
 [JsonSerializable(typeof(SerializationSummary))]
 [JsonSerializable(typeof(AccuracyReport))]
@@ -245,5 +248,8 @@ internal sealed partial class CliJsonContext : JsonSerializerContext
 [JsonSerializable(typeof(List<McpFieldRefItem>))]
 [JsonSerializable(typeof(List<McpStringRefItem>))]
 [JsonSerializable(typeof(ExportSummary))]
+[JsonSerializable(typeof(ExportCleanlinessReport))]
+[JsonSerializable(typeof(DirtyFileEntry))]
+[JsonSerializable(typeof(IReadOnlyList<DirtyFileEntry>))]
 [JsonSerializable(typeof(ScriptExportSummary))]
 internal sealed partial class McpJsonContext : JsonSerializerContext;
