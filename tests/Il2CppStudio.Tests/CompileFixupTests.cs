@@ -72,6 +72,44 @@ public sealed class CompileFixupTests
         Assert.Contains("(void*)value", Render(tree));
     }
 
+    [Theory]
+    [InlineData("pointer", true)]
+    [InlineData("namedPointer", true)]
+    [InlineData("object", false)]
+    [InlineData("unresolved", false)]
+    [InlineData("numericCast", false)]
+    [InlineData("inaccessible", false)]
+    [InlineData("otherHelper", false)]
+    public void UnsafeAsPointer_PreservesAddressOnlyForProvenPointerArgument(string context, bool preservesPointer)
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var owner = compilation.FindType(context == "object" ? typeof(GC) : typeof(System.Runtime.InteropServices.NativeMemory));
+        var method = owner.GetMethods(candidate => candidate.Name == (context == "object" ? "KeepAlive" : "Free")).Single();
+        AstType unsafeType = context == "otherHelper"
+            ? new SimpleType("CustomUnsafe")
+            : new MemberType(new MemberType(new MemberType(new SimpleType("System"), "Runtime"), "CompilerServices"), "Unsafe");
+        var reference = new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("storage"));
+        var address = new InvocationExpression(new MemberReferenceExpression(new TypeReferenceExpression(unsafeType), "AsPointer"), reference);
+        Expression argument = context switch
+        {
+            "namedPointer" => new NamedArgumentExpression(method.Parameters[0].Name, new ParenthesizedExpression(address)),
+            "numericCast" => new CastExpression(new PrimitiveType("long"), address),
+            _ => address,
+        };
+        var call = Invoke(method.Name, argument);
+        if (context != "unresolved") call.AddAnnotation(new InvocationResolveResult(new ResolveResult(owner), method));
+        var tree = Tree(new ExpressionStatement(call));
+
+        var flags = AstWalk.ScanFlags(tree);
+        CompileFixups.Apply(tree, in flags, _ => context != "inaccessible", compilation);
+
+        Assert.True(preservesPointer == tree.Descendants.Contains(address), Render(tree));
+        if (preservesPointer) Assert.Same(reference, address.Arguments.Single());
+        else Assert.Contains(context == "numericCast" ? "Reinterpret<long>(storage)" : "Reinterpret<nint>(storage)", Render(tree));
+    }
+
     [Fact]
     public void PreservesUnboundTypeOfArgument()
     {

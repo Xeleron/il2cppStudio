@@ -172,6 +172,16 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             if (r.IsGPR32()) return pi.Lo;
             if (r.IsGPR64() || !r.IsGPR()) return pi;
         }
+        // A 16-bit read of a packed adjacent-U16-pair word (Or with the high lane
+        // shifted 16) yields only the low lane: the shift already discards the
+        // high bits a plain I4 pass-through would leak into the result.
+        if (r.IsGPR16() && e is BinaryExpr { Op.Code: CilCode.Or, Kind: ValueKind.I4, Left: { Kind: ValueKind.I4 } low,
+                Right: BinaryExpr { Op.Code: CilCode.Shl, Left: { Kind: ValueKind.I4 } high, Right: ConstExpr { Value: 16 } } shift }
+            && shift.Kind == ValueKind.I4 && low is FieldExpr && high is FieldExpr
+            && low.Type is CorLibTypeSignature { ElementType: ElementType.U2 }
+            && high.Type is CorLibTypeSignature { ElementType: ElementType.U2 }
+            && ReferenceEquals(low is FieldExpr lf ? lf.Instance : null, high is FieldExpr hf ? hf.Instance : null))
+            return low;
         if (!r.IsGPR() || r.IsGPR64() || e.Kind != ValueKind.I8 || e is StructChunkExpr or PackedFloatsExpr) return e;
         if (e is ConstExpr c) return new ConstExpr(r.IsGPR32() ? (int)c.Value : r.IsGPR16() ? (short)c.Value : (sbyte)c.Value, ValueKind.I4, c.FromFloatBits);
         return new ConvExpr(e, corlib.Int32);
@@ -476,6 +486,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         var exit = _exit[block] = [];
         if (!_exitSpills.TryGetValue(block, out var blockSpills))
             _exitSpills[block] = blockSpills = [];
+        Dictionary<CilLocalVariable, CilInstruction>? scalarStores = null;
         foreach (var r in block.LiveOut)
         {
             if (!_regs.TryGetValue(r, out var e)) continue;
@@ -592,6 +603,16 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             CilInstruction? stlocInstr = null;
             if (!(e is LocalExpr le && le.Local == local))
             {
+                if (e is ConvExpr { Type.ElementType: ElementType.I8,
+                        Operand: LocalExpr { Type.ElementType: ElementType.I4 } source } conversion
+                    && scalarStores?.TryGetValue(source.Local, out var overwrite) == true)
+                {
+                    var snapshot = NewLocal(source.Type);
+                    var insertAt = IndexOfRef(ctx.IL, overwrite);
+                    ctx.IL.Insert(insertAt, new CilInstruction(CilOpCodes.Ldloc, source.Local));
+                    ctx.IL.Insert(insertAt + 1, new CilInstruction(CilOpCodes.Stloc, snapshot));
+                    e = new ConvExpr(new LocalExpr(snapshot), conversion.Type);
+                }
                 var emitExpr = e;
                 if (e.Kind == ValueKind.Struct && Expr.KindOf(local.VariableType) is ValueKind.I4 or ValueKind.R4 && Mem is not null
                     && TryExtractFirstField(Mem, e, local.VariableType) is { } firstField)
@@ -600,6 +621,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 }
                 Expr.EmitAs(ctx, emitExpr, local.VariableType);
                 stlocInstr = ctx.IL.Add(CilOpCodes.Stloc, local);
+                if (local.VariableType.ElementType == ElementType.I4)
+                    (scalarStores ??= []).TryAdd(local, stlocInstr);
             }
             if (!blockSpills.TryGetValue(r, out var recList))
                 blockSpills[r] = recList = [];

@@ -27,6 +27,16 @@ public static class ConditionMapper
                 return FloatMask(flags.AhMask, cc, a, b);
             case FlagSource.Test when flags.Left is { } a && flags.Right is { } b:
             {
+                // `test a,b` with distinct operands ANDs them: ZF = (a & b) == 0, CF = OF = 0.
+                // The unsigned-above condition (`ja`) is therefore set iff CF == 0 and ZF == 0,
+                // i.e. (a & b) != 0; `jbe` is its complement. Map those two directly instead of
+                // dropping the condition (which lost the whole flag capture to opaque residue).
+                if (!ReferenceEquals(a, b) && !SameRegisterValue(a, b)
+                    && cc is ConditionCode.a or ConditionCode.be)
+                {
+                    var masked = new BinaryExpr(AsmResolver.PE.DotNet.Cil.CilOpCodes.And, a, b, a.Kind == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4);
+                    return new CompareExpr(cc == ConditionCode.a ? Condition.Ne : Condition.Eq, masked, zero32);
+                }
                 var value = ReferenceEquals(a, b) || SameRegisterValue(a, b) ? a : new BinaryExpr(AsmResolver.PE.DotNet.Cil.CilOpCodes.And, a, b, a.Kind == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4);
                 return ZeroTest(cc, value, zero32);
             }

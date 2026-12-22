@@ -668,6 +668,63 @@ public sealed class PackedLanesTests
         Assert.Equal(1, mat.Materialized);
     }
 
+    private static BinaryExpr PackedWordPair(Expr instance, IFieldDescriptor lowRef, IFieldDescriptor highRef, CorLibTypeFactory corlib)
+    {
+        var upper = new BinaryExpr(CilOpCodes.Shl, new FieldExpr(instance, highRef, corlib.UInt16),
+            new ConstExpr(16, ValueKind.I4), ValueKind.I4);
+        return new BinaryExpr(CilOpCodes.Or, new FieldExpr(instance, lowRef, corlib.UInt16), upper, ValueKind.I4);
+    }
+
+    [Fact]
+    public void RegisterTracker_SixteenBitRead_OfPackedWordPair_YieldsLowLaneOnly()
+    {
+        var (module, _, regs, _, _, _, _, _) = NewFixture();
+        var corlib = module.CorLibTypeFactory;
+        var owner = new TypeDefinition("Sample", "Chunk", AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Public, corlib.Object.Type);
+        var lowField = new FieldDefinition("Lo", AsmResolver.PE.DotNet.Metadata.Tables.FieldAttributes.Public, corlib.UInt16);
+        var highField = new FieldDefinition("Hi", AsmResolver.PE.DotNet.Metadata.Tables.FieldAttributes.Public, corlib.UInt16);
+        owner.Fields.Add(lowField);
+        owner.Fields.Add(highField);
+        module.TopLevelTypes.Add(owner);
+
+        var holder = new LocalExpr(regs.NewLocal(owner.ToTypeSignature()));
+        var pair = PackedWordPair(holder, lowField, highField, corlib);
+
+        regs.Set(Register.EAX, pair);
+        Assert.Same(pair, regs.Get(Register.EAX));
+        Assert.Same(pair, regs.Get(Register.RAX));
+        Assert.Same(pair.Left, regs.Get(Register.AX));
+        Assert.Equal(lowField, Assert.IsType<FieldExpr>(regs.Get(Register.AX)).Field);
+    }
+
+    [Fact]
+    public void RegisterTracker_SixteenBitRead_OfNonPackedPair_KeepsCurrentBehavior()
+    {
+        var (module, _, regs, _, _, _, _, _) = NewFixture();
+        var corlib = module.CorLibTypeFactory;
+        var owner = new TypeDefinition("Sample", "Chunk", AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Public, corlib.Object.Type);
+        var lowField = new FieldDefinition("Lo", AsmResolver.PE.DotNet.Metadata.Tables.FieldAttributes.Public, corlib.UInt16);
+        var highField = new FieldDefinition("Hi", AsmResolver.PE.DotNet.Metadata.Tables.FieldAttributes.Public, corlib.UInt16);
+        owner.Fields.Add(lowField);
+        owner.Fields.Add(highField);
+        module.TopLevelTypes.Add(owner);
+
+        var holder = new LocalExpr(regs.NewLocal(owner.ToTypeSignature()));
+        var other = new LocalExpr(regs.NewLocal(owner.ToTypeSignature()));
+        // High lane from a different instance: not a proven packed pair read.
+        var upper = new BinaryExpr(CilOpCodes.Shl, new FieldExpr(other, highField, corlib.UInt16),
+            new ConstExpr(16, ValueKind.I4), ValueKind.I4);
+        var pair = new BinaryExpr(CilOpCodes.Or, new FieldExpr(holder, lowField, corlib.UInt16), upper, ValueKind.I4);
+
+        regs.Set(Register.EAX, pair);
+        Assert.Same(pair, regs.Get(Register.AX));
+
+        // And a plain I4 value is untouched by a 16-bit read.
+        var scalar = new ConstExpr(7, ValueKind.I4);
+        regs.Set(Register.EAX, scalar);
+        Assert.Same(scalar, regs.Get(Register.AX));
+    }
+
     private sealed class EmptyImage : Il2CppStudio.Core.Binary.IBinaryImage
     {
         public string Path => "empty.dll";

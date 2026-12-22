@@ -88,7 +88,9 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         // The declaration can only be static: a non-static method with the same shape is a wrapper the stub was
         // inlined into, and it has managed work around the call that `extern` would delete.
         if (donorSpec < 0 && method.IsStatic && method.GenericParameters.Count == 0
-            && Runtime.PInvokeStubReader.TryRead(sym.Registration.Reader, va, sym.Describe) is { } import)
+            && Runtime.PInvokeStubReader.TryRead(sym.Registration.Reader, va, sym.Describe, out _,
+                Runtime.PInvokeStubReader.TailArgumentMask(md, sym.Registration, methodIndex, abi, out var stackArrays),
+                stackArrays) is { } import)
         {
             StubAssemblyBuilder.DefinePInvoke(stub.Module, method, import);
             stub.MarkLifted(methodIndex);
@@ -144,7 +146,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             Dictionary<ulong, int> InlinedMap()
             {
                 if (inlinedImports is not null) return inlinedImports;
-                var map = InlinedImports(va, out var resolvers);
+                var map = InlinedImports(fn.Instructions, out var resolvers);
                 elidedResolvers = resolvers;
                 return inlinedImports = map;
             }
@@ -157,11 +159,11 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 InlinedImport = callVa => InlinedMap().GetValueOrDefault(callVa, -1),
                 // The resolver call comes *before* the native call it feeds, so the map has to be built here first:
                 // reaching the resolver is what proves this body has an inlined copy whose pointer is now unread.
-                ElidedCall = target =>
+                ElidedCall = (target, callSite) =>
                 {
                     if (target != _pinvokeIndex.ResolverVa()) return false;
                     InlinedMap();
-                    return elidedResolvers?.Contains(target) == true;
+                    return elidedResolvers?.Contains(callSite) == true;
                 },
             };
             var shape = MethodShape.Create(md, sym.Registration, stubs, mem, stub.Module, methodIndex, -1);
@@ -383,17 +385,18 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     /// The P/Invoke declarations whose marshalling stub the compiler inlined into the body at <paramref name="va"/>,
     /// keyed by the address of the native call that ends each inlined copy.
     /// </summary>
-    private Dictionary<ulong, int> InlinedImports(ulong va, out HashSet<ulong> resolversToElide)
+    private Dictionary<ulong, int> InlinedImports(IReadOnlyList<Instruction> instructions, out HashSet<ulong> resolversToElide)
     {
         var map = new Dictionary<ulong, int>();
         var resolvers = new HashSet<ulong>();
         var complete = true;
-        foreach (var (resolverVa, callVa, import) in Runtime.PInvokeStubReader.FindInlined(sym.Registration.Reader, va, sym.Describe))
+        foreach (var site in Runtime.PInvokeStubReader.FindInlined(sym.Registration.Reader, instructions, sym.Describe))
         {
-            if (_pinvokeIndex.Find(import.Module, import.EntryPoint) is >= 0 and var method)
+            if (site.ResolverVa != _pinvokeIndex.ResolverVa()) continue;
+            if (_pinvokeIndex.Find(site.Import.Module, site.Import.EntryPoint) is >= 0 and var method)
             {
-                map[callVa] = method;
-                resolvers.Add(resolverVa);
+                map[site.CallVa] = method;
+                resolvers.Add(site.ResolverSite);
             }
             else complete = false;   // that copy still calls through the pointer, so the resolver call is live
         }
@@ -452,7 +455,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 case Runtime.RuntimeHelperKind.Unbox or Runtime.RuntimeHelperKind.InterfaceLookup or Runtime.RuntimeHelperKind.ArrayElementCopy
                     or Runtime.RuntimeHelperKind.ReferenceCompareExchange:
                     return [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1), ArgumentLocations.IntArg(2)];
-                case Runtime.RuntimeHelperKind.ArrayElementStore:
+                case Runtime.RuntimeHelperKind.ArrayElementStore or Runtime.RuntimeHelperKind.ArrayElementStoreByte:
                     return abi == NativeAbi.Win32 ? [Register.RCX] : [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1), ArgumentLocations.IntArg(2)];
             }
             if (helpers.ExportNames.TryGetValue(target, out var name) && Runtime.CrtMath.ArgCount(name) is > 0 and var n)

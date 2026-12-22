@@ -172,6 +172,12 @@ public static class IcfResolver
                 var declName = md.GetString(declDef.NameIndex);
                 if (declName.Contains('<') || mname.Contains('<')) rank += 20_000;
                 if ((declDef.Flags & 0x7) is not (1 or 2)) rank += 500;
+                // Accessibility: a private nested type (e.g. a small private nested struct whose
+                // ctor ICF-folds with an accessible generic struct's ctor) is not nameable from an
+                // unrelated caller type at all. Penalize candidates the caller cannot legally reference,
+                // so the accessible generic instantiation wins over the concrete private lookalike.
+                if (context.CallerTypeDef >= 0 && !IsAccessibleFrom(md, decl, context.CallerTypeDef))
+                    rank += 4000;
                 // Win32 ranks static struct helpers separately from instance methods with a managed ref-this pointer.
                 if (declDef.IsValueType && (ArgumentLocations.Abi != NativeAbi.Win32 || (mdef.Flags & 0x0010) == 0)) rank += 5000;
                 if (mdef.ParameterCount == 0) rank -= 200;
@@ -212,6 +218,42 @@ public static class IcfResolver
             log($"identical-code folding: {candidates.Count} methods share 0x{best.Va:X}; chose {best.DisplayName} (receiver type unrelated to candidates)");
 
         return best ?? candidates[0];
+    }
+
+    /// <summary>Whether a type declared at <paramref name="candidateDecl"/> is nameable from a method in
+    /// <paramref name="callerTd"/>: top-level public, or nested inside the caller/a base of the caller.
+    /// A private nested BCL type in an unrelated type is not accessible.</summary>
+    internal static bool IsAccessibleFrom(GlobalMetadata md, int candidateDecl, int callerTd)
+    {
+        if (candidateDecl < 0 || (uint)callerTd >= (uint)md.TypeDefinitions.Length) return true;
+        // Walk the candidate's nesting chain; the outermost type's visibility governs.
+        var outer = candidateDecl;
+        var guard = 0;
+        while ((uint)outer < (uint)md.TypeDefinitions.Length && md.TypeDefinitions[outer].DeclaringTypeIndex >= 0
+               && guard++ < 32)
+            outer = md.TypeDefinitions[outer].DeclaringTypeIndex;
+        if ((uint)outer >= (uint)md.TypeDefinitions.Length) return true;
+        // A nested candidate is accessible only if every nesting level is public (1) or
+        // nested-public (2); a private nested type inside a public outer is NOT accessible.
+        for (var t = candidateDecl; (uint)t < (uint)md.TypeDefinitions.Length && t >= 0;)
+        {
+            if ((md.TypeDefinitions[t].Flags & 0x7) is not (1 or 2))
+            {
+                var declaring = md.TypeDefinitions[t].DeclaringTypeIndex;
+                for (var c = callerTd; (uint)c < (uint)md.TypeDefinitions.Length && c >= 0;)
+                {
+                    if (c == declaring) return true;
+                    var nc = md.TypeDefinitions[c].DeclaringTypeIndex;
+                    if (nc < 0 || nc == c) break;
+                    c = nc;
+                }
+                return false;
+            }
+            var next = md.TypeDefinitions[t].DeclaringTypeIndex;
+            if (next < 0 || next == t) break;
+            t = next;
+        }
+        return true;
     }
 
     private static List<int> BuildInheritanceChain(int typeDef, GlobalMetadata md, Il2CppRegistration reg, TypeNameService names)

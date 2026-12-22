@@ -112,7 +112,7 @@ public static class CompileFixups
             }
         }
 
-        RewriteMemberCalls(tree);
+        RewriteMemberCalls(tree, compilation, visibleInReference);
 
         var eulerStmts = new List<ExpressionStatement>();
         var coroutineDecls = new List<VariableDeclarationStatement>();
@@ -359,7 +359,7 @@ public static class CompileFixups
         }
     }
 
-    private static void RewriteMemberCalls(SyntaxTree tree)
+    private static void RewriteMemberCalls(SyntaxTree tree, ICompilation? compilation, Func<IMember, bool>? visibleInReference)
     {
         foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
         {
@@ -407,33 +407,7 @@ public static class CompileFixups
             else if (target.MemberName == "ComputeStringHash" && args.Count == 1)
                 call.ReplaceWith(new CastExpression(new PrimitiveType("uint"), new InvocationExpression(new MemberReferenceExpression(args[0].Detach(), "GetHashCode"))));
             else if (target.MemberName == "AsPointer" && args.Count == 1 && IsUnsafeTarget(target.Target))
-            {
-                var raw = args[0] is DirectionExpression d ? d.Expression.Detach() : args[0].Detach();
-                AstNode anchor = call;
-                while (anchor.Parent is ParenthesizedExpression paren) anchor = paren;
-                while (anchor.Parent is CastExpression midCast && IsNintAstType(midCast.Type))
-                {
-                    AstNode next = midCast;
-                    while (next.Parent is ParenthesizedExpression mp) next = mp;
-                    if (next.Parent is CastExpression outer && outer.Type is not ComposedType { PointerRank: > 0 })
-                        anchor = next;
-                    else
-                        break;
-                }
-                if (anchor.Parent is CastExpression outerCast && outerCast.Type is not ComposedType { PointerRank: > 0 })
-                {
-                    var reinterpType = outerCast.Type.Clone();
-                    outerCast.ReplaceWith(new InvocationExpression(
-                        NativeIntrinsicsAst.ReinterpretReference(reinterpType),
-                        raw));
-                }
-                else
-                {
-                    call.ReplaceWith(new InvocationExpression(
-                        NativeIntrinsicsAst.ReinterpretReference(new SimpleType("nint")),
-                        raw));
-                }
-            }
+                ReinterpretFixups.RewriteUnsafePointerCall(call, target.Target, args[0], compilation, visibleInReference);
             else if (target.MemberName == "As" && target.TypeArguments.Count == 2 && args.Count == 1
                 && IsUnsafeTarget(target.Target)
                 && args[0] is DirectionExpression { Expression: var asInner }
@@ -1776,7 +1750,7 @@ public static class CompileFixups
         _ => false,
     };
 
-    private static bool IsNintAstType(AstType? type) => type switch
+    internal static bool IsNintAstType(AstType? type) => type switch
     {
         PrimitiveType { Keyword: "nint" } => true,
         SimpleType { TypeArguments.Count: 0, Identifier: "nint" or "IntPtr" } => true,

@@ -41,6 +41,7 @@ public sealed class CompilePatternTests
         "RepairFunctionPointerDelegates",
         "NormalizeSwitchLabelTypes",
         "RenameCollidingEventBackingFields",
+        "RemoveBareLambdaStatements",
         "RepairInlinedHashCore",
     ];
 
@@ -210,6 +211,41 @@ public sealed class CompilePatternTests
         var output = Render(tree);
         Assert.Contains("(int)mode", output);
         Assert.DoesNotContain("Reinterpret<int>", output);
+    }
+
+    [Theory]
+    [InlineData("uint", "int", true)]
+    [InlineData("int", "uint", true)]
+    [InlineData("ulong", "long", true)]
+    [InlineData("long", "ulong", true)]
+    [InlineData("ulong", "int", false)]
+    [InlineData("uint", "long", false)]
+    [InlineData("float", "int", false)]
+    public void NestedSameWidthReinterpretFoldsToUncheckedCast(string outer, string inner, bool folds)
+    {
+        var innerCall = Invoke("Reinterpret", new IdentifierExpression("section"), typeArgument: new PrimitiveType(inner));
+        var outerCall = Invoke("Reinterpret", innerCall, typeArgument: new PrimitiveType(outer));
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("value"), AssignmentOperatorType.Assign, outerCall)));
+        AddLocal(tree, new PrimitiveType(outer), "value");
+        AddLocal(tree, new SimpleType("Section"), "section");
+
+        ReinterpretFixups.FoldEnums(tree);
+
+        var output = Render(tree);
+        if (folds)
+        {
+            Assert.Contains("unchecked", output);
+            Assert.Contains($"({outer})", output);
+            Assert.Contains($"Reinterpret<{inner}>(section)", output);
+            Assert.DoesNotContain($"Reinterpret<{outer}>", output);
+            Assert.Equal(1, output.Split("(section)").Length - 1);
+        }
+        else
+        {
+            Assert.Contains($"Reinterpret<{outer}>", output);
+            Assert.Contains($"Reinterpret<{inner}>(section)", output);
+        }
     }
 
     [Fact]
@@ -1115,6 +1151,29 @@ public sealed class CompilePatternTests
         var method = (MethodDeclaration)((TypeDeclaration)tree.Members.First()).Members.First();
         method.Body!.Statements.InsertAfter(method.Body.Statements.FirstOrDefault(),
             new VariableDeclarationStatement(type, name, new DefaultValueExpression(type.Clone())));
+    }
+
+    [Fact]
+    public void BareLambdaStatementIsRemoved()
+    {
+        // A lifted delegate argument whose call was inlined away reaches the tree
+        // as a bare lambda statement; a lambda is not a valid statement (CS0201),
+        // so the orphan is dropped and its neighbours survive.
+        var lambda = new LambdaExpression();
+        lambda.Parameters.Add(new ParameterDeclaration { Type = new SimpleType("HandlerArg"), Name = "p" });
+        lambda.Body = new BlockStatement(
+            new ExpressionStatement(new MemberReferenceExpression(new IdentifierExpression("Console"), "WriteLine")));
+        var tree = Tree(
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Before"))),
+            new ExpressionStatement(lambda),
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("After"))));
+
+        CompilePatterns.Apply(tree, default, null);
+        var rendered = Render(tree);
+
+        Assert.Contains("Before()", rendered);
+        Assert.Contains("After()", rendered);
+        Assert.DoesNotContain("=>", rendered);
     }
 
     private static InvocationExpression Invoke(string name, Expression argument, AstType? typeArgument = null)

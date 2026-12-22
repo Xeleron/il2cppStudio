@@ -333,6 +333,23 @@ public sealed class TransformHelperTests
     }
 
     [Fact]
+    public void ElseIfFlattener_KeepsLiftedNullGuardInPlaceInsteadOfSwappingItIntoAnElseArm()
+    {
+        var guardedBlock = new BlockStatement();
+        guardedBlock.Statements.Add(new IfElseStatement(
+            new BinaryOperatorExpression(new IdentifierExpression("x"), BinaryOperatorType.Equality, new NullReferenceExpression()),
+            new ThrowStatement(new NullReferenceExpression())));
+        guardedBlock.Statements.Add(new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Alloc"))));
+        var tree = Tree(new IfElseStatement(new IdentifierExpression("outer"), guardedBlock));
+
+        ElseIfFlattener.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("x == null", output);
+        Assert.DoesNotContain("x != null", output);
+    }
+
+    [Fact]
     public void TempFolder_DeclinesTemporaryUsedInMultiplePlacesOrCondition()
     {
         var decl = new VariableDeclarationStatement(new PrimitiveType("bool"), "t", new IdentifierExpression("a"));

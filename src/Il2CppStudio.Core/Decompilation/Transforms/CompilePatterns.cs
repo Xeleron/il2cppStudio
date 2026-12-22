@@ -90,6 +90,12 @@ internal static class CompilePatterns
 
     internal static IType? ArgumentType(AstNodeCollection<Expression> arguments, IReadOnlyList<IParameter> parameters, Expression arg)
     {
+        var type = ArgumentParameter(arguments, parameters, arg)?.Type;
+        return type is ByReferenceType br ? br.ElementType : type;
+    }
+
+    internal static IParameter? ArgumentParameter(AstNodeCollection<Expression> arguments, IReadOnlyList<IParameter> parameters, Expression arg)
+    {
         var rawArg = arg;
         if (rawArg is not NamedArgumentExpression)
         {
@@ -115,8 +121,7 @@ internal static class CompilePatterns
             if ((uint)idx >= (uint)parameters.Count) return null;
             parameter = parameters[idx];
         }
-        var pt = parameter.Type;
-        return pt is ByReferenceType br ? br.ElementType : pt;
+        return parameter;
     }
     public static void Apply(SyntaxTree tree, in TreeFlags flags, Func<IMember, bool>? visibleInReference)
     {
@@ -155,6 +160,7 @@ internal static class CompilePatterns
         (nameof(PatternBclRepair.RepairFunctionPointerDelegates), () => PatternBclRepair.RepairFunctionPointerDelegates(bcl.FunctionPointerDelegates)),
         (nameof(NormalizeSwitchLabelTypes), () => NormalizeSwitchLabelTypes(tree)),
         (nameof(RenameCollidingEventBackingFields), () => { if (bcl.HasCustomEvents) RenameCollidingEventBackingFields(tree); }),
+        (nameof(RemoveBareLambdaStatements), () => RemoveBareLambdaStatements(tree)),
         (nameof(RepairInlinedHashCore), () => RepairInlinedHashCore(tree)),
     ];
 
@@ -850,6 +856,21 @@ internal static class CompilePatterns
                 foreach (var ta in id.TypeArguments.ToList()) mr2.TypeArguments.Add(ta.Detach());
                 id.ReplaceWith(mr2);
             }
+        }
+    }
+
+    /// <summary>
+    /// A lifted delegate argument can reach the tree as a bare lambda statement
+    /// (<c>(p) =&gt; { … };</c>) when the call it belonged to was inlined away or
+    /// rewritten. A lambda is not a valid statement by itself (CS0201); the
+    /// orphaned body has no surviving effect, so the statement is dropped.
+    /// </summary>
+    private static void RemoveBareLambdaStatements(SyntaxTree tree)
+    {
+        foreach (var stmt in AstWalk.Collect<ExpressionStatement>(tree).ToList())
+        {
+            if (UnwrapParens(stmt.Expression) is LambdaExpression or AnonymousMethodExpression)
+                stmt.Remove();
         }
     }
 

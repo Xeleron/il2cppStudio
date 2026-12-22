@@ -31,6 +31,40 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                                    && sub.Kind == x.Kind && IsSign(sign, x) && IsSub(sub):
                 writer.Write(ctx, ins, new BinaryExpr(CilOpCodes.Div, x, new ConstExpr(2, x.Kind == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4), x.Kind));
                 return true;
+            case Mnemonic.Bswap when ins.Op0Kind == OpKind.Register:
+            {
+                // Exact byte swap of the register's low 16/32/64 bits. This is the instruction's own
+                // meaning, not a guessed `BinaryPrimitives.ReverseEndianness`/`IPAddress` call: where
+                // the managed source called such a helper the compiler inlined it to this `bswap`, and
+                // provenance is unprovable from the instruction alone, so compose the swap from
+                // shifts/or instead of inventing a call (which would add noise casts and a `using`).
+                var reg = ins.Op0Register;
+                var size = reg.GetSize();
+                if (size is not (4 or 8)) return false;
+                var kind = size == 8 ? ValueKind.I8 : ValueKind.I4;
+                var bits = size * 8;
+                var src = regs.Get(reg);
+                if (src is ConstExpr { Value: var cv })
+                {
+                    ulong v = size == 8 ? unchecked((ulong)cv) : unchecked((uint)cv);
+                    ulong swapped = 0;
+                    for (var s = 0; s < bits; s += 8)
+                        swapped = (swapped << 8) | ((v >> s) & 0xFFUL);
+                    regs.Set(reg, size == 8
+                        ? new ConstExpr(unchecked((long)swapped), ValueKind.I8)
+                        : new ConstExpr(unchecked((int)swapped), ValueKind.I4));
+                    return true;
+                }
+                Expr ByteAt(int shift) => new BinaryExpr(CilOpCodes.And,
+                    new BinaryExpr(CilOpCodes.Shr_Un, src, new ConstExpr(shift, ValueKind.I4), kind),
+                    new ConstExpr(0xFF, kind), kind);
+                var result = ByteAt(bits - 8);
+                for (var s = bits - 16; s >= 0; s -= 8)
+                    result = new BinaryExpr(CilOpCodes.Or, result,
+                        new BinaryExpr(CilOpCodes.Shl, ByteAt(s), new ConstExpr(bits - 8 - s, ValueKind.I4), kind), kind);
+                regs.Set(reg, result);
+                return true;
+            }
             case Mnemonic.Idiv or Mnemonic.Div:
                 return TryDivide(ins);
             case Mnemonic.Unpcklps when ins.Op0Kind == OpKind.Register:

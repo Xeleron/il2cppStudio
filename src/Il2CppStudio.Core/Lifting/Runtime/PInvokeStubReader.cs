@@ -46,7 +46,7 @@ public sealed record PInvokeImport(string Module, string EntryPoint, int CallCon
 /// keeps its lifted body. Metadata cannot gate this: a <c>[DllImport]</c> method's <c>flags</c> carry no
 /// <c>PInvokeImpl</c> bit in IL2CPP output, so the cache probe in the body is what selects candidates.
 /// </summary>
-public static class PInvokeStubReader
+public static partial class PInvokeStubReader
 {
     private const int MaxInstructions = 200;
     private const int MaxWindowBytes = 2048;
@@ -64,6 +64,8 @@ public static class PInvokeStubReader
     /// <summary>A tracked value: an immediate, a byte offset from the entry RSP, or an absolute address.</summary>
     private readonly record struct Loc(Kind Kind, long Value);
 
+    internal readonly record struct InlinedSite(ulong ResolverVa, ulong ResolverSite, ulong CallVa, PInvokeImport Import);
+
     /// <summary>Decodes the <c>PInvokeArguments</c> of the marshalling stub at <paramref name="va"/>, or null.</summary>
     /// <param name="names">
     /// Resolves a code address to a symbol name. Used to tell IL2CPP's own marshalling helpers (native code in the
@@ -73,7 +75,11 @@ public static class PInvokeStubReader
         TryRead(reader, va, names, out _);
 
     /// <summary>As <see cref="TryRead(VirtualReader, ulong, Func<ulong, string?>?)"/>, also reporting the resolver it calls.</summary>
-    public static PInvokeImport? TryRead(VirtualReader reader, ulong va, Func<ulong, string?>? names, out ulong resolverVa)
+    public static PInvokeImport? TryRead(VirtualReader reader, ulong va, Func<ulong, string?>? names, out ulong resolverVa) =>
+        TryRead(reader, va, names, out resolverVa, -1);
+
+    internal static PInvokeImport? TryRead(VirtualReader reader, ulong va, Func<ulong, string?>? names, out ulong resolverVa,
+        int tailArgumentMask, ulong stackArrays = 0)
     {
         resolverVa = 0;
         if (reader.PointerSize != 8) return null;   // the struct layout and the ABI below are the x64 marshaller's
@@ -91,11 +97,12 @@ public static class PInvokeStubReader
             insns.Add(ins);
             if (!probed && i >= 2 && IsCacheProbe(insns, i)) probed = true;
             if (!probed && i >= ProbeScanLimit) return null;
-            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Int3 or Mnemonic.Ud2) break;
+            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Int3 or Mnemonic.Ud2
+                || (tailArgumentMask >= 0 && ins.FlowControl == FlowControl.IndirectBranch)) break;
         }
         if (!probed) return null;
-        var found = new List<(ulong ResolverVa, ulong CallVa, PInvokeImport Import)>(1);
-        var import = Scan(reader, insns, names, found, requireTail: true);
+        var found = new List<InlinedSite>(1);
+        var import = Scan(reader, insns, names, found, requireTail: true, tailArgumentMask, stackArrays);
         if (found.Count > 0) resolverVa = found[0].ResolverVa;
         return import;
     }
@@ -110,23 +117,20 @@ public static class PInvokeStubReader
     public static List<(ulong ResolverVa, ulong CallVa, PInvokeImport Import)> FindInlined(VirtualReader reader, ulong va,
         Func<ulong, string?>? names = null)
     {
-        var found = new List<(ulong, ulong, PInvokeImport)>();
-        if (reader.PointerSize != 8) return found;
+        if (reader.PointerSize != 8) return [];
         var mem = reader.SliceMemory(va, MaxWindowBytes);
-        if (mem.Length < 16) return found;
-        var decoder = Iced.Intel.Decoder.Create(64, new MemoryCodeReader(mem), va, DecoderOptions.None);
-        var insns = new List<Instruction>(MaxInstructions);
-        for (var i = 0; i < MaxInstructions; i++)
-        {
-            decoder.Decode(out var ins);
-            if (ins.IsInvalid) break;
-            insns.Add(ins);
-            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Int3 or Mnemonic.Ud2) break;
-        }
+        if (mem.Length < 16) return [];
+        var body = X64Disassembler.DisassembleBytes(mem, va, reader.ImageBase, 64);
+        return FindInlined(reader, body.Instructions, names).Select(site => (site.ResolverVa, site.CallVa, site.Import)).ToList();
+    }
+
+    internal static List<InlinedSite> FindInlined(VirtualReader reader, IReadOnlyList<Instruction> insns,
+        Func<ulong, string?>? names)
+    {
+        var found = new List<InlinedSite>();
+        if (reader.PointerSize != 8 || insns.Count == 0) return found;
         Scan(reader, insns, names, found, requireTail: false);
         return found;
-        // ResolverVa is the marshalling resolver the inlined copy calls: once every import it resolves is a recovered
-        // declaration, that call only produces a pointer nothing reads, and the caller drops it.
     }
 
     /// <summary>
@@ -169,17 +173,38 @@ public static class PInvokeStubReader
     private static bool IsCell(in Instruction ins) =>
         ins.IsIPRelativeMemoryOperand && ins.MemorySize.GetSize() == 8;
 
-    private static PInvokeImport? Scan(VirtualReader reader, List<Instruction> insns, Func<ulong, string?>? names,
-        List<(ulong ResolverVa, ulong CallVa, PInvokeImport Import)>? found = null, bool requireTail = true)
+    private static PInvokeImport? Scan(VirtualReader reader, IReadOnlyList<Instruction> insns, Func<ulong, string?>? names,
+        List<InlinedSite> found, bool requireTail,
+        int tailArgumentMask = -1, ulong stackArrays = 0)
     {
         var rsp = 0L;
         var regs = new Dictionary<Register, Loc>();
         var frame = new Dictionary<long, (int Size, Loc Value)>();
         PInvokeImport? first = null; // in collect mode the scan runs on; the first match is still the answer
         Instruction? previous = null;
-        for (var k = 0; k < insns.Count; k++)
+        var segmentStart = 0;
+        var needsEntry = false;
+        var forwardEntries = requireTail ? null : new HashSet<ulong>();
+        var limit = Math.Min(insns.Count, MaxInstructions);
+        var end = insns[0].IP + MaxWindowBytes;
+        while (limit > 0 && insns[limit - 1].NextIP > end) limit--;
+        for (var k = 0; k < limit; k++)
         {
             var ins = insns[k];
+            if (forwardEntries is not null)
+            {
+                var hasIncomingBranch = forwardEntries.Remove(ins.IP);
+                if (needsEntry)
+                {
+                    if (!hasIncomingBranch) continue;
+                    needsEntry = false;
+                    segmentStart = k;
+                }
+                if (ins.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
+                    && ins.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64
+                    && ins.NearBranchTarget >= ins.NextIP && ins.NearBranchTarget < end)
+                    forwardEntries.Add(ins.NearBranchTarget);
+            }
             var before = previous;
             previous = ins;
             switch (ins.Mnemonic)
@@ -208,16 +233,22 @@ public static class PInvokeStubReader
                     rsp += ins.Mnemonic == Mnemonic.Add ? delta : -delta;
                     continue;
 
-                // Past the entry block the frame is a different one, or the function is not a stub at all.
                 case Mnemonic.Ret or Mnemonic.Jmp or Mnemonic.Int3 or Mnemonic.Ud2:
-                    return first;
+                    if (forwardEntries is null) continue;
+                    if (forwardEntries.Count == 0) return first;
+                    needsEntry = true;
+                    previous = null;
+                    regs.Clear();
+                    frame.Clear();
+                    rsp = 0;
+                    continue;
 
                 case Mnemonic.Call when ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32:
-                    if (Resolver(reader, insns, k, regs, frame, names, requireTail, out var callIndex) is { } import)
+                    if (Resolver(reader, insns, k, segmentStart, limit, regs, frame, names, requireTail, tailArgumentMask, stackArrays,
+                            out var callIndex) is { } import)
                     {
-                        if (found is null) return import;
                         first ??= import;
-                        found.Add((ins.NearBranchTarget, insns[callIndex].IP, import));
+                        found.Add(new(ins.NearBranchTarget, ins.IP, insns[callIndex].IP, import));
                     }
                     foreach (var r in Volatile) regs.Remove(r);
                     continue;
@@ -256,9 +287,9 @@ public static class PInvokeStubReader
     }
 
     /// <summary>The call at <paramref name="k"/> if RCX addresses a complete <c>PInvokeArguments</c>.</summary>
-    private static PInvokeImport? Resolver(VirtualReader reader, List<Instruction> insns, int k,
+    private static PInvokeImport? Resolver(VirtualReader reader, IReadOnlyList<Instruction> insns, int k, int start, int limit,
         Dictionary<Register, Loc> regs, Dictionary<long, (int Size, Loc Value)> frame, Func<ulong, string?>? names,
-        bool requireTail, out int callIndex)
+        bool requireTail, int tailArgumentMask, ulong stackArrays, out int callIndex)
     {
         callIndex = -1;
         if (!regs.TryGetValue(Register.RCX, out var rcx) || rcx.Kind != Kind.Frame) return null;
@@ -281,23 +312,32 @@ public static class PInvokeStubReader
         // The resolved pointer is cached in a RIP-relative cell right after the call; the compiler may first move it
         // to another register. Requiring that store is what distinguishes the resolver from any other stack-consuming
         // call in the same shape.
-        if (!CachedStore(insns, k)) return null;
+        if (!CachedStore(insns, k, out var storeIndex, out var cell)) return null;
         // Everything past the native call is marshalling of the result and the epilogue. When the stub was inlined
         // into a method that has its own work to do -- a wrapper that also writes a field, builds an exception or
         // calls into the managed world -- that work sits there, and replacing the method with a declaration would
         // delete it. Only a stub body becomes an extern.
-        if (NativeCall(insns, k) is not { } call || (requireTail && !Tail(insns, call + 1, names))) return null;
-        callIndex = call;
+        var call = NativeCall(insns, k, limit, allowJump: !requireTail);
+        if (call is null && tailArgumentMask >= 0)
+            call = NativeTailJump(reader, insns, k, storeIndex, rcx.Value, tailArgumentMask, stackArrays);
+        else if (call is not null && requireTail && !Tail(insns, call.Value + 1, names))
+            return null;
+        else if (call is not null && !requireTail && (start != 0 || insns[call.Value].Mnemonic == Mnemonic.Jmp)
+                 && !InlinedTransferProof(insns, start, k, storeIndex, cell, call.Value))
+            return null;
+        if (call is not { } targetIndex) return null;
+        callIndex = targetIndex;
         return new PInvokeImport(module, entry, callConvention, (int)values[5].Value, values[7].Value != 0);
     }
 
     /// <summary>The indirect call through the resolved pointer: <c>call rax</c> or <c>call qword [rip+CELL]</c>.</summary>
-    private static int? NativeCall(List<Instruction> insns, int k)
+    private static int? NativeCall(IReadOnlyList<Instruction> insns, int k, int limit, bool allowJump)
     {
-        for (var n = k + 1; n < Math.Min(insns.Count, k + 8); n++)
+        for (var n = k + 1; n < Math.Min(limit, k + 20); n++)
         {
             var ins = insns[n];
-            if (ins.Mnemonic != Mnemonic.Call) continue;
+            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Int3 or Mnemonic.Ud2 || (!allowJump && ins.Mnemonic == Mnemonic.Jmp)) return null;
+            if (ins.Mnemonic is not (Mnemonic.Call or Mnemonic.Jmp)) continue;
             if (ins.Op0Kind == OpKind.Register) return n;
             if (ins.Op0Kind == OpKind.Memory && ins.IsIPRelativeMemoryOperand && ins.MemorySize.GetSize() == 8) return n;
             return null;
@@ -310,7 +350,7 @@ public static class PInvokeStubReader
     /// register moves, stack slots, the epilogue itself, and the widening a small return type goes through. A stub
     /// body never does more than that after its call.
     /// </summary>
-    private static bool Tail(List<Instruction> insns, int from, Func<ulong, string?>? names)
+    private static bool Tail(IReadOnlyList<Instruction> insns, int from, Func<ulong, string?>? names)
     {
         for (var n = from; n < insns.Count; n++)
         {
@@ -356,20 +396,101 @@ public static class PInvokeStubReader
     private static bool IsFrameMemory(in Instruction ins) =>
         ins.MemoryIndex == Register.None && ins.MemoryBase.GetFullRegister() == Register.RSP;
 
-    private static bool CachedStore(List<Instruction> insns, int k)
+    private static bool CachedStore(IReadOnlyList<Instruction> insns, int k, out int storeIndex, out ulong cell)
     {
+        storeIndex = -1;
+        cell = 0;
         for (var n = k + 1; n < Math.Min(insns.Count, k + 4); n++)
         {
             var ins = insns[n];
             if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Memory && ins.IsIPRelativeMemoryOperand
                 && ins.Op1Kind == OpKind.Register && ins.Op1Register.GetFullRegister() == Register.RAX
                 && ins.MemorySize.GetSize() == 8)
+            {
+                storeIndex = n;
+                cell = ins.IPRelativeMemoryAddress;
                 return true;
+            }
             if (ins.Mnemonic != Mnemonic.Mov || ins.Op0Kind != OpKind.Register || ins.Op1Kind != OpKind.Register
                 || ins.Op1Register.GetFullRegister() != Register.RAX)
                 return false;
         }
         return false;
+    }
+
+    /// <summary>Collect-mode proof for a call on an alternate path or an inlined tail jump:
+    /// the same cell is probe-loaded before the resolver and branched to
+    /// just past the cached store, no other RIP-relative cell is written between probe and resolver, and
+    /// between the store and the jump there is only epilogue/argument marshalling with RAX still holding
+    /// the resolved pointer. The pure-stub path keeps its stricter argument-forwarding proof
+    /// (<see cref="NativeTailJump"/>); this gate exists because <c>FindInlined</c> has no parameter mask.</summary>
+    private static bool InlinedTransferProof(IReadOnlyList<Instruction> insns, int start, int resolver, int store, ulong cell, int transfer)
+    {
+        var target = insns[transfer];
+        var operandOk = target.Op0Kind == OpKind.Register && target.Op0Register == Register.RAX
+            || target.Op0Kind == OpKind.Memory && IsCell(target) && target.IPRelativeMemoryAddress == cell;
+        if (!operandOk) return false;
+        var load = -1;
+        var joined = false;
+        for (var i = start; i < resolver; i++)
+        {
+            var ins = insns[i];
+            if (load < 0 && ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+                && IsCell(ins) && ins.IPRelativeMemoryAddress == cell)
+                load = i;
+            if (ins.Mnemonic == Mnemonic.Jne && ins.NearBranchTarget == insns[store].NextIP)
+            {
+                if (start == 0) joined = true;
+                else if (load >= 0 && i > load + 1 && i - load <= ProbeLookback)
+                {
+                    var probe = insns[load].Op0Register;
+                    var test = insns[i - 1];
+                    if (target.Op0Kind == OpKind.Register && probe != target.Op0Register
+                        || test.Mnemonic != Mnemonic.Test || test.Op0Register != probe || test.Op1Register != probe)
+                        return false;
+                    for (var step = load + 1; step < i - 1; step++)
+                    {
+                        var between = insns[step];
+                        if (between.FlowControl != FlowControl.Next || between.Op0Kind == OpKind.Register
+                            && between.Op0Register.GetFullRegister() == probe) return false;
+                    }
+                    joined = true;
+                }
+            }
+        }
+        if (load < 0 || !joined) return false;
+        for (var i = load + 1; i < resolver; i++)
+        {
+            var ins = insns[i];
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Memory && ins.IsIPRelativeMemoryOperand)
+                return false;
+        }
+        for (var i = store + 1; i < transfer; i++)
+        {
+            var ins = insns[i];
+            if (ins.FlowControl != FlowControl.Next)
+                return false;
+            if (ins.Op0Kind == OpKind.Register && ins.Op0Register.GetFullRegister() == Register.RAX
+                && !(ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory && ins.IsIPRelativeMemoryOperand
+                    && ins.IPRelativeMemoryAddress == cell))
+                return false;
+            if (!IsTailClean(ins)) return false;
+        }
+        return true;
+    }
+
+    /// <summary>An instruction allowed between the cached store and an inlined tail jump: epilogue and
+    /// argument marshalling only — register/frame touches (as in <see cref="Tail"/>) plus the marshalling
+    /// forms a call target would need (index-free data loads, <c>lea</c>, conditional move).</summary>
+    private static bool IsTailClean(in Instruction ins)
+    {
+        if (IsRegisterOrStackAccess(ins)) return true;
+        if (ins.Mnemonic is Mnemonic.Nop or Mnemonic.Leave) return true;
+        if (ins.Mnemonic is Mnemonic.Cmove && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register) return true;
+        if (ins.Mnemonic is Mnemonic.Test && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register) return true;
+        return ins.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Lea
+            && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory && ins.MemoryIndex == Register.None
+            && ins.SegmentPrefix == Register.None && !ins.IsIPRelativeMemoryOperand;
     }
 
     private static void Store(Instruction ins, long rsp, Dictionary<Register, Loc> regs,

@@ -62,6 +62,12 @@ public static class ElseIfFlattener
         var guard = (IfElseStatement)stmts[g];
         var exit = guard.TrueStatement is BlockStatement b ? b.Statements.LastOrDefault() : guard.TrueStatement;
         if (exit is not (ReturnStatement or ThrowStatement or GotoStatement or BreakStatement or ContinueStatement or YieldBreakStatement)) return;
+        // A lifted null check (`if (x == null) throw null; rest…`) is not a chain guard: negating it
+        // here exposes its throw as a bare final arm after the swap. Leave it for the null-guard splice.
+        if (exit is ThrowStatement { Expression: NullReferenceExpression }
+            && (NullGuardCleaner.IsNullCheckPublic(guard.Condition, expectNotNull: false)
+                || NullGuardCleaner.IsNullCheckPublic(guard.Condition, expectNotNull: true)))
+            return;
         var rest = new BlockStatement();
         foreach (var s in stmts.Skip(g + 1)) rest.Statements.Add(s.Detach());
         var guardBody = guard.TrueStatement.Detach();
@@ -70,10 +76,28 @@ public static class ElseIfFlattener
 
     private static bool IsChain(Statement s) => s is IfElseStatement || s is BlockStatement { Statements.Count: 1 } b && b.Statements.First() is IfElseStatement;
 
+    /// <summary>
+    /// The unswapped null-test guard <c>if (x == null) throw null;</c> (no else) peeling a lifted
+    /// reference chain before the real body — its fall-through is the body itself, not an else-if.
+    /// </summary>
+    private static bool IsNullGuardChain(Statement s)
+    {
+        var head = s switch { IfElseStatement i => i, BlockStatement { Statements.Count: 1 } b => b.Statements.First() as IfElseStatement, _ => null };
+        if (head is null || head.FalseStatement is not null) return false;
+        var exit = head.TrueStatement is BlockStatement tb ? tb.Statements.LastOrDefault() : head.TrueStatement;
+        return exit is ThrowStatement { Expression: NullReferenceExpression }
+            && (NullGuardCleaner.IsNullCheckPublic(head.Condition, expectNotNull: false)
+                || NullGuardCleaner.IsNullCheckPublic(head.Condition, expectNotNull: true));
+    }
+
     /// <summary>if (!c) { chain } else { action } → if (c) { action } else chain.</summary>
     private static bool TrySwap(IfElseStatement ifs)
     {
         if (ifs.FalseStatement is null) return false;
+        // Swapping an allocate-arm whose head is the lifted reference-chain null guard turns the
+        // guard's throw into a visible third arm and loses the original branch order. Leave
+        // null-guard-headed chains in place so the null-guard splice can consume them instead.
+        if (IsNullGuardChain(ifs.TrueStatement) || IsNullGuardChain(ifs.FalseStatement)) return false;
         var swap = IsChain(ifs.TrueStatement) && !IsChain(ifs.FalseStatement)
             || !IsChain(ifs.TrueStatement) && !IsChain(ifs.FalseStatement) && ifs.Condition is UnaryOperatorExpression { Operator: UnaryOperatorType.Not };
         if (!swap) return false;
