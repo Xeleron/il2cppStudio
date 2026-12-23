@@ -262,8 +262,16 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                 emitter.Mem.Load(instance, null, 1, (long)ins.MemoryDisplacement64, sizeof(long)),
             _ => null,
         };
-        if (target is not FieldExpr invokePointer || !IsDelegateField(invokePointer, "invoke_impl")
-            || !RegisterTracker.AreStructurallyEqual(invokePointer.Instance, receiver))
+        bool SameDelegateReceiver(Expr a, Expr b)
+        {
+            if (RegisterTracker.AreStructurallyEqual(a, b)) return true;
+            if (a is LocalExpr la && regs.GetSpillOrigin(la.Local) is { } oa && RegisterTracker.AreStructurallyEqual(oa, b)) return true;
+            if (b is LocalExpr lb && regs.GetSpillOrigin(lb.Local) is { } ob && RegisterTracker.AreStructurallyEqual(a, ob)) return true;
+            return false;
+        }
+        Expr? UnwrapSpillOrigin(Expr? expr) => expr is LocalExpr le && regs.GetSpillOrigin(le.Local) is { } origin ? origin : expr;
+        if (UnwrapSpillOrigin(target) is not FieldExpr invokePointer || !IsDelegateField(invokePointer, "invoke_impl")
+            || !SameDelegateReceiver(invokePointer.Instance, receiver))
             return false;
 
         var methodIndex = DelegateInvokeMethod(receiverType);
@@ -271,7 +279,8 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         var generic = receiverType as GenericInstanceTypeSignature;
         var definition = sym.Metadata.Methods[methodIndex];
         var container = sym.Metadata.TypeDefinitions[definition.DeclaringType].GenericContainerIndex;
-        if (definition.GenericContainerIndex >= 0 || definition.ParameterCount > 2
+        var stackArguments = definition.ParameterCount == 4 && tailReturnType is null;
+        if (definition.GenericContainerIndex >= 0 || definition.ParameterCount > 2 && !stackArguments
             || container >= 0 && (generic is null || (uint)container >= (uint)sym.Metadata.GenericContainers.Length
                 || generic.TypeArguments.Count != sym.Metadata.GenericContainers[container].TypeArgc))
             return false;
@@ -282,9 +291,11 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             || returnKind is not (ValueKind.Void or ValueKind.Ref or ValueKind.I4 or ValueKind.I8)
             || resultUsed && returnKind == ValueKind.Void
             || tailReturnType is not null && !SignatureComparer.Default.Equals(tailReturnType, shape.ReturnType)
-            || ArgumentLocations.ReadHelperArg(regs, shape.FirstParameterPosition + shape.Parameters.Count) is not FieldExpr methodInfo
+            || stackArguments && (shape.FirstParameterPosition != 1 || shape.Parameters.Any(type => type.ElementType != ElementType.I4))
+            || UnwrapSpillOrigin(stackArguments ? ReadDelegateStackArgument(regs, 5)
+                : ArgumentLocations.ReadHelperArg(regs, shape.FirstParameterPosition + shape.Parameters.Count)) is not FieldExpr methodInfo
             || !IsDelegateField(methodInfo, "method")
-            || !RegisterTracker.AreStructurallyEqual(methodInfo.Instance, receiver))
+            || !SameDelegateReceiver(methodInfo.Instance, receiver))
             return false;
 
         var args = new Expr[shape.Parameters.Count];
@@ -294,15 +305,11 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             if (parameter is ByReferenceTypeSignature
                 || Expr.KindOf(parameter) is not (ValueKind.Ref or ValueKind.I4 or ValueKind.I8))
                 return false;
-            var value = ArgumentLocations.ReadHelperArg(regs, shape.FirstParameterPosition + i);
-            if (!SignatureComparer.Default.Equals(value.Type, parameter)
-                && !(value is ConstExpr literal && (parameter.ElementType switch
-                {
-                    ElementType.Boolean => literal.Value is 0 or 1,
-                    ElementType.I4 => literal.Kind == ValueKind.I4 || literal.Value is >= int.MinValue and <= int.MaxValue,
-                    _ => false,
-                })))
-                return false;
+            var position = shape.FirstParameterPosition + i;
+            var value = stackArguments && position == 4 ? ReadDelegateStackArgument(regs, position)
+                : ArgumentLocations.ReadHelperArg(regs, position);
+            if (stackArguments && value is PackedIntsExpr packed) value = packed.Lo;
+            if (value is null || !CanForwardDelegateArgument(value, parameter)) return false;
             args[i] = value;
         }
 
@@ -311,6 +318,23 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         static bool IsDelegateField(FieldExpr field, string name) =>
             field.Field.Name == name && field.Field.DeclaringType?.FullName == "System.Delegate";
     }
+
+    internal static Expr? ReadDelegateStackArgument(RegisterTracker regs, int position)
+    {
+        if (ArgumentLocations.Abi != NativeAbi.Win64 || position is not (4 or 5)) return null;
+        var key = regs.SlotKey(8L * position);
+        return regs.GetSlotWidth(key) == (position == 4 ? sizeof(int) : sizeof(long)) ? regs.GetSlot(key) : null;
+    }
+
+    internal static bool CanForwardDelegateArgument(Expr value, TypeSignature parameter) =>
+        SignatureComparer.Default.Equals(value.Type, parameter)
+        || value.Type is { } enumType && HasExactEnumBackingType(enumType, parameter)
+        || value is ConstExpr literal && (parameter.ElementType switch
+        {
+            ElementType.Boolean => literal.Value is 0 or 1,
+            ElementType.I4 => literal.Kind == ValueKind.I4 || literal.Value is >= int.MinValue and <= int.MaxValue,
+            _ => false,
+        });
 
     private bool HasScopedDelegateArguments(TypeSignature type)
     {
@@ -966,14 +990,31 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         return true;
     }
 
-    internal static bool CanForwardPInvokeResult(TypeSignature importType, TypeSignature wrapperType)
-    {
-        if (SignatureComparer.Default.Equals(importType, wrapperType)) return true;
-        return importType is CorLibTypeSignature { ElementType: ElementType.I4 or ElementType.U4 or ElementType.I8 or ElementType.U8 }
-            && wrapperType is TypeDefOrRefSignature { Type: TypeDefinition { IsEnum: true } definition }
-            && definition.Fields.FirstOrDefault(field => !field.IsStatic && field.Name == "value__")?.Signature?.FieldType is { } backing
-            && SignatureComparer.Default.Equals(importType, backing);
-    }
+    internal static bool CanForwardPInvokeResult(TypeSignature importType, TypeSignature wrapperType) =>
+        SignatureComparer.Default.Equals(importType, wrapperType)
+        || IsSameWidthIntegral(importType, wrapperType)
+        || HasCompatibleEnumBackingType(wrapperType, importType);
+
+    private static bool IsSameWidthIntegral(TypeSignature left, TypeSignature right) =>
+        left is CorLibTypeSignature a && right is CorLibTypeSignature b
+        && a.ElementType switch
+        {
+            ElementType.I4 or ElementType.U4 => b.ElementType is ElementType.I4 or ElementType.U4,
+            ElementType.I8 or ElementType.U8 => b.ElementType is ElementType.I8 or ElementType.U8,
+            _ => false,
+        };
+
+    private static bool HasExactEnumBackingType(TypeSignature enumType, TypeSignature primitive) =>
+        primitive is CorLibTypeSignature { ElementType: ElementType.I4 or ElementType.U4 or ElementType.I8 or ElementType.U8 }
+        && enumType is TypeDefOrRefSignature { Type: TypeDefinition { IsEnum: true } definition }
+        && definition.Fields.FirstOrDefault(field => !field.IsStatic && field.Name == "value__")?.Signature?.FieldType is { } backing
+        && SignatureComparer.Default.Equals(primitive, backing);
+
+    private static bool HasCompatibleEnumBackingType(TypeSignature enumType, TypeSignature primitive) =>
+        primitive is CorLibTypeSignature
+        && enumType is TypeDefOrRefSignature { Type: TypeDefinition { IsEnum: true } definition }
+        && definition.Fields.FirstOrDefault(field => !field.IsStatic && field.Name == "value__")?.Signature?.FieldType is { } backing
+        && IsSameWidthIntegral(primitive, backing);
 
     /// <summary>
     /// Finds the structured MethodInfo marker that identifies a shared-generic target and the
@@ -1139,7 +1180,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         switch (arg)
         {
             case FieldExpr field:
-                return DeriveLabeledFieldReceiver(field, interfaceDispatchLayout);
+                return field.Kind == ValueKind.Ref ? field : DeriveLabeledFieldReceiver(field, interfaceDispatchLayout);
             case AddressExpr { Target: FieldExpr }:
                 return arg;
             case AddressExpr { Target: LocalExpr local }:

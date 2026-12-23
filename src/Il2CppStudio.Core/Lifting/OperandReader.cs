@@ -57,6 +57,9 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                     var laneWidth = ins.Mnemonic == Mnemonic.Movd ? 4 : 8;
                     if (v is PackedLanesExpr packed)
                         return packed.TryReadLane0(laneWidth, corlib) ?? new NativeExpr(ins.ToString(), laneWidth == 4 ? ValueKind.I4 : ValueKind.I8);
+                    if (laneWidth == 8 && (v.Kind == ValueKind.Struct || v is StructChunkExpr)
+                        && mem.TryProjectPackedDwordLanes(v) is { } dwords)
+                        return dwords;
                     if (ReadRefLikeScalarLane(v, laneWidth) is { } lane)
                         return lane;
                 }
@@ -129,6 +132,9 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 || (ins.Op0Kind == OpKind.Register && ins.Op0Register.IsXMM()))
             && mem.TryLoadFloatPair(receiver, disp) is { } floatPair)
             return floatPair;
+        if (index is null && disp == mem.ObjectHeaderSize && regs.TryGetProvenBoxType(receiver, out var boxTd)
+            && mem.TryUnboxLoad(receiver, boxTd, disp, size) is { } unboxed)
+            return unboxed;
         var fallbackKind = floatMemKind ?? (size == 4 || ArgumentLocations.PointerSize == 4 && size != 8 ? ValueKind.I4 : ValueKind.I8);
         return mem.Load(receiver, index, ins.MemoryIndexScale, disp, size, floatMemKind)
                ?? new NativeExpr($"*({baseExpr.Describe()} + 0x{disp:X})", fallbackKind)
@@ -163,7 +169,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             if (offset == 0 && size >= structSize) return holder;
             if (size == 8 && mem.TryLoadFloatPair(new AddressExpr(holder), offset) is { } stackPair) return stackPair;
             if (mem.TypeDefOf(local.VariableType) is var td and >= 0 && mem.StructField(holder, td, offset, desiredSize: size) is { } field
-                && size <= Math.Max(4, mem.ValueSize(field.Type!)))
+                && mem.FitsSingleField(td, offset, size, field))
                 return field;
             return new StructChunkExpr(holder, (int)offset, size);
         }
@@ -182,6 +188,12 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 return packedFloat;
             if (size == 8 && regs.GetSlot(key + 4) is { } hi && direct.Kind == ValueKind.I4 && hi.Kind == ValueKind.I4)
                 return new PackedIntsExpr(direct, hi);
+            if (size == 4 && direct.Kind == ValueKind.I4 && regs.GetSlotWidth(key) == 2
+                && regs.GetSlot(key + 2) is { Kind: ValueKind.I4 } hiWord && regs.GetSlotWidth(key + 2) == 2)
+                return new BinaryExpr(CilOpCodes.Or,
+                    new BinaryExpr(CilOpCodes.And, direct, new ConstExpr(0xFFFF, ValueKind.I4), ValueKind.I4),
+                    new BinaryExpr(CilOpCodes.Shl, hiWord, new ConstExpr(16, ValueKind.I4), ValueKind.I4),
+                    ValueKind.I4);
             if (size == 2 && direct.Kind == ValueKind.I4 && regs.GetSlot(key + 1) is { Kind: ValueKind.I4 } hiByte)
                 return new PackedBytesExpr(direct, hiByte);
             return direct;
@@ -416,7 +428,9 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         return value;
     }
 
-    private Expr UsageValue(MetadataUsage u) => u.Kind switch
+    private Expr UsageValue(MetadataUsage u) => UsageValue(sym, corlib, u);
+
+    internal static Expr UsageValue(NativeSymbolizer sym, CorLibTypeFactory corlib, MetadataUsage u) => u.Kind switch
     {
         MetadataUsageKind.StringLiteral => new StringExpr(sym.Metadata.GetStringLiteral(u.Index), corlib.String),
         MetadataUsageKind.TypeInfo or MetadataUsageKind.Il2CppType => new MarkerExpr(

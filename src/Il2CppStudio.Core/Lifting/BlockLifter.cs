@@ -1,4 +1,7 @@
+using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
+using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Core.Lifting;
 
@@ -8,10 +11,12 @@ public sealed class BlockLifter(
     CallDispatcher calls, ReturnEmitter returns, Func<NativeBlock, bool> isInitPath,
     LoadMaterializer? loads = null, Func<ulong, Runtime.RuntimeHelperKind>? helperKind = null,
     IReadOnlySet<NativeBlock>? inlineJoinBlocks = null,
-    Dictionary<NativeBlock, Register>? knownZeroOnEntry = null)
+    Dictionary<NativeBlock, Register>? knownZeroOnEntry = null,
+    Func<MetadataUsage, TypeSignature?>? resolveTypeSig = null)
 {
     private const RflagsBits IntegerFlags = RflagsBits.OF | RflagsBits.SF | RflagsBits.ZF | RflagsBits.AF | RflagsBits.CF | RflagsBits.PF;
     private NativeRegisterZeroProof? _zeroProof;
+    private readonly Dictionary<int, Expr> _capturedTypeTestObjects = [];
 
     public int Unsupported { get; private set; }
 
@@ -64,6 +69,8 @@ public sealed class BlockLifter(
         {
             if (graph.Elided.Contains(i)) continue;
             var ins = graph.Instructions[i];
+            if (graph.TypeTestCaptures.TryGetValue(i, out var capReg))
+                _capturedTypeTestObjects[i] = regs.Get(capReg);
             if (TryElideCalleeSave(ins, block)) continue;
             if (branch.Observe(ins)) continue;
             if (loads is not null && LoadMaterializer.WritesMemory(ins) && !IsPureHelperCall(ins)) loads.BeforeMemoryWrite(ctx, block, i);
@@ -97,6 +104,21 @@ public sealed class BlockLifter(
                 case FlowControl.ConditionalBranch:
                     if (graph.BlockAt(ins.NearBranchTarget) is { } t)
                     {
+                        if (graph.TypeTestBranches.TryGetValue(i, out var ttb)
+                            && resolveTypeSig?.Invoke(ttb.Target) is { } targetSig)
+                        {
+                            var objExpr = ttb.CaptureIndex >= 0 && _capturedTypeTestObjects.TryGetValue(ttb.CaptureIndex, out var captured)
+                                ? captured : regs.Get(ttb.Object);
+                            if (!t.IsTrap)
+                            {
+                                branch.BeforeSpill();
+                                regs.SpillLiveOut(ctx, block);
+                                branch.AfterSpill();
+                            }
+                            new IsInstExpr(objExpr, targetSig).Emit(ctx);
+                            ctx.IL.Add(ttb.BranchOnSuccess ? CilOpCodes.Brtrue : CilOpCodes.Brfalse, t.Label);
+                            continue;
+                        }
                         var provenUntaken = !t.IsTrap && ins.ConditionCode == ConditionCode.ne
                             && i > block.Start && !graph.Elided.Contains(i - 1) && branch.HasUnwitnessedZeroTest
                             && graph.Instructions[i - 1] is { Mnemonic: Mnemonic.Test, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register } test
@@ -178,7 +200,20 @@ public sealed class BlockLifter(
 
             var conditional = ins.ConditionCode != ConditionCode.None;
             if (conditional && ins.Mnemonic.ToString().StartsWith("Set", StringComparison.Ordinal)) { branch.EmitSet(ins); continue; }
-            if (conditional && ins.Mnemonic.ToString().StartsWith("Cmov", StringComparison.Ordinal)) { branch.EmitCmov(ctx, ins); branch.OnRegisterWritten(ins.Op0Register); continue; }
+            if (conditional && ins.Mnemonic.ToString().StartsWith("Cmov", StringComparison.Ordinal))
+            {
+                if (graph.TypeTestResults.TryGetValue(i, out var ttr)
+                    && resolveTypeSig?.Invoke(ttr.Target) is { } cmovTargetSig)
+                {
+                    var objExpr = ttr.CaptureIndex >= 0 && _capturedTypeTestObjects.TryGetValue(ttr.CaptureIndex, out var captured)
+                        ? captured : regs.Get(ttr.Object);
+                    regs.Set(ttr.Destination, new IsInstExpr(objExpr, cmovTargetSig));
+                    continue;
+                }
+                branch.EmitCmov(ctx, ins);
+                branch.OnRegisterWritten(ins.Op0Register);
+                continue;
+            }
             if (ins.Mnemonic == Mnemonic.Sbb && branch.EmitSbb(ctx, ins)) continue;
             if (ins.Mnemonic == Mnemonic.Adc && branch.EmitAdc(ctx, ins, arith.Writer)) continue;
             if (arith.Translate(ctx, ins))

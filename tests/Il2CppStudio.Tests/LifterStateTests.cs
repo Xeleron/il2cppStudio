@@ -224,6 +224,92 @@ public sealed class LifterStateTests
         Assert.Equal(!restored, rejected.Contains(new(join.Va, Register.None, 16)));
     }
 
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    public void NonEntryMarkerSurvivesUnliftedJoinOnlyWhenEveryKnownExitAgrees(bool unliftedDefines, bool disagree, bool keeps)
+    {
+        var (regs, _, _) = NewTracker();
+        var (ctx, _) = NewEmitContext(out _);
+        var start = new NativeBlock { Start = 0, End = 1, Va = 0x1100 };
+        var exited = new NativeBlock { Start = 0, End = 1, Va = 0x1200 };
+        var otherExited = new NativeBlock { Start = 0, End = 1, Va = 0x1300 };
+        var unlifted = new NativeBlock { Start = 0, End = 1, Va = 0x1400 };
+        var join = new NativeBlock { Start = 0, End = 1, Va = 0x1500 };
+        start.Successors.Add(exited);
+        exited.Predecessors.Add(start);
+        exited.Successors.Add(join);
+        join.Predecessors.Add(exited);
+        if (disagree)
+        {
+            start.Successors.Add(otherExited);
+            otherExited.Predecessors.Add(start);
+            otherExited.Successors.Add(join);
+            join.Predecessors.Add(otherExited);
+        }
+        start.Successors.Add(unlifted);
+        unlifted.Predecessors.Add(start);
+        unlifted.Successors.Add(join);
+        join.Predecessors.Add(unlifted);
+        if (unliftedDefines) unlifted.Def.Add(Register.R13);
+        join.LiveIn.Add(Register.R13);
+        var marker = new MarkerExpr(MarkerKind.StaticFields, 0, "Entry StaticFields");
+        start.LiveOut.Add(Register.R13);
+        regs.Set(Register.R13, marker);
+        regs.SpillLiveOut(ctx, start);
+
+        exited.LiveIn.Add(Register.R13);
+        exited.LiveOut.Add(Register.R13);
+        regs.EnterBlock(exited, isEntry: false);
+        Assert.Same(marker, regs.Get(Register.R13));
+        regs.SpillLiveOut(ctx, exited);
+
+        if (disagree)
+        {
+            otherExited.LiveIn.Add(Register.R13);
+            otherExited.LiveOut.Add(Register.R13);
+            regs.EnterBlock(otherExited, isEntry: false);
+            regs.Set(Register.R13, new MarkerExpr(MarkerKind.StaticFields, 1, "Other StaticFields"));
+            regs.SpillLiveOut(ctx, otherExited);
+        }
+
+        regs.EnterBlock(join, isEntry: false);
+        if (keeps) Assert.Same(marker, regs.Get(Register.R13));
+        else Assert.IsNotType<MarkerExpr>(regs.Get(Register.R13));
+    }
+
+    [Fact]
+    public void UnliftedDefinitionProofRestoresMarkerWhenItMatches()
+    {
+        var (regs, _, _) = NewTracker();
+        var (ctx, _) = NewEmitContext(out _);
+        var start = new NativeBlock { Start = 0, End = 1, Va = 0x1100 };
+        var exited = new NativeBlock { Start = 0, End = 1, Va = 0x1200 };
+        var unlifted = new NativeBlock { Start = 0, End = 1, Va = 0x1400 };
+        var join = new NativeBlock { Start = 0, End = 1, Va = 0x1500 };
+        start.Successors.AddRange([exited, unlifted]);
+        exited.Predecessors.Add(start);
+        unlifted.Predecessors.Add(start);
+        exited.Successors.Add(join);
+        unlifted.Successors.Add(join);
+        join.Predecessors.AddRange([exited, unlifted]);
+        unlifted.Def.Add(Register.R13);
+        join.LiveIn.Add(Register.R13);
+        var marker = new MarkerExpr(MarkerKind.StaticFields, 0, "Entry StaticFields");
+        start.LiveOut.Add(Register.R13);
+        regs.Set(Register.R13, marker);
+        regs.SpillLiveOut(ctx, start);
+        exited.LiveIn.Add(Register.R13);
+        exited.LiveOut.Add(Register.R13);
+        regs.EnterBlock(exited, isEntry: false);
+        regs.SpillLiveOut(ctx, exited);
+        regs.UnliftedDefinitionMatches = (block, register, first) =>
+            block == unlifted && register == Register.R13 && ReferenceEquals(first, marker);
+        regs.EnterBlock(join, isEntry: false);
+        Assert.Same(marker, regs.Get(Register.R13));
+    }
+
     [Fact]
     public void ExcludingOneDeferredJoinRetainsIndependentEntrySlot()
     {
@@ -352,5 +438,439 @@ public sealed class LifterStateTests
         Assert.Equal("V_1", new LocalExpr(second).DescribeAddress());
         var binary = new BinaryExpr(CilOpCodes.Add, new LocalExpr(first), new ConstExpr(8, ValueKind.I8), ValueKind.I8);
         Assert.Equal("(add V_0, 0x8)", binary.DescribeAddress());
+    }
+
+    [Fact]
+    public void StackSlotStore_SnapshotsScalarReferencingRegisterSpillLocal()
+    {
+        var (ctx, il) = NewEmitContext(out var module);
+        var body = il.Owner;
+        var regs = new RegisterTracker(body, module.CorLibTypeFactory);
+        var slots = new StructSlotTable(regs);
+        var mem = new MemoryResolver(null!, null!, null!, null!, null!, module, [], pointerSize: 8);
+        var writer = new OperandWriter(regs, slots, mem);
+        var spill = regs.SpillLocalFor(Iced.Intel.Register.RSI, module.CorLibTypeFactory.Int32);
+        var conv = new ConvExpr(new LocalExpr(spill), module.CorLibTypeFactory.Int64);
+
+        var mov = Iced.Intel.Instruction.Create(
+            Iced.Intel.Code.Mov_rm64_r64,
+            new Iced.Intel.MemoryOperand(Iced.Intel.Register.RSP, 0x70),
+            Iced.Intel.Register.R15);
+        writer.Write(ctx, mov, conv);
+
+        var slotVal = Assert.IsType<LocalExpr>(regs.GetSlot(0x70));
+        Assert.NotSame(spill, slotVal.Local);
+        Assert.Equal(CilCode.Stloc, il[^1].OpCode.Code);
+        Assert.Same(slotVal.Local, il[^1].Operand);
+        Assert.Contains(il, i => i.OpCode.Code == CilCode.Ldloc && ReferenceEquals(i.Operand, spill));
+    }
+
+    [Fact]
+    public void StackSlotStore_LeavesNonSpillLocalWithoutSnapshotCopy()
+    {
+        var (ctx, il) = NewEmitContext(out var module);
+        var body = il.Owner;
+        var regs = new RegisterTracker(body, module.CorLibTypeFactory);
+        var slots = new StructSlotTable(regs);
+        var mem = new MemoryResolver(null!, null!, null!, null!, null!, module, [], pointerSize: 8);
+        var writer = new OperandWriter(regs, slots, mem);
+        var nonSpill = regs.NewLocal(module.CorLibTypeFactory.Int64);
+
+        var mov = Iced.Intel.Instruction.Create(
+            Iced.Intel.Code.Mov_rm64_r64,
+            new Iced.Intel.MemoryOperand(Iced.Intel.Register.RSP, 0x70),
+            Iced.Intel.Register.R15);
+        writer.Write(ctx, mov, new LocalExpr(nonSpill));
+
+        var slotVal = Assert.IsType<LocalExpr>(regs.GetSlot(0x70));
+        Assert.Same(nonSpill, slotVal.Local);
+        Assert.Empty(il);
+    }
+
+    [Fact]
+    public void UnreachablePredecessor_DoesNotPoisonReachableFrameSlot()
+    {
+        var (ctx, il) = NewEmitContext(out var module);
+        var body = il.Owner;
+        var regs = new RegisterTracker(body, module.CorLibTypeFactory);
+        var livePred = new NativeBlock { Va = 0x1000, IsEntryReachable = true };
+        var deadPred = new NativeBlock { Va = 0x1010, IsEntryReachable = false };
+        var join = new NativeBlock { Va = 0x1020, IsEntryReachable = true };
+        join.Predecessors.Add(livePred);
+        join.Predecessors.Add(deadPred);
+
+        regs.EnterBlock(livePred, isEntry: true);
+        regs.SetSlot(0x58, new StackAddrPlaceholder(0x48), 8);
+        regs.SpillLiveOut(ctx, livePred);
+
+        regs.EnterBlock(deadPred, isEntry: false);
+        regs.SpillLiveOut(ctx, deadPred);
+
+        regs.EnterBlock(join, isEntry: false);
+        var kept = Assert.IsType<StackAddrPlaceholder>(regs.GetSlot(0x58));
+        Assert.Equal(0x48, kept.Key);
+    }
+
+    [Fact]
+    public void ReachableEmptyPredecessor_DropsFrameSlotAtJoin()
+    {
+        var (ctx, il) = NewEmitContext(out var module);
+        var body = il.Owner;
+        var regs = new RegisterTracker(body, module.CorLibTypeFactory);
+        var predA = new NativeBlock { Va = 0x1000, IsEntryReachable = true };
+        var predB = new NativeBlock { Va = 0x1010, IsEntryReachable = true };
+        var join = new NativeBlock { Va = 0x1020, IsEntryReachable = true };
+        join.Predecessors.Add(predA);
+        join.Predecessors.Add(predB);
+
+        regs.EnterBlock(predA, isEntry: true);
+        regs.SetSlot(0x58, new StackAddrPlaceholder(0x48), 8);
+        regs.SpillLiveOut(ctx, predA);
+
+        regs.EnterBlock(predB, isEntry: false);
+        regs.SpillLiveOut(ctx, predB);
+
+        regs.EnterBlock(join, isEntry: false);
+        Assert.Null(regs.GetSlot(0x58));
+    }
+
+    [Fact]
+    public void PendingNewObj_MergesAcrossSharedTail()
+    {
+        var (ctx, il) = NewEmitContext(out var module);
+        var body = il.Owner;
+        var regs = new RegisterTracker(body, module.CorLibTypeFactory);
+        var typeDef = new TypeDefinition("Test", "Node", TypeAttributes.Public | TypeAttributes.Class, module.CorLibTypeFactory.Object.ToTypeDefOrRef());
+        var ctor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RuntimeSpecialName,
+            MethodSignature.CreateInstance(module.CorLibTypeFactory.Void));
+        typeDef.Methods.Add(ctor);
+        module.TopLevelTypes.Add(typeDef);
+        var sig = typeDef.ToTypeSignature();
+
+        var predA = new NativeBlock { Va = 0x1000 };
+        var predB = new NativeBlock { Va = 0x1010 };
+        var join = new NativeBlock { Va = 0x1020 };
+        predA.LiveOut.Add(Iced.Intel.Register.R13);
+        predB.LiveOut.Add(Iced.Intel.Register.R13);
+        join.LiveIn.Add(Iced.Intel.Register.R13);
+        predA.Successors.Add(join);
+        predB.Successors.Add(join);
+        join.Predecessors.Add(predA);
+        join.Predecessors.Add(predB);
+
+        regs.EnterBlock(predA, isEntry: true);
+        regs.Set(Iced.Intel.Register.R13, new NewObjExpr(sig, typeDef, regs));
+        regs.SpillLiveOut(ctx, predA);
+
+        regs.EnterBlock(predB, isEntry: true);
+        regs.Set(Iced.Intel.Register.R13, new NewObjExpr(sig, typeDef, regs));
+        regs.SpillLiveOut(ctx, predB);
+
+        Assert.Empty(il);
+        regs.EnterBlock(join, isEntry: false);
+        var merged = Assert.IsType<NewObjExpr>(regs.Get(Iced.Intel.Register.R13));
+        Assert.False(merged.IsMaterialized);
+        Assert.Empty(il);
+    }
+
+    [Fact]
+    public void PendingNewObj_MixedWithNullMaterializesAtPredecessorExit()
+    {
+        var (ctx, il) = NewEmitContext(out var module);
+        var body = il.Owner;
+        var regs = new RegisterTracker(body, module.CorLibTypeFactory);
+        var typeDef = new TypeDefinition("Test", "Node", TypeAttributes.Public | TypeAttributes.Class, module.CorLibTypeFactory.Object.ToTypeDefOrRef());
+        var ctor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RuntimeSpecialName,
+            MethodSignature.CreateInstance(module.CorLibTypeFactory.Void));
+        typeDef.Methods.Add(ctor);
+        module.TopLevelTypes.Add(typeDef);
+        var sig = typeDef.ToTypeSignature();
+
+        var predA = new NativeBlock { Va = 0x1000 };
+        var predB = new NativeBlock { Va = 0x1010 };
+        var join = new NativeBlock { Va = 0x1020 };
+        predA.LiveOut.Add(Iced.Intel.Register.R13);
+        predB.LiveOut.Add(Iced.Intel.Register.R13);
+        join.LiveIn.Add(Iced.Intel.Register.R13);
+        predA.Successors.Add(join);
+        predB.Successors.Add(join);
+        join.Predecessors.Add(predA);
+        join.Predecessors.Add(predB);
+
+        regs.EnterBlock(predA, isEntry: true);
+        regs.Set(Iced.Intel.Register.R13, new NewObjExpr(sig, typeDef, regs));
+        regs.SpillLiveOut(ctx, predA);
+
+        regs.EnterBlock(predB, isEntry: true);
+        regs.Set(Iced.Intel.Register.R13, new ConstExpr(0, ValueKind.I4));
+        regs.SpillLiveOut(ctx, predB);
+
+        regs.EnterBlock(join, isEntry: false);
+        Assert.IsType<LocalExpr>(regs.Get(Iced.Intel.Register.R13));
+        Assert.Contains(il, i => i.OpCode.Code == CilCode.Newobj);
+    }
+
+    [Fact]
+    public void DeferredZeroJoin_InfersReferenceTypeOnConflict()
+    {
+        var (ctx, il) = NewEmitContext(out var module);
+        var body = il.Owner;
+        var regs = new RegisterTracker(body, module.CorLibTypeFactory) { AllowDeferredJoins = true };
+        var preheader = new NativeBlock { Va = 0x1000 };
+        var header = new NativeBlock { Va = 0x1010 };
+        var latch = new NativeBlock { Va = 0x1020 };
+        preheader.LiveOut.Add(Iced.Intel.Register.R13);
+        header.LiveIn.Add(Iced.Intel.Register.R13);
+        latch.Def.Add(Iced.Intel.Register.R13);
+        latch.LiveOut.Add(Iced.Intel.Register.R13);
+        header.Predecessors.Add(preheader);
+        header.Predecessors.Add(latch);
+
+        regs.EnterBlock(preheader, isEntry: true);
+        regs.Set(Iced.Intel.Register.R13, new ConstExpr(0, ValueKind.I4));
+        regs.SpillLiveOut(ctx, preheader);
+
+        regs.EnterBlock(header, isEntry: false);
+        regs.EnterBlock(latch, isEntry: true);
+        regs.Set(Iced.Intel.Register.R13, new LocalExpr(regs.NewLocal(module.CorLibTypeFactory.String)));
+        regs.SpillLiveOut(ctx, latch);
+
+        var rejected = new HashSet<RegisterTracker.DeferredJoinSite>();
+        var inferred = new Dictionary<RegisterTracker.DeferredJoinSite, TypeSignature>();
+        Assert.False(regs.ValidateDeferredJoins(null, rejected, inferred));
+        var site = new RegisterTracker.DeferredJoinSite(header.Va, Iced.Intel.Register.R13);
+        Assert.Contains(site, rejected);
+        Assert.True(SignatureComparer.Default.Equals(module.CorLibTypeFactory.String, inferred[site]));
+
+        var retryRegs = new RegisterTracker(new CilMethodBody(), module.CorLibTypeFactory)
+        {
+            AllowDeferredJoins = true,
+            ExcludedDeferredJoins = rejected,
+            PreferredJoinTypes = inferred,
+        };
+        var rCtx = new EmitContext(new CilInstructionCollection(new CilMethodBody()), module, ctx.Intrinsics);
+        retryRegs.EnterBlock(preheader, isEntry: true);
+        retryRegs.Set(Iced.Intel.Register.R13, new ConstExpr(0, ValueKind.I4));
+        retryRegs.SpillLiveOut(rCtx, preheader);
+        retryRegs.EnterBlock(header, isEntry: false);
+        var headerVal = Assert.IsType<LocalExpr>(retryRegs.Get(Iced.Intel.Register.R13));
+        Assert.True(SignatureComparer.Default.Equals(module.CorLibTypeFactory.String, headerVal.Local.VariableType));
+    }
+
+    [Fact]
+    public void InlineEdgeSnapshot_SatisfiesDeferredJoinAndRejectsDisagreement()
+    {
+        var (ctx, il) = NewEmitContext(out var module);
+        var regs = new RegisterTracker(il.Owner, module.CorLibTypeFactory) { AllowDeferredJoins = true };
+        var predA = new NativeBlock { Va = 0x2000 };
+        var predB = new NativeBlock { Va = 0x2010 };
+        var join = new NativeBlock { Va = 0x2020 };
+        predA.LiveOut.Add(Iced.Intel.Register.RDX);
+        predB.Def.Add(Iced.Intel.Register.RDX);
+        predB.LiveOut.Add(Iced.Intel.Register.RDX);
+        join.LiveIn.Add(Iced.Intel.Register.RDX);
+        join.Predecessors.Add(predA);
+        join.Predecessors.Add(predB);
+
+        regs.EnterBlock(predA, isEntry: true);
+        regs.Set(Iced.Intel.Register.RDX, new ConstExpr(3, ValueKind.I4));
+        regs.SpillLiveOut(ctx, predA);
+
+        regs.EnterBlock(join, isEntry: false);
+        Assert.Equal(3, Assert.IsType<ConstExpr>(regs.Get(Iced.Intel.Register.RDX)).Value);
+
+        regs.EnterBlock(predB, isEntry: true);
+        regs.Set(Iced.Intel.Register.RDX, new ConstExpr(3, ValueKind.I4));
+        regs.NoteInlineEdge(predB, join);
+        Assert.True(regs.ValidateDeferredJoins());
+
+        // Disagreeing inline edge must be rejected.
+        regs.Set(Iced.Intel.Register.RDX, new ConstExpr(9, ValueKind.I4));
+        regs.NoteInlineEdge(predB, join);
+        Assert.False(regs.ValidateDeferredJoins());
+    }
+
+    [Fact]
+    public void DeferredNewObjJoin_MergesMatchingAndRejectsDisagreement()
+    {
+        var (ctx, il) = NewEmitContext(out var module);
+        var regs = new RegisterTracker(il.Owner, module.CorLibTypeFactory) { AllowDeferredJoins = true };
+        var typeA = new TypeDefinition("Test", "CmdA", TypeAttributes.Public | TypeAttributes.Class, module.CorLibTypeFactory.Object.ToTypeDefOrRef());
+        var typeB = new TypeDefinition("Test", "CmdB", TypeAttributes.Public | TypeAttributes.Class, module.CorLibTypeFactory.Object.ToTypeDefOrRef());
+        module.TopLevelTypes.Add(typeA);
+        module.TopLevelTypes.Add(typeB);
+
+        var predA = new NativeBlock { Va = 0x3000 };
+        var predB = new NativeBlock { Va = 0x3010 };
+        var join = new NativeBlock { Va = 0x3020 };
+        predA.LiveOut.Add(Iced.Intel.Register.R13);
+        predB.LiveOut.Add(Iced.Intel.Register.R13);
+        join.LiveIn.Add(Iced.Intel.Register.R13);
+        join.Predecessors.Add(predA);
+        join.Predecessors.Add(predB);
+
+        regs.EnterBlock(predA, isEntry: true);
+        regs.Set(Iced.Intel.Register.R13, new NewObjExpr(typeA.ToTypeSignature(), typeA, regs));
+        regs.SpillLiveOut(ctx, predA);
+
+        regs.EnterBlock(join, isEntry: false);
+        Assert.IsType<NewObjExpr>(regs.Get(Iced.Intel.Register.R13));
+
+        regs.EnterBlock(predB, isEntry: true);
+        regs.Set(Iced.Intel.Register.R13, new NewObjExpr(typeA.ToTypeSignature(), typeA, regs));
+        regs.SpillLiveOut(ctx, predB);
+        Assert.True(regs.ValidateDeferredJoins());
+
+        // Different constructed type on the second predecessor must fail validation.
+        regs.Set(Iced.Intel.Register.R13, new NewObjExpr(typeB.ToTypeSignature(), typeB, regs));
+        regs.SpillLiveOut(ctx, predB);
+        Assert.False(regs.ValidateDeferredJoins());
+    }
+
+    [Fact]
+    public void UnreachableLandingPad_DoesNotOverwriteInlinedCleanupAddress()
+    {
+        var (ctx, il) = NewEmitContext(out var module);
+        var regs = new RegisterTracker(il.Owner, module.CorLibTypeFactory) { AllowDeferredJoins = true };
+        var reachablePred = new NativeBlock { Va = 0x4000, IsEntryReachable = true };
+        var unreachablePred = new NativeBlock { Va = 0x4010, IsEntryReachable = false };
+        var cleanup = new NativeBlock { Va = 0x4020, IsEntryReachable = true };
+        reachablePred.LiveOut.Add(Iced.Intel.Register.RDI);
+        unreachablePred.LiveOut.Add(Iced.Intel.Register.RDI);
+        cleanup.LiveIn.Add(Iced.Intel.Register.RDI);
+        cleanup.LiveOut.Add(Iced.Intel.Register.RDI);
+        cleanup.Predecessors.Add(reachablePred);
+        cleanup.Predecessors.Add(unreachablePred);
+
+        var addr = new StackAddrPlaceholder(-0xB0);
+        regs.EnterBlock(reachablePred, isEntry: true);
+        regs.Set(Iced.Intel.Register.RDI, addr);
+        regs.NoteInlineEdge(reachablePred, cleanup);
+        regs.SpillLiveOut(ctx, cleanup);
+
+        regs.EnterBlock(unreachablePred, isEntry: false);
+        regs.Set(Iced.Intel.Register.RDI, new LocalExpr(regs.NewLocal(module.CorLibTypeFactory.Int64)));
+        regs.SpillLiveOut(ctx, unreachablePred);
+
+        regs.EnterBlock(cleanup, isEntry: false);
+        Assert.Same(addr, regs.Get(Iced.Intel.Register.RDI));
+    }
+
+    [Fact]
+    public void ArrayElementExpr_DescribeAddress_FormatsNested()
+    {
+        var (_, il) = NewEmitContext(out var module);
+        var regs = new RegisterTracker(il.Owner, module.CorLibTypeFactory);
+        var arr = new LocalExpr(regs.NewLocal(new SzArrayTypeSignature(module.CorLibTypeFactory.Int32)));
+        var idx = new ConstExpr(2, ValueKind.I4);
+        var elem = new ArrayElementExpr(arr, idx, module.CorLibTypeFactory.Int32);
+        Assert.Equal($"{arr.DescribeAddress()}[{idx.DescribeAddress()}]", elem.DescribeAddress());
+    }
+
+    [Fact]
+    public void UnboxExpr_DescribeAddress_AndStructuralEquality()
+    {
+        var (_, il) = NewEmitContext(out var module);
+        var regs = new RegisterTracker(il.Owner, module.CorLibTypeFactory);
+        var objA = new LocalExpr(regs.NewLocal(module.CorLibTypeFactory.Object));
+        var objB = new LocalExpr(regs.NewLocal(module.CorLibTypeFactory.Object));
+        var unboxIntA = new UnboxExpr(objA, module.CorLibTypeFactory.Int32);
+        var unboxIntA2 = new UnboxExpr(objA, module.CorLibTypeFactory.Int32);
+        var unboxLongA = new UnboxExpr(objA, module.CorLibTypeFactory.Int64);
+        var unboxIntB = new UnboxExpr(objB, module.CorLibTypeFactory.Int32);
+
+        Assert.Equal($"unbox({objA.DescribeAddress()}, Int32)", unboxIntA.DescribeAddress());
+        Assert.True(RegisterTracker.AreStructurallyEqual(unboxIntA, unboxIntA2));
+        Assert.False(RegisterTracker.AreStructurallyEqual(unboxIntA, unboxLongA));
+        Assert.False(RegisterTracker.AreStructurallyEqual(unboxIntA, unboxIntB));
+    }
+
+    [Fact]
+    public void ProvenBoxType_MatchesSpillOrigin_AndClearsOnMultiPredJoin()
+    {
+        var (ctx, il) = NewEmitContext(out var module);
+        var regs = new RegisterTracker(il.Owner, module.CorLibTypeFactory);
+        var guard = new NativeBlock { Va = 0x5000 };
+        var fallthrough = new NativeBlock { Va = 0x5010 };
+        var join = new NativeBlock { Va = 0x5020 };
+        var other = new NativeBlock { Va = 0x5030 };
+        fallthrough.Predecessors.Add(guard);
+        join.Predecessors.Add(fallthrough);
+        join.Predecessors.Add(other);
+
+        var obj = new LocalExpr(regs.NewLocal(module.CorLibTypeFactory.Object));
+        regs.EnterBlock(guard, isEntry: true);
+        regs.Set(Iced.Intel.Register.RAX, obj);
+        regs.RecordProvenBoxType(fallthrough, obj, 42);
+        Assert.True(regs.TryGetProvenBoxType(obj, out var td));
+        Assert.Equal(42, td);
+
+        // Single-predecessor fallthrough inherits proven box type.
+        regs.SpillLiveOut(ctx, guard);
+        regs.EnterBlock(fallthrough, isEntry: false);
+        Assert.True(regs.TryGetProvenBoxType(obj, out var fallthroughTd));
+        Assert.Equal(42, fallthroughTd);
+
+        // Multi-predecessor join must not retain a single predecessor's proven box type.
+        regs.RecordProvenBoxType(join, obj, 42);
+        regs.EnterBlock(join, isEntry: false);
+        Assert.False(regs.TryGetProvenBoxType(obj, out _));
+    }
+
+    [Fact]
+    public void RestoreSlots_PreservesUniformPhiWidth_AndRejectsDeferredMismatch()
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var (ctx, il) = NewEmitContext(out var module);
+            var regs = new RegisterTracker(il.Owner, module.CorLibTypeFactory) { AllowDeferredJoins = true };
+            var predA = new NativeBlock { Va = 0x6000 };
+            var predB = new NativeBlock { Va = 0x6010 };
+            var join = new NativeBlock { Va = 0x6020 };
+            join.Predecessors.Add(predA);
+            join.Predecessors.Add(predB);
+
+            const long key = 0x20;
+            var valA = new LocalExpr(regs.NewLocal(module.CorLibTypeFactory.Int32));
+            var valB = new LocalExpr(regs.NewLocal(module.CorLibTypeFactory.Int32));
+            var valBad = new LocalExpr(regs.NewLocal(module.CorLibTypeFactory.Int64));
+
+            regs.EnterBlock(predA, isEntry: true);
+            regs.SetSlot(key, valA, width: 2);
+            regs.SpillLiveOut(ctx, predA);
+
+            regs.EnterBlock(join, isEntry: false);
+            Assert.Equal(2, regs.GetSlotWidth(key));
+
+            // Matching width and kind validates cleanly.
+            regs.EnterBlock(predB, isEntry: true);
+            regs.SetSlot(key, valB, width: 2);
+            regs.SpillLiveOut(ctx, predB);
+            Assert.True(regs.ValidateDeferredJoins());
+
+            // Mismatched width on second predecessor must fail validation (SaveSlots is write-once per block).
+            var (badCtx, badIl) = NewEmitContext(out var badModule);
+            var badRegs = new RegisterTracker(badIl.Owner, badModule.CorLibTypeFactory) { AllowDeferredJoins = true };
+            var badPredA = new NativeBlock { Va = 0x6100 };
+            var badPredB = new NativeBlock { Va = 0x6110 };
+            var badJoin = new NativeBlock { Va = 0x6120 };
+            badJoin.Predecessors.Add(badPredA);
+            badJoin.Predecessors.Add(badPredB);
+            badRegs.EnterBlock(badPredA, isEntry: true);
+            badRegs.SetSlot(key, new LocalExpr(badRegs.NewLocal(badModule.CorLibTypeFactory.Int32)), width: 2);
+            badRegs.SpillLiveOut(badCtx, badPredA);
+            badRegs.EnterBlock(badJoin, isEntry: false);
+            Assert.Equal(2, badRegs.GetSlotWidth(key));
+            badRegs.EnterBlock(badPredB, isEntry: true);
+            badRegs.SetSlot(key, new LocalExpr(badRegs.NewLocal(badModule.CorLibTypeFactory.Int64)), width: 8);
+            badRegs.SpillLiveOut(badCtx, badPredB);
+            Assert.False(badRegs.ValidateDeferredJoins());
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
     }
 }

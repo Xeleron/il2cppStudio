@@ -216,9 +216,10 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             Write(ctx, ins, LastResult = resolved ?? new StructChunkExpr(chShr.Source, byteOff, Math.Max(1, chShr.Size - (int)(shBits / 8))));
             return true;
         }
-        if (op == CilOpCodes.Shr_Un && left is PackedIntsExpr pi && right is ConstExpr { Value: 32 })
+        if (op == CilOpCodes.Shr_Un && ins.Op0Register.IsGPR64()
+            && left is PackedIntsExpr pi && right is ConstExpr { Value: 32 })
         {
-            Write(ctx, ins, LastResult = pi.Hi);
+            Write(ctx, ins, LastResult = new PackedIntsExpr(pi.Hi, new ConstExpr(0, ValueKind.I4)));
             return true;
         }
         if (op == CilOpCodes.Shr_Un && ins.Op0Register.IsGPR64() && right is ConstExpr { Value: 32 }

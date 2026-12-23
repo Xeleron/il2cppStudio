@@ -368,6 +368,48 @@ public sealed class SharedIrPassesTests
     }
 
     [Theory]
+    [InlineData("valid", false, true)]
+    [InlineData("wrong-scale", false, false)]
+    [InlineData("no-bounds", false, false)]
+    [InlineData("valid", true, true)]
+    [InlineData("valid-interleaved-wb", true, true)]
+    [InlineData("wrong-val-reg", true, false)]
+    public void Win64Array2DElement_MatchesExactShape(string shape, bool isStore, bool expected)
+    {
+        const ulong baseVa = 0x4000;
+        var instructions = Assemble64(baseVa, a =>
+        {
+            var oob = a.CreateLabel();
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rcx + 0x10]);
+            if (shape != "no-bounds")
+            {
+                a.cmp(AssemblerRegisters.edx, AssemblerRegisters.__dword_ptr[AssemblerRegisters.rax]);
+                a.jae(oob);
+            }
+            a.mov(AssemblerRegisters.r10d, AssemblerRegisters.__dword_ptr[AssemblerRegisters.rax + 0x10]);
+            a.cmp(AssemblerRegisters.r8d, AssemblerRegisters.r10d);
+            a.jae(oob);
+            a.imul(AssemblerRegisters.r10d, AssemblerRegisters.edx);
+            if (shape == "valid-interleaved-wb")
+                a.cmp(AssemblerRegisters.__dword_ptr[0x5000], 0);
+            a.add(AssemblerRegisters.r10d, AssemblerRegisters.r8d);
+            var scale = shape == "wrong-scale" ? 4 : 8;
+            if (!isStore)
+                a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rcx + AssemblerRegisters.r10 * scale + 0x20]);
+            else
+                a.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rcx + AssemblerRegisters.r10 * scale + 0x20],
+                    shape == "wrong-val-reg" ? AssemblerRegisters.r8 : AssemblerRegisters.r9);
+            a.ret();
+            a.Label(ref oob);
+            a.int3();
+        });
+        var actual = isStore
+            ? RuntimeHelperMap.IsWin64Array2DElementStoreInstructions(instructions, 0x20)
+            : RuntimeHelperMap.IsWin64Array2DElementLoadInstructions(instructions, 0x20);
+        Assert.Equal(expected, actual);
+    }
+
+    [Theory]
     [InlineData("488B81B8000000" + "C3", 0xB8, true)]       // mov rax,[rcx+0xB8]; ret
     [InlineData("488B81B8000000" + "C3", 0x18, false)]      // wrong offset (array length)
     [InlineData("488B81B8000000" + "90" + "C3", 0xB8, false)] // nop between load and ret
@@ -979,6 +1021,54 @@ public sealed class SharedIrPassesTests
         }
     }
 
+    [Theory]
+    [InlineData("exact backing", true)]
+    [InlineData("different signedness", false)]
+    [InlineData("different width", false)]
+    [InlineData("ordinary struct", false)]
+    [InlineData("missing backing", false)]
+    public void Win64DelegateInvocationRequiresTheExactBackingForAnEnumArgument(string variant, bool expected)
+    {
+        var module = new ModuleDefinition("Fixture", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var baseType = new TypeReference(module, corlib.Object.Type.Scope, "System", variant == "ordinary struct" ? "ValueType" : "Enum");
+        var argument = new TypeDefinition("Fixture", "Argument", AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Sealed, baseType);
+        if (variant != "missing backing")
+        {
+            var backing = variant switch { "different signedness" => corlib.UInt32, "different width" => corlib.Int64, _ => corlib.Int32 };
+            argument.Fields.Add(new FieldDefinition("value__", AsmResolver.PE.DotNet.Metadata.Tables.FieldAttributes.Public, backing));
+        }
+        var value = new LocalExpr(new CilLocalVariable(argument.ToTypeSignature(true)));
+        Assert.Equal(expected, CallDispatcher.CanForwardDelegateArgument(value, corlib.Int32));
+    }
+
+    [Theory]
+    [InlineData(4, 0x20, 4, true)]
+    [InlineData(5, 0x28, 8, true)]
+    [InlineData(4, 0x20, 8, false)]
+    [InlineData(5, 0x28, 4, false)]
+    [InlineData(4, 0x28, 4, false)]
+    [InlineData(3, 0x18, 8, false)]
+    public void Win64DelegateStackArgumentsRequireAnExactOutgoingSlot(int position, long displacement, int width, bool expected)
+    {
+        var module = new ModuleDefinition("Fixture", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var registers = new RegisterTracker(new CilMethodBody(), module.CorLibTypeFactory) { RspDelta = 128 };
+        var stored = new ConstExpr(1, width == 4 ? ValueKind.I4 : ValueKind.I8);
+        registers.SetSlot(registers.SlotKey(displacement), stored, width);
+        var previousAbi = ArgumentLocations.Abi;
+        try
+        {
+            ArgumentLocations.Abi = NativeAbi.Win64;
+            Assert.Same(expected ? stored : null, CallDispatcher.ReadDelegateStackArgument(registers, position));
+            ArgumentLocations.Abi = NativeAbi.SysV;
+            Assert.Null(CallDispatcher.ReadDelegateStackArgument(registers, position));
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
     [Fact]
     public void Win64StackProbe_RequiresTheRegisterAndStackRestore()
     {
@@ -1292,6 +1382,60 @@ public sealed class SharedIrPassesTests
         Assert.False(graph.IsLiveAfter(block, block.Start, Register.RDX));
     }
 
+    [Theory]
+    [InlineData("hoisted", true)]
+    [InlineData("base clobber", false)]
+    [InlineData("guard bypass", false)]
+    [InlineData("wrong guard register", false)]
+    [InlineData("table entry bypass", false)]
+    [InlineData("unknown indirect predecessor", false)]
+    [InlineData("live arithmetic flags", false)]
+    [InlineData("live target register", false)]
+    public void BlockGraph_ProvesHoistedJumpTableBaseAcrossLoopAndCall(string variant, bool expected)
+    {
+        const ulong imageBase = 0x1000;
+        const int tableOffset = 40;
+        var code = Convert.FromHexString("4C8D2DF9FFFFFFE80001000090904863C183F8017710418B9485280000004903D5FFE2EBE2C3C3902300000025000000");
+        switch (variant)
+        {
+            case "base clobber": Convert.FromHexString("4183C50190").CopyTo(code, 7); break;
+            case "guard bypass": Convert.FromHexString("EB0D909090").CopyTo(code, 7); break;
+            case "wrong guard register": code[18] = 0xF9; break;
+            case "table entry bypass": code[tableOffset] = 22; break;
+            case "unknown indirect predecessor": Convert.FromHexString("FFE1").CopyTo(code, 38); break;
+            case "live arithmetic flags": Convert.FromHexString("7301").CopyTo(code, 35); break;
+            case "live target register": Convert.FromHexString("89D0").CopyTo(code, 35); break;
+        }
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < imageBase + tableOffset) instructions.Add(decoder.Decode());
+        using var image = new TestCodeBinaryImage(imageBase, code);
+        var registration = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(image));
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, registration, returnReg: Register.None, callReads: _ => [Register.RCX]);
+            if (!expected)
+            {
+                Assert.Empty(graph.JumpTables);
+                return;
+            }
+            var (index, table) = Assert.Single(graph.JumpTables);
+            Assert.Equal(new[] { imageBase + 35, imageBase + 37 }, table.Targets);
+            Assert.Equal(imageBase + 38, table.DefaultTargetVa);
+            Assert.Equal(Register.RAX, table.IndexRegister);
+            Assert.DoesNotContain(0, graph.Elided);
+            Assert.Contains(index - 2, graph.Elided);
+            Assert.Contains(index - 1, graph.Elided);
+            Assert.Contains(graph.BlockAt(imageBase + 35), graph.BlockAt(imageBase + 22)!.Successors);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
     [Fact]
     public void LiftedBodyRepair_AnchorsEveryDanglingLabelInstance()
     {
@@ -1391,6 +1535,10 @@ public sealed class SharedIrPassesTests
     [InlineData("shr-first-wrong-offset", false)]
     [InlineData("shr-first-live", false)]
     [InlineData("slot-base-overwritten", false)]
+    [InlineData("slot-base-copy", true)]
+    [InlineData("slot-base-copy-wrong-source", false)]
+    [InlineData("slot-base-copy-source-overwritten", false)]
+    [InlineData("slot-base-copy-destination-overwritten", false)]
     public void BlockGraph_InlineWriteBarrier_SplitCardTableAddress(string shape, bool elides)
     {
         const ulong baseVa = 0x1000;
@@ -1411,6 +1559,7 @@ public sealed class SharedIrPassesTests
                 : inPlace || shrFirst ? AssemblerRegisters.edi : AssemblerRegisters.r8d;
             var compareRegister = shape.StartsWith("register-", StringComparison.Ordinal);
             var volatileZero = shape is "register-zero-volatile" or "register-zero-volatile-partial" or "register-zero-volatile-called";
+            var copiedBase = shape.StartsWith("slot-base-copy", StringComparison.Ordinal);
             if (compareRegister && !volatileZero) assembler.xor(AssemblerRegisters.ebp, AssemblerRegisters.ebp);
             if (volatileZero)
             {
@@ -1431,9 +1580,19 @@ public sealed class SharedIrPassesTests
             }
             if (volatileZero) assembler.cmp(AssemblerRegisters.__dword_ptr[flagVa], AssemblerRegisters.eax);
             else if (compareRegister) assembler.cmp(AssemblerRegisters.__dword_ptr[flagVa], AssemblerRegisters.ebp);
-            else assembler.mov(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[flagVa]);
+            else if (!copiedBase) assembler.mov(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[flagVa]);
+            if (copiedBase)
+                assembler.mov(AssemblerRegisters.r9, shape == "slot-base-copy-wrong-source"
+                    ? AssemblerRegisters.rsi : AssemblerRegisters.rax);
             assembler.lea(AssemblerRegisters.rbx, AssemblerRegisters.__qword_ptr[tableVa]);
-            if (shape.StartsWith("volatile-in-place", StringComparison.Ordinal))
+            if (copiedBase)
+            {
+                if (shape == "slot-base-copy-source-overwritten") assembler.mov(AssemblerRegisters.ax, AssemblerRegisters.si);
+                if (shape == "slot-base-copy-destination-overwritten") assembler.mov(AssemblerRegisters.r9d, AssemblerRegisters.esi);
+                assembler.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rax + 0x28], AssemblerRegisters.rsi);
+                assembler.mov(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[flagVa]);
+            }
+            else if (shape.StartsWith("volatile-in-place", StringComparison.Ordinal))
                 assembler.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.r8 + 0x28], AssemblerRegisters.rsi);
             else if (shrFirst)
                 assembler.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + (shape == "shr-first-wrong-offset" ? 0x28 : 0)], AssemblerRegisters.rsi);
@@ -1445,7 +1604,7 @@ public sealed class SharedIrPassesTests
             if (shrFirst) { /* offset-0: rdi already holds the field address; barrier starts with shr edi,12 */ }
             else if (inPlace) assembler.add(bit, shape == "in-place-wrong-offset" ? 0x30 : 0x28);
             // volatile in-place guard store targets [r8+0x28] like the lea arm's [rdi+0x28] below
-            else assembler.lea(bit, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + 0x28]);
+            else assembler.lea(bit, AssemblerRegisters.__qword_ptr[(copiedBase ? AssemblerRegisters.r9 : AssemblerRegisters.rdi) + 0x28]);
             assembler.shr(bit, 12);
             assembler.and(bitLow, 0x1FFFFF);
             assembler.mov(AssemblerRegisters.eax, bitLow);
@@ -1637,6 +1796,149 @@ public sealed class SharedIrPassesTests
     }
 
     [Theory]
+    [InlineData("hoisted-image-base", true)]
+    [InlineData("hoisted-wrong-base", false)]
+    [InlineData("hoisted-base-clobbered", false)]
+    [InlineData("forward-exit", true)]
+    [InlineData("different-exit", false)]
+    [InlineData("shared-exit-branch", false)]
+    [InlineData("forward-exit-live-pointer", false)]
+    [InlineData("long-hoisted-base", true)]
+    [InlineData("long-hoisted-base-partial-write", false)]
+    [InlineData("long-hoisted-base-unknown-edge", false)]
+    [InlineData("long-hoisted-zero", true)]
+    [InlineData("long-hoisted-zero-partial-write", false)]
+    [InlineData("shared-store", true)]
+    [InlineData("shared-store-wrong-offset", false)]
+    [InlineData("shared-store-missing", false)]
+    [InlineData("shared-store-clobbered", false)]
+    [InlineData("shared-store-call", false)]
+    public void BlockGraph_InlineWriteBarrier_HoistedImageBaseTableAddress(string shape, bool elides)
+    {
+        // baseVa doubles as the image base; the hoisted `lea r13,[imageBase]` must decode as IP-relative,
+        // which the assembler helper only rewrites for displacements >= 0x2000.
+        const ulong baseVa = 0x4000;
+        const ulong flagVa = 0x5000;
+        const ulong tableVa = 0x6000;
+
+        var instructions = Assemble64(baseVa, a =>
+        {
+            var retry = a.CreateLabel();
+            var join = a.CreateLabel();
+            var exitBranch = a.CreateLabel();
+            var alternate = a.CreateLabel();
+            var hoistedZero = shape.StartsWith("long-hoisted-zero", StringComparison.Ordinal);
+            // Entry: hoist the image base into a nonvolatile register; every barrier adds the table displacement.
+            a.lea(AssemblerRegisters.r13, AssemblerRegisters.__qword_ptr[baseVa]);
+            if (shape == "hoisted-base-clobbered") a.mov(AssemblerRegisters.r13, AssemblerRegisters.rsi);
+            if (hoistedZero) a.xor(AssemblerRegisters.r12d, AssemblerRegisters.r12d);
+            if (hoistedZero || shape.StartsWith("long-hoisted-base", StringComparison.Ordinal))
+            {
+                var loop = a.CreateLabel();
+                a.Label(ref loop);
+                for (var index = 0; index < 70; index++)
+                {
+                    var step = a.CreateLabel();
+                    a.jmp(step);
+                    a.Label(ref step);
+                    a.nop();
+                }
+                if (shape == "long-hoisted-base-partial-write") a.mov(AssemblerRegisters.r13b, AssemblerRegisters.al);
+                if (shape == "long-hoisted-zero-partial-write") a.mov(AssemblerRegisters.r12b, AssemblerRegisters.al);
+                a.test(AssemblerRegisters.edi, AssemblerRegisters.edi);
+                a.jne(loop);
+                if (shape == "long-hoisted-base-unknown-edge")
+                {
+                    var selected = a.CreateLabel();
+                    a.test(AssemblerRegisters.esi, AssemblerRegisters.esi);
+                    a.je(selected);
+                    a.jmp(AssemblerRegisters.r10);
+                    a.Label(ref selected);
+                }
+            }
+            if (shape == "shared-exit-branch")
+            {
+                a.test(AssemblerRegisters.edi, AssemblerRegisters.edi);
+                a.je(exitBranch);
+            }
+            if (shape.StartsWith("shared-store", StringComparison.Ordinal))
+            {
+                var storeArm = a.CreateLabel();
+                var guard = a.CreateLabel();
+                a.test(AssemblerRegisters.esi, AssemblerRegisters.esi);
+                a.jne(storeArm);
+                a.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + 0x28], AssemblerRegisters.rsi);
+                a.jmp(guard);
+                a.Label(ref storeArm);
+                if (shape != "shared-store-missing")
+                    a.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + (shape == "shared-store-wrong-offset" ? 0x30 : 0x28)],
+                        AssemblerRegisters.rbx);
+                if (shape == "shared-store-clobbered") a.mov(AssemblerRegisters.dil, AssemblerRegisters.al);
+                if (shape == "shared-store-call") a.call(0x7000);
+                a.mov(AssemblerRegisters.r10, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rsi]);
+                a.Label(ref guard);
+                a.cmp(AssemblerRegisters.__dword_ptr[flagVa], 0);
+            }
+            else
+            {
+                if (hoistedZero) a.cmp(AssemblerRegisters.__dword_ptr[flagVa], AssemblerRegisters.r12d);
+                else a.mov(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[flagVa]);
+                a.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + 0x28], AssemblerRegisters.rsi);
+                if (!hoistedZero) a.test(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            }
+            a.je(join);
+            a.lea(AssemblerRegisters.r8, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + 0x28]);
+            a.shr(AssemblerRegisters.r8, 12);
+            // Table base: `lea rdx,[r13+tableDisp]` with r13 = image base (non-IP-relative form).
+            // wrong base: displacement lands outside the writable data range, so the card-table address is rejected
+            var tableDisp = shape == "hoisted-wrong-base" ? 0x100000 : (int)(tableVa - baseVa);
+            a.lea(AssemblerRegisters.rdx, AssemblerRegisters.__qword_ptr[AssemblerRegisters.r13 + tableDisp]);
+            a.and(AssemblerRegisters.r8d, 0x1FFFFF);
+            a.mov(AssemblerRegisters.eax, AssemblerRegisters.r8d);
+            a.shr(AssemblerRegisters.rax, 6);
+            a.and(AssemblerRegisters.r8d, 63);
+            a.lea(AssemblerRegisters.rdx, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdx + AssemblerRegisters.rax * 8]);
+            a.prefetchw(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdx]);
+            a.nop();
+            a.Label(ref retry);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdx]);
+            a.mov(AssemblerRegisters.rcx, AssemblerRegisters.rax);
+            a.bts(AssemblerRegisters.rcx, AssemblerRegisters.r8);
+            a.@lock.cmpxchg(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdx], AssemblerRegisters.rcx);
+            a.jne(retry);
+            if (shape is "forward-exit" or "different-exit" or "shared-exit-branch" or "forward-exit-live-pointer")
+            {
+                a.Label(ref exitBranch);
+                a.jmp(shape == "different-exit" ? alternate : join);
+                a.Label(ref alternate);
+                a.xor(AssemblerRegisters.eax, AssemblerRegisters.eax);
+                a.ret();
+            }
+            a.Label(ref join);
+            if (shape == "forward-exit-live-pointer") a.mov(AssemblerRegisters.rax, AssemblerRegisters.rdx);
+            else a.xor(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            a.ret();
+        });
+
+        using var img = new TestCodeBinaryImage(baseVa, new byte[0x100], withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg, elideColdGuards: false);
+            Assert.Equal(elides ? 1 : 0, graph.ElidedGuards);
+            Assert.Equal(elides, graph.Elided.Contains(instructions.FindIndex(ins => ins.Mnemonic == Mnemonic.Cmpxchg)));
+            Assert.DoesNotContain(graph.Elided, index => instructions[index].Mnemonic == Mnemonic.Jmp
+                || instructions[index].Mnemonic == Mnemonic.Mov && instructions[index].Op0Kind == OpKind.Memory);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Theory]
     [InlineData(true)]  // interleaved parameter movs + lock or [rsp],0 -> elides guard, keeps movs
     [InlineData(false)] // interleaved flag-modifying sub -> declines elision
     public void BlockGraph_MetadataInitGuard_InterleavedMovesAndMemoryFence(bool pureMoves)
@@ -1687,6 +1989,265 @@ public sealed class SharedIrPassesTests
                 Assert.Contains(3, graph.Elided);     // jne skip
                 Assert.Contains(6, graph.Elided);     // lock or [rsp], 0
                 Assert.Contains(7, graph.Elided);     // mov [flag], 1
+            }
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Fact]
+    public void RuntimeHelperMap_IncomingArgumentProof_TracksReadsUntilClobberOrReturn()
+    {
+        const ulong baseVa = 0x4000;
+        var rcxOnly = Assemble64(baseVa, a =>
+        {
+            a.mov(AssemblerRegisters.rdi, AssemblerRegisters.rcx);
+            a.xor(AssemblerRegisters.r15d, AssemblerRegisters.r15d);
+            a.lea(AssemblerRegisters.rdx, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rcx + 0x10]);
+            a.mov(AssemblerRegisters.r8d, AssemblerRegisters.__dword_ptr[AssemblerRegisters.rcx + 0x24]);
+            a.call(0x6000);
+            a.test(AssemblerRegisters.rax, AssemblerRegisters.rax);
+            a.ret();
+        });
+        Assert.True(RuntimeHelperMap.TryProvenIncomingArgumentRegisters(rcxOnly, out var rcxRegs));
+        Assert.Equal([Register.RCX], rcxRegs);
+
+        var readsR8 = Assemble64(baseVa, a =>
+        {
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.r8);
+            a.ret();
+        });
+        Assert.True(RuntimeHelperMap.TryProvenIncomingArgumentRegisters(readsR8, out var r8Regs));
+        Assert.Equal([Register.R8], r8Regs);
+
+        var branchRead = Assemble64(baseVa, a =>
+        {
+            var skip = a.CreateLabel();
+            a.test(AssemblerRegisters.rcx, AssemblerRegisters.rcx);
+            a.je(skip);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.rdx);
+            a.ret();
+            a.Label(ref skip);
+            a.ret();
+        });
+        Assert.True(RuntimeHelperMap.TryProvenIncomingArgumentRegisters(branchRead, out var branchRegs));
+        Assert.Equal([Register.RCX, Register.RDX], branchRegs);
+
+        var bothPathsWrite = Assemble64(baseVa, a =>
+        {
+            var skip = a.CreateLabel();
+            var done = a.CreateLabel();
+            a.test(AssemblerRegisters.rcx, AssemblerRegisters.rcx);
+            a.je(skip);
+            a.mov(AssemblerRegisters.rdx, AssemblerRegisters.rcx);
+            a.jmp(done);
+            a.Label(ref skip);
+            a.xor(AssemblerRegisters.edx, AssemblerRegisters.edx);
+            a.Label(ref done);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.rdx);
+            a.ret();
+        });
+        Assert.True(RuntimeHelperMap.TryProvenIncomingArgumentRegisters(bothPathsWrite, out var mergeRegs));
+        Assert.Equal([Register.RCX], mergeRegs);
+
+        var memoryBase = Assemble64(baseVa, a =>
+        {
+            a.mov(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[AssemblerRegisters.rcx]);
+            a.ret();
+        });
+        Assert.True(RuntimeHelperMap.TryProvenIncomingArgumentRegisters(memoryBase, out var memoryRegs));
+        Assert.Equal([Register.RCX], memoryRegs);
+
+        var indirect = Assemble64(baseVa, a => a.jmp(AssemblerRegisters.rcx));
+        Assert.False(RuntimeHelperMap.TryProvenIncomingArgumentRegisters(indirect, out _));
+
+        var truncated = Assemble64(baseVa, a =>
+        {
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.rcx);
+        });
+        Assert.False(RuntimeHelperMap.TryProvenIncomingArgumentRegisters(truncated, out _));
+    }
+
+    [Fact]
+    public void UnliftedMarkerReload_RequiresSameMarkerAndNoLaterClobber()
+    {
+        const ulong baseVa = 0x4000;
+        var usage = new MetadataUsage(0, MetadataUsageKind.TypeInfo, 3);
+        var marker = new MarkerExpr(MarkerKind.TypeInfo, 1, "TypeInfo", usage: usage);
+        var other = new MarkerExpr(MarkerKind.TypeInfo, 2, "Other", usage: usage);
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var blockFor = (List<Instruction> code) => new NativeBlock { Start = 0, End = code.Count, Va = baseVa };
+            var load = Assemble64(baseVa, a =>
+            {
+                a.mov(AssemblerRegisters.rdx, AssemblerRegisters.__qword_ptr[0x5000]);
+                a.ret();
+            });
+            Assert.True(UnliftedMarkerReload.Matches(load, new HashSet<int>(), blockFor(load), Register.RDX, marker,
+                va => usage, u => new MarkerExpr(MarkerKind.TypeInfo, 1, "TypeInfo", usage: u)));
+            Assert.False(UnliftedMarkerReload.Matches(load, new HashSet<int>(), blockFor(load), Register.RDX, other,
+                va => usage, u => new MarkerExpr(MarkerKind.TypeInfo, 1, "TypeInfo", usage: u)));
+
+            var conditional = Assemble64(baseVa, a =>
+            {
+                a.mov(AssemblerRegisters.rdx, AssemblerRegisters.__qword_ptr[0x5000]);
+                a.cmovne(AssemblerRegisters.rdx, AssemblerRegisters.rcx);
+                a.ret();
+            });
+            Assert.False(UnliftedMarkerReload.Matches(conditional, new HashSet<int>(), blockFor(conditional), Register.RDX, marker,
+                va => usage, u => new MarkerExpr(MarkerKind.TypeInfo, 1, "TypeInfo", usage: u)));
+
+            var called = Assemble64(baseVa, a =>
+            {
+                a.mov(AssemblerRegisters.rdx, AssemblerRegisters.__qword_ptr[0x5000]);
+                a.call(0x6000);
+                a.ret();
+            });
+            Assert.False(UnliftedMarkerReload.Matches(called, new HashSet<int>(), blockFor(called), Register.RDX, marker,
+                va => usage, u => new MarkerExpr(MarkerKind.TypeInfo, 1, "TypeInfo", usage: u)));
+
+            var registerMove = Assemble64(baseVa, a =>
+            {
+                a.mov(AssemblerRegisters.rdx, AssemblerRegisters.rcx);
+                a.ret();
+            });
+            Assert.False(UnliftedMarkerReload.Matches(registerMove, new HashSet<int>(), blockFor(registerMove), Register.RDX, marker,
+                va => usage, u => new MarkerExpr(MarkerKind.TypeInfo, 1, "TypeInfo", usage: u)));
+
+            var overwritten = Assemble64(baseVa, a =>
+            {
+                a.mov(AssemblerRegisters.rdx, AssemblerRegisters.__qword_ptr[0x5000]);
+                a.mov(AssemblerRegisters.rdx, AssemblerRegisters.rcx);
+                a.ret();
+            });
+            Assert.True(UnliftedMarkerReload.Matches(overwritten, new HashSet<int> { 1 }, blockFor(overwritten), Register.RDX, marker,
+                va => usage, u => new MarkerExpr(MarkerKind.TypeInfo, 1, "TypeInfo", usage: u)));
+            Assert.False(UnliftedMarkerReload.Matches(overwritten, new HashSet<int>(), blockFor(overwritten), Register.RDX, marker,
+                va => usage, u => new MarkerExpr(MarkerKind.TypeInfo, 1, "TypeInfo", usage: u)));
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData("sub-negative-ok", true)]
+    [InlineData("sub-negative-wrong-store", false)]
+    [InlineData("sub-positive", false)]
+    [InlineData("sub-zero", false)]
+    [InlineData("add-negative", false)]
+    [InlineData("sub-negative-mismatch", false)]
+    public void BlockGraph_InlineWriteBarrier_SignedAddressAdjustment(string shape, bool elides)
+    {
+        const ulong baseVa = 0x4000;
+        const ulong flagVa = 0x5000;
+        const ulong tableVa = 0x6000;
+        var instructions = Assemble64(baseVa, a =>
+        {
+            var retry = a.CreateLabel();
+            var skip = a.CreateLabel();
+            a.lea(AssemblerRegisters.rdi, AssemblerRegisters.__qword_ptr[tableVa]);
+            a.cmp(AssemblerRegisters.__dword_ptr[flagVa], 0);
+            var storeOffset = shape == "sub-negative-wrong-store" ? 0x78 : shape == "sub-zero" ? 0 : 0x80;
+            a.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.r8 + storeOffset], AssemblerRegisters.rbx);
+            a.je(skip);
+            switch (shape)
+            {
+                case "sub-positive": a.sub(AssemblerRegisters.r8, 0x80); break;
+                case "sub-zero": a.sub(AssemblerRegisters.r8, 0); break;
+                case "add-negative": a.add(AssemblerRegisters.r8, -0x80); break;
+                case "sub-negative-mismatch": a.sub(AssemblerRegisters.r8, -0x100); break;
+                default: a.sub(AssemblerRegisters.r8, -0x80); break;
+            }
+            a.shr(AssemblerRegisters.r8, 12);
+            a.and(AssemblerRegisters.r8d, 0x1FFFFF);
+            a.mov(AssemblerRegisters.ecx, AssemblerRegisters.r8d);
+            a.shr(AssemblerRegisters.rcx, 6);
+            a.and(AssemblerRegisters.r8d, 63);
+            a.lea(AssemblerRegisters.rdx, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + AssemblerRegisters.rcx * 8 + 0x100]);
+            a.prefetchw(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdx]);
+            a.Label(ref retry);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdx]);
+            a.mov(AssemblerRegisters.rcx, AssemblerRegisters.rax);
+            a.bts(AssemblerRegisters.rcx, AssemblerRegisters.r8);
+            a.@lock.cmpxchg(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdx], AssemblerRegisters.rcx);
+            a.jne(retry);
+            a.Label(ref skip);
+            a.xor(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            a.ret();
+        });
+
+        using var img = new TestCodeBinaryImage(baseVa, new byte[0x100], withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg, elideColdGuards: false);
+            Assert.Equal(elides ? 1 : 0, graph.ElidedGuards);
+            Assert.Equal(elides, graph.Elided.Contains(instructions.FindIndex(ins => ins.Mnemonic == Mnemonic.Cmpxchg)));
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData("direct-fallthrough", true)]
+    [InlineData("trailing-jmp", true)]
+    [InlineData("wrong-helper", false)]
+    [InlineData("wrong-bit-reg", false)]
+    public void BlockGraph_InlineWriteBarrier_HelperCallGuard(string shape, bool elides)
+    {
+        const ulong baseVa = 0x4000;
+        const ulong flagVa = 0x5000;
+        const ulong helperVa = 0x6000;
+        var instructions = Assemble64(baseVa, a =>
+        {
+            var join = a.CreateLabel();
+            var other = a.CreateLabel();
+            a.cmp(AssemblerRegisters.__dword_ptr[flagVa], 0);
+            a.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rsi + 0x20], AssemblerRegisters.rax);
+            a.je(join);
+            if (shape == "wrong-bit-reg")
+                a.lea(AssemblerRegisters.rdx, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rsi + 0x20]);
+            else
+                a.lea(AssemblerRegisters.rcx, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rsi + 0x20]);
+            a.call(helperVa);
+            if (shape == "trailing-jmp")
+            {
+                a.jmp(join);
+                a.Label(ref other);
+                a.nop();
+            }
+            a.Label(ref join);
+            a.xor(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            a.ret();
+        });
+
+        using var img = new TestCodeBinaryImage(baseVa, new byte[0x100], withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg, elideColdGuards: false,
+                helperKind: va => va == helperVa && shape != "wrong-helper"
+                    ? RuntimeHelperKind.WriteBarrier
+                    : RuntimeHelperKind.Unknown);
+            Assert.Equal(elides ? 1 : 0, graph.ElidedGuards);
+            var callIdx = instructions.FindIndex(ins => ins.FlowControl == FlowControl.Call);
+            Assert.Equal(elides, graph.Elided.Contains(callIdx));
+            if (shape == "trailing-jmp")
+            {
+                var jmpIdx = instructions.FindIndex(ins => ins.Mnemonic == Mnemonic.Jmp);
+                Assert.DoesNotContain(jmpIdx, graph.Elided);
             }
         }
         finally

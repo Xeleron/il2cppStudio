@@ -23,6 +23,9 @@ public sealed class NativeBlock
 
     /// <summary>Block consists only of int3 alignment padding.</summary>
     public bool IsPadding { get; set; }
+
+    /// <summary>False when proved unreachable from entry and the CFG has no unresolved indirect branch.</summary>
+    public bool IsEntryReachable { get; set; } = true;
 }
 
 public sealed record X64JumpTable(Register IndexRegister, ulong[] Targets, ulong DefaultTargetVa);
@@ -37,7 +40,11 @@ public sealed class BlockGraph
     public List<NativeBlock> Blocks { get; } = [];
     public HashSet<int> Elided { get; } = [];
     public Dictionary<int, X64JumpTable> JumpTables { get; } = [];
+    public Dictionary<int, TypeTestBranch> TypeTestBranches { get; } = [];
+    public Dictionary<int, TypeTestResult> TypeTestResults { get; } = [];
+    public Dictionary<int, Register> TypeTestCaptures { get; } = [];
     public int ElidedGuards { get; private set; }
+    internal bool HasUnresolvedIndirectBranch { get; private set; }
     private readonly Dictionary<ulong, int> _indexOfVa = [];
     private readonly Dictionary<ulong, NativeBlock> _blockAt = [];
     private readonly HashSet<int> _elidedColdStarts = [];
@@ -50,7 +57,8 @@ public sealed class BlockGraph
     public BlockGraph(IReadOnlyList<Instruction> instructions, Il2CppRegistration reg, Func<ulong, Runtime.RuntimeHelperKind>? helperKind = null,
         Register returnReg = Register.RAX, Func<Instruction, Register[]>? callReads = null, Register[]? returnRegs = null,
         Func<ulong, bool>? isManagedCall = null, bool elideColdGuards = true,
-        IReadOnlySet<int>? preElided = null, int preElidedGuards = 0)
+        IReadOnlySet<int>? preElided = null, int preElidedGuards = 0,
+        Func<ulong, MetadataUsage?>? tryGetUsage = null)
     {
         Instructions = instructions;
         _helperKind = helperKind ?? (_ => Runtime.RuntimeHelperKind.Unknown);
@@ -68,12 +76,14 @@ public sealed class BlockGraph
         ElideInlineClassInitGuards();
         FindInterfaceOffsetLoops(reg.Ptr);
         FindJumpTables(reg);
+        if (tryGetUsage is not null && InlinedTypeTestRecovery.Recover(this, tryGetUsage) is > 0 and var typeTests)
+            ElidedGuards += typeTests;
         BuildFlowAndLiveness();
         if (ArgumentLocations.Abi == NativeAbi.Win64)
         {
             for (var pass = 0; pass < 16; pass++)
             {
-                var barriers = InlineWriteBarrier.Elide(this, reg.Reader);
+                var barriers = InlineWriteBarrier.Elide(this, reg.Reader, _helperKind);
                 if (barriers <= 0) break;
                 ElidedGuards += barriers;
                 Blocks.Clear();
@@ -85,13 +95,13 @@ public sealed class BlockGraph
 
     private void BuildFlowAndLiveness()
     {
-        var hasUnresolvedIndirectBranch = BuildBlocks();
+        HasUnresolvedIndirectBranch = BuildBlocks();
         MarkTraps();
         foreach (var b in Blocks)
             foreach (var s in b.Successors.Distinct())
                 s.Predecessors.Add(b);
         if (_elideColdGuards)
-            PruneUnreachableColdBlocks(skipAlignmentNops: !hasUnresolvedIndirectBranch);
+            PruneUnreachableColdBlocks(skipAlignmentNops: !HasUnresolvedIndirectBranch);
         ComputeLiveness();
     }
 
@@ -438,11 +448,13 @@ public sealed class BlockGraph
 
     private void FindJumpTables(Il2CppRegistration reg)
     {
+        var singleIndirectJump = -1;
         for (var i = 0; i < Instructions.Count; i++)
         {
-            if (Elided.Contains(i)) continue;
             var ins = Instructions[i];
             if (ins.FlowControl != FlowControl.IndirectBranch) continue;
+            singleIndirectJump = singleIndirectJump == -1 ? i : -2;
+            if (Elided.Contains(i)) continue;
             if (reg.Ptr == 4 && ins.Op0Kind == OpKind.Memory && ins.MemoryBase == Register.None
                 && ins.MemoryIndex != Register.None && ins.MemoryIndexScale == 4 && ins.MemoryDisplacement32 != 0)
             {
@@ -587,6 +599,14 @@ public sealed class BlockGraph
                 }
             }
             if (!baseUsedElsewhere) Elided.Add(leaIdx);
+        }
+        if (JumpTables.Count == 0 && singleIndirectJump >= 0
+            && HoistedJumpTableRecovery.Match(Instructions, _indexOfVa, Elided, reg.Reader, singleIndirectJump,
+                _callReads, ins => CallKind(ins), _returnRegs) is { } hoisted)
+        {
+            JumpTables[singleIndirectJump] = hoisted;
+            Elided.Add(singleIndirectJump - 2);
+            Elided.Add(singleIndirectJump - 1);
         }
     }
 
@@ -824,6 +844,8 @@ public sealed class BlockGraph
         foreach (var b in Blocks)
         {
             if (reachable.Contains(b)) continue;
+            if (skipAlignmentNops)
+                b.IsEntryReachable = false;
             if (LastLive(b) < 0 || _elidedColdStarts.Contains(b.Start)
                 || (skipAlignmentNops && b.Predecessors.Count == 0 && b.End == b.Start + 1
                     && Instructions[b.Start].Mnemonic == Mnemonic.Nop))

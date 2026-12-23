@@ -848,6 +848,8 @@ public sealed class X86InstructionAndHelperTests
     [Theory]
     [InlineData("bool", 0, true)]
     [InlineData("byte", 1, true)]
+    [InlineData("byte-nonconst-i4", 0, true)]
+    [InlineData("byte-nonconst-i8", 0, true)]
     [InlineData("unknown", 0, false)]
     [InlineData("wide", 0, false)]
     [InlineData("bool", -1, false)]
@@ -857,15 +859,21 @@ public sealed class X86InstructionAndHelperTests
         var harness = new MiniX86Harness();
         var element = shape switch
         {
-            "byte" => harness.CorLib.Byte,
+            "byte" or "byte-nonconst-i4" or "byte-nonconst-i8" => harness.CorLib.Byte,
             "wide" => harness.CorLib.Int32,
             _ => harness.CorLib.Boolean,
         };
         Expr array = shape == "unknown" ? new NativeExpr("array")
             : new LocalExpr(harness.Regs.NewLocal(new SzArrayTypeSignature(element)));
         var zero = new ConstExpr(0, ValueKind.I4);
+        Expr indexExpr = shape switch
+        {
+            "byte-nonconst-i4" => new LocalExpr(harness.Regs.NewLocal(harness.CorLib.Int32)),
+            "byte-nonconst-i8" => new LocalExpr(harness.Regs.NewLocal(harness.CorLib.Int64)),
+            _ => new ConstExpr(index, ValueKind.I4),
+        };
         Expr value = shape == "bool" ? new CompareExpr(Condition.Ne, zero, zero) : new ConstExpr(255, ValueKind.I4);
-        Assert.Equal(emitted, RuntimeHelperEmitter.TryEmitByteArrayStore(harness.Ctx, array, new ConstExpr(index, ValueKind.I4), value));
+        Assert.Equal(emitted, RuntimeHelperEmitter.TryEmitByteArrayStore(harness.Ctx, array, indexExpr, value));
         Assert.Equal(emitted, harness.Body.Instructions.Any(instruction => instruction.OpCode == CilOpCodes.Stelem));
         if (!emitted) Assert.Empty(harness.Body.Instructions);
     }

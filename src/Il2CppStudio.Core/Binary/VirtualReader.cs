@@ -49,6 +49,14 @@ public sealed class VirtualReader
 
     public bool IsMapped(ulong va) => TryToOffset(va, out _);
 
+    internal bool IsReadOnlyMappedRange(ulong va, int size)
+    {
+        foreach (var range in _ranges)
+            if (va >= range.VaStart && va < range.VaEnd)
+                return !range.Write && size > 0 && (ulong)size <= range.VaEnd - va;
+        return false;
+    }
+
     public bool IsExecutable(ulong va)
     {
         foreach (var r in _ranges) if (va >= r.VaStart && va < r.VaEnd) return r.Exec;
