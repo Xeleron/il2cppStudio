@@ -28,10 +28,12 @@ public sealed class NewObjExpr(TypeSignature type, TypeDefinition? definition, R
     }
 
     /// <summary>Creates the object with the simplest constructor (default arguments) and stores it in a local.</summary>
-    public LocalExpr Materialize(EmitContext ctx)
+    public LocalExpr Materialize(EmitContext ctx) => MaterializeInto(ctx, null);
+
+    internal LocalExpr MaterializeInto(EmitContext ctx, CilLocalVariable? target)
     {
         if (_local is not null) return new LocalExpr(_local);
-        _local = regs.NewLocal(type);
+        _local = target ?? regs.NewLocal(type);
         var ctor = definition?.Methods.Where(m => m.IsConstructor && !m.IsStatic).OrderBy(m => m.Parameters.Count).FirstOrDefault();
         if (ctor is not null)
         {

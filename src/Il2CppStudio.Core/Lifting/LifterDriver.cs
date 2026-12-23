@@ -45,18 +45,22 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
 
     public LiftResult Lift(int methodIndex)
     {
-        var result = LiftCore(methodIndex, optimisticJoins: true, excluded: null, out var rejected);
+        var result = LiftCore(methodIndex, optimisticJoins: true, excluded: null, preferredTypes: null, out var rejected, out var inferredTypes);
         if (!result.Success || rejected is null) return result;
-        result = LiftCore(methodIndex, optimisticJoins: true, excluded: rejected, out var remaining);
+        result = LiftCore(methodIndex, optimisticJoins: true, excluded: rejected, preferredTypes: inferredTypes, out var remaining, out var moreTypes);
         return result.Success && remaining is not null
-            ? LiftCore(methodIndex, optimisticJoins: false, excluded: null, out _)
+            ? LiftCore(methodIndex, optimisticJoins: false, excluded: null, preferredTypes: moreTypes ?? inferredTypes, out _, out _)
             : result;
     }
 
     private LiftResult LiftCore(int methodIndex, bool optimisticJoins,
-        IReadOnlySet<RegisterTracker.DeferredJoinSite>? excluded, out HashSet<RegisterTracker.DeferredJoinSite>? rejected)
+        IReadOnlySet<RegisterTracker.DeferredJoinSite>? excluded,
+        IReadOnlyDictionary<RegisterTracker.DeferredJoinSite, AsmResolver.DotNet.Signatures.TypeSignature>? preferredTypes,
+        out HashSet<RegisterTracker.DeferredJoinSite>? rejected,
+        out Dictionary<RegisterTracker.DeferredJoinSite, AsmResolver.DotNet.Signatures.TypeSignature>? inferredTypes)
     {
         rejected = null;
+        inferredTypes = null;
         ArgumentLocations.Abi = abi;   // per-thread: argument registers, volatile set, struct passing rules
         var md = sym.Metadata;
         var image = stubs.ImageOfType(md.Methods[methodIndex].DeclaringType);
@@ -123,6 +127,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 KeepHomeSlotsEnabled = !isIteratorMoveNext,
                 AllowDeferredJoins = optimisticJoins,
                 ExcludedDeferredJoins = excluded,
+                PreferredJoinTypes = preferredTypes,
             };
             var slots = new StructSlotTable(regs);
             var mem = new MemoryResolver(md, sym.Model, sym.Registration, sym.Names, stubs, stub.Module, _typeIndex, hasTypeObjectField: sym.HasTypeObjectField)
@@ -181,7 +186,16 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 : null;
             var graph = new BlockGraph(fn.Instructions, sym.Registration, helpers is null ? null : helpers.KindOf, returnReg, ins => CallRegisters(ins, stub.Module, mem, icallScan), returnRegs, IsManagedCallTarget,
                 elideColdGuards: method.Name != ".ctor",
-                preElided: icallScan?.PreElided, preElidedGuards: icallScan?.ElidedGuards ?? 0);
+                preElided: icallScan?.PreElided, preElidedGuards: icallScan?.ElidedGuards ?? 0,
+                tryGetUsage: va => sym.TryGetUsage(va, out var usage) ? usage : null);
+            if (abi == NativeAbi.Win64)
+            {
+                writer.ArrayCursors = new(graph, regs, mem);
+                regs.UnliftedDefinitionMatches = (block, register, expected) => UnliftedMarkerReload.Matches(
+                    graph.Instructions, graph.Elided, block, register, expected,
+                    va => sym.TryGetUsage(va, out var usage) ? usage : null,
+                    usage => OperandReader.UsageValue(sym, f, usage));
+            }
             var entry = new EntryState(method, shape, regs, mem);
             var returns = new ReturnEmitter(shape, regs, entry, mem);
             var loads = new LoadMaterializer(graph, regs, branch);
@@ -198,7 +212,11 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 return (symbol.MethodIndex, ArgumentLocations.IntRegister(targetShape.FirstParameterPosition + targetShape.Parameters.Count));
             });
             var knownZeroOnEntry = new Dictionary<NativeBlock, Register>();
-            var blocks = new BlockLifter(graph, regs, arith, branch, calls, returns, b => IsInitPath(graph, b), loads, helperKind, inlineJoinBlocks, knownZeroOnEntry);
+            Func<Registration.MetadataUsage, TypeSignature?> resolveTypeSig = usage =>
+                usage.Kind == Registration.MetadataUsageKind.TypeInfo
+                    ? stubs.ToSig(stub.Module, usage.Index)
+                    : null;
+            var blocks = new BlockLifter(graph, regs, arith, branch, calls, returns, b => IsInitPath(graph, b), loads, helperKind, inlineJoinBlocks, knownZeroOnEntry, resolveTypeSig);
 
             for (var n = 0; n < graph.Blocks.Count; n++)
             {
@@ -274,7 +292,9 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             if (optimisticJoins && !regs.ValidateDeferredJoins())
             {
                 rejected = [];
-                regs.ValidateDeferredJoins(ctx.InfoLog, rejected);
+                inferredTypes = [];
+                regs.ValidateDeferredJoins(ctx.InfoLog, rejected, inferredTypes);
+                if (inferredTypes.Count == 0) inferredTypes = null;
             }
             return result;
         }
@@ -455,8 +475,11 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 case Runtime.RuntimeHelperKind.Unbox or Runtime.RuntimeHelperKind.InterfaceLookup or Runtime.RuntimeHelperKind.ArrayElementCopy
                     or Runtime.RuntimeHelperKind.ReferenceCompareExchange:
                     return [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1), ArgumentLocations.IntArg(2)];
-                case Runtime.RuntimeHelperKind.ArrayElementStore or Runtime.RuntimeHelperKind.ArrayElementStoreByte:
+                case Runtime.RuntimeHelperKind.ArrayElementStore or Runtime.RuntimeHelperKind.ArrayElementStoreByte
+                    or Runtime.RuntimeHelperKind.Array2DElementLoad:
                     return abi == NativeAbi.Win32 ? [Register.RCX] : [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1), ArgumentLocations.IntArg(2)];
+                case Runtime.RuntimeHelperKind.Array2DElementStore:
+                    return [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1), ArgumentLocations.IntArg(2), ArgumentLocations.IntArg(3)];
             }
             if (helpers.ExportNames.TryGetValue(target, out var name) && Runtime.CrtMath.ArgCount(name) is > 0 and var n)
             {
@@ -474,6 +497,10 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     ? [Register.XMM0, ArgumentLocations.IntArg(abi == NativeAbi.SysV ? 0 : 1)]
                     : n == 1 ? [Register.XMM0] : [Register.XMM0, Register.XMM1];
             }
+            if (abi == NativeAbi.Win64 && helpers.KindOf(target) == Runtime.RuntimeHelperKind.Unknown
+                && !helpers.ExportNames.ContainsKey(target)
+                && helpers.ProvenIncomingArgumentRegisters(target) is { } provenArgRegisters)
+                return provenArgRegisters;
         }
         return AllCallArgs;
     }

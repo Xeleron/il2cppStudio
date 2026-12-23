@@ -88,6 +88,10 @@ public enum RuntimeHelperKind
     /// </summary>
     NullCheck,
     ArrayElementStoreByte,
+    /// <summary>Bounds-checked Win64 2D reference-array getter <c>arr[i, j]</c> (rcx=arr, rdx=i, r8=j).</summary>
+    Array2DElementLoad,
+    /// <summary>Bounds-checked Win64 2D reference-array setter <c>arr[i, j] = value</c> (rcx=arr, rdx=i, r8=j, r9=value).</summary>
+    Array2DElementStore,
 }
 
 /// <summary>Classification of one helper address with the evidence used (logged for verification).</summary>

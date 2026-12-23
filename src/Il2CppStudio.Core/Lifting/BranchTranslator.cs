@@ -197,6 +197,7 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
         BinaryExpr b => ReadsLocal(b.Left, local) || ReadsLocal(b.Right, local),
         UnaryExpr u => ReadsLocal(u.Operand, local),
         ConvExpr c => ReadsLocal(c.Operand, local),
+        IsInstExpr ii => ReadsLocal(ii.Operand, local),
         _ => false,
     };
 
@@ -213,6 +214,8 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
                 return ReferenceEquals(o, u.Operand) ? u : new UnaryExpr(u.Op, o!);
             case ConvExpr c when ReplaceIn(c.Operand, old, replacement, structural) is var co:
                 return ReferenceEquals(co, c.Operand) ? c : new ConvExpr(co!, c.Type);
+            case IsInstExpr ii when ReplaceIn(ii.Operand, old, replacement, structural) is var io:
+                return ReferenceEquals(io, ii.Operand) ? ii : new IsInstExpr(io!, ii.Type);
             case CompareExpr c when ReplaceIn(c.Left, old, replacement, structural) is var cl && ReplaceIn(c.Right, old, replacement, structural) is var cr:
                 return ReferenceEquals(cl, c.Left) && ReferenceEquals(cr, c.Right) ? c : new CompareExpr(c.Condition, cl!, cr!);
             default:
@@ -223,7 +226,13 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
     /// <summary>Emits a conditional branch. <paramref name="isInitPath"/> identifies runtime-initialization blocks.</summary>
     public void EmitConditional(EmitContext ctx, in Instruction ins, NativeBlock target, NativeBlock? fallthrough, Func<NativeBlock, bool> isInitPath)
     {
-        if (target.IsTrap) { ElidedChecks++; return; }
+        if (target.IsTrap)
+        {
+            if (TryExtractProvenBoxCheck(ConditionMapper.Map(_flags, ins.ConditionCode), out var boxedObj, out var typeDefIndex))
+                regs.RecordProvenBoxType(fallthrough, boxedObj, typeDefIndex);
+            ElidedChecks++;
+            return;
+        }
         var cond = ConditionMapper.Map(_flags, ins.ConditionCode);
         if (cond is null) return;
         if (ConditionMapper.IsRuntimeCheck(cond))
@@ -234,6 +243,33 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
         }
         cond.Emit(ctx);
         ctx.IL.Add(CilOpCodes.Brtrue, target.Label);
+    }
+
+    private static bool TryExtractProvenBoxCheck(CompareExpr? cond, out Expr boxedObj, out int typeDefIndex)
+    {
+        if (cond is { Condition: Condition.Ne, Left: var left, Right: var right })
+        {
+            if (MatchBoxCheckSide(left, right, out boxedObj, out typeDefIndex)
+                || MatchBoxCheckSide(right, left, out boxedObj, out typeDefIndex))
+                return true;
+        }
+        boxedObj = null!;
+        typeDefIndex = -1;
+        return false;
+
+        static bool MatchBoxCheckSide(Expr objSide, Expr typeSide, out Expr obj, out int td)
+        {
+            if (objSide is MarkerExpr { Marker: MarkerKind.ElementClass, Base: { Kind: ValueKind.Ref } candidate }
+                && typeSide is MarkerExpr { Marker: MarkerKind.ElementClass or MarkerKind.TypeInfo, Index: >= 0 and var idx })
+            {
+                obj = candidate;
+                td = idx;
+                return true;
+            }
+            obj = null!;
+            td = -1;
+            return false;
+        }
     }
 
     /// <summary>setcc reg → reg = (condition).</summary>
@@ -368,6 +404,7 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
             BinaryExpr b => ContainsNativeExpr(b.Left) || ContainsNativeExpr(b.Right),
             CompareExpr c => ContainsNativeExpr(c.Left) || ContainsNativeExpr(c.Right),
             ConvExpr k => ContainsNativeExpr(k.Operand),
+            IsInstExpr ii => ContainsNativeExpr(ii.Operand),
             IndirectExpr ind => ContainsNativeExpr(ind.Pointer),
             FieldExpr f => ContainsNativeExpr(f.Instance),
             ArrayElementExpr ae => ContainsNativeExpr(ae.Array) || ContainsNativeExpr(ae.Index),

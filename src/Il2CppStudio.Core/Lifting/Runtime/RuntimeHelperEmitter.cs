@@ -103,6 +103,33 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 }
                 Handled--;
                 return HelperOutcome.NotHandled;
+            case RuntimeHelperKind.Array2DElementLoad
+                when rcx?.Type is ArrayTypeSignature { Rank: 2 } loadArr && Expr.KindOf(loadArr.BaseType) == ValueKind.Ref
+                    && rdx?.Kind is ValueKind.I4 or ValueKind.I8
+                    && ArgumentLocations.ReadHelperArg(regs, 2) is { Kind: ValueKind.I4 or ValueKind.I8 } loadIdx2:
+            {
+                rcx.Emit(ctx);
+                Expr.EmitAs(ctx, rdx, module.CorLibTypeFactory.Int32);
+                Expr.EmitAs(ctx, loadIdx2, module.CorLibTypeFactory.Int32);
+                var sig = MethodSignature.CreateInstance(loadArr.BaseType, [module.CorLibTypeFactory.Int32, module.CorLibTypeFactory.Int32]);
+                ctx.IL.Add(CilOpCodes.Call, new MemberReference(loadArr.ToTypeDefOrRef(), "Get", sig));
+                return Result(ctx, loadArr.BaseType);
+            }
+            case RuntimeHelperKind.Array2DElementStore
+                when rcx?.Type is ArrayTypeSignature { Rank: 2 } storeArr && Expr.KindOf(storeArr.BaseType) == ValueKind.Ref
+                    && rdx?.Kind is ValueKind.I4 or ValueKind.I8
+                    && ArgumentLocations.ReadHelperArg(regs, 2) is { Kind: ValueKind.I4 or ValueKind.I8 } storeIdx2
+                    && ArgumentLocations.ReadHelperArg(regs, 3) is { } storeVal:
+            {
+                rcx.Emit(ctx);
+                Expr.EmitAs(ctx, rdx, module.CorLibTypeFactory.Int32);
+                Expr.EmitAs(ctx, storeIdx2, module.CorLibTypeFactory.Int32);
+                Expr.EmitAs(ctx, storeVal, storeArr.BaseType);
+                var sig = MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.Int32, module.CorLibTypeFactory.Int32, storeArr.BaseType]);
+                ctx.IL.Add(CilOpCodes.Call, new MemberReference(storeArr.ToTypeDefOrRef(), "Set", sig));
+                regs.ClobberVolatiles(CallEmitter.Volatile);
+                return HelperOutcome.Handled;
+            }
             case RuntimeHelperKind.ArrayElementStore:
             {
                 var arrExpr = regs.Get(Register.RCX);
@@ -306,9 +333,10 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
     internal static bool TryEmitByteArrayStore(EmitContext ctx, Expr array, Expr index, Expr value)
     {
         if (array is NativeExpr || array.Type is not SzArrayTypeSignature { BaseType: CorLibTypeSignature element }
-            || index is not ConstExpr { Value: >= 0 and <= int.MaxValue }
-            || (element.ElementType, value) is not ((ElementType.Boolean, CompareExpr or ConstExpr { Value: 0 or 1 })
-                or (ElementType.U1 or ElementType.I1, ConstExpr or { Type.ElementType: ElementType.U1 or ElementType.I1 }))) return false;
+            || index.Kind is not (ValueKind.I4 or ValueKind.I8)
+            || index is ConstExpr { Value: < 0 }
+            || (element.ElementType, value) is not ((ElementType.Boolean, CompareExpr or ConstExpr { Value: 0 or 1 } or { Type.ElementType: ElementType.Boolean })
+                or (ElementType.U1 or ElementType.I1, ConstExpr or { Kind: ValueKind.I4 }))) return false;
 
         array.Emit(ctx);
         Expr.EmitAs(ctx, index, ctx.Module.CorLibTypeFactory.Int32);

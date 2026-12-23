@@ -409,11 +409,25 @@ public sealed class ArrayElementExpr(Expr array, Expr index, TypeSignature eleme
     public Expr Index => index;
     public override TypeSignature Type => elementType;
     public override ValueKind Kind => KindOf(elementType);
+    internal override string DescribeAddress() => $"{array.DescribeAddress()}[{index.DescribeAddress()}]";
     public override void Emit(EmitContext ctx)
     {
         array.Emit(ctx);
         EmitAs(ctx, index, ctx.Module.CorLibTypeFactory.Int32);
         ctx.IL.Add(CilOpCodes.Ldelem, elementType.ToTypeDefOrRef());
+    }
+}
+
+public sealed class UnboxExpr(Expr value, TypeSignature targetType) : Expr
+{
+    public Expr Value => value;
+    public override TypeSignature Type => targetType;
+    public override ValueKind Kind => KindOf(targetType);
+    internal override string DescribeAddress() => $"unbox({value.DescribeAddress()}, {targetType.Name})";
+    public override void Emit(EmitContext ctx)
+    {
+        value.Emit(ctx);
+        ctx.IL.Add(CilOpCodes.Unbox_Any, TypeToken(targetType));
     }
 }
 
@@ -555,6 +569,22 @@ public sealed class MarkerExpr(MarkerKind marker, int index, string text, Expr? 
         ctx.IL.Add(CilOpCodes.Conv_I);
     }
     public override string Describe() => text;
+}
+
+/// <summary>Typed <c>isinst</c> reference cast (returns the operand typed as <paramref name="type"/>, or <c>null</c>).</summary>
+public sealed class IsInstExpr(Expr operand, TypeSignature type) : Expr
+{
+    public Expr Operand => operand;
+    public override TypeSignature Type => type;
+    public override ValueKind Kind => ValueKind.Ref;
+    internal override string DescribeAddress() => $"isinst({operand.DescribeAddress()}, {type.Name})";
+    public override void Emit(EmitContext ctx)
+    {
+        if (operand.Kind == ValueKind.Ref) operand.Emit(ctx);
+        else EmitAs(ctx, operand, ctx.Module.CorLibTypeFactory.Object);
+        ctx.IL.Add(CilOpCodes.Isinst, TypeToken(type));
+    }
+    public override string Describe() => $"({operand.Describe()} as {type.Name})";
 }
 
 /// <summary>Deferred ternary value emitted as a CIL branch only when consumed (avoids eager spills on constant address offsets).</summary>

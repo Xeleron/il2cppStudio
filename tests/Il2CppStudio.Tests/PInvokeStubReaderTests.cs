@@ -105,7 +105,7 @@ public sealed class PInvokeStubReaderTests
 
     [Theory]
     [InlineData("exact backing", true)]
-    [InlineData("different signedness", false)]
+    [InlineData("different signedness", true)]
     [InlineData("different width", false)]
     [InlineData("ordinary struct", false)]
     [InlineData("missing backing", false)]
@@ -121,6 +121,80 @@ public sealed class PInvokeStubReaderTests
             wrapper.Fields.Add(new FieldDefinition("value__", FieldAttributes.Public | FieldAttributes.SpecialName | FieldAttributes.RuntimeSpecialName, backing));
         }
         Assert.Equal(expected, CallDispatcher.CanForwardPInvokeResult(corlib.Int32, wrapper.ToTypeSignature(true)));
+    }
+
+    [Fact]
+    public void ForwardsATailResultAcrossSameWidthIntegralSignednessOnly()
+    {
+        var module = new ModuleDefinition("Fixture", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        Assert.True(CallDispatcher.CanForwardPInvokeResult(corlib.UInt32, corlib.Int32));
+        Assert.True(CallDispatcher.CanForwardPInvokeResult(corlib.Int32, corlib.UInt32));
+        Assert.True(CallDispatcher.CanForwardPInvokeResult(corlib.UInt64, corlib.Int64));
+        Assert.False(CallDispatcher.CanForwardPInvokeResult(corlib.Int32, corlib.Int64));
+        Assert.False(CallDispatcher.CanForwardPInvokeResult(corlib.UInt32, corlib.Int64));
+        Assert.False(CallDispatcher.CanForwardPInvokeResult(corlib.Single, corlib.Int32));
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void FindsColdInlinedStubReusingZeroedCalleeSavedRegAcrossForwardBranch(bool disagree, bool expected)
+    {
+        var code = new List<byte>();
+        void Emit(string bytes) => code.AddRange(Convert.FromHexString(bytes));
+        void Relative(string bytes, int target)
+        {
+            Emit(bytes);
+            Span<byte> offset = stackalloc byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(offset, target - code.Count - 4);
+            code.AddRange(offset);
+        }
+
+        Emit("534883EC50");      // push rbx; sub rsp, 0x50
+        Emit("33DB");            // xor ebx, ebx
+        Emit("85C9");            // test ecx, ecx
+        var toCold = code.Count;
+        Emit("7400");            // je cold
+        if (disagree) Emit("BB01000000"); // mov ebx, 1 (disagrees with zero path)
+        var toCold2 = code.Count;
+        Emit("EB00");            // jmp cold
+        code[toCold + 1] = (byte)(code.Count - toCold - 2);
+        code[toCold2 + 1] = (byte)(code.Count - toCold2 - 2);
+
+        Relative("488B05", Cache);     // mov rax, [rip+Cache]
+        Emit("4885C0");                // test rax, rax
+        var toCall = code.Count;
+        Emit("7500");                  // jne call
+        Relative("488D05", Module);    // lea rax, [rip+Module]
+        Emit("48C7442428060000004889442420488D4C2420");
+        Relative("488D05", Entry);     // lea rax, [rip+Entry]
+        Emit("48C7442438050000004889442430");
+        Emit("895C2440");              // mov [rsp+0x40], ebx
+        Emit("885C244C");              // mov [rsp+0x4C], bl
+        Emit("48C744244402000000");
+        Relative("E8", Resolver);      // call Resolver
+        Relative("488905", Cache);     // mov [rip+Cache], rax
+        code[toCall + 1] = (byte)(code.Count - toCall - 2);
+        Emit("4883C4505B");            // add rsp, 0x50; pop rbx
+        Emit("48FFE0");                // jmp rax
+
+        var data = new byte[0x220];
+        code.CopyTo(data);
+        Encoding.Unicode.GetBytes("sample\0").CopyTo(data, Module);
+        Encoding.ASCII.GetBytes("entry\0").CopyTo(data, Entry);
+        using var image = new TestImage(data);
+        var reader = new VirtualReader(image);
+        var inlined = PInvokeStubReader.FindInlined(reader, ImageBase, null);
+        if (expected)
+        {
+            var site = Assert.Single(inlined);
+            Assert.Equal(new PInvokeImport("sample", "entry", 0, 2, false), site.Import);
+        }
+        else
+        {
+            Assert.Empty(inlined);
+        }
     }
 
     [Theory]

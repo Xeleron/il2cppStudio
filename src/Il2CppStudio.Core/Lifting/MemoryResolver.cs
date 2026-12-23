@@ -959,6 +959,22 @@ public sealed partial class MemoryResolver
     }
 
     /// <summary>
+    /// Unboxes an object-typed reference at <see cref="ObjectHeaderSize"/> when a preceding
+    /// class-equality trap check proved it holds a boxed instance of <paramref name="typeDefIndex"/>.
+    /// </summary>
+    internal Expr? TryUnboxLoad(Expr baseExpr, int typeDefIndex, long disp, int size)
+    {
+        if (disp != ObjectHeaderSize || baseExpr.Kind != ValueKind.Ref
+            || baseExpr.Type?.ElementType != ElementType.Object
+            || typeDefIndex < 0
+            || _stubs.GetTypeDef(typeDefIndex) is not { IsValueType: true } td
+            || _stubs.TypeRefFor(_module, typeDefIndex) is not { } typeRef)
+            return null;
+        if (ValueSize(td.ToTypeSignature(true)) != size) return null;
+        return new UnboxExpr(baseExpr, typeRef.ToTypeSignature(isValueType: true));
+    }
+
+    /// <summary>
     /// Value loaded from [base + index*scale + disp] with the given access size, or null when unrecognized.
     /// </summary>
     public Expr? Load(Expr baseExpr, Expr? index, int scale, long disp, int size, ValueKind? desiredKind = null)
@@ -979,7 +995,7 @@ public sealed partial class MemoryResolver
             if (index is not null) return null;
             if (TryLoadPackedWordPair(addrTarget, std, disp, size, desiredKind) is { } wordPair) return wordPair;
             var field = StructField(addrTarget, std, disp, desiredSize: size, desiredKind: desiredKind);
-            if (field is not null && (size <= ValueSize(field.Type!) || size <= 4))
+            if (field is not null && FitsSingleField(std, disp, size, field))
             {
                 if (field.Type is not null && ValueSize(field.Type) > size && Expr.KindOf(field.Type) is ValueKind.I4 or ValueKind.I8)
                 {
@@ -1003,7 +1019,7 @@ public sealed partial class MemoryResolver
                 var indStruct = new IndirectStructExpr(elem, baseExpr);
                 if (TryLoadPackedWordPair(indStruct, btd, disp, size, desiredKind) is { } wordPair) return wordPair;
                 var field = StructField(indStruct, btd, disp, desiredSize: size, desiredKind: desiredKind);
-                if (field is not null && (size <= ValueSize(field.Type!) || size <= 4)) return field;
+                if (field is not null && FitsSingleField(btd, disp, size, field)) return field;
                 return new StructChunkExpr(indStruct, (int)disp, size);
             }
         }
@@ -1011,7 +1027,7 @@ public sealed partial class MemoryResolver
         {
             if (TryLoadPackedWordPair(indirect, itd, disp, size, desiredKind) is { } wordPair) return wordPair;
             var field = StructField(indirect, itd, disp, desiredSize: size, desiredKind: desiredKind);
-            if (field is not null && (size <= ValueSize(field.Type!) || size <= 4)) return field;
+            if (field is not null && FitsSingleField(itd, disp, size, field)) return field;
             return new StructChunkExpr(indirect, (int)disp, size);
         }
 
@@ -1050,6 +1066,8 @@ public sealed partial class MemoryResolver
                 case MarkerKind.TypeInfo when disp == StaticFieldsOffset && index is null:
                     return new MarkerExpr(MarkerKind.StaticFields, m.Index, $"{_names.TypeDefName(m.Index, true)}.static_fields", usage: m.Usage)
                         { ResolvedType = m.ResolvedType, Origin = m.Origin };
+                case MarkerKind.TypeInfo when index is null && disp == ElementClassOffset && size == _ptr:
+                    return new MarkerExpr(MarkerKind.ElementClass, m.Index, $"{_names.TypeDefName(m.Index, true)}.element_class", m, m.Usage);
                 case MarkerKind.TypeInfo when disp == RgctxDataOffset && index is null && size == _ptr:
                     return new MarkerExpr(MarkerKind.RgctxData, m.Index, $"{_names.TypeDefName(m.Index, true)}.rgctx_data", usage: m.Usage)
                         { Origin = m.Origin ?? (m.Marker == MarkerKind.MethodInfo ? m : null) };
@@ -1184,7 +1202,7 @@ public sealed partial class MemoryResolver
     {
         var td = TypeDefOf(structType);
         if (TryLoadPackedWordPair(structValue, td, offset, size, null) is { } wordPair) return wordPair;
-        if (td >= 0 && StructField(structValue, td, offset, desiredSize: size) is { } f && size <= Math.Max(4, ValueSize(f.Type!))) return f;
+        if (td >= 0 && StructField(structValue, td, offset, desiredSize: size) is { } f && FitsSingleField(td, offset, size, f)) return f;
         return new StructChunkExpr(structValue, offset, size);
     }
 
@@ -1236,6 +1254,38 @@ public sealed partial class MemoryResolver
             && Load(baseExpr, null, 1, disp + 4, 4) is { Kind: ValueKind.I4 } hi)
             return new PackedIntsExpr(lo, hi);
         return null;
+    }
+
+    internal PackedIntsExpr? TryProjectPackedDwordLanes(Expr value)
+    {
+        var (source, offset) = value switch
+        {
+            StructChunkExpr { Size: >= 8 } chunk => (chunk.Source, chunk.Offset),
+            _ => (value, 0),
+        };
+        if (!RecoverStructMemory || ArgumentLocations.Abi != NativeAbi.Win64
+            || source is not (LocalExpr or ArgExpr)
+            || source.Type is not TypeDefOrRefSignature { IsValueType: true } owner
+            || TypeDefOf(owner) is not (var typeDef and >= 0)
+            || _md.TypeDefinitions[typeDef] is not { IsValueType: true, IsEnum: false, GenericContainerIndex: < 0 }
+            || offset < 0 || offset > ValueSize(owner) - 8)
+            return null;
+
+        var (fields, needsNaturalLayout) = DeclaredFields(typeDef);
+        if (needsNaturalLayout || ExactLane(offset) is not { } low || ExactLane(offset + 4) is not { } high)
+            return null;
+        return new PackedIntsExpr(low, high);
+
+        FieldExpr? ExactLane(int start)
+        {
+            if (UniqueFieldCoveringOffset(fields, owner, start) is not { } field || field.Offset != start
+                || FieldType(field, owner) is not CorLibTypeSignature { ElementType: ElementType.I4 or ElementType.U4 } fieldType
+                || FieldRef(field, owner) is not { } fieldRef)
+                return null;
+            for (var byteOffset = start + 1; byteOffset < start + 4; byteOffset++)
+                if (UniqueFieldCoveringOffset(fields, owner, byteOffset) != field) return null;
+            return new FieldExpr(source, fieldRef, fieldType);
+        }
     }
 
     private static void NormalizeArrayPointerExpr(ref Expr baseExpr, ref Expr? index, ref int scale, ref long disp)
@@ -2079,6 +2129,17 @@ public sealed partial class MemoryResolver
         if (FindContainingInstance(td, disp, baseExpr.Type) is { } of && FieldRefForLoadedBase(of, baseExpr.Type) is { } ofr2)
             return Store(ctx, new AddressExpr(new FieldExpr(baseExpr, ofr2, FieldType(of, baseExpr.Type))), null, 1, disp - of.Offset, size, value);
         return false;
+    }
+
+    internal bool FitsSingleField(int td, long disp, int size, Expr field)
+    {
+        var fsz = ValueSize(field.Type!);
+        if (size <= fsz) return true;
+        if (size > 4) return false;
+        foreach (var f in FieldsOf(td))
+            if (!f.IsStatic && f.Offset > disp && f.Offset < disp + size)
+                return false;
+        return true;
     }
 
     private bool TryStorePackedScalarFields(

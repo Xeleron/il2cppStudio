@@ -403,6 +403,72 @@ public sealed class PreV24MetadataTests
     }
 
     [Theory]
+    [InlineData(0x08u, 0x10, 0x14, Il2CppTypeEnum.I4, 0, 0, true)]
+    [InlineData(0x08u, 0x18, 0x1C, Il2CppTypeEnum.U4, 8, 8, true)]
+    [InlineData(0x08u, 0x18, 0x1C, Il2CppTypeEnum.I4, 8, 4, false)]
+    [InlineData(0x08u, 0x10, 0x18, Il2CppTypeEnum.I4, 0, 0, false)]
+    [InlineData(0x08u, 0x10, -1, Il2CppTypeEnum.I4, 0, 0, false)]
+    [InlineData(0x08u, 0x10, 0x14, Il2CppTypeEnum.I2, 0, 0, false)]
+    [InlineData(0x10u, 0x10, 0x13, Il2CppTypeEnum.I4, 0, 0, false)]
+    public void MovqProjectsOnlyCompleteNonOverlappingDwordLanes(uint flags, int firstOffset, int secondOffset,
+        Il2CppTypeEnum secondType, int chunkOffset, int chunkSize, bool expected)
+    {
+        var metadata = BuildSyntheticMetadata(new MetadataVersion(23), out _, secondField: true);
+        var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+        using var md = GlobalMetadata.Load(VirtualFileBuffer.FromArray("global-metadata.dat", metadata), sink);
+        md.TypeDefinitions[0] = md.TypeDefinitions[0] with { Flags = flags, Bitfield = 1 };
+        var model = MetadataModel.Build(md, sink);
+        using var image = BuildSyntheticBinary(md, true, true, out _, out _, out _, firstOffset, Il2CppTypeEnum.I4,
+            secondFieldOffset: secondOffset, secondFieldType: secondType);
+        var registration = Il2CppRegistration.Load(image, md, sink);
+        Assert.True(registration.IsComplete);
+        var names = new TypeNameService(md, model, registration);
+        var stubs = new StubAssemblyBuilder(md, model, registration, names, sink);
+        var module = stubs.GetModule(0).Module;
+        var memory = new MemoryResolver(md, model, registration, names, stubs, module, MemoryResolver.BuildTypeIndex(model))
+        {
+            RecoverStructMemory = true,
+        };
+        var body = new CilMethodBody();
+        var registers = new RegisterTracker(body, module.CorLibTypeFactory);
+        var slots = new StructSlotTable(registers);
+        var reader = new OperandReader(registers, slots, memory, null!, module.CorLibTypeFactory);
+        var translator = new InstructionTranslators(registers, reader, new OperandWriter(registers, slots, memory), module.CorLibTypeFactory);
+        var owner = new LocalExpr(registers.NewLocal(stubs.GetTypeDef(0)!.ToTypeSignature(true)));
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            registers.Set(Register.XMM0, chunkSize == 0 ? owner : new StructChunkExpr(owner, chunkOffset, chunkSize));
+            var context = new EmitContext(body.Instructions, module, null!);
+            Assert.True(translator.Translate(context, Decode("66480F7EC0")));
+            if (!expected)
+            {
+                Assert.IsNotType<PackedIntsExpr>(registers.Get(Register.RAX));
+                return;
+            }
+
+            var packed = Assert.IsType<PackedIntsExpr>(registers.Get(Register.RAX));
+            Assert.Same(stubs.GetFieldDef(0), Assert.IsType<FieldExpr>(packed.Lo).Field);
+            Assert.Same(stubs.GetFieldDef(1), Assert.IsType<FieldExpr>(packed.Hi).Field);
+            Assert.Same(packed.Lo, registers.Get(Register.EAX));
+            Assert.True(translator.Translate(context, Decode("48C1E820")));
+            var shifted = Assert.IsType<PackedIntsExpr>(registers.Get(Register.RAX));
+            Assert.Same(packed.Hi, shifted.Lo);
+            Assert.Equal(0, Assert.IsType<ConstExpr>(shifted.Hi).Value);
+            Assert.Same(packed.Hi, registers.Get(Register.EAX));
+            shifted.Emit(context);
+            Assert.Contains(context.IL, instruction => instruction.OpCode.Code == CilCode.Conv_U8);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+
+        static Instruction Decode(string encoding) => Decoder.Create(64, new ByteArrayCodeReader(Convert.FromHexString(encoding))).Decode();
+    }
+
+    [Theory]
     [InlineData(0x08u, 0x10C01u, -1, false, "0F1001", true)]
     [InlineData(0x08u, 0x10C01u, 0x18, false, "660F6F01", true)]
     [InlineData(0x08u, 0x10C01u, 0x1C, false, "0F1001", false)]

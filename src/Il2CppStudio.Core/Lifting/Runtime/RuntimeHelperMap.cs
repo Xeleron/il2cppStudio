@@ -22,6 +22,10 @@ public sealed class RuntimeHelperMap
     private readonly Dictionary<ulong, int> _fixedVirtSlots = [];
     private readonly HashSet<ulong> _interfaceInvokeDataLookups = [];
     private readonly HashSet<ulong> _provenObjectAllocators = [];
+    private readonly Dictionary<ulong, Register[]?> _provenIncomingArgs = [];
+    private readonly object _provenIncomingArgsLock = new();
+    private X64Disassembler? _argDisassembler;
+    private NativeAbi _mapAbi;
     public IReadOnlyCollection<RuntimeHelperInfo> Helpers => _byVa.Values;
 
     /// <summary>Raw call-site statistics of every non-metadata call target (for diagnostics).</summary>
@@ -41,6 +45,144 @@ public sealed class RuntimeHelperMap
 
     internal bool IsProvenObjectAllocator(ulong va) => _provenObjectAllocators.Contains(va);
 
+    /// <summary>
+    /// Argument registers whose incoming caller values a direct Win64 native callee may read before overwriting
+    /// them, or null when that cannot be proven for every reachable path. The walk stops on a return or once a
+    /// call clobbers the volatile argument registers; it rejects unresolved branches and undecoded continuations.
+    /// This is a liveness fact only; call emission keeps its existing argument set.
+    /// </summary>
+    internal Register[]? ProvenIncomingArgumentRegisters(ulong va)
+    {
+        if (_mapAbi != NativeAbi.Win64 || _argDisassembler is null) return null;
+        lock (_provenIncomingArgsLock)
+        {
+            if (_provenIncomingArgs.TryGetValue(va, out var cached)) return cached;
+            var fn = _argDisassembler.Disassemble(va, 0x600);
+            var proven = fn.StartVa == va && TryProvenIncomingArgumentRegisters(fn.Instructions, out var regs) ? regs : null;
+            _provenIncomingArgs[va] = proven;
+            return proven;
+        }
+    }
+
+    /// <summary>
+    /// Tracks whether each Win64 argument register still holds its caller value along every reachable path from
+    /// function entry. A register read while its incoming bit is set is recorded as observed; a definite write or
+    /// a call (all tracked registers are volatile) clears the bit. Returns false when a path leaves the decoded
+    /// instructions through an indirect branch, a branch target outside the list, or an undecoded fallthrough.
+    /// </summary>
+    internal static bool TryProvenIncomingArgumentRegisters(IReadOnlyList<Instruction> instructions, out Register[] registers)
+    {
+        registers = [];
+        if (instructions.Count is 0 or > 2048) return false;
+        Register[] tracked =
+        [
+            Register.RCX, Register.RDX, Register.R8, Register.R9,
+            Register.XMM0, Register.XMM1, Register.XMM2, Register.XMM3,
+        ];
+        const int All = (1 << 8) - 1;
+        var indexByVa = new Dictionary<ulong, int>(instructions.Count);
+        for (var i = 0; i < instructions.Count; i++)
+            if (!indexByVa.TryAdd(instructions[i].IP, i)) return false;
+        var incoming = new int[instructions.Count];
+        Array.Fill(incoming, -1);
+        var pending = new Queue<int>();
+        incoming[0] = All;
+        pending.Enqueue(0);
+        var readMask = 0;
+        var factory = new InstructionInfoFactory();
+        var covered = true;
+        while (pending.Count > 0 && covered)
+        {
+            var index = pending.Dequeue();
+            var mask = incoming[index];
+            if (mask == 0) continue;
+            var ins = instructions[index];
+            var info = factory.GetInfo(ins);
+            var zeroIdiom = ins.Mnemonic is Mnemonic.Xor or Mnemonic.Xorps or Mnemonic.Pxor or Mnemonic.Xorpd
+                && ins.OpCount == 2 && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op0Register == ins.Op1Register;
+            var reads = 0;
+            var written = 0;
+            foreach (var use in info.GetUsedRegisters())
+            {
+                var bit = TrackedArgumentBit(tracked, use.Register.GetFullRegister());
+                if (bit < 0) continue;
+                if (!zeroIdiom && use.Access is OpAccess.Read or OpAccess.ReadWrite or OpAccess.CondRead or OpAccess.ReadCondWrite)
+                    reads |= 1 << bit;
+                if (use.Access is OpAccess.Write or OpAccess.ReadWrite)
+                    written |= 1 << bit;
+            }
+            if (!zeroIdiom)
+            {
+                // Register info includes memory operand registers on current Iced; keep the explicit base/index
+                // check so a decoder change cannot silently drop a read.
+                AddTrackedArgument(tracked, ins.MemoryBase, ref reads);
+                AddTrackedArgument(tracked, ins.MemoryIndex, ref reads);
+            }
+            readMask |= mask & reads;
+            var nextMask = mask & ~written;
+            if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall) nextMask = 0;
+            void Push(int nextIndex)
+            {
+                if (nextMask == 0) return;
+                if ((uint)nextIndex >= (uint)instructions.Count) { covered = false; return; }
+                if (incoming[nextIndex] == -1)
+                {
+                    incoming[nextIndex] = nextMask;
+                    pending.Enqueue(nextIndex);
+                }
+                else if ((incoming[nextIndex] | nextMask) != incoming[nextIndex])
+                {
+                    incoming[nextIndex] |= nextMask;
+                    pending.Enqueue(nextIndex);
+                }
+            }
+            switch (ins.FlowControl)
+            {
+                case FlowControl.Next:
+                case FlowControl.Call:
+                case FlowControl.IndirectCall:
+                    Push(index + 1);
+                    break;
+                case FlowControl.ConditionalBranch:
+                    if (!indexByVa.TryGetValue(ins.NearBranchTarget, out var branchTarget)) { covered = false; break; }
+                    Push(branchTarget);
+                    Push(index + 1);
+                    break;
+                case FlowControl.UnconditionalBranch:
+                    if (!indexByVa.TryGetValue(ins.NearBranchTarget, out var jumpTarget)) { covered = false; break; }
+                    Push(jumpTarget);
+                    break;
+                case FlowControl.Return:
+                case FlowControl.Interrupt:
+                    break;
+                default:
+                    covered = false;
+                    break;
+            }
+        }
+        if (!covered) return false;
+        var observed = new List<Register>();
+        for (var bit = 0; bit < tracked.Length; bit++)
+            if ((readMask & (1 << bit)) != 0) observed.Add(tracked[bit]);
+        registers = [.. observed];
+        return true;
+    }
+
+    private static int TrackedArgumentBit(Register[] tracked, Register register)
+    {
+        for (var i = 0; i < tracked.Length; i++)
+            if (tracked[i] == register) return i;
+        return -1;
+    }
+
+    private static void AddTrackedArgument(Register[] tracked, Register register, ref int mask)
+    {
+        if (register == Register.None) return;
+        var bit = TrackedArgumentBit(tracked, register.GetFullRegister());
+        if (bit >= 0) mask |= 1 << bit;
+    }
+
     /// <summary>Call targets that are exported il2cpp_* API functions, by name (used to label native calls).</summary>
     public Dictionary<ulong, string> ExportNames { get; } = [];
 
@@ -56,7 +198,7 @@ public sealed class RuntimeHelperMap
         var anchors = RuntimeHelperAnchors.Build(reader, exportNames.Select(e => (e.Value, e.Key)));
         var icfProfile = new IcfCrossCallerProfile();
         var stats = CallSiteScanner.Scan(sym, disasm, abi, icfProfile);
-        var map = new RuntimeHelperMap { Stats = stats, IcfProfile = icfProfile };
+        var map = new RuntimeHelperMap { Stats = stats, IcfProfile = icfProfile, _argDisassembler = disasm, _mapAbi = abi };
         var arrayLenOff = sym.Registration.Ptr == 8 ? MemoryResolver.ArrayLengthOffset64 : 0x0C;
         var arrayDataOff = sym.Registration.Ptr == 8 ? MemoryResolver.ArrayDataOffset64 : 0x10;
         var staticFieldsOff = MemoryResolver.StaticFieldsOffsetFor(sym.Registration.Ptr, sym.Metadata.Version.Major);
@@ -144,6 +286,12 @@ public sealed class RuntimeHelperMap
             else if (abi == Lifting.NativeAbi.Win64 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsWin64ArrayElementStore(disasm, va, arrayLenOff, arrayDataOff))
                 map.Add(va, RuntimeHelperKind.ArrayElementStore,
                     $"Win64 bounds-checked [reg+0x{arrayLenOff:X}] array element store (any width, optional write barrier)", s.Sites);
+            else if (abi == Lifting.NativeAbi.Win64 && s.FollowedByInt3 == 0 && IsWin64Array2DElementLoad(disasm, va, arrayDataOff))
+                map.Add(va, RuntimeHelperKind.Array2DElementLoad,
+                    "Win64 bounds-checked 2D reference-array element load (arr[i, j])", s.Sites);
+            else if (abi == Lifting.NativeAbi.Win64 && s.FollowedByInt3 == 0 && IsWin64Array2DElementStore(disasm, va, arrayDataOff))
+                map.Add(va, RuntimeHelperKind.Array2DElementStore,
+                    "Win64 bounds-checked 2D reference-array element store (arr[i, j] = val, optional write barrier)", s.Sites);
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsVirtSlotCall(disasm, va, vtableOff))
                 map.Add(va, RuntimeHelperKind.VirtSlotCall, $"Win32 virtual slot invoker (+0x{vtableOff:X})", s.Sites);
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsIfaceSlotCall(disasm, va, ifaceCountOff, out var slowLookup))
@@ -909,6 +1057,124 @@ public sealed class RuntimeHelperMap
 
     private static bool IsWin64ArrayElementStore(X64Disassembler disasm, ulong va, int arrayLenOffset, int arrayDataOffset) =>
         IsWin64ArrayElementStoreInstructions(disasm.Disassemble(va, 0x100).Instructions, arrayLenOffset, arrayDataOffset);
+
+    internal static bool IsWin64Array2DElementLoadInstructions(IReadOnlyList<Instruction> fn, int arrayDataOffset) =>
+        MatchWin64Array2DElement(fn, arrayDataOffset, isStore: false);
+
+    internal static bool IsWin64Array2DElementStoreInstructions(IReadOnlyList<Instruction> fn, int arrayDataOffset) =>
+        MatchWin64Array2DElement(fn, arrayDataOffset, isStore: true);
+
+    private static bool IsWin64Array2DElementLoad(X64Disassembler disasm, ulong va, int arrayDataOffset) =>
+        IsWin64Array2DElementLoadInstructions(disasm.Disassemble(va, 0x60).Instructions, arrayDataOffset);
+
+    private static bool IsWin64Array2DElementStore(X64Disassembler disasm, ulong va, int arrayDataOffset) =>
+        IsWin64Array2DElementStoreInstructions(disasm.Disassemble(va, 0x100).Instructions, arrayDataOffset);
+
+    private static bool MatchWin64Array2DElement(IReadOnlyList<Instruction> fn, int arrayDataOffset, bool isStore)
+    {
+        fn = UpToFirstRet(fn);
+        var maxCount = isStore ? 48 : 20;
+        if (fn.Count < 8 || fn.Count > maxCount) return false;
+        var boundsReg = Register.None;
+        var len1Reg = Register.None;
+        var idxReg = Register.None;
+        var step = 0; // 0: bounds load, 1: cmp dim0, 2: jae, 3: len1 load, 4: cmp dim1, 5: jae, 6: imul, 7: add/lea, 8: load/store, 9: ret
+        foreach (var ins in fn)
+        {
+            if (ins.Mnemonic == Mnemonic.Int3) break;
+            if (ins.Mnemonic == Mnemonic.Ret && step == 9) return true;
+            switch (step)
+            {
+                case 0:
+                    if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
+                        && ins.MemoryBase.GetFullRegister() == Register.RCX && ins.MemoryIndex == Register.None
+                        && (long)ins.MemoryDisplacement64 == 0x10)
+                    {
+                        boundsReg = ins.Op0Register.GetFullRegister();
+                        step = 1;
+                    }
+                    break;
+                case 1:
+                    if (ins.Mnemonic == Mnemonic.Cmp && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
+                        && ins.Op0Register.GetFullRegister() == Register.RDX
+                        && ins.MemoryBase.GetFullRegister() == boundsReg && ins.MemoryIndex == Register.None
+                        && (long)ins.MemoryDisplacement64 == 0)
+                        step = 2;
+                    else return false;
+                    break;
+                case 2:
+                    if (ins.Mnemonic == Mnemonic.Jae) step = 3;
+                    else return false;
+                    break;
+                case 3:
+                    if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
+                        && ins.MemoryBase.GetFullRegister() == boundsReg && ins.MemoryIndex == Register.None
+                        && (long)ins.MemoryDisplacement64 == 0x10)
+                    {
+                        len1Reg = ins.Op0Register.GetFullRegister();
+                        step = 4;
+                    }
+                    else return false;
+                    break;
+                case 4:
+                    if (ins.Mnemonic == Mnemonic.Cmp && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                        && ins.Op0Register.GetFullRegister() == Register.R8
+                        && ins.Op1Register.GetFullRegister() == len1Reg)
+                        step = 5;
+                    else return false;
+                    break;
+                case 5:
+                    if (ins.Mnemonic == Mnemonic.Jae) step = 6;
+                    else return false;
+                    break;
+                case 6:
+                    if (ins.Mnemonic == Mnemonic.Imul && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register)
+                    {
+                        var r0 = ins.Op0Register.GetFullRegister();
+                        var r1 = ins.Op1Register.GetFullRegister();
+                        if ((r0 == len1Reg && r1 == Register.RDX) || (r0 == Register.RDX && r1 == len1Reg))
+                        {
+                            idxReg = r0;
+                            step = 7;
+                        }
+                        else return false;
+                    }
+                    else return false;
+                    break;
+                case 7:
+                    if (ins.Mnemonic == Mnemonic.Add && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                        && ins.Op0Register.GetFullRegister() == idxReg && ins.Op1Register.GetFullRegister() == Register.R8)
+                        step = 8;
+                    else if (ins.Mnemonic == Mnemonic.Lea && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
+                        && ins.MemoryDisplacement64 == 0
+                        && ((ins.MemoryBase.GetFullRegister() == idxReg && ins.MemoryIndex.GetFullRegister() == Register.R8)
+                            || (ins.MemoryBase.GetFullRegister() == Register.R8 && ins.MemoryIndex.GetFullRegister() == idxReg))
+                        && ins.MemoryIndexScale == 1)
+                    {
+                        idxReg = ins.Op0Register.GetFullRegister();
+                        step = 8;
+                    }
+                    else if (isStore && ins.Mnemonic == Mnemonic.Cmp && ins.IsIPRelativeMemoryOperand)
+                        continue; // optional GC write-barrier flag check interleaved before lea
+                    else return false;
+                    break;
+                case 8:
+                    if (!isStore && ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
+                        && ins.Op0Register.GetFullRegister() == Register.RAX
+                        && ins.MemoryBase.GetFullRegister() == Register.RCX && ins.MemoryIndex.GetFullRegister() == idxReg
+                        && ins.MemoryIndexScale == 8 && (long)ins.MemoryDisplacement64 == arrayDataOffset)
+                        step = 9;
+                    else if (isStore && ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Memory && ins.Op1Kind == OpKind.Register
+                        && ins.Op1Register.GetFullRegister() == Register.R9
+                        && ins.MemoryBase.GetFullRegister() == Register.RCX && ins.MemoryIndex.GetFullRegister() == idxReg
+                        && ins.MemoryIndexScale == 8 && (long)ins.MemoryDisplacement64 == arrayDataOffset)
+                        step = 9;
+                    else return false;
+                    break;
+            }
+        }
+        return false;
+    }
 
     /// <summary>Instructions up to and including the first ret/int3 — the disassembler keeps alignment
     /// padding (int3 runs) after a tiny helper's ret, which exact-shape checks must ignore.</summary>

@@ -184,26 +184,53 @@ public static partial class PInvokeStubReader
         Instruction? previous = null;
         var segmentStart = 0;
         var needsEntry = false;
-        var forwardEntries = requireTail ? null : new HashSet<ulong>();
+        var forwardSnapshots = requireTail ? null : new Dictionary<ulong, ScanSnapshot>();
         var limit = Math.Min(insns.Count, MaxInstructions);
         var end = insns[0].IP + MaxWindowBytes;
         while (limit > 0 && insns[limit - 1].NextIP > end) limit--;
         for (var k = 0; k < limit; k++)
         {
             var ins = insns[k];
-            if (forwardEntries is not null)
+            if (forwardSnapshots is not null)
             {
-                var hasIncomingBranch = forwardEntries.Remove(ins.IP);
+                var hasIncomingBranch = forwardSnapshots.Remove(ins.IP, out var incoming);
                 if (needsEntry)
                 {
                     if (!hasIncomingBranch) continue;
+                    rsp = incoming!.Rsp;
+                    regs.Clear();
+                    foreach (var (reg, val) in incoming.Regs) regs[reg] = val;
+                    frame.Clear();
+                    foreach (var (off, val) in incoming.Frame) frame[off] = val;
                     needsEntry = false;
                     segmentStart = k;
+                }
+                else if (hasIncomingBranch)
+                {
+                    if (rsp != incoming!.Rsp)
+                    {
+                        regs.Clear();
+                        frame.Clear();
+                    }
+                    else
+                    {
+                        foreach (var (reg, val) in regs.ToList())
+                            if (!incoming.Regs.TryGetValue(reg, out var other) || other != val)
+                                regs.Remove(reg);
+                        foreach (var (off, val) in frame.ToList())
+                            if (!incoming.Frame.TryGetValue(off, out var other) || other != val)
+                                frame.Remove(off);
+                    }
                 }
                 if (ins.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
                     && ins.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64
                     && ins.NearBranchTarget >= ins.NextIP && ins.NearBranchTarget < end)
-                    forwardEntries.Add(ins.NearBranchTarget);
+                {
+                    if (forwardSnapshots.TryGetValue(ins.NearBranchTarget, out var existing))
+                        existing.MergeFrom(rsp, regs, frame);
+                    else
+                        forwardSnapshots[ins.NearBranchTarget] = new ScanSnapshot(rsp, regs, frame);
+                }
             }
             var before = previous;
             previous = ins;
@@ -234,8 +261,8 @@ public static partial class PInvokeStubReader
                     continue;
 
                 case Mnemonic.Ret or Mnemonic.Jmp or Mnemonic.Int3 or Mnemonic.Ud2:
-                    if (forwardEntries is null) continue;
-                    if (forwardEntries.Count == 0) return first;
+                    if (forwardSnapshots is null) continue;
+                    if (forwardSnapshots.Count == 0) return first;
                     needsEntry = true;
                     previous = null;
                     regs.Clear();
@@ -624,6 +651,29 @@ public static partial class PInvokeStubReader
 
     private static long Mask(long value, int size) =>
         size >= 8 ? value : size <= 0 ? 0 : value & ((1L << (8 * size)) - 1);
+
+    private sealed class ScanSnapshot(long rsp, Dictionary<Register, Loc> regs, Dictionary<long, (int Size, Loc Value)> frame)
+    {
+        public long Rsp = rsp;
+        public readonly Dictionary<Register, Loc> Regs = new(regs);
+        public readonly Dictionary<long, (int Size, Loc Value)> Frame = new(frame);
+
+        public void MergeFrom(long rsp, Dictionary<Register, Loc> regs, Dictionary<long, (int Size, Loc Value)> frame)
+        {
+            if (Rsp != rsp)
+            {
+                Regs.Clear();
+                Frame.Clear();
+                return;
+            }
+            foreach (var (reg, val) in Regs.ToList())
+                if (!regs.TryGetValue(reg, out var other) || other != val)
+                    Regs.Remove(reg);
+            foreach (var (off, val) in Frame.ToList())
+                if (!frame.TryGetValue(off, out var other) || other != val)
+                    Frame.Remove(off);
+        }
+    }
 
     /// <summary>Registers the x64 calling convention lets a call clobber.</summary>
     private static readonly Register[] Volatile =

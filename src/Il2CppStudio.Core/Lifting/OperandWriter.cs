@@ -12,11 +12,13 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
 {
     public int Fallbacks { get; private set; }
     public Action<Expr, Expr>? OnExprMaterialized { get; set; }
+    internal ArrayStoreCursorRecovery? ArrayCursors { get; set; }
 
     internal void ForgetSlot(long key) => slots.Forget(key);
 
     public void Write(EmitContext ctx, in Instruction ins, Expr value)
     {
+        if (ArrayCursors?.TryWrite(ctx, ins, value) == true) return;
         if (ins.Op0Kind == OpKind.Register) { regs.Set(ins.Op0Register, value); return; }
         var size = Math.Max(1, ins.MemorySize.GetSize());
         if (value is PackedFloatsExpr packed && size == 8)
@@ -154,6 +156,15 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                 if (IsAlignedSameLocalChunk(value, regs.GetSlot(inner), inner - k)) continue;
                 regs.ClearSlot(inner);
                 slots.Forget(inner);
+            }
+            // Snapshot scalar expressions that reference a register spill local before saving to a stack slot:
+            // later overwrites to that register spill back into the same local and would otherwise corrupt the saved value.
+            if (value is not StructChunkExpr and not NewObjExpr
+                && RegisterTracker.IsStorable(value)
+                && value.Kind is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8 or ValueKind.Native or ValueKind.Ref
+                && ReferencesSpillLocal(value))
+            {
+                value = MaterializeScalar(ctx, value, regs.TypeFor(value));
             }
             regs.SetSlot(k, value, size);
             if (value is StructChunkExpr { Source: LocalExpr srcLocal } ch)
@@ -328,9 +339,29 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
         return new LocalExpr(tmp);
     }
 
+    private bool ReferencesSpillLocal(Expr e) => e switch
+    {
+        LocalExpr l => regs.IsSpillLocal(l.Local),
+        StructChunkExpr ch => ReferencesSpillLocal(ch.Source),
+        FieldExpr f => ReferencesSpillLocal(f.Instance),
+        BinaryExpr b => ReferencesSpillLocal(b.Left) || ReferencesSpillLocal(b.Right),
+        UnaryExpr u => ReferencesSpillLocal(u.Operand),
+        ConvExpr c => ReferencesSpillLocal(c.Operand),
+        CompareExpr c => ReferencesSpillLocal(c.Left) || ReferencesSpillLocal(c.Right),
+        CondSelectExpr cs => ReferencesSpillLocal(cs.Cond)
+            || ReferencesSpillLocal(cs.TrueVal)
+            || ReferencesSpillLocal(cs.FalseVal),
+        ArrayElementExpr ae => ReferencesSpillLocal(ae.Array) || ReferencesSpillLocal(ae.Index),
+        UnboxExpr ue => ReferencesSpillLocal(ue.Value),
+        IsInstExpr ii => ReferencesSpillLocal(ii.Operand),
+        _ => false,
+    };
+
     private bool ReferencesLocal(Expr e, CilLocalVariable target, int mutOffset, int mutSize) => e switch
     {
         LocalExpr l => l.Local == target,
+        UnboxExpr ue => ReferencesLocal(ue.Value, target, mutOffset, mutSize),
+        IsInstExpr ii => ReferencesLocal(ii.Operand, target, mutOffset, mutSize),
         StructChunkExpr ch when ch.Source is LocalExpr chl && chl.Local == target =>
             ch.Offset < mutOffset + mutSize && mutOffset < ch.Offset + ch.Size,
         FieldExpr f when f.Instance is LocalExpr fl && fl.Local == target =>
