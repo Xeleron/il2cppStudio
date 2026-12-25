@@ -8,7 +8,7 @@ namespace Il2CppStudio.Core.Lifting.Runtime;
 /// <summary>Per-target call-site statistics gathered by <see cref="CallSiteScanner"/>.</summary>
 public sealed class CallSiteStats
 {
-    public int Sites, WriteBarrierShape, FollowedByInt3, FollowedByTrap, RcxSetJustBefore, RdxFromTypeInfo, RcxLeaUsage, RaxUsedAfter, FollowedByIndirectCallAtRax, RcxLeaStack, RcxFromTypeInfo, Xmm0SetBefore, Xmm1SetBefore, FollowedByRad2Deg, FollowedByInitFlagWrite, MemZeroShape;
+    public int Sites, WriteBarrierShape, FollowedByInt3, FollowedByTrap, RcxSetJustBefore, RdxFromTypeInfo, RcxLeaUsage, RaxUsedAfter, FollowedByIndirectCallAtRax, RcxLeaStack, RcxFromTypeInfo, Xmm0SetBefore, Xmm1SetBefore, FollowedByRad2Deg, FollowedByInitFlagWrite, MemZeroShape, RcxFromStringLiteral, RcxFromIl2CppType, RdxFromIl2CppType;
     public readonly ConcurrentDictionary<ulong, int> NextCalls = new();
     public void Inc(ref int field) => Interlocked.Increment(ref field);
 }
@@ -166,8 +166,13 @@ public static class CallSiteScanner
                     if (ins[k].Mnemonic == Mnemonic.Mov && ins[k].Op0Kind == OpKind.Memory && ins[k].MemoryBase == l.MemoryBase && ins[k].MemorySize.GetSize() == 8
                         && ins[k].MemoryIndex == l.MemoryIndex && ins[k].MemoryDisplacement64 == l.MemoryDisplacement64 + LeaAdjust(ins, i, a0)) { s.Inc(ref s.WriteBarrierShape); break; }
 
-            if (SourceUsage(ins, i, a1, sym) is { Kind: MetadataUsageKind.TypeInfo }) s.Inc(ref s.RdxFromTypeInfo);
-            if (SourceUsage(ins, i, a0, sym) is { Kind: MetadataUsageKind.TypeInfo }) s.Inc(ref s.RcxFromTypeInfo);
+            var a1Usage = SourceUsage(ins, i, a1, sym);
+            if (a1Usage is { Kind: MetadataUsageKind.TypeInfo }) s.Inc(ref s.RdxFromTypeInfo);
+            if (a1Usage is { Kind: MetadataUsageKind.Il2CppType }) s.Inc(ref s.RdxFromIl2CppType);
+            var a0Usage = SourceUsage(ins, i, a0, sym);
+            if (a0Usage is { Kind: MetadataUsageKind.TypeInfo }) s.Inc(ref s.RcxFromTypeInfo);
+            if (a0Usage is { Kind: MetadataUsageKind.StringLiteral }) s.Inc(ref s.RcxFromStringLiteral);
+            if (a0Usage is { Kind: MetadataUsageKind.Il2CppType }) s.Inc(ref s.RcxFromIl2CppType);
             if (i > 0 && ins[i - 1].Mnemonic == Mnemonic.Lea && ins[i - 1].Op0Register == a0 && ins[i - 1].MemoryBase == Register.RSP)
                 s.Inc(ref s.RcxLeaStack);
             var rcxUsage = false;

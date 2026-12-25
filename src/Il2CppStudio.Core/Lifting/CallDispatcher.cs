@@ -22,7 +22,8 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     public int Elided { get; private set; }
 
     /// <summary>One unresolved call site: where it is, its diagnostic code, and the traceable target identity.</summary>
-    public sealed record UnresolvedSite(ulong Ip, string Code, string Message);
+    public sealed record UnresolvedSite(ulong Ip, string Code, string Message,
+        string? ReasonCode = null, string? MissingProof = null, ulong TargetVa = 0);
 
     /// <summary>Every unresolved call site in emission order, for the provenance ledger's evidence packages.</summary>
     public List<UnresolvedSite> UnresolvedSites { get; } = [];
@@ -819,12 +820,70 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         // it would delete the allocation and flow the marker onward as the constructed object.
         // Classified helpers were handled above; anything else stays visible native residue below.
         if (TryEmitLabeledRgctxCall(ctx, target)) return false;
-        name ??= helperMap?.KindOf(target) == Runtime.RuntimeHelperKind.MemZeroThunk
-            ? "memzero" : $"sub_{target - sym.Registration.Reader.ImageBase:X}";
-        Report(DiagnosticCodes.UnresolvedCall, $"Call to {name} (no metadata method; runtime helper or inlined-function thunk).", ip);
+        var helperKind = helperMap?.KindOf(target) ?? Runtime.RuntimeHelperKind.Unknown;
+        // String allocation from a proven constant buffer is a string literal in source form.
+        if (helperKind == Runtime.RuntimeHelperKind.StringNew
+            && ArgumentLocations.ReadHelperArg(regs, 0) is ConstExpr { DataAddress: { } buffer }
+            && sym.Registration.Reader.ReadCString(buffer) is { } literal
+            && literal.All(c => c is >= ' ' and <= '~'))
+        {
+            var stringLocal = regs.NewLocal(ctx.Module.CorLibTypeFactory.String);
+            ctx.IL.Add(CilOpCodes.Ldstr, literal);
+            ctx.IL.Add(CilOpCodes.Stloc, stringLocal);
+            regs.ClobberVolatiles(CallEmitter.Volatile);
+            regs.Set(Register.RAX, new LocalExpr(stringLocal));
+            Elided++;
+            BoilerplateCallSites.Add(ip);
+            return false;
+        }
+        if (name is null && helperKind != Runtime.RuntimeHelperKind.Unknown)
+        {
+            // Identity proven, arguments not recovered at this site: residue shrinks to the
+            // named role with a reason code, and the result carries the role's proven type.
+            // Nothing is elided and no semantics are fabricated.
+            var roleName = helperKind == Runtime.RuntimeHelperKind.MemZeroThunk ? "memzero" : helperKind.ToString();
+            var argumentMissing = helperKind is Runtime.RuntimeHelperKind.StringNew
+                or Runtime.RuntimeHelperKind.StringNewLength or Runtime.RuntimeHelperKind.StringNewUtf16
+                or Runtime.RuntimeHelperKind.StringIntern or Runtime.RuntimeHelperKind.TypeObject
+                or Runtime.RuntimeHelperKind.ClassFromType;
+            Report(DiagnosticCodes.UnresolvedCall,
+                $"Call to {roleName} helper at sub_{target - sym.Registration.Reader.ImageBase:X} (role identified; arguments not recovered at this site).",
+                ip,
+                argumentMissing ? Provenance.LedgerReasonCodes.HelperRoleArgumentNotRecovered
+                    : Provenance.LedgerReasonCodes.HelperRoleIdentityOnly,
+                argumentMissing
+                    ? $"helper role {helperKind} is proven but a required argument was not recovered at this site"
+                    : $"helper role {helperKind} is proven but no honest C# form is proven for this site's arguments",
+                target);
+            EmitNative(ctx, roleName, tailFloatKind, typedResult: TypedHelperResult(ctx, helperKind));
+            return false;
+        }
+        name ??= $"sub_{target - sym.Registration.Reader.ImageBase:X}";
+        var discovery = helperMap?.DiscoveryOf(target);
+        Report(DiagnosticCodes.UnresolvedCall, $"Call to {name} (no metadata method; runtime helper or inlined-function thunk).", ip,
+            discovery?.ReasonCode,
+            discovery is null
+                ? "call target identity was not proven to be a metadata method or known runtime helper"
+                : $"helper role discovery declined: {discovery.Describe()}",
+            target);
         EmitNative(ctx, name, tailFloatKind);
         return false;
     }
+
+    /// <summary>Result type a proven helper role guarantees, for typed identity-only residue.</summary>
+    private static AsmResolver.DotNet.Signatures.TypeSignature? TypedHelperResult(
+        EmitContext ctx, Runtime.RuntimeHelperKind kind) => kind switch
+    {
+        Runtime.RuntimeHelperKind.StringNew or Runtime.RuntimeHelperKind.StringNewLength
+            or Runtime.RuntimeHelperKind.StringNewUtf16 or Runtime.RuntimeHelperKind.StringIntern
+            => ctx.Module.CorLibTypeFactory.String,
+        Runtime.RuntimeHelperKind.TypeObject
+            => ctx.Module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Type").ToTypeSignature(false),
+        Runtime.RuntimeHelperKind.ClassFromType or Runtime.RuntimeHelperKind.ObjectNew
+            or Runtime.RuntimeHelperKind.ArrayNew or Runtime.RuntimeHelperKind.Box
+            => ctx.Module.CorLibTypeFactory.Object,
+        _ => null,
+    };
 
     // A slot index can be materialized directly as a constant, or as constant arithmetic on a
     // zeroed register (`lea ecx, [r12+5]` with r12 tracked as 0); both are the same proven constant.
@@ -1249,7 +1308,8 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     }
 
     /// <summary>Records the unresolved call and preserves its observed return class.</summary>
-    private void EmitNative(EmitContext ctx, string name, ValueKind? tailFloatKind, ulong? internalCallNameAddress = null)
+    private void EmitNative(EmitContext ctx, string name, ValueKind? tailFloatKind, ulong? internalCallNameAddress = null,
+        AsmResolver.DotNet.Signatures.TypeSignature? typedResult = null)
     {
         ctx.IL.Add(CilOpCodes.Ldstr, name);
         for (var i = 0; i < 4; i++)
@@ -1322,11 +1382,20 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.CallNative);
         regs.ClobberVolatiles(CallEmitter.Volatile);
         var f = ctx.Module.CorLibTypeFactory;
-        var resultType = tailFloatKind switch { ValueKind.R4 => f.Single, ValueKind.R8 => f.Double, _ => f.Int64 };
+        AsmResolver.DotNet.Signatures.TypeSignature resultType = tailFloatKind switch { ValueKind.R4 => f.Single, ValueKind.R8 => f.Double, _ => f.Int64 };
         if (tailFloatKind is not null)
         {
             ctx.IL.Add(CilOpCodes.Box, Expr.TypeToken(f.Int64));
             ctx.IL.Add(CilOpCodes.Call, new MethodSpecification(ctx.Intrinsics.Reinterpret, new GenericInstanceMethodSignature([resultType])));
+        }
+        if (typedResult is not null && tailFloatKind is null)
+        {
+            // Role identity proves the result type even though the call stays visible residue:
+            // reinterpret the native result into a typed local so downstream access resolves.
+            ctx.IL.Add(CilOpCodes.Box, Expr.TypeToken(f.Int64));
+            ctx.IL.Add(CilOpCodes.Call, new MethodSpecification(ctx.Intrinsics.Reinterpret,
+                new GenericInstanceMethodSignature([typedResult])));
+            resultType = typedResult;
         }
         var result = regs.NewLocal(resultType);
         ctx.IL.Add(CilOpCodes.Stloc, result);
@@ -1334,10 +1403,11 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         regs.Set(resultRegister, new LocalExpr(result));
     }
 
-    private void Report(string code, string message, ulong ip)
+    private void Report(string code, string message, ulong ip,
+        string? reasonCode = null, string? missingProof = null, ulong targetVa = 0)
     {
         Unresolved++;
-        UnresolvedSites.Add(new UnresolvedSite(ip, code, message));
+        UnresolvedSites.Add(new UnresolvedSite(ip, code, message, reasonCode, missingProof, targetVa));
         sink.Report(DiagnosticSeverity.Debug, DiagnosticCategory.Lifting, code, message, loc(ip));
     }
 }

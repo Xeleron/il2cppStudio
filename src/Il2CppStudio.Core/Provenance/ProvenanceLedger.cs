@@ -35,6 +35,14 @@ public static class LedgerReasonCodes
     public const string NotLifted = "NotLifted";
     public const string UnaccountedInstructions = "UnaccountedInstructions";
     public const string AdditionalUnresolvedSites = "AdditionalUnresolvedSites";
+    /// <summary>Two or more helper roles scored within the ambiguity margin; identity declined, not guessed.</summary>
+    public const string HelperRoleAmbiguous = "HelperRoleAmbiguous";
+    /// <summary>No helper role reached the discriminating-signal threshold for this target.</summary>
+    public const string HelperRoleInsufficientEvidence = "HelperRoleInsufficientEvidence";
+    /// <summary>Helper role proven, but this site's arguments are not recovered; named residue remains.</summary>
+    public const string HelperRoleIdentityOnly = "HelperRoleIdentityOnly";
+    /// <summary>Helper role and result type proven; a specific argument is not recovered at this site.</summary>
+    public const string HelperRoleArgumentNotRecovered = "HelperRoleArgumentNotRecovered";
 }
 
 /// <summary>

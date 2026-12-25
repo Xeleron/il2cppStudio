@@ -24,6 +24,17 @@ public static class RuntimeHelperAnchors
         ["il2cpp_resolve_icall"] = RuntimeHelperKind.ResolveInternalCall,
         // Releases the attribute blob it was handed; nothing in CIL corresponds to it (and no caller can observe the free).
         ["il2cpp_custom_attrs_free"] = RuntimeHelperKind.ScopeCleanup,
+        ["il2cpp_array_new"] = RuntimeHelperKind.ArrayNew,
+        ["il2cpp_string_new"] = RuntimeHelperKind.StringNew,
+        ["il2cpp_string_new_wrapper"] = RuntimeHelperKind.StringNew,
+        ["il2cpp_string_new_len"] = RuntimeHelperKind.StringNewLength,
+        ["il2cpp_string_new_utf16"] = RuntimeHelperKind.StringNewUtf16,
+        ["il2cpp_string_intern"] = RuntimeHelperKind.StringIntern,
+        ["il2cpp_type_get_object"] = RuntimeHelperKind.TypeObject,
+        ["il2cpp_class_from_type"] = RuntimeHelperKind.ClassFromType,
+        ["il2cpp_class_from_il2cpp_type"] = RuntimeHelperKind.ClassFromType,
+        ["il2cpp_monitor_enter"] = RuntimeHelperKind.MonitorEnter,
+        ["il2cpp_monitor_exit"] = RuntimeHelperKind.MonitorExit,
     };
 
     /// <summary>Maps internal implementation VAs (and the export VAs themselves) to helper kinds.</summary>

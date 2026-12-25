@@ -38,6 +38,13 @@ public sealed class RuntimeHelperMap
 
     public RuntimeHelperKind KindOf(ulong va) => _byVa.TryGetValue(va, out var h) ? h.Kind : RuntimeHelperKind.Unknown;
 
+    private readonly Dictionary<ulong, HelperDiscovery> _discovery = [];
+
+    /// <summary>Role-discovery record per non-metadata call target (identified, ambiguous, or insufficient).</summary>
+    public IReadOnlyDictionary<ulong, HelperDiscovery> Discovery => _discovery;
+
+    public HelperDiscovery? DiscoveryOf(ulong va) => _discovery.GetValueOrDefault(va);
+
     internal int InterfaceTailArity(ulong va) => _interfaceTailArities.GetValueOrDefault(va, -1);
 
     /// <summary>Baked-in vtable slot for a fixed-slot <see cref="RuntimeHelperKind.VirtSlotTailCall"/>, or -1.</summary>
@@ -380,12 +387,67 @@ public sealed class RuntimeHelperMap
             if (toRaise >= 0.8 * s.Sites) map.Add(va, RuntimeHelperKind.ExceptionFactory, $"{toRaise}/{s.Sites} sites pass the result to raise_exception", s.Sites);
         }
 
+        // Role-discovery pass (docs/helper-discovery.md): score every target from call-site
+        // statistics plus bounded body facts. Targets the classification chain already proved
+        // keep that identity (its exact body proofs are signals the scorer does not model);
+        // unclassified targets are assigned only when the scorer clears its threshold and
+        // ambiguity margin, otherwise they decline with a reason code in the record.
+        foreach (var (va, s) in stats)
+        {
+            var impl = RuntimeHelperAnchors.ResolveImplementation(reader, va);
+            var anchor = anchors.TryGetValue(impl, out var a) || anchors.TryGetValue(va, out a) ? a : default;
+            var known = map.KindOf(va);
+            var facts = new HelperBodyFacts(
+                AnchorRole: anchor.Kind,
+                AnchorApi: anchor.Api,
+                IsInstBody: known == RuntimeHelperKind.Unknown && abi == NativeAbi.Win64
+                    && s.Sites >= 2 && s.RdxFromTypeInfo >= 2 && Ratio(s.RdxFromTypeInfo, s) >= 0.2
+                    && Ratio(s.RaxUsedAfter, s) >= 0.8 && IsInstHelper(disasm, va),
+                ClassInitGate: known == RuntimeHelperKind.Unknown && abi == NativeAbi.Win64
+                    && s.Sites >= 2 && Ratio(s.RaxUsedAfter, s) < 0.1
+                    && IsClassInitGate(disasm.Disassemble(va, 0x20).Instructions.Where(ins => ins.IP >= va).ToList(),
+                        target => anchors.TryGetValue(RuntimeHelperAnchors.ResolveImplementation(reader, target), out var ta)
+                            && ta.Kind == RuntimeHelperKind.ClassInit
+                            || map.KindOf(target) == RuntimeHelperKind.ClassInit),
+                NeverReturns: known == RuntimeHelperKind.Unknown && s.Sites >= 10
+                    && Ratio(s.RaxUsedAfter, s) < 0.1 && Ratio(s.FollowedByTrap, s) < 0.8
+                    && NeverReturns(disasm, va),
+                NextCallRaiseRatio: s.Sites == 0 ? 0
+                    : (double)s.NextCalls.Where(n => map.KindOf(n.Key) == RuntimeHelperKind.Raise).Sum(n => n.Value) / s.Sites);
+            var scored = HelperDiscoveryScorer.Score(va, s, facts);
+            if (known != RuntimeHelperKind.Unknown)
+            {
+                map._discovery[va] = scored with
+                {
+                    Status = HelperDiscoveryStatus.Identified,
+                    Role = known,
+                    Signals = [map._byVa[va].Evidence],
+                };
+            }
+            else if (scored.Status == HelperDiscoveryStatus.Identified)
+            {
+                map.Add(va, scored.Role, $"role discovery: {scored.Describe()}", s.Sites);
+                map._discovery[va] = scored;
+            }
+            else
+            {
+                map._discovery[va] = scored;
+            }
+        }
+
         foreach (var h in map._byVa.Values.OrderByDescending(h => h.CallSites))
             sink.Debug(DiagnosticCategory.Registration, DiagnosticCodes.RuntimeHelperIdentified,
                 $"sub_{h.Va - reader.ImageBase:X} = {h.Kind} ({h.CallSites} call sites; {h.Evidence})", new() { Rva = h.Va - reader.ImageBase });
         sink.Info(DiagnosticCategory.Registration, DiagnosticCodes.RuntimeHelperIdentified,
             $"Identified {map._byVa.Count} runtime helpers from {stats.Count:N0} non-metadata call targets in {sw.Elapsed.TotalSeconds:F1}s: " +
             string.Join(", ", map._byVa.Values.GroupBy(h => h.Kind).OrderBy(g => g.Key).Select(g => $"{g.Key}×{g.Count()}")));
+        var identifiedSites = map._discovery.Values.Where(d => d.Status == HelperDiscoveryStatus.Identified).Sum(d => (long)d.CallSites);
+        var totalSites = map._discovery.Values.Sum(d => (long)d.CallSites);
+        sink.Info(DiagnosticCategory.Registration, DiagnosticCodes.RuntimeHelperIdentified,
+            $"Helper discovery: {map._discovery.Values.Count(d => d.Status == HelperDiscoveryStatus.Identified)} identified, " +
+            $"{map._discovery.Values.Count(d => d.Status == HelperDiscoveryStatus.Ambiguous)} ambiguous, " +
+            $"{map._discovery.Values.Count(d => d.Status == HelperDiscoveryStatus.InsufficientEvidence)} insufficient-evidence; " +
+            $"{identifiedSites:N0}/{totalSites:N0} call sites role-identified");
         return map;
     }
 
@@ -407,6 +469,33 @@ public sealed class RuntimeHelperMap
             && code[0x55..0x5E].SequenceEqual(pattern[0x55..0x5E])
             && code[0x62..0x65].SequenceEqual(pattern[0x62..0x65])
             && code[0x69..pattern.Length].SequenceEqual(pattern[0x69..]);
+    }
+
+    /// <summary>
+    /// Class-init gate: <c>cmp dword [rcx+disp],0; je &lt;class-init&gt;; ret</c> — the fast path
+    /// returns when the klass initialised flag is set and branches to the anchored class-init
+    /// implementation otherwise. The branch target must itself be proven class-init (anchor
+    /// adjacency), so an unrelated flag gate is not classified. The flag offset is a parameter
+    /// of the shape, not part of its identity.
+    /// </summary>
+    internal static bool IsClassInitGate(IReadOnlyList<Instruction> fn, Func<ulong, bool> isClassInitTarget)
+    {
+        var i = 0;
+        if (i < fn.Count && fn[i].Mnemonic is Mnemonic.Sub or Mnemonic.Add && fn[i].Op0Register == Register.RSP) i++;
+        if (i + 2 >= fn.Count) return false;
+        var cmp = fn[i];
+        if (cmp.Mnemonic != Mnemonic.Cmp || cmp.Op0Kind != OpKind.Memory
+            || cmp.MemoryBase != Register.RCX || cmp.MemoryIndex != Register.None
+            || cmp.MemorySize.GetSize() != 4
+            || cmp.Op1Kind is not (OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32) || cmp.GetImmediate(1) != 0)
+            return false;
+        var je = fn[i + 1];
+        if (je.Mnemonic != Mnemonic.Je || je.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32))
+            return false;
+        var j = i + 2;
+        if (j < fn.Count && fn[j].Mnemonic is Mnemonic.Add or Mnemonic.Sub && fn[j].Op0Register == Register.RSP) j++;
+        if (j >= fn.Count || fn[j].Mnemonic != Mnemonic.Ret) return false;
+        return isClassInitTarget(je.NearBranchTarget);
     }
 
     /// <summary>

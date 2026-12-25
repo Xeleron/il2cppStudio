@@ -147,6 +147,13 @@ internal static class InfoCommands
                 return 0;
             }
             foreach (var h in rows) Console.WriteLine($"sub_{h.Va - ws.Binary!.ImageBase:X8}  {h.Kind,-16} {h.CallSites,6} sites  {h.Evidence}");
+            var discovery = map.Discovery.Values;
+            var identifiedSites = discovery.Where(d => d.Status == Core.Lifting.Runtime.HelperDiscoveryStatus.Identified).Sum(d => (long)d.CallSites);
+            var totalSites = discovery.Sum(d => (long)d.CallSites);
+            Console.WriteLine($"Discovery: {discovery.Count(d => d.Status == Core.Lifting.Runtime.HelperDiscoveryStatus.Identified)} identified, " +
+                $"{discovery.Count(d => d.Status == Core.Lifting.Runtime.HelperDiscoveryStatus.Ambiguous)} ambiguous, " +
+                $"{discovery.Count(d => d.Status == Core.Lifting.Runtime.HelperDiscoveryStatus.InsufficientEvidence)} insufficient-evidence; " +
+                $"{identifiedSites:N0}/{totalSites:N0} call sites role-identified ({(totalSites == 0 ? 0 : 100.0 * identifiedSites / totalSites):F1}%)");
             if (pr.GetValue(unclassified) is var n and > 0)
             {
                 Console.WriteLine($"\n{"target",-13} {"sites",6} {"wbar",6} {"int3",6} {"rcxSet",6} {"rdxTI",6} {"leaUse",6} {"raxUse",6}  top next call");
@@ -154,7 +161,8 @@ internal static class InfoCommands
                 {
                     var next = s.NextCalls.OrderByDescending(x => x.Value).FirstOrDefault();
                     Console.WriteLine($"sub_{va - ws.Binary!.ImageBase:X8} {s.Sites,6} {s.WriteBarrierShape,6} {s.FollowedByInt3,6} {s.RcxSetJustBefore,6} {s.RdxFromTypeInfo,6} {s.RcxLeaUsage,6} {s.RaxUsedAfter,6}  " +
-                        (next.Key == 0 ? "-" : $"sub_{next.Key - ws.Binary.ImageBase:X} x{next.Value}"));
+                        (next.Key == 0 ? "-" : $"sub_{next.Key - ws.Binary.ImageBase:X} x{next.Value}") +
+                        $"  {map.DiscoveryOf(va)?.Describe() ?? "no discovery record"}");
                 }
             }
             return 0;

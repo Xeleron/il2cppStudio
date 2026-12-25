@@ -481,11 +481,14 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             if (detailed >= maxDetailedSites) { aggregatedUnresolved.Add(index); continue; }
             detailed++;
             Claim([index], LedgerDisposition.Unresolved,
-                site.Code == DiagnosticCodes.UnresolvedVTableCall
-                    ? LedgerReasonCodes.UnresolvedVTableCall : LedgerReasonCodes.UnresolvedCall,
+                site.ReasonCode ?? (site.Code == DiagnosticCodes.UnresolvedVTableCall
+                    ? LedgerReasonCodes.UnresolvedVTableCall : LedgerReasonCodes.UnresolvedCall),
                 null,
-                new LedgerEvidence(Target: site.Message, SiteRva: Rva(site.Ip),
-                    MissingProof: "call target identity was not proven to be a metadata method or known runtime helper"));
+                new LedgerEvidence(Target: site.Message,
+                    TargetRva: site.TargetVa != 0 ? Rva(site.TargetVa) : null,
+                    SiteRva: Rva(site.Ip),
+                    MissingProof: site.MissingProof
+                        ?? "call target identity was not proven to be a metadata method or known runtime helper"));
         }
         Claim(aggregatedUnresolved, LedgerDisposition.Unresolved, LedgerReasonCodes.AdditionalUnresolvedSites, null,
             new LedgerEvidence(MissingProof:

@@ -47,6 +47,10 @@ public static class CensusReasonCodes
     public const string DeclarationOnly = "DeclarationOnly";
     public const string SubstitutedAssembly = "SubstitutedAssembly";
     public const string TrivialNativeBody = "TrivialNativeBody";
+    public const string HelperRoleAmbiguous = LedgerReasonCodes.HelperRoleAmbiguous;
+    public const string HelperRoleInsufficientEvidence = LedgerReasonCodes.HelperRoleInsufficientEvidence;
+    public const string HelperRoleIdentityOnly = LedgerReasonCodes.HelperRoleIdentityOnly;
+    public const string HelperRoleArgumentNotRecovered = LedgerReasonCodes.HelperRoleArgumentNotRecovered;
 }
 
 /// <summary>

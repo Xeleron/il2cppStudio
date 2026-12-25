@@ -1,0 +1,270 @@
+using Iced.Intel;
+using Il2CppStudio.Core.Lifting.Runtime;
+using Il2CppStudio.Core.Provenance;
+
+namespace Il2CppStudio.Tests;
+
+/// <summary>
+/// Synthetic role-discovery fixtures (generic shapes only): per-role positives, one-obligation
+/// violations that must decline, ambiguity ties, and precision/recall over the labelled set.
+/// </summary>
+public class HelperDiscoveryTests
+{
+    private static HelperDiscovery Score(CallSiteStats stats, HelperBodyFacts? facts = null) =>
+        HelperDiscoveryScorer.Score(0x1000, stats, facts ?? new HelperBodyFacts());
+
+    [Fact]
+    public void AnchorIdentifiesRole()
+    {
+        var d = Score(new CallSiteStats { Sites = 40, RaxUsedAfter = 40 },
+            new HelperBodyFacts(RuntimeHelperKind.StringNew, "anchor-api"));
+        Assert.Equal(HelperDiscoveryStatus.Identified, d.Status);
+        Assert.Equal(RuntimeHelperKind.StringNew, d.Role);
+        Assert.Null(d.ReasonCode);
+    }
+
+    [Fact]
+    public void WriteBarrierShapeIdentifies()
+    {
+        var d = Score(new CallSiteStats { Sites = 100, WriteBarrierShape = 95, RaxUsedAfter = 2 });
+        Assert.Equal(RuntimeHelperKind.WriteBarrier, d.Role);
+    }
+
+    [Fact]
+    public void WriteBarrierMinorityShapeDeclines()
+    {
+        var d = Score(new CallSiteStats { Sites = 100, WriteBarrierShape = 20, RaxUsedAfter = 2 });
+        Assert.NotEqual(RuntimeHelperKind.WriteBarrier, d.Role);
+        Assert.Equal(HelperDiscoveryStatus.InsufficientEvidence, d.Status);
+        Assert.Equal(LedgerReasonCodes.HelperRoleInsufficientEvidence, d.ReasonCode);
+    }
+
+    [Fact]
+    public void MetadataInitStrongLeaIgnoredResultIdentifies()
+    {
+        // Scanner window misses the lea at a minority of sites; ignored result separates it
+        // from an assignability check with the same argument shape.
+        var d = Score(new CallSiteStats { Sites = 1000, RcxLeaUsage = 740, RaxUsedAfter = 5 });
+        Assert.Equal(RuntimeHelperKind.MetadataInit, d.Role);
+    }
+
+    [Fact]
+    public void MetadataInitUsedResultDeclines()
+    {
+        var d = Score(new CallSiteStats { Sites = 1000, RcxLeaUsage = 920, RaxUsedAfter = 990 });
+        Assert.NotEqual(RuntimeHelperKind.MetadataInit, d.Role);
+    }
+
+    [Fact]
+    public void ClassInitGateBodyIdentifies()
+    {
+        var d = Score(new CallSiteStats { Sites = 900, RcxLeaUsage = 650, RaxUsedAfter = 0 },
+            new HelperBodyFacts(ClassInitGate: true));
+        Assert.Equal(RuntimeHelperKind.ClassInit, d.Role);
+    }
+
+    [Fact]
+    public void IsInstBodyProofBeatsCastStatistics()
+    {
+        // TypeInfo argument visible at only a minority of sites, but the body returns
+        // object-or-null: isinst, never castclass.
+        var d = Score(new CallSiteStats { Sites = 1000, RdxFromTypeInfo = 420, RaxUsedAfter = 990 },
+            new HelperBodyFacts(IsInstBody: true));
+        Assert.Equal(RuntimeHelperKind.IsInst, d.Role);
+    }
+
+    [Fact]
+    public void CastStatisticsWithoutBodyProofDeclineAmbiguous()
+    {
+        // Castclass and isinst share the TypeInfo-argument/result-used shape; only the body
+        // proof (returns object-or-null vs throws) separates them. Statistics alone decline.
+        var d = Score(new CallSiteStats { Sites = 100, RdxFromTypeInfo = 90, RaxUsedAfter = 95 });
+        Assert.Equal(HelperDiscoveryStatus.Ambiguous, d.Status);
+        Assert.Equal(RuntimeHelperKind.Unknown, d.Role);
+    }
+
+    [Fact]
+    public void TypeInfoArgAloneIsAmbiguousBetweenCastAndIsInstShapes()
+    {
+        // Majority TypeInfo + used result, no body proof: cast scores ahead of the
+        // non-discriminating isinst candidate but within the margin at this ratio.
+        var d = Score(new CallSiteStats { Sites = 100, RdxFromTypeInfo = 55, RaxUsedAfter = 90 });
+        Assert.Equal(HelperDiscoveryStatus.Ambiguous, d.Status);
+        Assert.Equal(LedgerReasonCodes.HelperRoleAmbiguous, d.ReasonCode);
+        Assert.Equal(RuntimeHelperKind.Unknown, d.Role);
+    }
+
+    [Fact]
+    public void RuntimeTypeArgIsAmbiguousWithoutAnchor()
+    {
+        var d = Score(new CallSiteStats { Sites = 100, RcxFromIl2CppType = 90, RaxUsedAfter = 95 });
+        Assert.Equal(HelperDiscoveryStatus.Ambiguous, d.Status);
+        Assert.Contains(d.Candidates, c => c.Role == RuntimeHelperKind.TypeObject);
+        Assert.Contains(d.Candidates, c => c.Role == RuntimeHelperKind.ClassFromType);
+    }
+
+    [Fact]
+    public void RuntimeTypeArgWithAnchorIdentifies()
+    {
+        var d = Score(new CallSiteStats { Sites = 100, RcxFromIl2CppType = 90, RaxUsedAfter = 95 },
+            new HelperBodyFacts(RuntimeHelperKind.TypeObject, "anchor-api"));
+        Assert.Equal(RuntimeHelperKind.TypeObject, d.Role);
+    }
+
+    [Fact]
+    public void StringInternShapeIdentifies()
+    {
+        var d = Score(new CallSiteStats { Sites = 100, RcxFromStringLiteral = 90, RaxUsedAfter = 95 });
+        Assert.Equal(RuntimeHelperKind.StringIntern, d.Role);
+    }
+
+    [Fact]
+    public void ObjectNewShapeIdentifies()
+    {
+        var d = Score(new CallSiteStats { Sites = 100, RcxFromTypeInfo = 95, RaxUsedAfter = 98 });
+        Assert.Equal(RuntimeHelperKind.ObjectNew, d.Role);
+    }
+
+    [Fact]
+    public void TrapFollowedIdentifiesThrowHelper()
+    {
+        var d = Score(new CallSiteStats { Sites = 100, FollowedByTrap = 95, FollowedByInt3 = 95, RaxUsedAfter = 0 });
+        Assert.Equal(RuntimeHelperKind.ThrowHelper, d.Role);
+    }
+
+    [Fact]
+    public void TrapFollowedWithArgIdentifiesRaise()
+    {
+        var d = Score(new CallSiteStats
+        {
+            Sites = 100, FollowedByTrap = 95, FollowedByInt3 = 95, RaxUsedAfter = 0, RcxSetJustBefore = 90,
+        });
+        Assert.Equal(RuntimeHelperKind.Raise, d.Role);
+    }
+
+    [Fact]
+    public void ExceptionFactoryByNextCallIdentifies()
+    {
+        var d = Score(new CallSiteStats { Sites = 50, RaxUsedAfter = 50 },
+            new HelperBodyFacts(NextCallRaiseRatio: 0.95));
+        Assert.Equal(RuntimeHelperKind.ExceptionFactory, d.Role);
+    }
+
+    [Fact]
+    public void InterfaceLookupByIndirectCallIdentifies()
+    {
+        var d = Score(new CallSiteStats { Sites = 50, FollowedByIndirectCallAtRax = 45, RaxUsedAfter = 50 });
+        Assert.Equal(RuntimeHelperKind.InterfaceLookup, d.Role);
+    }
+
+    [Fact]
+    public void MemZeroShapeIdentifies()
+    {
+        var d = Score(new CallSiteStats { Sites = 50, MemZeroShape = 48, RaxUsedAfter = 10 });
+        Assert.Equal(RuntimeHelperKind.MemZero, d.Role);
+    }
+
+    [Fact]
+    public void SingleSiteIsNotEvidence()
+    {
+        var d = Score(new CallSiteStats { Sites = 1, WriteBarrierShape = 1 });
+        Assert.Equal(HelperDiscoveryStatus.InsufficientEvidence, d.Status);
+    }
+
+    [Fact]
+    public void UnrelatedShapeDeclinesInsufficient()
+    {
+        var d = Score(new CallSiteStats { Sites = 500, RcxSetJustBefore = 480, RaxUsedAfter = 300 });
+        Assert.Equal(HelperDiscoveryStatus.InsufficientEvidence, d.Status);
+        Assert.Equal(RuntimeHelperKind.Unknown, d.Role);
+    }
+
+    [Fact]
+    public void ClassInitGateShapeRequiresProvenTarget()
+    {
+        // cmp dword [rcx+0E4h],0 ; je +8 ; ret
+        byte[] gate = [0x83, 0xB9, 0xE4, 0x00, 0x00, 0x00, 0x00, 0x74, 0x01, 0xC3, 0x90];
+        var instructions = Decode(gate, 0x1000);
+        Assert.True(RuntimeHelperMap.IsClassInitGate(instructions, _ => true));
+        Assert.False(RuntimeHelperMap.IsClassInitGate(instructions, _ => false));
+    }
+
+    [Fact]
+    public void ClassInitGateRejectsNonGateShapes()
+    {
+        // cmp dword [rcx+0E4h],1 ; je +8 ; ret — flag compared against non-zero is not the gate.
+        byte[] notGate = [0x83, 0xB9, 0xE4, 0x00, 0x00, 0x00, 0x01, 0x74, 0x01, 0xC3, 0x90];
+        Assert.False(RuntimeHelperMap.IsClassInitGate(Decode(notGate, 0x1000), _ => true));
+        // test rcx,rcx ; je +8 ; ret — null check, not class init.
+        byte[] nullCheck = [0x48, 0x85, 0xC9, 0x74, 0x01, 0xC3, 0x90];
+        Assert.False(RuntimeHelperMap.IsClassInitGate(Decode(nullCheck, 0x1000), _ => true));
+    }
+
+    private static List<Instruction> Decode(byte[] code, ulong va)
+    {
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), va);
+        var list = new List<Instruction>();
+        while (decoder.IP < va + (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            if (ins.IsInvalid) break;
+            list.Add(ins);
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// Labelled synthetic corpus: precision = correct identifications / identifications made,
+    /// recall = correct identifications / labelled positives. Declines on positives count
+    /// against recall, never against precision — declining is safe, guessing is not.
+    /// </summary>
+    [Fact]
+    public void SyntheticCorpusPrecisionAndRecall()
+    {
+        (RuntimeHelperKind Expected, CallSiteStats Stats, HelperBodyFacts Facts)[] corpus =
+        [
+            (RuntimeHelperKind.WriteBarrier, new() { Sites = 200, WriteBarrierShape = 190, RaxUsedAfter = 4 }, new()),
+            (RuntimeHelperKind.MetadataInit, new() { Sites = 2000, RcxLeaUsage = 1500, RaxUsedAfter = 10 }, new()),
+            (RuntimeHelperKind.ClassInit, new() { Sites = 900, RcxLeaUsage = 650 }, new(ClassInitGate: true)),
+            (RuntimeHelperKind.IsInst, new() { Sites = 1000, RdxFromTypeInfo = 420, RaxUsedAfter = 990 }, new(IsInstBody: true)),
+            (RuntimeHelperKind.ObjectNew, new() { Sites = 100, RcxFromTypeInfo = 95, RaxUsedAfter = 98 }, new()),
+            (RuntimeHelperKind.StringIntern, new() { Sites = 100, RcxFromStringLiteral = 90, RaxUsedAfter = 95 }, new()),
+            (RuntimeHelperKind.ThrowHelper, new() { Sites = 100, FollowedByTrap = 96, FollowedByInt3 = 96 }, new()),
+            (RuntimeHelperKind.Raise, new() { Sites = 100, FollowedByTrap = 96, FollowedByInt3 = 96, RcxSetJustBefore = 92 }, new()),
+            (RuntimeHelperKind.ExceptionFactory, new() { Sites = 50, RaxUsedAfter = 50 }, new(NextCallRaiseRatio: 0.95)),
+            (RuntimeHelperKind.InterfaceLookup, new() { Sites = 50, FollowedByIndirectCallAtRax = 46, RaxUsedAfter = 50 }, new()),
+            (RuntimeHelperKind.MemZero, new() { Sites = 50, MemZeroShape = 49, RaxUsedAfter = 10 }, new()),
+            (RuntimeHelperKind.StringNew, new() { Sites = 40, RaxUsedAfter = 40 }, new(RuntimeHelperKind.StringNew, "anchor-api")),
+            (RuntimeHelperKind.TypeObject, new() { Sites = 40, RcxFromIl2CppType = 38, RaxUsedAfter = 40 }, new(RuntimeHelperKind.TypeObject, "anchor-api")),
+            (RuntimeHelperKind.MonitorEnter, new() { Sites = 40, RaxUsedAfter = 0 }, new(RuntimeHelperKind.MonitorEnter, "anchor-api")),
+            // Negatives: expected Unknown (decline), one obligation violated each.
+            (RuntimeHelperKind.Unknown, new() { Sites = 100, WriteBarrierShape = 20, RaxUsedAfter = 2 }, new()),
+            (RuntimeHelperKind.Unknown, new() { Sites = 1000, RcxLeaUsage = 920, RaxUsedAfter = 990 }, new()),
+            (RuntimeHelperKind.Unknown, new() { Sites = 100, RcxFromIl2CppType = 90, RaxUsedAfter = 95 }, new()),
+            (RuntimeHelperKind.Unknown, new() { Sites = 500, RcxSetJustBefore = 480, RaxUsedAfter = 300 }, new()),
+            (RuntimeHelperKind.Unknown, new() { Sites = 1, WriteBarrierShape = 1 }, new()),
+            (RuntimeHelperKind.Unknown, new() { Sites = 100, RdxFromTypeInfo = 92, RaxUsedAfter = 96 }, new()),
+        ];
+        var identified = 0;
+        var correct = 0;
+        var positives = corpus.Count(c => c.Expected != RuntimeHelperKind.Unknown);
+        foreach (var (expected, stats, facts) in corpus)
+        {
+            var d = HelperDiscoveryScorer.Score(0x1000, stats, facts);
+            if (d.Status == HelperDiscoveryStatus.Identified)
+            {
+                identified++;
+                if (d.Role == expected) correct++;
+            }
+            else
+            {
+                Assert.Equal(RuntimeHelperKind.Unknown, d.Role);
+                Assert.NotNull(d.ReasonCode);
+            }
+        }
+        var precision = identified == 0 ? 0 : (double)correct / identified;
+        var recall = (double)correct / positives;
+        Assert.Equal(1.0, precision);
+        Assert.Equal(1.0, recall);
+    }
+}

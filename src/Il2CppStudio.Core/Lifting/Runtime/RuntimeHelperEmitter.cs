@@ -307,6 +307,54 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 else ctx.IL.Add(CilOpCodes.Ldnull);   // runtime-raised exception (null/bounds/cast) — implicit in CIL
                 ctx.IL.Add(CilOpCodes.Throw);
                 return HelperOutcome.Terminated;
+            case RuntimeHelperKind.StringIntern when rcx is { Kind: ValueKind.Ref } and not MarkerExpr:
+            {
+                // string.Intern(value): the argument must already be a managed reference; a native
+                // buffer or marker is not a string and declines to named residue.
+                Expr.EmitAs(ctx, rcx, module.CorLibTypeFactory.String);
+                var stringRef = module.CorLibTypeFactory.String.ToTypeDefOrRef();
+                ctx.IL.Add(CilOpCodes.Call, new MemberReference(stringRef, "Intern",
+                    MethodSignature.CreateStatic(module.CorLibTypeFactory.String, [module.CorLibTypeFactory.String])));
+                return Result(ctx, module.CorLibTypeFactory.String);
+            }
+            case RuntimeHelperKind.TypeObject
+                when rcx is MarkerExpr { Marker: MarkerKind.Il2CppType, Usage: { Kind: MetadataUsageKind.Il2CppType } typeUsage }
+                     && stubs.ToSig(module, typeUsage.Index) is { } reflectedType:
+            {
+                // typeof(T): ldtoken + Type.GetTypeFromHandle, the source form of a runtime-type
+                // descriptor turned into its reflection object.
+                var corlib = module.CorLibTypeFactory.CorLibScope;
+                var typeRef = corlib.CreateTypeReference("System", "Type");
+                ctx.IL.Add(CilOpCodes.Ldtoken, Expr.TypeToken(reflectedType));
+                ctx.IL.Add(CilOpCodes.Call, new MemberReference(typeRef, "GetTypeFromHandle",
+                    MethodSignature.CreateStatic(typeRef.ToTypeSignature(false),
+                        [corlib.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)])));
+                return Result(ctx, typeRef.ToTypeSignature(false));
+            }
+            case RuntimeHelperKind.ClassFromType
+                when rcx is MarkerExpr { Marker: MarkerKind.Il2CppType, Usage: { Kind: MetadataUsageKind.Il2CppType } classUsage }
+                     && stubs.ToSig(module, classUsage.Index) is { } classType
+                     && mem is not null && mem.TypeDefOf(classType) is >= 0 and var classDef:
+            {
+                // The result is the klass descriptor for a known type: downstream loads resolve
+                // against that type instead of degrading through an untyped native value.
+                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.Set(Register.RAX, new MarkerExpr(MarkerKind.TypeInfo, classDef,
+                    $"{classType.FullName}_TypeInfo", usage: new MetadataUsage(0, MetadataUsageKind.TypeInfo, classDef)));
+                return HelperOutcome.Handled;
+            }
+            case RuntimeHelperKind.MonitorEnter or RuntimeHelperKind.MonitorExit
+                when rcx is { Kind: ValueKind.Ref } and not MarkerExpr:
+            {
+                Expr.EmitAs(ctx, rcx, module.CorLibTypeFactory.Object);
+                var monitor = new TypeReference(module, module.CorLibTypeFactory.CorLibScope,
+                    "System.Threading", "Monitor");
+                ctx.IL.Add(CilOpCodes.Call, new MemberReference(monitor,
+                    kind == RuntimeHelperKind.MonitorEnter ? "Enter" : "Exit",
+                    MethodSignature.CreateStatic(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.Object])));
+                regs.ClobberVolatiles(CallEmitter.Volatile);
+                return HelperOutcome.Handled;
+            }
             default:
                 Handled--;
                 return HelperOutcome.NotHandled;   // operand shape not recognised: fall back to a visible native call
