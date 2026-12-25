@@ -169,8 +169,141 @@ public static class WorkspaceCensus
             Diagnostics.ShapeCounters.Hit(eh is null
                 ? $"eh-funcinfo:none:{classified.Category}"
                 : $"eh-funcinfo:try{Math.Min(eh.TryBlocks.Count, 4)}:catch{Math.Min(eh.TryBlocks.Sum(t => t.Catches.Count), 4)}:{classified.Category}");
+            if (eh is not null && eh.TryBlocks.Count > 0)
+            {
+                var ranges = eh.TryBlocks.Sum(t => eh.ProtectedRanges(t).Count);
+                var continuations = eh.TryBlocks.Sum(t => t.Catches.Sum(c => c.ContinuationRvas?.Count ?? 0));
+                Diagnostics.ShapeCounters.Hit(
+                    $"eh-region:try{Math.Min(eh.TryBlocks.Count, 4)}:ranges{Math.Min(ranges, 4)}"
+                    + $":continuations{Math.Min(continuations, 4)}:{classified.Category}");
+                // Handler-funclet attribution ceiling: where each catch funclet
+                // and continuation sits relative to the owning method, and
+                // whether catch typing evidence (type descriptor, catch-object
+                // slot) is present at all. Relative buckets only.
+                foreach (var clause in eh.TryBlocks.SelectMany(t => t.Catches))
+                {
+                    var handlerDelta = (long)clause.HandlerRva - (long)rva;
+                    Diagnostics.ShapeCounters.Hit(
+                        $"eh-funclet:handler{(clause.HandlerRva == 0 ? "none" : handlerDelta < 0 ? "before" : handlerDelta <= 0x1000 ? "near-after" : "far-after")}"
+                        + $":continuations{Math.Min(clause.ContinuationRvas?.Count ?? 0, 4)}"
+                        + $":typedesc{(clause.TypeDescriptorRva != 0 ? "yes" : "no")}"
+                        + $":catchobj{(clause.CatchObjectDisplacement != 0 ? "slot" : "none")}"
+                        + $":{classified.Category}");
+                    foreach (var continuation in clause.ContinuationRvas ?? [])
+                    {
+                        var delta = (long)continuation - (long)rva;
+                        Diagnostics.ShapeCounters.Hit(
+                            $"eh-continuation:{(delta < 0 ? "before" : delta <= 0x1000 ? "near-after" : "far-after")}:{classified.Category}");
+                    }
+                }
+            }
+            // Near-flip shape instrument: partials one intrinsic from complete,
+            // by intrinsic kind, reason set, and handler-metadata presence.
+            // Generic labels only; converts the exactly-one pool from a count
+            // into recurring last-blocker shapes.
+            if (classified.Category == CensusCategory.Partial
+                && intrinsicCounts.Values.Sum() == 1)
+            {
+                var kind = intrinsicCounts.First(pair => pair.Value == 1).Key;
+                var reasons = string.Join("+", classified.ReasonCodes.OrderBy(r => r, StringComparer.Ordinal));
+                Diagnostics.ShapeCounters.Hit(
+                    $"exactly-one:kind={kind}:reasons={reasons}:eh={(eh is { TryBlocks.Count: > 0 } ? "try" : eh is not null ? "handler" : "none")}");
+                Diagnostics.ShapeCounters.Hit($"exactly-one-shape:{ExactlyOneShape(significant)}");
+            }
         }
         return classified;
+    }
+
+    /// <summary>
+    /// Generic template of the sole intrinsic in a near-flip partial: intrinsic
+    /// kind, the neighbouring IL opcodes, and for text-carrying intrinsics the
+    /// payload with every identifier replaced by a placeholder (only a fixed
+    /// register/mnemonic vocabulary survives). No names leave this method.
+    /// </summary>
+    private static string ExactlyOneShape(IReadOnlyList<AsmResolver.PE.DotNet.Cil.CilInstruction> significant)
+    {
+        var index = -1;
+        for (var i = 0; i < significant.Count; i++)
+            if (CilFeatures.IsIntrinsicCall(significant[i])) { index = i; break; }
+        if (index < 0) return "none";
+        var call = significant[index];
+        var kind = (call.Operand switch
+        {
+            AsmResolver.DotNet.MethodSpecification spec => spec.Method?.Name,
+            AsmResolver.DotNet.IMethodDescriptor descriptor => descriptor.Name,
+            _ => null,
+        })?.ToString() ?? "?";
+        var prev = index > 0 ? CilFeatures.Normalize(significant[index - 1].OpCode) : "start";
+        var next = index + 1 < significant.Count ? CilFeatures.Normalize(significant[index + 1].OpCode) : "end";
+        var detail = "";
+        if (kind is "Asm" or "Stmt" or "CallNative")
+        {
+            // The payload string is the nearest preceding ldstr.
+            for (var i = index - 1; i >= 0 && i >= index - 6; i--)
+                if (significant[i].OpCode.Code == CilCode.Ldstr && significant[i].Operand is string payload)
+                {
+                    detail = ":text=" + GenericTemplate(payload);
+                    break;
+                }
+        }
+        else if (kind == "Reinterpret" && call.Operand is AsmResolver.DotNet.MethodSpecification spec
+                 && spec.Signature?.TypeArguments.Count == 1)
+        {
+            var target = spec.Signature.TypeArguments[0];
+            detail = $":target={(target.ElementType is AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Boolean
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Char
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I1
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.U1
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I2
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.U2
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I4
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.U4
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I8
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.U8
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.R4
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.R8 ? "primitive"
+                : target.IsValueType ? "struct" : target.ElementType.ToString())}";
+        }
+        return $"kind={kind}:prev={prev}:next={next}{detail}";
+    }
+
+    private static readonly HashSet<string> TemplateVocabulary = new(StringComparer.Ordinal)
+    {
+        "mov", "movzx", "movsx", "movsxd", "movss", "movsd", "movaps", "movups", "lea", "cmp", "test",
+        "call", "jmp", "je", "jne", "jb", "jae", "add", "sub", "xor", "and", "or", "shl", "shr", "sar",
+        "inc", "dec", "push", "pop", "ret", "nop", "byte", "word", "dword", "qword", "ptr", "value",
+        "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13",
+        "r14", "r15", "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "al", "bl", "cl", "dl",
+        "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "klass", "vtable", "method", "indirect",
+        "struct_chunk", "pack", "global", "stack", "init_flag", "true", "false", "null",
+    };
+
+    private static string GenericTemplate(string payload)
+    {
+        var builder = new System.Text.StringBuilder();
+        var i = 0;
+        while (i < payload.Length && builder.Length < 96)
+        {
+            var c = payload[i];
+            if (char.IsLetter(c) || c == '_')
+            {
+                var start = i;
+                while (i < payload.Length && (char.IsLetterOrDigit(payload[i]) || payload[i] == '_')) i++;
+                var word = payload[start..i];
+                builder.Append(TemplateVocabulary.Contains(word) ? word : "Id");
+            }
+            else if (char.IsDigit(c))
+            {
+                while (i < payload.Length && char.IsLetterOrDigit(payload[i])) i++;
+                builder.Append('N');
+            }
+            else
+            {
+                if (!char.IsWhiteSpace(c)) builder.Append(c);
+                i++;
+            }
+        }
+        return builder.ToString();
     }
 
     private static string Signature(Il2CppWorkspace ws, MethodModel method)

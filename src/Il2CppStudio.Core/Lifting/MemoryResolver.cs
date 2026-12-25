@@ -286,6 +286,35 @@ public sealed partial class MemoryResolver
         return _typeDefByName.GetValueOrDefault(name, -1);
     }
 
+    /// <summary>Generic category of a type for shape counters; never a name.</summary>
+    internal string TypeCategory(TypeSignature? sig)
+    {
+        if (sig is null) return "untyped";
+        if (sig is ByReferenceTypeSignature br) return "byref-" + TypeCategory(br.BaseType);
+        if (sig is SzArrayTypeSignature) return "array";
+        if (sig is GenericParameterSignature) return "typeparam";
+        if (sig is PointerTypeSignature) return "pointer";
+        if (sig.ElementType is AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Boolean
+            or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Char
+            or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I1
+            or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.U1
+            or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I2
+            or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.U2
+            or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I4
+            or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.U4
+            or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I8
+            or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.U8
+            or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.R4
+            or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.R8)
+            return "primitive";
+        var td = TypeDefOf(sig);
+        if (td < 0 || td >= _md.TypeDefinitions.Length)
+            return sig.ElementType is AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Object
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.String ? "class" : "primitive";
+        var def = _md.TypeDefinitions[td];
+        return def.IsInterface ? "interface" : def.IsEnum ? "enum" : def.IsValueType ? "struct" : "class";
+    }
+
     public TypeSignature FieldType(ResolvedField f, TypeSignature? ownerSig)
     {
         var t = _stubs.ToSig(_module, f.TypeIndex);
@@ -1161,6 +1190,8 @@ public sealed partial class MemoryResolver
                 case MarkerKind.VTableEntry when index is null && disp == _ptr && size == _ptr:
                     return new MarkerExpr(MarkerKind.MethodInfo, m.Index, $"{m.Describe()}.method", m.Base, m.Usage);
             }
+            Diagnostics.ShapeCounters.Hit(
+                $"marker-load-decline:{m.Marker}:disp{(disp is >= 0 and <= 0x400 ? disp.ToString("X") : "other")}:idx{(index is null ? "no" : index.GetType().Name)}:size{size}");
             return null;
         }
         if (baseExpr is NativeExpr ne && ne.Describe().StartsWith("global_", StringComparison.Ordinal)
@@ -2104,6 +2135,119 @@ public sealed partial class MemoryResolver
             .Select(x => (ResolvedField?)x.f).FirstOrDefault();
     }
 
+    /// <summary>
+    /// Emits <c>new T { field = value }</c> for a primitive value flowing into
+    /// a struct slot, only when T has exactly one instance field at offset 0
+    /// covering the whole struct with a primitive type of the value's size.
+    /// Every byte of the constructed value is then proven. Anything else
+    /// declines without emitting.
+    /// </summary>
+    internal bool TryEmitSingleFieldStructValue(EmitContext ctx, Expr value, TypeSignature target)
+    {
+        if (ctx.NewLocal is null || Expr.KindOf(target) != ValueKind.Struct
+            || value.Kind is not (ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8)
+            || TypeDefOf(target) is not (var td and >= 0))
+            return false;
+        var size = ValueSize(target);
+        var valueSize = value.Kind is ValueKind.I4 or ValueKind.R4 ? 4 : 8;
+        if (size is not (4 or 8) || size != valueSize) return false;
+        var temp = ctx.NewLocal(target);
+        if (FieldsOf(td, target).Where(x => !x.IsStatic).ToList() is [{ Offset: 0 } onlyField]
+            && FieldType(onlyField, target) is var fieldType
+            && ValueSize(fieldType) == size
+            && Expr.KindOf(fieldType) is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8
+            && FieldRef(onlyField, target) is { } fieldRef)
+        {
+            Diagnostics.ShapeCounters.Hit($"single-field-struct-value:size{size}:value={value.Kind}");
+            ctx.IL.Add(CilOpCodes.Ldloca, temp);
+            ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(target));
+            ctx.IL.Add(CilOpCodes.Ldloca, temp);
+            Expr.EmitAs(ctx, value, fieldType);
+            ctx.IL.Add(CilOpCodes.Stfld, fieldRef);
+            ctx.IL.Add(CilOpCodes.Ldloc, temp);
+            return true;
+        }
+        // Multi-field struct whose scalar fields tile every byte exactly:
+        // construct it field-wise from the primitive's packed bits. Any
+        // padding gap, overlap, reference lane or straddle declines.
+        var lanes = new List<PackedLane>();
+        var cursor = 0;
+        var decline = CollectPackedLanes(new LocalExpr(temp), td, target, 0, 0, size, 0, lanes, ref cursor, 0);
+        if (decline is not null || cursor != size || lanes.Count == 0
+            || lanes.Any(l => l.Value is not FieldExpr))
+            return false;
+        Diagnostics.ShapeCounters.Hit(
+            $"packed-struct-value:size{size}:lanes{lanes.Count}:value={value.Kind}");
+        var bitsType = size == 4 ? _module.CorLibTypeFactory.Int32 : _module.CorLibTypeFactory.Int64;
+        var bits = ctx.NewLocal(bitsType);
+        Expr.EmitAs(ctx, value, bitsType);
+        ctx.IL.Add(CilOpCodes.Stloc, bits);
+        ctx.IL.Add(CilOpCodes.Ldloca, temp);
+        ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(target));
+        foreach (var lane in lanes.OrderBy(l => l.Offset))
+        {
+            var field = (FieldExpr)lane.Value;
+            new AddressExpr(field.Instance).Emit(ctx);
+            Expr slice = new LocalExpr(bits);
+            if (lane.Offset > 0)
+                slice = new BinaryExpr(CilOpCodes.Shr_Un, slice,
+                    new ConstExpr(lane.Offset * 8, ValueKind.I4), slice.Kind);
+            if (lane.Width < size)
+                slice = new BinaryExpr(CilOpCodes.And, slice,
+                    new ConstExpr(lane.Width >= 8 ? -1L : (1L << (lane.Width * 8)) - 1, slice.Kind), slice.Kind);
+            Expr.EmitAs(ctx, slice, field.Type!);
+            ctx.IL.Add(CilOpCodes.Stfld, field.Field);
+        }
+        ctx.IL.Add(CilOpCodes.Ldloc, temp);
+        return true;
+    }
+
+    /// <summary>
+    /// Emits the sole field of a single-field struct value into a primitive
+    /// slot, only when the field at offset 0 covers the whole struct and its
+    /// primitive size matches the slot. Declines without emitting otherwise.
+    /// </summary>
+    internal bool TryEmitStructFieldValue(EmitContext ctx, Expr value, TypeSignature target)
+    {
+        if (value.Kind != ValueKind.Struct || value.Type is not { } sourceType
+            || TypeDefOf(sourceType) is not (var td and >= 0))
+            return false;
+        var size = ValueSize(sourceType);
+        var targetSize = Expr.KindOf(target) switch
+        {
+            ValueKind.I4 or ValueKind.R4 => 4,
+            ValueKind.I8 or ValueKind.R8 or ValueKind.Native => _ptr,
+            _ => 0,
+        };
+        if (size is not (4 or 8) || size != targetSize) return false;
+        if (FieldsOf(td, sourceType).Where(x => !x.IsStatic).ToList() is [{ Offset: 0 } onlyField]
+            && FieldType(onlyField, sourceType) is var fieldType
+            && ValueSize(fieldType) == size
+            && Expr.KindOf(fieldType) is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8
+            && StructField(value, td, 0, desiredSize: size) is { } field)
+        {
+            Diagnostics.ShapeCounters.Hit($"struct-field-value:size{size}:target={Expr.KindOf(target)}");
+            Expr.EmitAs(ctx, field, target);
+            return true;
+        }
+        // Multi-field struct whose scalar fields tile every byte exactly:
+        // the primitive slot holds the packed bits, reconstructed field-wise.
+        // Any padding gap, overlap, reference lane or straddle declines.
+        var lanes = new List<PackedLane>();
+        var cursor = 0;
+        var decline = CollectPackedLanes(value, td, sourceType, 0, 0, size, 0, lanes, ref cursor, 0);
+        if (decline is not null || cursor != size || lanes.Count == 0)
+        {
+            Diagnostics.ShapeCounters.Hit(
+                $"struct-packed-value-decline:{decline ?? "cursor"}:size{size}:fields{Math.Min(FieldsOf(td, sourceType).Count(x => !x.IsStatic), 8)}");
+            return false;
+        }
+        Diagnostics.ShapeCounters.Hit(
+            $"struct-packed-value:size{size}:lanes{lanes.Count}:target={Expr.KindOf(target)}");
+        Expr.EmitAs(ctx, new PackedChunkExpr(lanes, size), target);
+        return true;
+    }
+
     // ------------------------------------------------------------------ stores
 
     /// <summary>
@@ -2318,6 +2462,26 @@ public sealed partial class MemoryResolver
                 return true;
             if (Expr.KindOf(ft) == ValueKind.Struct && (value is StructChunkExpr || size < ValueSize(ft) && value.Kind != ValueKind.Struct))
                 return Store(ctx, new AddressExpr(new FieldExpr(baseExpr, fr, ft)), null, 1, 0, size, value);
+            // Whole-struct primitive store into a single-field struct: the one
+            // instance field at offset 0 covers every byte, so storing the
+            // primitive into that field is the exact value construction.
+            // Multi-field structs decline: one primitive cannot name them.
+            if (Expr.KindOf(ft) == ValueKind.Struct && value.Kind is ValueKind.I4 or ValueKind.I8
+                    or ValueKind.R4 or ValueKind.R8
+                && size == ValueSize(ft) && TypeDefOf(ft) is var ftd and >= 0
+                && FieldsOf(ftd, ft).Where(x => !x.IsStatic).ToList() is [{ Offset: 0 } onlyField]
+                && ValueSize(FieldType(onlyField, ft)) == size)
+            {
+                Diagnostics.ShapeCounters.Hit($"single-field-struct-store:size{size}:value={value.Kind}");
+                return Store(ctx, new AddressExpr(new FieldExpr(baseExpr, fr, ft)), null, 1, 0, size, value);
+            }
+            if (Expr.KindOf(ft) == ValueKind.Struct && value.Kind != ValueKind.Struct
+                || Expr.KindOf(ft) == ValueKind.Struct && value.Type is { } vt
+                    && !SignatureComparer.Default.Equals(vt, ft))
+                Diagnostics.ShapeCounters.Hit(
+                    $"struct-field-store:value={value.GetType().Name}/{value.Kind}:valuetype={TypeCategory(value.Type)}"
+                    + $":target={TypeCategory(ft)}:size{size}:targetsize{ValueSize(ft)}"
+                    + $":fields{(TypeDefOf(ft) is var tfd and >= 0 ? Math.Min(FieldsOf(tfd, ft).Count(x => !x.IsStatic), 8) : -1)}");
             var feObj = new FieldExpr(baseExpr, fr, ft);
             BeforeFieldStored?.Invoke(ctx, value, feObj);
             baseExpr.Emit(ctx);
@@ -2328,6 +2492,32 @@ public sealed partial class MemoryResolver
         }
         if (FindContainingInstance(td, disp, baseExpr.Type) is { } of && FieldRefForLoadedBase(of, baseExpr.Type) is { } ofr2)
             return Store(ctx, new AddressExpr(new FieldExpr(baseExpr, ofr2, FieldType(of, baseExpr.Type))), null, 1, disp - of.Offset, size, value);
+        // Store-decline field-map ceiling: how the displacement sits against
+        // the known instance-field offsets (exact field present but unusable,
+        // inside a field, in a gap, beyond the last field).
+        var offsets = InstanceFields(td, baseExpr.Type).Where(f => !f.IsStatic)
+            .Select(f => f.Offset).OrderBy(o => o).ToList();
+        var relation = offsets.Contains((int)disp) ? "exact"
+            : offsets.Count == 0 ? "no-fields"
+            : disp < offsets[0] ? "before-first"
+            : disp > offsets[^1] ? "after-last" : "gap";
+        Diagnostics.ShapeCounters.Hit(
+            $"store-field-map:base={TypeCategory(baseExpr.Type)}:relation={relation}"
+            + $":disp{(disp is >= 0 and <= 0x80 ? disp.ToString("X") : "other")}:size{size}"
+            + $":fields{Math.Min(offsets.Count, 16)}:value={(value is ConstExpr { Value: 0 } ? "zero" : value.GetType().Name)}");
+        var nearest = InstanceFields(td, baseExpr.Type).Where(f => !f.IsStatic)
+            .OrderBy(f => Math.Abs(f.Offset - disp)).FirstOrDefault();
+        Diagnostics.ShapeCounters.Hit(
+            $"store-field-map-nearest:relation={relation}:disp{(disp is >= 0 and <= 0x80 ? disp.ToString("X") : "other")}"
+            + $":nearestoff{(nearest.Offset is >= 0 and <= 0x80 ? nearest.Offset.ToString("X") : "other")}"
+            + $":nearesttype={TypeCategory(FieldType(nearest, baseExpr.Type))}"
+            + $":nearestsize{ValueSize(FieldType(nearest, baseExpr.Type))}:size{size}");
+        var declaringTd = (uint)CurrentMethodIndex < (uint)_md.Methods.Length
+            ? _md.Methods[CurrentMethodIndex].DeclaringType : -1;
+        Diagnostics.ShapeCounters.Hit(
+            $"store-field-map-declaring:relation={relation}"
+            + $":declaring={(declaringTd == td ? "same" : declaringTd < 0 ? "none" : FindInstanceField(declaringTd, disp) is not null ? "field-in-declaring" : "other")}"
+            + $":baseexpr={baseExpr.GetType().Name}:disp{(disp is >= 0 and <= 0x80 ? disp.ToString("X") : "other")}");
         return false;
     }
 

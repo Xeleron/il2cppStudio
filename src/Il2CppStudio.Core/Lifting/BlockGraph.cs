@@ -76,6 +76,7 @@ public sealed class BlockGraph
             ElidedGuards += preElidedGuards;
         }
         FindMetadataInitGuards(reg);
+        CountInitFlagStores(reg);
         ElideInlineClassInitGuards();
         FindInterfaceOffsetLoops(reg.Ptr);
         FindJumpTables(reg);
@@ -205,6 +206,34 @@ public sealed class BlockGraph
         for (var i = 0; i + 1 < Instructions.Count; i++)
         {
             var c = Instructions[i];
+            // Load-test spelling of the same guard: movzx reg, byte [flag] /
+            // test reg, reg / jne skip / lea usage / call init / mov byte
+            // [flag], 1. The flag cell, the tested register and the branch
+            // target must all agree, and the branch-target proof below still
+            // requires only usage/init pairs between branch and flag store.
+            if (c.Mnemonic == Mnemonic.Movzx && c.MemorySize == MemorySize.UInt8
+                && c.Op0Kind == OpKind.Register && c.Op1Kind == OpKind.Memory
+                && DirectGlobalAddr(c) is var loadFlag and not 0
+                && Instructions[i + 1] is { Mnemonic: Mnemonic.Test, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register } test
+                && test.Op0Register.GetFullRegister() == c.Op0Register.GetFullRegister()
+                && test.Op1Register.GetFullRegister() == c.Op0Register.GetFullRegister())
+            {
+                var loadBrIndex = FindBranchAfterCmp(i + 1, loadFlag);
+                Diagnostics.ShapeCounters.Hit(
+                    $"init-guard-loadtest:branch{(loadBrIndex >= 0 ? Instructions[loadBrIndex].Mnemonic.ToString() : "none")}");
+                if (loadBrIndex >= 0 && TryElideMetadataGuardToBranchTarget(reg, i, loadBrIndex, loadFlag))
+                {
+                    Elided.Add(i + 1);
+                    ElidedGuards++;
+                }
+                continue;
+            }
+            if (c.Mnemonic == Mnemonic.Movzx && c.MemorySize == MemorySize.UInt8
+                && c.Op0Kind == OpKind.Register && c.Op1Kind == OpKind.Memory
+                && DirectGlobalAddr(c) != 0)
+                Diagnostics.ShapeCounters.Hit(
+                    $"init-guard-loadtest-decline:next={Instructions[i + 1].Mnemonic}"
+                    + $":next2={(i + 2 < Instructions.Count ? Instructions[i + 2].Mnemonic.ToString() : "end")}");
             if (c.Mnemonic != Mnemonic.Cmp || c.MemorySize != MemorySize.UInt8 || c.Op0Kind != OpKind.Memory)
                 continue;
             var flag = DirectGlobalAddr(c);
@@ -259,6 +288,68 @@ public sealed class BlockGraph
                 ElidedGuards++;
                 break;
             }
+        }
+    }
+
+    /// <summary>
+    /// Ceiling instrument for init-flag stores the guard elision did not claim:
+    /// a byte store of 1 to a direct global, classified by whether a compare/test
+    /// of the same cell, a conditional branch, a metadata-usage lea and an init
+    /// call appear in the preceding window. Generic shapes only; a store is
+    /// elidable only when the guard proof (same flag tested, init helper called)
+    /// is complete, so this sizes which proof element is missing.
+    /// </summary>
+    private void CountInitFlagStores(Il2CppRegistration reg)
+    {
+        if (!Diagnostics.ShapeCounters.Enabled) return;
+        for (var i = 0; i < Instructions.Count; i++)
+        {
+            if (Elided.Contains(i)) continue;
+            var s = Instructions[i];
+            if (s.Mnemonic != Mnemonic.Mov || s.Op0Kind != OpKind.Memory
+                || s.MemorySize != MemorySize.UInt8 || s.Op1Kind != OpKind.Immediate8 || s.Immediate8 != 1)
+                continue;
+            var flag = DirectGlobalAddr(s);
+            if (flag == 0) continue;
+            var test = "none";
+            var branch = "none";
+            var branchIndex = -1;
+            var loadForm = "none";
+            var initCall = false;
+            var usageLea = false;
+            var managedCall = false;
+            for (var j = i - 1; j >= 0 && j >= i - 256; j--)
+            {
+                var x = Instructions[j];
+                if (DirectGlobalAddr(x) == flag && x.Op0Kind == OpKind.Memory
+                    && x.Mnemonic is Mnemonic.Cmp or Mnemonic.Test)
+                    test = x.Mnemonic == Mnemonic.Cmp
+                        ? x.Op1Kind == OpKind.Register ? "cmp-reg" : "cmp-imm" : "test";
+                if (DirectGlobalAddr(x) == flag && x.Op1Kind == OpKind.Memory
+                    && x.Mnemonic is Mnemonic.Movzx or Mnemonic.Mov)
+                    loadForm = x.Mnemonic.ToString();
+                if (branch == "none" && x.FlowControl == FlowControl.ConditionalBranch)
+                {
+                    branch = x.Mnemonic.ToString();
+                    branchIndex = j;
+                }
+                if (x.FlowControl == FlowControl.Call)
+                {
+                    if (CallKind(x) == Runtime.RuntimeHelperKind.MetadataInit) initCall = true;
+                    else if (x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+                             && _isManagedCall(x.NearBranchTarget)) managedCall = true;
+                }
+                if (x.Mnemonic == Mnemonic.Lea && reg.MetadataUsages.ContainsKey(DirectGlobalAddr(x)))
+                    usageLea = true;
+            }
+            var targetRelation = "none";
+            if (branchIndex >= 0 && _indexOfVa.TryGetValue(Instructions[branchIndex].NearBranchTarget, out var target))
+                targetRelation = target == i + 1 ? "store+1" : target > i + 1 ? "after-store" : target == i ? "at-store" : "before-store";
+            Diagnostics.ShapeCounters.Hit(
+                $"init-flag-store:test={test}:load={loadForm}:branch={branch}:target={targetRelation}"
+                + $":dist{(branchIndex < 0 ? "none" : i - branchIndex <= 16 ? "near" : i - branchIndex <= 64 ? "mid" : "far")}"
+                + $":initcall{(initCall ? "yes" : "no")}"
+                + $":usagelea{(usageLea ? "yes" : "no")}:managedcall{(managedCall ? "yes" : "no")}");
         }
     }
 
@@ -326,6 +417,7 @@ public sealed class BlockGraph
             return false;
 
         var pairs = 0;
+        var keep = new List<int>();
         var i = brIndex + 1;
         while (i < end - 1)
         {
@@ -335,17 +427,40 @@ public sealed class BlockGraph
                 continue;
             }
             var load = Instructions[i];
+            // A load of the just-initialized usage cell into a register is
+            // the value the guarded path exists to produce: keep the load
+            // unconditional (the cell is initialized on every path once the
+            // guard is elided) and elide only guard, init pairs and store.
+            if (load.Mnemonic == Mnemonic.Mov && load.Op0Kind == OpKind.Register
+                && load.Op1Kind == OpKind.Memory && load.IsIPRelativeMemoryOperand
+                && reg.MetadataUsages.ContainsKey(DirectGlobalAddr(load)))
+            {
+                keep.Add(i);
+                i++;
+                continue;
+            }
             if (i + 1 >= end - 1 || load.Mnemonic != Mnemonic.Lea || load.Op0Kind != OpKind.Register
                 || load.Op0Register != ArgumentLocations.FirstIntRegister || !reg.MetadataUsages.ContainsKey(DirectGlobalAddr(load))
                 || CallKind(Instructions[i + 1]) != Runtime.RuntimeHelperKind.MetadataInit)
+            {
+                Diagnostics.ShapeCounters.Hit(
+                    $"init-guard-decline:at={load.Mnemonic}:next={(i + 1 < end - 1 ? Instructions[i + 1].Mnemonic.ToString() : "store")}"
+                    + $":pairs{pairs}:span{end - brIndex}");
+                var ga = DirectGlobalAddr(load);
+                Diagnostics.ShapeCounters.Hit(
+                    $"init-guard-decline-detail:at={load.Mnemonic}:op0={load.Op0Kind}:op1={load.Op1Kind}"
+                    + $":size{load.MemorySize}:global={(ga == 0 ? "none" : ga == flag ? "flag" : reg.MetadataUsages.ContainsKey(ga) ? "usage" : "other")}"
+                    + $":iprel{(load.IsIPRelativeMemoryOperand ? "yes" : "no")}");
                 return false;
+            }
             pairs++;
             i += 2;
         }
         if (pairs == 0) return false;
         Elided.Add(start);
         Elided.Add(brIndex);
-        for (var k = brIndex + 1; k < end; k++) Elided.Add(k);
+        for (var k = brIndex + 1; k < end; k++)
+            if (!keep.Contains(k)) Elided.Add(k);
         return true;
     }
 

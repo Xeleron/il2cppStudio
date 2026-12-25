@@ -65,6 +65,24 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                 regs.Set(reg, result);
                 return true;
             }
+            case Mnemonic.Popcnt or Mnemonic.Lzcnt or Mnemonic.Tzcnt
+                when ins.Op0Kind == OpKind.Register && ins.Op0Register.GetSize() is 4 or 8:
+            {
+                // Exact bit-count semantics, zero input included: the managed
+                // API returns the operand width for leading/trailing counts
+                // of zero, matching the instruction definition.
+                var wide = ins.Op0Register.GetSize() == 8;
+                var operandType = wide ? f.UInt64 : f.UInt32;
+                var bitName = ins.Mnemonic switch
+                {
+                    Mnemonic.Popcnt => "PopCount",
+                    Mnemonic.Lzcnt => "LeadingZeroCount",
+                    _ => "TrailingZeroCount",
+                };
+                writer.Write(ctx, ins,
+                    new BitOperationExpr(bitName, operandType, f.Int32, ops.Read(ins, 1)));
+                return true;
+            }
             case Mnemonic.Idiv or Mnemonic.Div:
                 return TryDivide(ins);
             case Mnemonic.Unpcklps when ins.Op0Kind == OpKind.Register:
@@ -491,7 +509,15 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
         };
         if (resolved is not null) return resolved;
         if (allowNativeFallback && !e.IsMarker)
+        {
+            Diagnostics.ShapeCounters.Hit(
+                $"lane-decline:lane{lane}:expr={e.GetType().Name}/{e.Kind}:type={mem.TypeCategory(e.Type)}");
+            var origin = e is LocalExpr local ? regs.GetSpillOrigin(local.Local) : null;
+            Diagnostics.ShapeCounters.Hit(
+                $"lane-decline-origin:lane{lane}:expr={e.GetType().Name}"
+                + $":origin={origin?.GetType().Name ?? "none"}/{origin?.Kind}:origintype={mem.TypeCategory(origin?.Type)}");
             return lane == 0 ? e : new NativeExpr($"{e.Describe()}[{lane}]", ValueKind.R4);
+        }
         return null;
     }
 

@@ -561,13 +561,24 @@ public sealed class PeBinaryImage : IBinaryImage
                 Diagnostics.ShapeCounters.Hit("eh-stage:no-handler-entry");
                 return null;
             }
-            var parsed = X64ExceptionInfoParser.TryParse(ReadRva, dataRva);
+            // Handler data's first dword is the FuncInfo RVA (classic or
+            // compressed layout); structured-exception scope tables store a
+            // small count there instead and decline inside the parser.
+            var parsed = X64ExceptionInfoParser.TryParseLanguageData(ReadRva, dataRva, beginRva);
             if (parsed is null && Diagnostics.ShapeCounters.Enabled
-                && ReadRva(dataRva, 4) is { } magicBytes)
+                && ReadRva(dataRva, 4) is { } firstBytes)
             {
-                var magic = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(magicBytes);
+                var first = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(firstBytes);
                 Diagnostics.ShapeCounters.Hit(
-                    $"eh-stage:parse-decline:magic{(magic & 0x1FFFFFFF) switch { 0x19930522 => "classic-flags", 0x19930523 => "newer", _ => "other" }}");
+                    $"eh-stage:parse-decline:{(first < 0x100 ? "scope-table" : "funcinfo-invalid")}");
+                var atFirst = first >= 0x100 ? ReadRva(first, 4) : null;
+                var atClass = atFirst is null ? "unmapped"
+                    : System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(atFirst) is var magic
+                        && (magic & 0x1FFFFFFF) is 0x19930520 or 0x19930521 or 0x19930522 ? "classic"
+                    : atFirst[0] is 0x38 or 0x68 or 0x60 or 0x48 or 0x39 or 0x28 or 0x18 or 0x08 ? "compressed"
+                    : "other";
+                Diagnostics.ShapeCounters.Hit(
+                    $"eh-decline-detail:direct-byte{firstBytes[0]:X2}:at-first={atClass}");
             }
             Diagnostics.ShapeCounters.Hit(parsed is null ? "eh-stage:parse-decline" : "eh-stage:parsed");
             return parsed;

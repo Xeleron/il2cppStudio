@@ -1342,7 +1342,11 @@ internal static class InlineWriteBarrier
         Register register, int depth,
         Dictionary<(NativeBlock, int, Register), AddressForm?> cache)
     {
-        if (depth > 2 || register is Register.RSP or Register.RBP) return null;
+        if (depth > 5 || register is Register.RSP or Register.RBP)
+        {
+            ShapeCounters.Hit($"barrier-definition-failure:{(depth > 5 ? "depth" : "frame-register")}");
+            return null;
+        }
         var cacheKey = (block, limit, register);
         if (cache.TryGetValue(cacheKey, out var cached)) return cached;
         cache[cacheKey] = null;
@@ -1354,7 +1358,11 @@ internal static class InlineWriteBarrier
             var ins = graph.Instructions[i];
             if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
             {
-                if (VolatileScratch(register) || register == Register.RAX) break;
+                if (VolatileScratch(register) || register == Register.RAX)
+                {
+                    ShapeCounters.Hit("barrier-definition-failure:call-clobber");
+                    break;
+                }
                 continue;
             }
             if (!WritesRegister(factory, ins, register)) continue;
@@ -1362,14 +1370,35 @@ internal static class InlineWriteBarrier
             cache[cacheKey] = result;
             return result;
         }
-        if (block.Predecessors.Count == 0 || depth >= 2) return null;
+        if (block.Predecessors.Count == 0 || depth >= 5)
+        {
+            ShapeCounters.Hit(
+                $"barrier-definition-failure:{(depth >= 5 ? "depth" : "no-definition")}");
+            return null;
+        }
         AddressForm? agreed = null;
         foreach (var predecessor in block.Predecessors)
         {
             var form = ResolveRegisterForm(graph, predecessor, predecessor.End, register, depth + 1, cache);
-            if (form is null) return null;
+            if (form is null)
+            {
+                ShapeCounters.Hit("barrier-definition-failure:predecessor-missing");
+                ShapeCounters.Hit(
+                    $"barrier-predecessor:missing:preds{Math.Min(block.Predecessors.Count, 6)}"
+                    + $":agreed={(agreed is null ? "none" : agreed.Coefficients.Count == 0 ? "const" : "affine")}"
+                    + $":depth{depth}");
+                return null;
+            }
             if (agreed is null) agreed = form;
-            else if (agreed.Key() != form.Key()) return null;
+            else if (agreed.Key() != form.Key())
+            {
+                ShapeCounters.Hit("barrier-definition-failure:predecessor-disagree");
+                ShapeCounters.Hit(
+                    $"barrier-predecessor:disagree:preds{Math.Min(block.Predecessors.Count, 6)}"
+                    + $":dispdelta{(agreed.Displacement == form.Displacement ? "same" : "diff")}"
+                    + $":coeffs{agreed.Coefficients.Count}/{form.Coefficients.Count}:depth{depth}");
+                return null;
+            }
         }
         cache[cacheKey] = agreed;
         return agreed;
@@ -1381,7 +1410,13 @@ internal static class InlineWriteBarrier
     {
         if (ins.Op0Kind != OpKind.Register || ins.Op0Register.GetFullRegister() != register
             || !ins.Op0Register.IsGPR64())
+        {
+            ShapeCounters.Hit($"barrier-definition-failure:non-register-write:{ins.Mnemonic}");
             return null;
+        }
+        if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory
+            && ins.MemoryBase is Register.RSP or Register.RBP)
+            ShapeCounters.Hit("barrier-definition-failure:stack-slot-load");
         AddressForm FormOf(Register source) =>
             ResolveRegisterForm(graph, block, index, source.GetFullRegister(), depth + 1, cache)
             ?? AddressForm.RegisterValue(source);
@@ -1453,6 +1488,7 @@ internal static class InlineWriteBarrier
                 return form;
             }
             default:
+                ShapeCounters.Hit($"barrier-definition-failure:unknown-definition:{ins.Mnemonic}");
                 return null;
         }
     }
@@ -1656,6 +1692,10 @@ internal static class InlineWriteBarrier
                     var bitCoeffs = string.Join(",", bitForm.Coefficients.Values.OrderBy(v => v));
                     var storeCoeffs = string.Join(",", storeForm.Coefficients.Values.OrderBy(v => v));
                     ShapeCounters.Hit($"write-barrier-generic-mismatch-shape:setup={string.Join("-", setupSequence)}:bitcoeff={bitCoeffs}:storecoeff={storeCoeffs}:bitdisp={bitForm.Displacement}:storedisp={storeForm.Displacement}");
+                    static string KeyKind(string key) => key.StartsWith("load[", StringComparison.Ordinal)
+                        ? key.Contains("RSP") || key.Contains("RBP") ? "slot-load" : "load"
+                        : "reg";
+                    ShapeCounters.Hit($"write-barrier-generic-mismatch-keys:bit={string.Join(",", bitForm.Coefficients.Keys.Select(KeyKind).Order())}:store={string.Join(",", storeForm.Coefficients.Keys.Select(KeyKind).Order())}");
                 }
                 cursor = saved;
                 return false;

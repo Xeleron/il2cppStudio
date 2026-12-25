@@ -156,6 +156,37 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             var dispDetail = disp is >= -0x80 and <= 0x400 ? disp.ToString("X") : disp < 0 ? "neg-large" : "large";
             ShapeCounters.Hit($"deref-decline-detail:{baseDetail}:disp{dispDetail}:size{size}:idx{(index is null ? "no" : "yes")}"
                 + $":mnemonic={ins.Mnemonic}");
+            if (baseExpr is LocalExpr derefLocal)
+            {
+                var origin = regs.GetSpillOrigin(derefLocal.Local);
+                ShapeCounters.Hit($"deref-decline-origin:{origin?.GetType().Name ?? "none"}"
+                    + $":prov={regs.GetLocalProvenance(derefLocal.Local).Kind}:disp{dispDetail}:size{size}");
+                if (origin is BinaryExpr binary)
+                    ShapeCounters.Hit($"deref-decline-binary:{binary.Op.Code}:{binary.Left.GetType().Name}/{binary.Left.Kind}+{binary.Right.GetType().Name}/{binary.Right.Kind}:disp{dispDetail}:size{size}");
+                // Constraint-provenance ceiling: producer provenance crossed
+                // with the consuming instruction, so a typed-provenance slice
+                // targets the consumer shapes that actually block recovery
+                // (compare vs load vs store) instead of site counts alone.
+                var consumer = ins.Mnemonic switch
+                {
+                    Mnemonic.Cmp or Mnemonic.Test => "compare",
+                    Mnemonic.Mov or Mnemonic.Movsxd or Mnemonic.Movzx => "load",
+                    _ => "other",
+                };
+                ShapeCounters.Hit(
+                    $"deref-consumer:prov={regs.GetLocalProvenance(derefLocal.Local).Kind}"
+                    + $":origin={origin?.GetType().Name ?? "none"}:consumer={consumer}"
+                    + $":disp{(disp == 0 ? "0" : disp is > 0 and <= 0x40 ? "small" : "other")}:size{size}");
+                // Constraint-provenance slice: what type evidence the base
+                // carries (declared local type, spill origin type) crossed with
+                // the consumer, so a producer+consumer proof targets the slice
+                // where both sides already agree on a category.
+                ShapeCounters.Hit(
+                    $"deref-constraint:localtype={mem.TypeCategory(derefLocal.Local.VariableType)}"
+                    + $":origintype={mem.TypeCategory(origin?.Type)}"
+                    + $":prov={regs.GetLocalProvenance(derefLocal.Local).Kind}:consumer={consumer}"
+                    + $":disp{(disp == 0 ? "0" : disp is > 0 and <= 0x80 ? disp.ToString("X") : "other")}:size{size}");
+            }
         }
         return loaded
                ?? TryPointerLoad(baseExpr, index, ins.MemoryIndexScale, disp, size, floatMemKind)

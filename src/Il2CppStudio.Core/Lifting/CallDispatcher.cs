@@ -714,6 +714,42 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             var markerKind = targetExpr is MarkerExpr tm
                 ? $"{tm.Marker}:base={tm.Base?.GetType().Name ?? "null"}/{tm.Base?.Kind}" : "-";
             Diagnostics.ShapeCounters.Hit($"dispatch-decline:register:expr={targetExpr.GetType().Name}/{targetExpr.Kind}:marker={markerKind}:field={fieldCategory}:rcx={rcx?.GetType().Name ?? "null"}/{rcx?.Kind}:provenance={prov}:origin={origin}");
+            if (targetExpr is MarkerExpr { Marker: MarkerKind.Klass } klassTarget)
+            {
+                var td = klassTarget.Index;
+                var typeKind = (uint)td < (uint)sym.Metadata.TypeDefinitions.Length
+                    ? sym.Metadata.TypeDefinitions[td].IsValueType ? "struct"
+                        : sym.Metadata.TypeDefinitions[td].IsInterface ? "interface" : "class"
+                    : "unknown";
+                var baseKind = klassTarget.Base?.Type is { } baseType
+                    ? emitter.Mem.TypeDefOf(baseType) == td ? "exact" : "other" : "untyped";
+                Diagnostics.ShapeCounters.Hit(
+                    $"dispatch-decline-klass:type={typeKind}:base={baseKind}:rcx={rcx?.GetType().Name ?? "null"}");
+                // Slot-proof ceiling: the call target is a klass marker, so the
+                // vtable/interface slot displacement was lost before the call.
+                // Record what receiver evidence survives (stack address =
+                // constrained value-type receiver candidate) and whether the
+                // klass base is the receiver itself.
+                Diagnostics.ShapeCounters.Hit(
+                    $"dispatch-slot-evidence:type={typeKind}:base={baseKind}"
+                    + $":receiver={(rcx is StackAddrPlaceholder ? "stack-address" : rcx?.GetType().Name ?? "null")}"
+                    + $":klass-base={(klassTarget.Base is null ? "none" : klassTarget.Base.GetType().Name)}"
+                    + $":slot=missing");
+                // What else survives in the argument registers: a marker or a
+                // small constant there is the slot/interface evidence a proof
+                // could consume; anything else means the displacement is gone.
+                string ArgShape(Register r) => regs.Get(r) switch
+                {
+                    null => "null",
+                    MarkerExpr m => $"marker:{m.Marker}",
+                    ConstExpr c => c.Value is >= 0 and <= 64 ? $"const{c.Value}" : "const-large",
+                    StackAddrPlaceholder => "stack-address",
+                    var e => e.GetType().Name,
+                };
+                Diagnostics.ShapeCounters.Hit(
+                    $"dispatch-slot-args:type={typeKind}:rcx={ArgShape(Register.RCX)}"
+                    + $":rdx={ArgShape(Register.RDX)}:r8={ArgShape(Register.R8)}:r9={ArgShape(Register.R9)}");
+            }
             Report(DiagnosticCodes.UnresolvedVTableCall, $"Indirect call through register {ins.Op0Register}.", ins.IP);
         }
 

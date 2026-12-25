@@ -24,6 +24,22 @@ public sealed class EmitContext(CilInstructionCollection il, ModuleDefinition mo
     /// <summary>Per-method allocated-bytes budget; 0 disables. See LifterDriver.LiftBudgetBytes.</summary>
     public long BudgetBytes { get; set; }
 
+    /// <summary>Allocates a fresh local in the method being lifted, when the lifter provides one.</summary>
+    public Func<TypeSignature, CilLocalVariable>? NewLocal { get; set; }
+
+    /// <summary>
+    /// Emits a proven single-field struct value construction for a primitive
+    /// value, when the memory resolver can prove the field covers the whole
+    /// struct. Returns false (emitting nothing) otherwise.
+    /// </summary>
+    public Func<EmitContext, Expr, TypeSignature, bool>? TryEmitSingleFieldStruct { get; set; }
+
+    /// <summary>
+    /// Emits the sole field of a single-field struct value flowing into a
+    /// primitive slot of the same size, when proven. False emits nothing.
+    /// </summary>
+    public Func<EmitContext, Expr, TypeSignature, bool>? TryEmitStructFieldValue { get; set; }
+
     /// <summary>Decline visibly when expression blowup exceeds the per-method budget.</summary>
     public void CheckBudget()
     {
@@ -233,6 +249,29 @@ public abstract class Expr
                 ctx.IL.Add(CilOpCodes.Unbox_Any, TypeToken(target));
             return;
         }
+        // An all-zero primitive flowing into a struct slot is default(T):
+        // every byte is proven zero, so initobj on a fresh local is exact.
+        if (isZero && tk == ValueKind.Struct && target is not ByReferenceTypeSignature
+            && ctx.NewLocal is { } newLocal)
+        {
+            var temp = newLocal(target);
+            ctx.IL.Add(CilOpCodes.Ldloca, temp);
+            ctx.IL.Add(CilOpCodes.Initobj, TypeToken(target));
+            ctx.IL.Add(CilOpCodes.Ldloc, temp);
+            return;
+        }
+        // A primitive flowing into a single-field struct slot whose one field
+        // covers the whole value constructs that struct exactly.
+        if (tk == ValueKind.Struct && sk is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8
+            && target is not ByReferenceTypeSignature
+            && ctx.TryEmitSingleFieldStruct?.Invoke(ctx, e, target) == true)
+            return;
+        // A single-field struct flowing into a primitive slot of the same size
+        // is exactly its sole field's value.
+        if (sk == ValueKind.Struct && tk is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8
+            or ValueKind.Native
+            && ctx.TryEmitStructFieldValue?.Invoke(ctx, e, target) == true)
+            return;
         if (!numeric && IsBitMove(sk, tk))
         {
             // x86 moves floats through GPRs/immediates as raw bits (mov [mem], 41F00000h == 30f); only cvt* converts.
@@ -304,6 +343,28 @@ public abstract class Expr
         var il = ctx.IL;
         var src = sourceType is ByReferenceTypeSignature sbr ? sbr.BaseType : sourceType;
         var reinterpTarget = target is ByReferenceTypeSignature brt ? brt.BaseType : target;
+        // Reinterpret ceiling by generic conversion shape: which kind pair and
+        // type categories still need the placeholder, so a proof slice (exact
+        // cast, unbox, enum backing) targets a measured form.
+        if ((from == ValueKind.Struct && to == ValueKind.Struct && src is not null
+                && !SignatureComparer.Default.Equals(src, reinterpTarget))
+            || (from != to && (to is ValueKind.Ref or ValueKind.Struct
+                || from is ValueKind.Ref or ValueKind.Struct)))
+        {
+            static string Category(TypeSignature? t) => t switch
+            {
+                null => "untyped",
+                GenericParameterSignature => "typeparam",
+                SzArrayTypeSignature => "array",
+                _ when t.ElementType is E.Boolean or E.Char or E.I1 or E.U1 or E.I2 or E.U2
+                    or E.I4 or E.U4 or E.I8 or E.U8 or E.R4 or E.R8 => "primitive",
+                _ when t.IsValueType => "struct",
+                _ => t.ElementType.ToString(),
+            };
+            Diagnostics.ShapeCounters.Hit(
+                $"convert-reinterpret:from={from}:to={to}:src={Category(src)}:target={Category(reinterpTarget)}"
+                + $":same={(src is not null && SignatureComparer.Default.Equals(src, reinterpTarget) ? "yes" : "no")}");
+        }
         if (from == ValueKind.Struct && to == ValueKind.Struct)
         {
             if (src is not null && !SignatureComparer.Default.Equals(src, reinterpTarget))

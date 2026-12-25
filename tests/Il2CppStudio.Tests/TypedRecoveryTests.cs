@@ -110,6 +110,32 @@ public sealed class TypedRecoveryTests
         Assert.DoesNotContain(2, graph.Elided);
     }
 
+    // movzx eax, byte [flag] / test eax,eax / jne end / lea rcx,[usage] /
+    // call init / mov rax,[usage] / mov byte [flag],1 / end: ret
+    private const string LoadTestGuard =
+        "0FB605F900000085C0751A488D0DFE000000E8E9010000488B05F2000000C605DB00000001C3";
+
+    [Fact]
+    public void MetadataGuard_LoadTestForm_ElidesAndKeepsUsageLoad()
+    {
+        var graph = GuardGraphWin64(LoadTestGuard);
+        Assert.Equal(1, graph.ElidedGuards);
+        // The usage load (index 5) is the value the guarded path produces and
+        // must survive; guard, test, branch, init pair and flag store elide.
+        Assert.DoesNotContain(5, graph.Elided);
+        Assert.Contains(0, graph.Elided);
+        Assert.Contains(1, graph.Elided);
+        Assert.Contains(6, graph.Elided);
+    }
+
+    [Fact]
+    public void MetadataGuard_LoadTestRegisterMismatch_Declines()
+    {
+        // test ebx,ebx does not test the loaded flag value.
+        var graph = GuardGraphWin64(LoadTestGuard.Replace("85C0", "85DB"));
+        Assert.Equal(0, graph.ElidedGuards);
+    }
+
     [Fact]
     public void MetadataGuard_InterleavedFlagLoad_Declines()
     {

@@ -229,6 +229,9 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 RecoverStructMemory = abi is NativeAbi.Win64 or NativeAbi.SysV && !isIteratorMoveNext,
                 CurrentMethodIndex = methodIndex,
             };
+            ctx.NewLocal = regs.NewLocal;
+            ctx.TryEmitSingleFieldStruct = mem.TryEmitSingleFieldStructValue;
+            ctx.TryEmitStructFieldValue = mem.TryEmitStructFieldValue;
             var ops = new OperandReader(regs, slots, mem, sym, f)
             {
                 InternalCallCache = icallScan?.CacheGlobals,

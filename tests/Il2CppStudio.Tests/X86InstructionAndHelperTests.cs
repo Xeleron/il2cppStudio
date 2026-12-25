@@ -684,6 +684,25 @@ public sealed class X86InstructionAndHelperTests
     }
 
     [Fact]
+    public void ScalarIdioms_LiftsBitCountInstructions()
+    {
+        var h = new MiniX86Harness();
+        h.Regs.Set(Register.ECX, new NativeExpr("bits", ValueKind.I4));
+        foreach (var (bytes, expected) in new[]
+        {
+            (new byte[] { 0xF3, 0x0F, 0xB8, 0xC1 }, "PopCount"),
+            (new byte[] { 0xF3, 0x0F, 0xBD, 0xC1 }, "LeadingZeroCount"),
+            (new byte[] { 0xF3, 0x0F, 0xBC, 0xC1 }, "TrailingZeroCount"),
+        })
+        {
+            var ins = Decode32(bytes)[0];
+            Assert.True(h.Translators.Translate(h.Ctx, ins));
+            var call = Assert.IsType<BitOperationExpr>(h.Regs.Get(Register.EAX));
+            Assert.Equal(expected, call.Name);
+        }
+    }
+
+    [Fact]
     public void ScalarIdioms_LiftsRoundsd_Movsldup_Haddps_Addps_Mulps()
     {
         var h = new MiniX86Harness();

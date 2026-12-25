@@ -236,6 +236,23 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
 
     private void EmitNativeStore(EmitContext ctx, in Instruction ins, Expr value)
     {
+        // Store-decline ceiling by generic shape: base expression/provenance,
+        // displacement bucket, access size, and stored value kind.
+        var baseExpr = ins.MemoryBase == Register.None ? null : regs.Get(ins.MemoryBase);
+        var disp = unchecked((long)ins.MemoryDisplacement64);
+        Diagnostics.ShapeCounters.Hit(
+            $"store-decline:base={baseExpr?.GetType().Name ?? "none"}/{baseExpr?.Kind}"
+            + $":prov={(baseExpr is LocalExpr local ? regs.GetLocalProvenance(local.Local).Kind.ToString() : "-")}"
+            + $":disp{(disp == 0 ? "0" : disp is > 0 and <= 0x40 ? "small" : disp < 0 ? "neg" : "other")}"
+            + $":size{Math.Max(1, ins.MemorySize.GetSize())}:value={value.GetType().Name}/{value.Kind}"
+            + $":idx{(ins.MemoryIndex == Register.None ? "no" : "yes")}"
+            + $":iprel{(ins.IsIPRelativeMemoryOperand ? "yes" : "no")}");
+        Diagnostics.ShapeCounters.Hit(
+            $"store-decline-type:base={(mem is null ? "untyped" : mem.TypeCategory(baseExpr?.Type))}"
+            + $":disp{(disp == 0 ? "0" : disp is > 0 and <= 0x80 ? disp.ToString("X") : "other")}"
+            + $":size{Math.Max(1, ins.MemorySize.GetSize())}"
+            + $":value={(value is ConstExpr { Value: 0 } ? "zero" : value is ConstExpr ? "const" : value.GetType().Name)}"
+            + $":iprel{(ins.IsIPRelativeMemoryOperand ? "yes" : "no")}");
         Fallbacks++;
         ctx.IL.Add(CilOpCodes.Ldstr, $"{ins} ; value = {value.Describe()}");
         ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);

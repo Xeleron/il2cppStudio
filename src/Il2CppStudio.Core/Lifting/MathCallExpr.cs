@@ -40,3 +40,27 @@ public sealed class MathCallExpr(string name, TypeSignature type, params Expr[] 
         ctx.IL.Add(CilOpCodes.Call, new MemberReference(math, name, plainSig));
     }
 }
+
+/// <summary>
+/// Call to System.Numerics.BitOperations reconstructed from a bit-count
+/// instruction. The instruction and the API agree exactly, including the
+/// zero-input result (operand width for leading/trailing zero count).
+/// </summary>
+public sealed class BitOperationExpr(string name, TypeSignature operandType, TypeSignature resultType, Expr operand) : Expr
+{
+    public string Name => name;
+    public Expr Operand => operand;
+    public override TypeSignature Type => resultType;
+    public override ValueKind Kind => ValueKind.I4;
+    public override string Describe() => $"BitOperations.{name}(…)";
+
+    public override void Emit(EmitContext ctx)
+    {
+        EmitAs(ctx, operand, operandType, numeric: true);
+        var module = ctx.Module;
+        var type = new TypeReference(module, module.CorLibTypeFactory.CorLibScope,
+            "System.Numerics", "BitOperations");
+        var sig = MethodSignature.CreateStatic(module.CorLibTypeFactory.Int32, [operandType]);
+        ctx.IL.Add(CilOpCodes.Call, new MemberReference(type, name, sig));
+    }
+}
