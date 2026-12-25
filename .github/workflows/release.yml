@@ -1,7 +1,12 @@
 name: Release
 
+# Versioned releases from v* tags / manual dispatch, plus a single rolling
+# pre-release overwritten on every successful push to main/master (no cron;
+# a failed build leaves the previous pre-release untouched). Portable
+# self-contained CLI + GUI archives only, no installer.
 on:
   push:
+    branches: [main, master]
     tags:
       - 'v*'
   workflow_dispatch:
@@ -28,10 +33,11 @@ env:
 jobs:
   prepare:
     name: Prepare release metadata
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      rolling: ${{ steps.meta.outputs.rolling }}
 
     steps:
       - name: Checkout
@@ -47,7 +53,12 @@ jobs:
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if ($env:EVENT_NAME -eq 'push') {
+          $rolling = $false
+          if ($env:EVENT_NAME -eq 'push' -and $env:REF_NAME -in @('main', 'master')) {
+            $tag = 'pre-release'
+            $prerelease = $true
+            $rolling = $true
+          } elseif ($env:EVENT_NAME -eq 'push') {
             $tag = $env:REF_NAME
             $prerelease = $tag.Contains('-')
           } else {
@@ -70,6 +81,7 @@ jobs:
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "prerelease=$($prerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "rolling=$($rolling.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Release tag=$tag prerelease=$prerelease"
 
   build:
@@ -81,22 +93,13 @@ jobs:
       matrix:
         include:
           - rid: win-x64
-            os: windows-latest
-            archive: zip
-          - rid: win-arm64
-            os: windows-latest
+            os: windows-2022
             archive: zip
           - rid: linux-x64
-            os: ubuntu-latest
-            archive: tar.gz
-          - rid: linux-arm64
-            os: ubuntu-latest
+            os: ubuntu-24.04
             archive: tar.gz
           - rid: osx-arm64
-            os: macos-15
-            archive: tar.gz
-          - rid: osx-x64
-            os: macos-15
+            os: macos-26
             archive: tar.gz
 
     steps:
@@ -107,6 +110,30 @@ jobs:
         uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('Directory.Packages.props', '**/*.csproj', 'global.json') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      # Release gate: full tests + census/compile/determinism must pass on
+      # every platform before anything is published.
+      - name: Build and run tests
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj -c Release --nologo
+          dotnet tests/Il2CppStudio.Tests/bin/Release/net11.0/Il2CppStudio.Tests.dll -noColor -xml test-results.xml
+
+      - name: Census gate
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet src/Il2CppStudio.Cli/bin/Release/net11.0/il2cppstudio.dll census-gate | tee census-gate-1.log
+          dotnet src/Il2CppStudio.Cli/bin/Release/net11.0/il2cppstudio.dll census-gate > census-gate-2.log
+          diff census-gate-1.log census-gate-2.log
 
       - name: Publish portable CLI (${{ matrix.rid }})
         shell: pwsh
@@ -190,7 +217,7 @@ jobs:
   build-android:
     name: Build Android APK (android-arm64)
     needs: prepare
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
@@ -306,8 +333,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [prepare, build, build-android]
-    if: github.repository == 'ningengit/il2cppStudio'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
 
@@ -325,7 +351,25 @@ jobs:
           LC_ALL=C sha256sum *.zip *.tar.gz *.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Overwrite rolling pre-release
+        if: needs.prepare.outputs.rolling == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          notes="Rolling pre-release from commit ${{ github.sha }} built $(date -u +%Y-%m-%dT%H:%M:%SZ). Portable self-contained CLI + GUI archives, unsigned. Verify downloads against SHA256SUMS.txt."
+          if gh release view pre-release --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload pre-release --repo "${{ github.repository }}" --clobber *.zip *.tar.gz *.apk SHA256SUMS.txt
+            gh release edit pre-release --repo "${{ github.repository }}" --title "Pre-release" --notes "$notes" --prerelease
+            gh api --method PATCH "repos/${{ github.repository }}/git/refs/tags/pre-release" -f sha="${{ github.sha }}" -F force=true >/dev/null
+          else
+            gh release create pre-release --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "Pre-release" --notes "$notes" --prerelease *.zip *.tar.gz *.apk SHA256SUMS.txt
+          fi
+
       - name: Publish release
+        if: needs.prepare.outputs.rolling != 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
@@ -335,5 +379,4 @@ jobs:
           files: |
             release-assets/*.zip
             release-assets/*.tar.gz
-            release-assets/*.apk
             release-assets/SHA256SUMS.txt

@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
 concurrency:
@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-2022, ubuntu-24.04, macos-26]  # win-x64, linux-x64, macos-arm64 (pinned for reproducibility)
 
     steps:
       - name: Checkout
@@ -36,6 +36,13 @@ jobs:
         uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('Directory.Packages.props', '**/*.csproj', 'global.json') }}
+          restore-keys: nuget-${{ runner.os }}-
 
       - name: Show .NET info
         run: dotnet --info
@@ -68,5 +75,43 @@ jobs:
             throw "Analyzer gate failed: expected 0 IL2xxx/IL3xxx/NU* warnings."
           }
 
+      - name: Check GUI AOT / Trim / Single-File analyzers
+        shell: pwsh
+        run: |
+          $output = dotnet build src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release --no-restore `
+            -p:EnableAotAnalyzer=true `
+            -p:EnableTrimAnalyzer=true `
+            -p:EnableSingleFileAnalyzer=true 2>&1
+          $exit = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host $_ }
+          if ($exit -ne 0) {
+            throw "GUI analyzer build failed with exit code $exit"
+          }
+          $warnings = @($output | Select-String -Pattern 'warning (IL[23]\d{3}|NU\d{4}):')
+          if ($warnings.Count -gt 0) {
+            Write-Host "Found $($warnings.Count) AOT/Trim/NuGet warning(s):"
+            $warnings | ForEach-Object { Write-Host $_.Line }
+            throw "GUI analyzer gate failed: expected 0 IL2xxx/IL3xxx/NU* warnings."
+          }
+
       - name: Run Tests
-        run: dotnet tests/Il2CppStudio.Tests/bin/Release/net11.0/Il2CppStudio.Tests.dll
+        run: dotnet tests/Il2CppStudio.Tests/bin/Release/net11.0/Il2CppStudio.Tests.dll -noColor -xml test-results.xml
+
+      # Census/compile/determinism gate over the checked-in synthetic corpus.
+      # The verb double-runs corpus generation and byte-compares internally;
+      # running it twice and diffing also proves cross-process determinism.
+      - name: Census gate
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet src/Il2CppStudio.Cli/bin/Release/net11.0/il2cppstudio.dll census-gate | tee census-gate-1.log
+          dotnet src/Il2CppStudio.Cli/bin/Release/net11.0/il2cppstudio.dll census-gate > census-gate-2.log
+          diff census-gate-1.log census-gate-2.log
+
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-${{ matrix.os }}
+          path: test-results.xml
+          if-no-files-found: ignore
