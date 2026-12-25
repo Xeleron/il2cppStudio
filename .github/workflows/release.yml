@@ -187,9 +187,125 @@ jobs:
           path: out/*
           if-no-files-found: error
 
+  build-android:
+    name: Build Android APK (android-arm64)
+    needs: prepare
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Configure JDK 21+
+        shell: bash
+        run: |
+          if [ -n "${JAVA_HOME_21_X64:-}" ] && [ -d "$JAVA_HOME_21_X64" ]; then
+            echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+            echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+            "$JAVA_HOME_21_X64/bin/java" -version
+          else
+            java -version
+          fi
+
+      - name: Install .NET Android workload and SDK dependencies
+        shell: bash
+        run: |
+          dotnet workload install android
+          dotnet build src/Il2CppStudio.Android/Il2CppStudio.Android.csproj \
+            -t:InstallAndroidDependencies \
+            -f net11.0-android \
+            -p:AndroidSdkDirectory="$ANDROID_HOME" \
+            -p:AcceptAndroidSDKLicenses=true
+
+      - name: Publish and sign Release APK (android-arm64)
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+          ANDROID_STORE_PASS: ${{ secrets.ANDROID_STORE_PASS }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH=""
+          cleanup() {
+            if [ -n "$KEYSTORE_PATH" ] && [ -f "$KEYSTORE_PATH" ]; then
+              rm -f "$KEYSTORE_PATH"
+            fi
+          }
+          trap cleanup EXIT
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASS" ] && [ -n "$ANDROID_STORE_PASS" ]; then
+            KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            echo "Signing Android APK with configured release keystore."
+          elif [ "$PRERELEASE" = "true" ]; then
+            echo "::warning::Android signing secrets are not configured; generating an ephemeral self-signed keystore for pre-release APK."
+            KEYSTORE_PATH="$RUNNER_TEMP/ephemeral.keystore"
+            KEY_ALIAS="il2cppstudio-dev"
+            EPHEMERAL_PASS="$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24)"
+            export ANDROID_STORE_PASS="$EPHEMERAL_PASS"
+            export ANDROID_KEY_PASS="$EPHEMERAL_PASS"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype PKCS12 \
+              -alias "$KEY_ALIAS" \
+              -storepass "$ANDROID_STORE_PASS" \
+              -keypass "$ANDROID_KEY_PASS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 365 \
+              -dname "CN=Il2CppStudio Pre-Release, O=Il2CppStudio, C=US"
+          else
+            echo "::error::Missing Android signing secrets for non-prerelease build. Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS, ANDROID_KEY_PASS, and ANDROID_STORE_PASS."
+            exit 1
+          fi
+
+          dotnet publish src/Il2CppStudio.Android/Il2CppStudio.Android.csproj \
+            -c Release \
+            -f net11.0-android \
+            -r android-arm64 \
+            -p:AndroidSdkDirectory="$ANDROID_HOME" \
+            -p:AndroidPackageFormat=apk \
+            -p:AndroidKeyStore=true \
+            -p:AndroidSigningKeyStore="$KEYSTORE_PATH" \
+            -p:AndroidSigningKeyAlias="$KEY_ALIAS" \
+            -p:AndroidSigningStorePass=env:ANDROID_STORE_PASS \
+            -p:AndroidSigningKeyPass=env:ANDROID_KEY_PASS \
+            -o out-android
+
+          SIGNED_APK="$(find out-android -maxdepth 1 -type f -name '*-Signed.apk' | head -n 1 || true)"
+          if [ -z "$SIGNED_APK" ]; then
+            SIGNED_APK="$(find out-android -maxdepth 1 -type f -name '*.apk' | head -n 1 || true)"
+          fi
+          if [ -z "$SIGNED_APK" ] || [ ! -s "$SIGNED_APK" ]; then
+            echo "::error::Expected signed APK was not found in out-android."
+            ls -la out-android || true
+            exit 1
+          fi
+
+          mkdir -p out
+          FINAL_APK="out/il2cppstudio-gui-${TAG}-android-arm64.apk"
+          cp "$SIGNED_APK" "$FINAL_APK"
+          ls -lh "$FINAL_APK"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-android
+          path: out/*.apk
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release
-    needs: [prepare, build]
+    needs: [prepare, build, build-android]
     if: github.repository == 'ningengit/il2cppStudio'
     runs-on: ubuntu-latest
     permissions:
@@ -206,7 +322,7 @@ jobs:
         shell: bash
         run: |
           cd release-assets
-          LC_ALL=C sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          LC_ALL=C sha256sum *.zip *.tar.gz *.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish release
@@ -219,4 +335,5 @@ jobs:
           files: |
             release-assets/*.zip
             release-assets/*.tar.gz
+            release-assets/*.apk
             release-assets/SHA256SUMS.txt
