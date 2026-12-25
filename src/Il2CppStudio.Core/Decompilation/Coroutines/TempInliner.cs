@@ -90,10 +90,15 @@ public static class TempInliner
     private static AstNode ScopeOfUse(Statement s, AstNode use) =>
         s is IfElseStatement ifs && IsAncestor(use, ifs.Condition) ? ifs.Condition : s;
 
+    // A member read is not pure without proof it is a field: a property getter can
+    // throw, mutate, or observe a changed receiver, so delaying it to the use site
+    // (possibly inside a branch) changes what runs. Only the immutable static
+    // members recognized below qualify. Adjacent direct assignment/condition uses
+    // bypass this check because the read stays at the same program point.
     private static bool IsPure(Expression e) => e switch
     {
         PrimitiveExpression or NullReferenceExpression or ThisReferenceExpression or IdentifierExpression or TypeReferenceExpression => true,
-        MemberReferenceExpression m => IsPure(m.Target),
+        MemberReferenceExpression m => IsImmutableStaticMember(m),
         ParenthesizedExpression p => IsPure(p.Expression),
         UnaryOperatorExpression { Operator: UnaryOperatorType.Not or UnaryOperatorType.Minus or UnaryOperatorType.Plus } u => IsPure(u.Expression),
         BinaryOperatorExpression b => IsPure(b.Left) && IsPure(b.Right),

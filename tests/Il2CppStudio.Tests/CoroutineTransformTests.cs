@@ -1226,4 +1226,177 @@ public sealed class CoroutineTransformTests
         Assert.Contains("<>1__state = 1;", rendered);
         Assert.Equal(2, body.Descendants.OfType<ReturnStatement>().Count(r => r.Expression is PrimitiveExpression { Value: true }));
     }
+
+    [Fact]
+    public void DispatchLayout_RefusesLeadingNativeStatementInsteadOfDeletingIt()
+    {
+        var stmt = new ExpressionStatement(new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Stmt"),
+            new PrimitiveExpression("mov [rcx], rax")));
+        var body = new BlockStatement
+        {
+            stmt,
+            new IfElseStatement(
+                new BinaryOperatorExpression(new IdentifierExpression(StateMachineInfo.StateField),
+                    BinaryOperatorType.Equality, new PrimitiveExpression(0)),
+                new BlockStatement { new ReturnStatement(new PrimitiveExpression(true)) },
+                new BlockStatement { new ReturnStatement(new PrimitiveExpression(false)) }),
+        };
+        var labels = new Dictionary<long, string>();
+
+        var layout = DispatchLayout.Build(body, [1L], labels);
+
+        Assert.Null(layout);
+        Assert.Contains(stmt, body.Statements);
+    }
+
+    [Fact]
+    public void NormalizeBoolResultReturn_PreservesNonConstantResultAndItsSideEffects()
+    {
+        var body = new BlockStatement
+        {
+            new VariableDeclarationStatement(new PrimitiveType("int"), "result",
+                new InvocationExpression(new IdentifierExpression("ComputeValue"))),
+            new GotoStatement("done"),
+            new LabelStatement { Label = "done" },
+            new ReturnStatement(new BinaryOperatorExpression(
+                new IdentifierExpression("result"), BinaryOperatorType.InEquality,
+                new PrimitiveExpression(0))),
+        };
+
+        YieldRewriter.NormalizeBoolResultReturn(body);
+
+        var rendered = body.ToString();
+        Assert.Contains("ComputeValue ()", rendered);
+        Assert.Contains("return result != 0;", rendered);
+        Assert.DoesNotContain("return false;", rendered);
+    }
+
+    [Theory]
+    [InlineData(2, 0, true)]
+    [InlineData(0, 5, true)]
+    [InlineData(0, 0, false)]
+    [InlineData(0, 0, true)]
+    public void FactoryCallSites_RequiresInitialStateAndSafeArgumentTiming(
+        int initialState, int storedState, bool useImmediately)
+    {
+        var factory = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new SimpleType("IEnumerator"),
+            Body = new BlockStatement(),
+        };
+        factory.Parameters.Add(new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "count" });
+        var callerBody = new BlockStatement
+        {
+            new VariableDeclarationStatement(new SimpleType("<Run>d__1"), "d",
+                new ObjectCreateExpression(new SimpleType("<Run>d__1"), new PrimitiveExpression(initialState))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("d"), StateMachineInfo.StateField),
+                new PrimitiveExpression(storedState))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("d"), "count"),
+                new UnaryOperatorExpression(UnaryOperatorType.PostIncrement,
+                    new IdentifierExpression("counter")))),
+        };
+        if (!useImmediately)
+            callerBody.Statements.Add(new ExpressionStatement(
+                new InvocationExpression(new IdentifierExpression("ComputeValue"))));
+        callerBody.Statements.Add(new ReturnStatement(new IdentifierExpression("d")));
+        var outer = new TypeDeclaration
+        {
+            Name = "Widget",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                factory,
+                new MethodDeclaration
+                {
+                    Name = "Start",
+                    ReturnType = new SimpleType("IEnumerator"),
+                    Body = callerBody,
+                },
+            },
+        };
+
+        var collapsed = FactoryCallSites.Collapse(outer, "<Run>d__1", factory);
+
+        var expectCollapse = initialState == 0 && storedState == 0 && useImmediately;
+        Assert.Equal(expectCollapse ? 1 : 0, collapsed);
+        if (!expectCollapse)
+            Assert.Contains("<Run>d__1", callerBody.ToString());
+    }
+
+    [Fact]
+    public void GotoSimplifier_DoesNotRetargetBreakIntoSynthesizedLoop()
+    {
+        var inner = new BlockStatement
+        {
+            new LabelStatement { Label = "again" },
+            new IfElseStatement(new IdentifierExpression("ready"), new BlockStatement
+            {
+                new BreakStatement(),
+                new GotoStatement("again"),
+            }),
+        };
+        var body = new BlockStatement
+        {
+            new WhileStatement
+            {
+                Condition = new PrimitiveExpression(true),
+                EmbeddedStatement = inner,
+            },
+        };
+
+        GotoSimplifier.Simplify(body);
+
+        var rendered = body.ToString();
+        Assert.Contains("goto again;", rendered);
+        Assert.Contains("break;", rendered);
+        Assert.Equal(1, rendered.Split("while").Length - 1);
+    }
+
+    [Fact]
+    public void LocalCleanup_DoesNotMoveSideEffectingTempIntoBranch()
+    {
+        var body = new BlockStatement
+        {
+            new VariableDeclarationStatement(new PrimitiveType("int"), "value",
+                new InvocationExpression(new IdentifierExpression("ComputeValue"))),
+            new IfElseStatement(new IdentifierExpression("ready"), new BlockStatement
+            {
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("Use"), new IdentifierExpression("value"))),
+            }),
+        };
+
+        LocalCleanup.Run(body);
+
+        var rendered = body.ToString();
+        Assert.Contains("int value = ComputeValue ();", rendered);
+        Assert.Contains("Use (value)", rendered);
+    }
+
+    [Fact]
+    public void TempInliner_DoesNotDelayMemberReadIntoBranch()
+    {
+        var body = new BlockStatement
+        {
+            new VariableDeclarationStatement(new PrimitiveType("int"), "value",
+                new MemberReferenceExpression(new IdentifierExpression("widget"), "Value")),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "other",
+                new PrimitiveExpression(1)),
+            new IfElseStatement(new IdentifierExpression("ready"), new BlockStatement
+            {
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("Use"), new IdentifierExpression("value"))),
+            }),
+        };
+
+        TempInliner.Run(body);
+
+        var rendered = body.ToString();
+        Assert.Contains("int value = widget.Value;", rendered);
+        Assert.Contains("Use (value)", rendered);
+    }
 }

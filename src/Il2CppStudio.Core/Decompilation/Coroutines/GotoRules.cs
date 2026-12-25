@@ -74,11 +74,41 @@ public static class GotoRules
         var start = siblings.IndexOf(label);
         var inner = siblings.Skip(start + 1).Take(siblings.Count - start - 2).ToList();
         if (inner.Count == 0 || inner.Any(s => s is LabelStatement)) return false;
+        // Wrapping the segment in a new loop would retarget any break/continue that
+        // belongs to an enclosing loop or switch.
+        if (inner.Any(HasUnboundBreakOrContinue)) return false;
 
         var loopBody = new BlockStatement();
         foreach (var s in inner) loopBody.Statements.Add(s.Detach());
         jumps[0].Remove();
         label.ReplaceWith(new WhileStatement { Condition = new PrimitiveExpression(true), EmbeddedStatement = loopBody });
         return true;
+    }
+
+    /// <summary>True when the statement contains a <c>break</c> or <c>continue</c> that is
+    /// not bound to a loop or switch inside the statement itself, so wrapping it in a
+    /// synthesized loop would change where that jump lands.</summary>
+    internal static bool HasUnboundBreakOrContinue(AstNode node) => Walk(node, loopDepth: 0, switchDepth: 0);
+
+    private static bool Walk(AstNode node, int loopDepth, int switchDepth)
+    {
+        switch (node)
+        {
+            case BreakStatement:
+                return loopDepth == 0 && switchDepth == 0;
+            case ContinueStatement:
+                return loopDepth == 0;
+            case LambdaExpression or AnonymousMethodExpression or LocalFunctionDeclarationStatement:
+                return false;
+            case WhileStatement or DoWhileStatement or ForStatement or ForeachStatement:
+                loopDepth++;
+                break;
+            case SwitchStatement:
+                switchDepth++;
+                break;
+        }
+        foreach (var child in node.Children)
+            if (Walk(child, loopDepth, switchDepth)) return true;
+        return false;
     }
 }

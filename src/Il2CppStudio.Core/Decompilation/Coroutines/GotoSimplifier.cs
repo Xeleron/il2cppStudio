@@ -58,6 +58,7 @@ public static class GotoSimplifier
     {
         if (jumps.Count != 1 || label.NextSibling is not IfElseStatement { FalseStatement: null } ifs) return false;
         if (ifs.TrueStatement is not BlockStatement loopBody || loopBody.Statements.LastOrDefault() != jumps[0]) return false;
+        if (GotoRules.HasUnboundBreakOrContinue(loopBody)) return false;
         jumps[0].Remove();
         var loop = new WhileStatement { Condition = ifs.Condition.Detach(), EmbeddedStatement = loopBody.Detach() };
         ifs.ReplaceWith(loop);

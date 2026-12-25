@@ -483,6 +483,8 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                                          || InConstructor && recv is ArgExpr { Parameter.Index: -1 },
                     receiverType: emitter.ReceiverType(), stubs: emitter.Stubs, module: emitter.Module,
                     context: icfCtx);
+                if (s is null)
+                    return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call);
                 if (ArgumentLocations.Abi == NativeAbi.Win64 && candidates.Count > 1
                     && regs.Get(Register.RCX) is StackAddrPlaceholder buffer && regs.Get(Register.RDX) is ConstExpr { Value: 0 }
                     && MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
@@ -797,29 +799,10 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                 return false;
             }
         }
-        // Legacy heuristic (no helper map available): a call taking a runtime-metadata marker is treated as
-        // metadata/class initialization. With a helper map this is NOT applied: it would also swallow object_new.
-        if (helpers is null && ArgumentLocations.TryReadHelperArg(regs, 0, out var rcx) && rcx is MarkerExpr { Marker: MarkerKind.TypeInfo or MarkerKind.StaticFields or MarkerKind.MethodInfo or MarkerKind.Il2CppType })
-        {
-            Elided++;
-            regs.ClobberVolatiles(CallEmitter.Volatile);
-            return false;
-        }
-        if (ArgumentLocations.TryReadHelperArg(regs, 0, out var a0) && a0 is MarkerExpr { Marker: MarkerKind.TypeInfo })
-        {
-            Elided++;
-            regs.ClobberVolatiles(CallEmitter.Volatile);
-            regs.Set(Register.RAX, a0);
-            return false;
-        }
-        if (ArgumentLocations.TryReadHelperArg(regs, 1, out var a1) && a1 is MarkerExpr { Marker: MarkerKind.ElementClass })
-        {
-            Elided++;
-            var a0Keep = ArgumentLocations.ReadHelperArg(regs, 0);
-            regs.ClobberVolatiles(CallEmitter.Volatile);
-            regs.Set(Register.RAX, a0Keep);
-            return false;
-        }
+        // An unknown call is never elided on argument shape alone. A TypeInfo marker in the first
+        // argument is also the shape of an allocation call whose classification was missed; eliding
+        // it would delete the allocation and flow the marker onward as the constructed object.
+        // Classified helpers were handled above; anything else stays visible native residue below.
         if (TryEmitLabeledRgctxCall(ctx, target)) return false;
         name ??= helperMap?.KindOf(target) == Runtime.RuntimeHelperKind.MemZeroThunk
             ? "memzero" : $"sub_{target - sym.Registration.Reader.ImageBase:X}";

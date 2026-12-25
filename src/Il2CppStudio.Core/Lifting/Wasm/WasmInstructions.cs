@@ -807,19 +807,15 @@ internal sealed partial class WasmMethodEmit
             var shortName = importName.TrimStart('_');
             if (Runtime.CrtMath.IsKnown(shortName) && args.Length == Runtime.CrtMath.ArgCount(shortName))
             {
+                // Shared CRT table; names it declines (modf and friends, whose out-pointer
+                // cannot be modelled here) fall through to the generic import handling.
                 var single = shortName.EndsWith('f');
-                var mathName = shortName.TrimEnd('f') switch
-                {
-                    "sqrt" => "Sqrt", "sin" => "Sin", "cos" => "Cos", "tan" => "Tan",
-                    "asin" => "Asin", "acos" => "Acos", "atan" => "Atan", "atan2" => "Atan2",
-                    "pow" => "Pow", "exp" => "Exp", "log" => "Log", "log10" => "Log10",
-                    "floor" => "Floor", "ceil" => "Ceiling", "fabs" => "Abs", "fmod" => "IEEERemainder",
-                    var o => char.ToUpperInvariant(o[0]) + o[1..],
-                };
                 var dArgs = args.Select(a => (Expr)new ConvExpr(a.Expr, _f.Double)).ToArray();
-                Expr call = new MathCallExpr(mathName, _f.Double, dArgs);
-                if (ft.ResultCount > 0) Push(single ? new ConvExpr(call, _f.Single) : call, ft.Result(0));
-                return;
+                if (Runtime.CrtMath.BuildFromDoubleArgs(shortName, dArgs, _f) is { } call)
+                {
+                    if (ft.ResultCount > 0) Push(single ? new ConvExpr(call, _f.Single) : call, ft.Result(0));
+                    return;
+                }
             }
             if (importName.Contains("raise", StringComparison.OrdinalIgnoreCase) || importName.Contains("__cxa_throw", StringComparison.OrdinalIgnoreCase))
             {
@@ -1118,6 +1114,11 @@ internal sealed partial class WasmMethodEmit
             ? symbols[0]
             : IcfResolver.Choose(symbols, recvTd, _md, _reg, owner.Symbolizer.Names, ctx.InfoLog, receiverIsNewObject: recvNew,
                 receiverType: recvType, stubs: _stubs, module: _module);
+        if (sym is null)
+        {
+            EmitNativeFallback("ambiguous_folded_call", args, ft);
+            return;
+        }
         var methodIndex = sym.MethodIndex < 0 && sym.MethodSpecIndex >= 0 && (uint)sym.MethodSpecIndex < (uint)_reg.MethodSpecs.Count
             ? _reg.MethodSpecs[sym.MethodSpecIndex].MethodDefinitionIndex
             : sym.MethodIndex;
@@ -1232,11 +1233,27 @@ internal sealed partial class WasmMethodEmit
             return true;
         }
 
-        // Pending object_new followed by .ctor -> newobj
+        // Pending object_new followed by .ctor -> newobj; a base .ctor on the fresh object means the
+        // derived constructor was inlined, so materialize the uninitialized allocation and run the
+        // base constructor with its real arguments.
         if (!callee.IsStatic && argPos < args.Length && args[argPos].Expr is NewObjExpr { IsMaterialized: false } pending
             && _md.GetString(_md.Methods[methodIndex].NameIndex) == ".ctor")
         {
             argPos++;
+            var isBaseCtor = pending.Definition is not null
+                && _stubs.GetMethodDef(methodIndex)?.DeclaringType != pending.Definition
+                && DelegateCtorFor(pending, target) is null;
+            if (isBaseCtor)
+            {
+                var inlinedLocal = pending.Materialize(ctx);
+                inlinedLocal.Emit(ctx);
+                for (var i = 0; i < callee.Parameters.Count && argPos < args.Length; i++, argPos++)
+                    EmitWasmArg(callee.Parameters[i], args[argPos]);
+                ctx.IL.Add(CilOpCodes.Call, target);
+                ReplaceWasmValue(pending, inlinedLocal);
+                if (ft.ResultCount > 0) Push(inlinedLocal, ft.Result(0));
+                return true;
+            }
             for (var i = 0; i < callee.Parameters.Count && argPos < args.Length; i++, argPos++)
                 EmitWasmArg(callee.Parameters[i], args[argPos]);
             var delegateCtor = DelegateCtorFor(pending, target);

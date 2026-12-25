@@ -234,16 +234,67 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
             return;
         }
         var cond = ConditionMapper.Map(_flags, ins.ConditionCode);
-        if (cond is null) return;
+        if (cond is null)
+        {
+            // No exact model for this condition (e.g. parity/overflow after integer arithmetic):
+            // keep the branch as visible residue instead of silently taking the fallthrough.
+            new NativeExpr(ins.ToString(), ValueKind.I4).Emit(ctx);
+            ctx.IL.Add(CilOpCodes.Brtrue, target.Label);
+            return;
+        }
         if (ConditionMapper.IsRuntimeCheck(cond))
         {
             ElidedChecks++;
             if (fallthrough is not null && isInitPath(fallthrough) && !isInitPath(target)) ctx.IL.Add(CilOpCodes.Br, target.Label);
             return;
         }
-        cond.Emit(ctx);
+        MaterializeConditionOperands(ctx, cond).Emit(ctx);
         ctx.IL.Add(CilOpCodes.Brtrue, target.Label);
     }
+
+    /// <summary>
+    /// EqOrUnordered/OrderedNe emission reads each operand again for its IsNaN terms, so
+    /// non-trivial operands are first stored to locals and read back from there.
+    /// </summary>
+    private CompareExpr MaterializeConditionOperands(EmitContext ctx, CompareExpr cond)
+    {
+        if (cond.Condition is not (Condition.EqOrUnordered or Condition.OrderedNe)) return cond;
+        var left = Materialize(cond.Left);
+        var right = ReferenceEquals(cond.Right, cond.Left) ? left : Materialize(cond.Right);
+        return ReferenceEquals(left, cond.Left) && ReferenceEquals(right, cond.Right)
+            ? cond
+            : new CompareExpr(cond.Condition, left, right);
+
+        Expr Materialize(Expr e)
+        {
+            if (e is LocalExpr or ConstExpr or FloatExpr or ArgExpr) return e;
+            var f = ctx.Module.CorLibTypeFactory;
+            var type = e.Type ?? (e.Kind == ValueKind.R4 ? f.Single : f.Double);
+            var tmp = regs.NewLocal(type);
+            Expr.EmitAs(ctx, e, type);
+            ctx.IL.Add(CilOpCodes.Stloc, tmp);
+            return new LocalExpr(tmp);
+        }
+    }
+
+    private static bool ContainsNativeExpr(Expr expr) => expr switch
+    {
+        NativeExpr or StackAddrExpr => true,
+        UnaryExpr u => ContainsNativeExpr(u.Operand),
+        BinaryExpr b => ContainsNativeExpr(b.Left) || ContainsNativeExpr(b.Right),
+        CompareExpr c => ContainsNativeExpr(c.Left) || ContainsNativeExpr(c.Right),
+        ConvExpr k => ContainsNativeExpr(k.Operand),
+        IsInstExpr ii => ContainsNativeExpr(ii.Operand),
+        IndirectExpr ind => ContainsNativeExpr(ind.Pointer),
+        FieldExpr f => ContainsNativeExpr(f.Instance),
+        ArrayElementExpr ae => ContainsNativeExpr(ae.Array) || ContainsNativeExpr(ae.Index),
+        CondSelectExpr s => ContainsNativeExpr(s.Cond) || ContainsNativeExpr(s.TrueVal) || ContainsNativeExpr(s.FalseVal),
+        _ => false,
+    };
+
+    /// <summary>True for float conditions whose emission tests operands for NaN.</summary>
+    private static bool IsNaNCondition(CompareExpr cond) =>
+        cond.Condition is Condition.Unordered or Condition.Ordered or Condition.EqOrUnordered or Condition.OrderedNe;
 
     private static bool TryExtractProvenBoxCheck(CompareExpr? cond, out Expr boxedObj, out int typeDefIndex)
     {
@@ -273,10 +324,17 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
     }
 
     /// <summary>setcc reg → reg = (condition).</summary>
-    public void EmitSet(in Instruction ins)
+    public void EmitSet(EmitContext ctx, in Instruction ins)
     {
         var cond = ConditionMapper.Map(_flags, ins.ConditionCode);
-        regs.Set(ins.Op0Register, cond is null ? new NativeExpr(ins.ToString(), ValueKind.I4) : cond);
+        // Unresolved operands must not be duplicated into NaN tests; keep the whole
+        // condition as residue in that case.
+        if (cond is null || (IsNaNCondition(cond) && (ContainsNativeExpr(cond.Left) || ContainsNativeExpr(cond.Right))))
+        {
+            regs.Set(ins.Op0Register, new NativeExpr(ins.ToString(), ValueKind.I4));
+            return;
+        }
+        regs.Set(ins.Op0Register, MaterializeConditionOperands(ctx, cond));
     }
 
     /// <summary>sbb reg, reg → reg = CF ? -1 : 0.</summary>
@@ -338,86 +396,20 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
         var cond = ConditionMapper.Map(_flags, ins.ConditionCode);
         var src = ops.Read(ins, 1);
         var old = regs.Get(ins.Op0Register);
-        if (cond is null)
+        // Unresolved operands must not be duplicated into NaN tests; keep the whole
+        // condition as residue in that case.
+        if (cond is null || (IsNaNCondition(cond) && (ContainsNativeExpr(cond.Left) || ContainsNativeExpr(cond.Right))))
         {
-            if (_flags.Source == FlagSource.FloatCompare && _flags.Left is { } fa && _flags.Right is { } fb
-                && ins.ConditionCode is ConditionCode.np or ConditionCode.p
-                && !ContainsNativeExpr(fa) && !ContainsNativeExpr(fb))
-            {
-                var ordered = ins.ConditionCode == ConditionCode.np;
-                Expr MaterializeIfComplex(Expr e)
-                {
-                    if (e is LocalExpr or ConstExpr or FloatExpr) return e;
-                    var et = e.Type ?? (e.Kind == ValueKind.R4 ? ctx.Module.CorLibTypeFactory.Single : ctx.Module.CorLibTypeFactory.Double);
-                    var tmp = regs.NewLocal(et);
-                    Expr.EmitAs(ctx, e, et);
-                    ctx.IL.Add(CilOpCodes.Stloc, tmp);
-                    return new LocalExpr(tmp);
-                }
-
-                Expr floatCond;
-                if (fb is ConstExpr || ReferenceEquals(fa, fb) || fa.ToString() == fb.ToString())
-                {
-                    var ma = MaterializeIfComplex(fa);
-                    floatCond = new CompareExpr(ordered ? Condition.Eq : Condition.Ne, ma, ma);
-                }
-                else if (fa is ConstExpr)
-                {
-                    var mb = MaterializeIfComplex(fb);
-                    floatCond = new CompareExpr(ordered ? Condition.Eq : Condition.Ne, mb, mb);
-                }
-                else
-                {
-                    var ma = MaterializeIfComplex(fa);
-                    var mb = MaterializeIfComplex(fb);
-                    floatCond = new BinaryExpr(
-                        ordered ? CilOpCodes.And : CilOpCodes.Or,
-                        new CompareExpr(ordered ? Condition.Eq : Condition.Ne, ma, ma),
-                        new CompareExpr(ordered ? Condition.Eq : Condition.Ne, mb, mb),
-                        ValueKind.I4);
-                }
-                var f2 = ctx.Module.CorLibTypeFactory;
-                var ctype = old.Type ?? src.Type ?? (ins.Op0Register.IsGPR64() ? f2.Int64 : f2.Int32);
-                var ctemp = regs.NewLocal(ctype);
-                var cElse = new CilInstructionLabel();
-                var cEnd = new CilInstructionLabel();
-                floatCond.Emit(ctx);
-                ctx.IL.Add(CilOpCodes.Brfalse, cElse);
-                Expr.EmitAs(ctx, src, ctype);
-                ctx.IL.Add(CilOpCodes.Stloc, ctemp);
-                ctx.IL.Add(CilOpCodes.Br, cEnd);
-                cElse.Instruction = ctx.IL.Add(CilOpCodes.Nop);
-                Expr.EmitAs(ctx, old, ctype);
-                ctx.IL.Add(CilOpCodes.Stloc, ctemp);
-                cEnd.Instruction = ctx.IL.Add(CilOpCodes.Nop);
-                regs.Set(ins.Op0Register, new LocalExpr(ctemp));
-                return;
-            }
             regs.Set(ins.Op0Register, new NativeExpr(ins.ToString()));
             return;
         }
-
-        static bool ContainsNativeExpr(Expr expr) => expr switch
-        {
-            NativeExpr or StackAddrExpr => true,
-            UnaryExpr u => ContainsNativeExpr(u.Operand),
-            BinaryExpr b => ContainsNativeExpr(b.Left) || ContainsNativeExpr(b.Right),
-            CompareExpr c => ContainsNativeExpr(c.Left) || ContainsNativeExpr(c.Right),
-            ConvExpr k => ContainsNativeExpr(k.Operand),
-            IsInstExpr ii => ContainsNativeExpr(ii.Operand),
-            IndirectExpr ind => ContainsNativeExpr(ind.Pointer),
-            FieldExpr f => ContainsNativeExpr(f.Instance),
-            ArrayElementExpr ae => ContainsNativeExpr(ae.Array) || ContainsNativeExpr(ae.Index),
-            CondSelectExpr s => ContainsNativeExpr(s.Cond) || ContainsNativeExpr(s.TrueVal) || ContainsNativeExpr(s.FalseVal),
-            _ => false,
-        };
 
         var f = ctx.Module.CorLibTypeFactory;
         var type = old.Type ?? src.Type ?? (ins.Op0Register.IsGPR64() ? f.Int64 : f.Int32);
         var temp = regs.NewLocal(type);
         var elseLabel = new CilInstructionLabel();
         var endLabel = new CilInstructionLabel();
-        cond.Emit(ctx);
+        MaterializeConditionOperands(ctx, cond).Emit(ctx);
         ctx.IL.Add(CilOpCodes.Brfalse, elseLabel);
         Expr.EmitAs(ctx, src, type);
         ctx.IL.Add(CilOpCodes.Stloc, temp);
@@ -428,4 +420,5 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
         endLabel.Instruction = ctx.IL.Add(CilOpCodes.Nop);
         regs.Set(ins.Op0Register, new LocalExpr(temp));
     }
+
 }

@@ -1172,7 +1172,12 @@ internal static class CompilePatterns
                     localDecl = d;
             });
             if (localDecl is null || localDecl.Type is ComposedType { HasRefSpecifier: true } || localDecl.Type is SimpleType { Identifier: "var" }) continue;
-            ret.Expression.ReplaceWith(MakeRefDefaultExpr(localDecl.Type));
+            // Returning a plain local by ref does not bind, but the local is the
+            // storage the native code returned. A reference to a reinterpretation
+            // of it keeps that provenance visible; a freshly allocated array slot
+            // would fabricate storage and lose aliasing and write-back.
+            ret.Expression.ReplaceWith(new DirectionExpression(FieldDirection.Ref,
+                NativeIntrinsicsAst.AsRef(localDecl.Type.Clone(), id.Detach())));
         }
     }
 
@@ -1192,8 +1197,7 @@ internal static class CompilePatterns
                 LocalFunctionDeclarationStatement lf => lf.Declaration.Parameters,
                 _ => null,
             };
-            if ((parameters is not null && parameters.Any(p => p.Name == rhsId.Identifier))
-                || rhsId.Identifier.StartsWith("_outSlot", StringComparison.Ordinal))
+            if (parameters is not null && parameters.Any(p => p.Name == rhsId.Identifier))
                 assign.Right.ReplaceWith(rhsId.Detach());
         }
     }

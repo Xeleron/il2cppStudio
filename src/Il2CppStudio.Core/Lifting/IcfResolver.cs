@@ -49,11 +49,15 @@ public readonly record struct IcfCallContext(
     IcfCrossCallerProfile? CrossCallerProfile = null);
 
 /// <summary>
-/// Chooses among methods folded to one address by identical-code folding (/OPT:ICF).
-/// Combines receiver inheritance depth with cross-caller disambiguation signals:
-/// (1) receiver &amp; argument type compatibility across call sites,
-/// (2) caller assembly &amp; namespace affinity, and
-/// (3) consistent method-signature / return-value usage across callers.
+/// Chooses among methods folded to one address by identical-code folding (/OPT:ICF), or declines
+/// (null) when the identity is not established. A candidate is chosen only on a structural witness
+/// (base-override slot, the unique constructor of a fresh object, an exact generic receiver match, or
+/// the unique candidate on the receiver's inheritance chain) or on scored evidence that beats the
+/// runner-up by a margin larger than every preference adjustment (public/instance/depth) with a
+/// discriminating signal behind it. Ties, preference-only wins, receiver-unrelated candidates without
+/// discriminating evidence, and all-invalid candidate sets decline to visible native residue instead
+/// of silently picking a winner. Signals: receiver &amp; argument type compatibility, caller assembly
+/// &amp; namespace affinity, and method-signature / return-value usage across callers.
 /// </summary>
 public static class IcfResolver
 {
@@ -62,7 +66,7 @@ public static class IcfResolver
     internal static bool IsBaseOverrideCaller(uint methodFlags) =>
         (methodFlags & 0x0040) != 0 && (methodFlags & 0x0100) == 0;
 
-    public static NativeSymbol Choose(
+    public static NativeSymbol? Choose(
         IReadOnlyList<NativeSymbol> candidates,
         int receiverTypeDef,
         GlobalMetadata md,
@@ -75,7 +79,14 @@ public static class IcfResolver
         ModuleDefinition? module = null,
         IcfCallContext context = default)
     {
-        if (candidates.Count == 1) return candidates[0];
+        // Duplicate entries for one identity are not ambiguity; a single distinct identity is known.
+        var distinct = candidates
+            .GroupBy(c => (c.MethodIndex, c.MethodSpecIndex))
+            .Select(g => g.First())
+            .ToList();
+        if (distinct.Count == 1)
+            return EffectiveMethodIndex(distinct[0], md, reg) >= 0 ? distinct[0] : null;
+        candidates = distinct;
 
         var chain = BuildInheritanceChain(receiverTypeDef, md, reg, names);
         var callerChain = context.CallerTypeDef >= 0
@@ -121,13 +132,14 @@ public static class IcfResolver
             }
         }
 
-        NativeSymbol? best = null;
-        var bestRank = int.MaxValue;
+        var scored = new List<(NativeSymbol Symbol, int Rank, int Depth, int Signal, bool Proof)>();
 
         foreach (var c in candidates)
         {
-            if ((uint)c.MethodIndex >= (uint)md.Methods.Length) continue;
-            var mdef = md.Methods[c.MethodIndex];
+            var effectiveIndex = EffectiveMethodIndex(c, md, reg);
+            if (effectiveIndex < 0) continue;
+            var mdef = md.Methods[effectiveIndex];
+            if ((uint)mdef.DeclaringType >= (uint)md.TypeDefinitions.Length) continue;
             var decl = mdef.DeclaringType;
             var mname = md.GetString(mdef.NameIndex);
             var depth = chain.IndexOf(decl);
@@ -142,6 +154,7 @@ public static class IcfResolver
                 if ((mdef.Flags & 0x0010) != 0) rank += 10;         // prefer instance accessor over static P/Invoke helper
             }
 
+            var proof = false;
             if (depth == 0 && receiverType is GenericInstanceTypeSignature recvGen && stubs is not null && module is not null
                 && c.MethodSpecIndex >= 0 && (uint)c.MethodSpecIndex < (uint)reg.MethodSpecs.Count)
             {
@@ -161,6 +174,7 @@ public static class IcfResolver
                             }
                         }
                         rank += allMatch ? -500 : 500;
+                        proof = allMatch;
                     }
                 }
             }
@@ -201,23 +215,72 @@ public static class IcfResolver
             else
                 rank += combinedSignal;
 
-            if (expectedBaseOverride is { } expectedBase && depth >= 0 && c.MethodIndex == expectedBase)
+            if (expectedBaseOverride is { } expectedBase && depth >= 0 && effectiveIndex == expectedBase)
+            {
                 rank -= 1000;
+                proof = true;
+            }
 
             // The first call on a freshly allocated object is its constructor chain.
-            if (receiverIsNewObject) rank += mname == ".ctor" ? -10_000 : 0;
-
-            if (rank < bestRank)
+            if (receiverIsNewObject && mname == ".ctor" && depth >= 0)
             {
-                best = c;
-                bestRank = rank;
+                rank -= 10_000;
+                proof = true;
             }
+
+            scored.Add((c, rank, depth, combinedSignal, proof));
         }
 
-        if (log is not null && best is not null && bestRank >= 1000 && !receiverIsNewObject)
-            log($"identical-code folding: {candidates.Count} methods share 0x{best.Va:X}; chose {best.DisplayName} (receiver type unrelated to candidates)");
+        if (scored.Count == 0)
+        {
+            log?.Invoke($"identical-code folding: no valid candidate among {candidates.Count} methods sharing an address; call left as native residue");
+            return null;
+        }
+        if (scored.Count == 1) return scored[0].Symbol;
 
-        return best ?? candidates[0];
+        // A unique structural witness decides identity outright.
+        var proofs = scored.Where(x => x.Proof).ToList();
+        if (proofs.Count == 1) return proofs[0].Symbol;
+
+        // The unique candidate on the receiver's inheritance chain is identified by the receiver type.
+        var inChain = scored.Where(x => x.Depth >= 0).ToList();
+        if (inChain.Count == 1) return inChain[0].Symbol;
+
+        // Otherwise require scored evidence with a margin no preference adjustment can produce
+        // (depth + public + instance preferences total under 100) and a discriminating signal
+        // behind the winner. Deterministic ordering makes ties decline identically on every run.
+        var ordered = scored
+            .OrderBy(x => x.Rank)
+            .ThenBy(x => x.Symbol.MethodIndex)
+            .ThenBy(x => x.Symbol.MethodSpecIndex)
+            .ThenBy(x => x.Symbol.DisplayName, StringComparer.Ordinal)
+            .ToList();
+        var best = ordered[0];
+        var margin = ordered[1].Rank - best.Rank;
+        if (proofs.Count == 0 && margin >= 100 && best.Signal <= -150)
+        {
+            if (best.Depth < 0)
+                log?.Invoke($"identical-code folding: {candidates.Count} methods share 0x{best.Symbol.Va:X}; chose {best.Symbol.DisplayName} on call-site evidence (margin {margin}, receiver type unrelated to candidates)");
+            return best.Symbol;
+        }
+
+        log?.Invoke($"identical-code folding: {candidates.Count} methods share 0x{best.Symbol.Va:X} and none is identified "
+            + $"(best {best.Symbol.DisplayName}, margin {margin}); call left as native residue. Candidates: "
+            + string.Join(", ", ordered.Select(x => x.Symbol.DisplayName)));
+        return null;
+    }
+
+    /// <summary>The metadata method a candidate denotes, resolving a generic instantiation to its
+    /// definition, or -1 when the candidate denotes no valid method.</summary>
+    private static int EffectiveMethodIndex(NativeSymbol c, GlobalMetadata md, Il2CppRegistration reg)
+    {
+        if ((uint)c.MethodIndex < (uint)md.Methods.Length) return c.MethodIndex;
+        if ((uint)c.MethodSpecIndex < (uint)reg.MethodSpecs.Count)
+        {
+            var definition = reg.MethodSpecs[c.MethodSpecIndex].MethodDefinitionIndex;
+            if ((uint)definition < (uint)md.Methods.Length) return definition;
+        }
+        return -1;
     }
 
     /// <summary>Whether a type declared at <paramref name="candidateDecl"/> is nameable from a method in
@@ -511,15 +574,22 @@ public static class IcfResolver
         if (counts is null || totalSites <= 0 || counts.IsEmpty) return fallback;
         var bestKey = fallback;
         var bestCount = 0;
+        var tied = false;
         foreach (var kv in counts)
         {
             if (kv.Value > bestCount)
             {
                 bestCount = kv.Value;
                 bestKey = kv.Key;
+                tied = false;
+            }
+            else if (kv.Value == bestCount && kv.Key != bestKey)
+            {
+                tied = true;
             }
         }
-        return bestCount * 2 >= totalSites ? bestKey : fallback;
+        // A tie for the dominant key is ambiguity, not a coin flip over enumeration order.
+        return !tied && bestCount * 2 >= totalSites ? bestKey : fallback;
     }
 
     private static string? DominantStringKey(ConcurrentDictionary<string, int>? counts, int totalSites)
@@ -527,6 +597,7 @@ public static class IcfResolver
         if (counts is null || totalSites <= 0 || counts.IsEmpty) return null;
         string? bestKey = null;
         var bestCount = 0;
+        var tied = false;
         foreach (var kv in counts)
         {
             if (string.IsNullOrEmpty(kv.Key)) continue;
@@ -534,8 +605,13 @@ public static class IcfResolver
             {
                 bestCount = kv.Value;
                 bestKey = kv.Key;
+                tied = false;
+            }
+            else if (kv.Value == bestCount && kv.Key != bestKey)
+            {
+                tied = true;
             }
         }
-        return bestCount * 2 >= totalSites ? bestKey : null;
+        return !tied && bestCount * 2 >= totalSites ? bestKey : null;
     }
 }

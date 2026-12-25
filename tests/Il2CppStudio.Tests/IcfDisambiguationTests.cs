@@ -39,7 +39,7 @@ public sealed class IcfDisambiguationTests(TemplateBuildFixture fx)
             receiverTypeDef: -1,
             md, reg, names,
             context: new IcfCallContext(CallerTypeDef: acsType.Index, CallerMethodIndex: acsMethod.Index));
-        Assert.Equal(acsMethod.Index, chosenAffinity.MethodIndex);
+        Assert.Equal(acsMethod.Index, chosenAffinity!.MethodIndex);
 
         // 2. Return value usage: void vs float returner from same assembly
         var voidMethod = FindMethodWithReturn(ws, Il2CppTypeEnum.Void);
@@ -55,7 +55,7 @@ public sealed class IcfDisambiguationTests(TemplateBuildFixture fx)
             receiverTypeDef: -1,
             md, reg, names,
             context: new IcfCallContext(ReturnValueUsed: true, ExpectedReturnKind: ValueKind.R4));
-        Assert.Equal(floatMethod.Value.Method.Index, chosenFloat.MethodIndex);
+        Assert.Equal(floatMethod.Value.Method.Index, chosenFloat!.MethodIndex);
 
         // 3. Cross-caller consensus profile (multiple callers reading XMM0) selects float returner even with single-site hint omitted
         var profile = new IcfCrossCallerProfile();
@@ -68,7 +68,7 @@ public sealed class IcfDisambiguationTests(TemplateBuildFixture fx)
             receiverTypeDef: -1,
             md, reg, names,
             context: new IcfCallContext(CrossCallerProfile: profile));
-        Assert.Equal(floatMethod.Value.Method.Index, chosenByProfile.MethodIndex);
+        Assert.Equal(floatMethod.Value.Method.Index, chosenByProfile!.MethodIndex);
 
         // 4. Direct receiver match (depth == 0) still dominates over cross-caller profile
         var chosenDirect = IcfResolver.Choose(
@@ -76,7 +76,7 @@ public sealed class IcfDisambiguationTests(TemplateBuildFixture fx)
             receiverTypeDef: voidMethod.Value.Type.Index,
             md, reg, names,
             context: new IcfCallContext(CrossCallerProfile: profile));
-        Assert.Equal(voidMethod.Value.Method.Index, chosenDirect.MethodIndex);
+        Assert.Equal(voidMethod.Value.Method.Index, chosenDirect!.MethodIndex);
     }
 
     [Fact]
@@ -126,7 +126,7 @@ public sealed class IcfDisambiguationTests(TemplateBuildFixture fx)
         var cNear = new NativeSymbol(fakeVa, nearMethod, -1, "near", null);
         var chosen = IcfResolver.Choose([cNear, cBase], derived!.Value, md, reg, names,
             context: new IcfCallContext(CallerTypeDef: derived.Value, CallerMethodIndex: callerMethod));
-        Assert.Equal(baseMethod, chosen.MethodIndex);
+        Assert.Equal(baseMethod, chosen!.MethodIndex);
 
         List<int> Chain(int typeDef)
         {

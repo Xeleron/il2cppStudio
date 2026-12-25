@@ -15,11 +15,10 @@ internal static class NativeEscapeSanitizer
     internal static void Apply(SyntaxTree tree, in TreeFlags flags)
     {
         if (!flags.HasNativeIntrinsics && !flags.HasPointerSyntax) return;
-        var slot = 0;
         if (flags.HasPointerSyntax)
         {
-            ReplacePointerDirections(tree, ref slot);
-            SanitizePointerExpressions(tree, ref slot);
+            ReplacePointerDirections(tree);
+            SanitizePointerExpressions(tree);
         }
         if (flags.HasNativeIntrinsics)
         {
@@ -68,34 +67,39 @@ internal static class NativeEscapeSanitizer
         if (!scopes.TryGetValue(scope, out var map))
         {
             map = [];
+            var conflicts = new HashSet<string>(StringComparer.Ordinal);
+            void Record(string name, string keyword)
+            {
+                if (conflicts.Contains(name)) return;
+                if (map.TryGetValue(name, out var existing) && existing != keyword)
+                {
+                    map.Remove(name);
+                    conflicts.Add(name);
+                }
+                else map[name] = keyword;
+            }
             if (scope is MethodDeclaration md)
                 foreach (var p in md.Parameters)
-                    if (p.Type is PrimitiveType { Keyword: var k }) map.TryAdd(p.Name, k);
+                    if (p.Type is PrimitiveType { Keyword: var k }) Record(p.Name, k);
             foreach (var vd in scope.Descendants.OfType<VariableDeclarationStatement>())
                 if (vd.Type is PrimitiveType { Keyword: var k })
-                    foreach (var v in vd.Variables) map.TryAdd(v.Name, k);
+                    foreach (var v in vd.Variables) Record(v.Name, k);
             scopes[scope] = map;
         }
         return map.TryGetValue(id.Identifier, out var found) ? found : null;
     }
 
-    private static void ReplacePointerDirections(SyntaxTree tree, ref int slot)
+    private static void ReplacePointerDirections(SyntaxTree tree)
     {
         foreach (var dir in tree.Descendants.OfType<DirectionExpression>().ToList())
         {
+            if (dir.Parent is null) continue;
             if (Unwrap(dir.Expression) is not UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference } deref) continue;
-            if (Unwrap(deref.Expression) is not CastExpression { Type: ComposedType { PointerRank: > 0 } ptrType }) continue;
-            if (dir.Ancestors.OfType<Statement>().FirstOrDefault(s => s.Parent is BlockStatement) is not { } insertBefore) continue;
-
-            AstType slotType = StripOnePointer(ptrType);
-            var localName = $"_outSlot{++slot}";
-            var decl = new VariableDeclarationStatement(slotType, localName, new DefaultValueExpression(slotType.Clone()));
-            var methodBody = dir.Ancestors.OfType<MethodDeclaration>().FirstOrDefault()?.Body;
-            if (methodBody is not null && methodBody.Statements.FirstOrDefault() is { } firstStmt)
-                methodBody.Statements.InsertBefore(firstStmt, decl);
-            else
-                ((BlockStatement)insertBefore.Parent!).Statements.InsertBefore(insertBefore, decl);
-            dir.Expression = new IdentifierExpression(localName);
+            if (Unwrap(deref.Expression) is not CastExpression { Type: ComposedType { PointerRank: > 0 } ptrType } cast) continue;
+            // `ref *(T*)x` denotes the storage at x. Spelling it as a reference to a
+            // reinterpretation of x keeps the callee's writes aimed at that storage;
+            // a fresh default slot would silently absorb them.
+            dir.Expression = NativeIntrinsicsAst.AsRef(StripOnePointer(ptrType), cast.Expression.Detach());
         }
     }
 
@@ -115,25 +119,19 @@ internal static class NativeEscapeSanitizer
         return ptrType.BaseType.Clone();
     }
 
-    private static void SanitizePointerExpressions(SyntaxTree tree, ref int slot)
+    private static void SanitizePointerExpressions(SyntaxTree tree)
     {
         foreach (var p in tree.Descendants.OfType<PointerReferenceExpression>().ToList())
         {
             if (p.Parent is null || Unwrap(p.Target) is not CastExpression { Type: ComposedType { PointerRank: > 0 } ct } cast) continue;
-            if (!IsAsmCall(Unwrap(cast.Expression), out var arg)) continue;
-            if (arg is not null && arg.Contains("ThisStructExpr", StringComparison.Ordinal))
+            if (!IsAsmCall(Unwrap(cast.Expression), out _)) continue;
+            if (p.Parent is AssignmentExpression a && a.Left == p)
             {
-                var rep = new MemberReferenceExpression(new ThisReferenceExpression(), p.MemberName);
-                foreach (var ta in p.TypeArguments.ToList()) rep.TypeArguments.Add(ta.Detach());
-                p.ReplaceWith(rep);
-                continue;
-            }
-            if (p.Parent is AssignmentExpression a && a.Left == p && p.Ancestors.OfType<Statement>().FirstOrDefault(s => s.Parent is BlockStatement) is { } stmt)
-            {
-                var baseType = StripOnePointer(ct);
-                var localName = $"_ptrSlot{++slot}";
-                ((BlockStatement)stmt.Parent!).Statements.InsertBefore(stmt, new VariableDeclarationStatement(baseType, localName, new DefaultValueExpression(baseType.Clone())));
-                var rep = new MemberReferenceExpression(new IdentifierExpression(localName), p.MemberName);
+                // A member store through the pointer must land on the original
+                // storage: a reference to the reinterpretation is assignable for
+                // both class and struct receivers, unlike a fresh default slot.
+                var rep = new MemberReferenceExpression(
+                    NativeIntrinsicsAst.AsRef(StripOnePointer(ct), cast.Expression.Detach()), p.MemberName);
                 foreach (var ta in p.TypeArguments.ToList()) rep.TypeArguments.Add(ta.Detach());
                 p.ReplaceWith(rep);
                 continue;
@@ -147,21 +145,22 @@ internal static class NativeEscapeSanitizer
         {
             if (u.Parent is null || Unwrap(u.Expression) is not CastExpression { Type: ComposedType { PointerRank: > 0 } ct } cast) continue;
             if (!IsAsmCall(Unwrap(cast.Expression), out var derefText)) continue;
-            if (u.Parent is AssignmentExpression a && a.Left == u && a.Parent is ExpressionStatement es)
+            if (u.Parent is AssignmentExpression a && a.Left == u)
             {
-                if (a.Right is InvocationExpression or ObjectCreateExpression) a.ReplaceWith(a.Right.Detach());
-                else es.Remove();
+                // The store itself is the side effect: keep it aimed at the original
+                // storage through a reference to the reinterpretation, whatever the
+                // right side is. Dropping the store or the whole statement would
+                // hide the write and any nested effects.
+                u.ReplaceWith(NativeIntrinsicsAst.AsRef(StripOnePointer(ct), cast.Expression.Detach()));
                 continue;
             }
-            if (IsMemberTarget(u) || IsDivisor(u))
-                u.ReplaceWith(MakeReinterpret(StripOnePointer(ct), cast.Expression.Detach()));
-            else if (IsPredicateOperand(u) && derefText?.StartsWith("global_", StringComparison.Ordinal) != true)
-            {
-                if (!DropReinterpretForEqualityComparison(u, cast.Expression, StripOnePointer(ct)))
-                    u.ReplaceWith(MakeReinterpret(StripOnePointer(ct), cast.Expression.Detach()));
-            }
-            else
-                u.ReplaceWith(new DefaultValueExpression(StripOnePointer(ct)));
+            if (IsPredicateOperand(u) && derefText?.StartsWith("global_", StringComparison.Ordinal) != true
+                && DropReinterpretForEqualityComparison(u, cast.Expression, StripOnePointer(ct)))
+                continue;
+            // Every remaining dereference read keeps its provenance as a visible
+            // reinterpretation; a fabricated default would present an invented
+            // zero value as recovered code.
+            u.ReplaceWith(MakeReinterpret(StripOnePointer(ct), cast.Expression.Detach()));
         }
     }
 
@@ -248,7 +247,8 @@ internal static class NativeEscapeSanitizer
     /// </summary>
     private static bool DropReinterpretForEqualityComparison(Expression node, Expression replacement, AstType reinterpretType)
     {
-        if (IsFloatFamilyType(reinterpretType) || !IsIntegralReplacement(replacement)) return false;
+        if (IsFloatFamilyType(reinterpretType) || IsBoolType(reinterpretType)
+            || !IsIntegralReplacement(replacement)) return false;
         AstNode current = ClimbThroughParensAndIntegralCasts(node);
         if (current.Parent is not BinaryOperatorExpression { Operator: BinaryOperatorType.Equality or BinaryOperatorType.InEquality } comparison)
             return false;
@@ -270,7 +270,8 @@ internal static class NativeEscapeSanitizer
     /// </summary>
     private static bool TryDropReinterpretChain(InvocationExpression innermost)
     {
-        if (!IsReinterpretInvoke(innermost, out var firstType) || IsFloatFamilyType(firstType)) return false;
+        if (!IsReinterpretInvoke(innermost, out var firstType) || IsFloatFamilyType(firstType)
+            || IsBoolType(firstType)) return false;
         AstNode top = innermost;
         while (true)
         {
@@ -278,13 +279,13 @@ internal static class NativeEscapeSanitizer
             while (node.Parent is ParenthesizedExpression) node = node.Parent;
             if (node.Parent is InvocationExpression parent && IsReinterpretInvoke(parent, out var parentType))
             {
-                if (IsFloatFamilyType(parentType)) return false;
+                if (IsFloatFamilyType(parentType) || IsBoolType(parentType)) return false;
                 top = parent;
                 continue;
             }
             if (node.Parent is CastExpression cast)
             {
-                if (IsFloatFamilyType(cast.Type)) return false;
+                if (IsFloatFamilyType(cast.Type) || IsBoolType(cast.Type)) return false;
                 top = cast;
                 continue;
             }
@@ -346,14 +347,42 @@ internal static class NativeEscapeSanitizer
     }
 
     /// <summary>True when <paramref name="e"/> already denotes the raw <c>long</c>/<c>int</c> bits: an
-    /// <c>Asm</c>/<c>CallNative</c> call, an integral cast of one, or a spilled long local.</summary>
+    /// <c>Asm</c>/<c>CallNative</c> call, an integral cast of one, or a local whose declared
+    /// or resolved type is proven integral. A bare identifier of unknown or non-integral
+    /// type is never assumed integral: comparing it against <c>0L</c> could be wrong or
+    /// uncompilable, so the reinterpretation stays.</summary>
     private static bool IsIntegralReplacement(Expression e) => e switch
     {
         InvocationExpression { Target: MemberReferenceExpression { MemberName: "Asm" or "CallNative" } target }
             => IsNativeIntrinsicsTarget(target.Target),
         CastExpression cast => IsIntegralPrimitive(cast.Type) && IsIntegralReplacement(cast.Expression),
         ParenthesizedExpression paren => IsIntegralReplacement(paren.Expression),
-        IdentifierExpression => true,
+        IdentifierExpression id => IsProvenIntegralIdentifier(id),
+        _ => false,
+    };
+
+    private static bool IsProvenIntegralIdentifier(IdentifierExpression id)
+    {
+        var resolved = id.Annotation<ResolveResult>()?.Type
+            ?? id.Annotation<LocalResolveResult>()?.Type;
+        if (resolved is not null)
+            return resolved.IsKnownType(KnownTypeCode.SByte) || resolved.IsKnownType(KnownTypeCode.Byte)
+                || resolved.IsKnownType(KnownTypeCode.Int16) || resolved.IsKnownType(KnownTypeCode.UInt16)
+                || resolved.IsKnownType(KnownTypeCode.Int32) || resolved.IsKnownType(KnownTypeCode.UInt32)
+                || resolved.IsKnownType(KnownTypeCode.Int64) || resolved.IsKnownType(KnownTypeCode.UInt64)
+                || resolved.IsKnownType(KnownTypeCode.IntPtr) || resolved.IsKnownType(KnownTypeCode.UIntPtr)
+                || resolved.IsKnownType(KnownTypeCode.Char);
+        var keyword = DeclaredIntegralKeyword(id, []);
+        return keyword is "byte" or "sbyte" or "short" or "ushort" or "int" or "uint"
+            or "long" or "ulong" or "nint" or "nuint" or "char";
+    }
+
+    private static bool IsBoolType(AstType type) => type switch
+    {
+        PrimitiveType primitive => primitive.Keyword == "bool",
+        SimpleType simple => simple.Identifier == "Boolean",
+        MemberType member => member.MemberName == "Boolean",
+        ComposedType composed => IsBoolType(composed.BaseType),
         _ => false,
     };
 

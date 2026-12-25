@@ -483,10 +483,50 @@ public sealed class CompareExpr(Condition cond, Expr left, Expr right) : Expr
     public override ValueKind Kind => ValueKind.I4;
     public override void Emit(EmitContext ctx)
     {
+        var il = ctx.IL;
+        // Unordered/ordered tests go through IsNaN so each operand is evaluated exactly once.
+        if (cond is Condition.Unordered or Condition.Ordered)
+        {
+            var fk = left.Kind == ValueKind.R8 || right.Kind == ValueKind.R8 ? ValueKind.R8 : ValueKind.R4;
+            EmitIsNaN(ctx, left, fk);
+            EmitIsNaN(ctx, right, fk);
+            if (cond == Condition.Unordered)
+            {
+                il.Add(CilOpCodes.Or);
+            }
+            else
+            {
+                // !(IsNaN(a) || IsNaN(b)) via the two booleans already on the stack.
+                il.Add(CilOpCodes.Or);
+                il.Add(CilOpCodes.Ldc_I4_0);
+                il.Add(CilOpCodes.Ceq);
+            }
+            return;
+        }
+        // EqOrUnordered is (a == b) || IsNaN(a) || IsNaN(b) and OrderedNe is its negation; no single
+        // CIL comparison expresses either, so the operands are emitted again for the IsNaN terms.
+        // Producers materialize non-trivial operands into locals first (see BranchTranslator), so the
+        // repeated emission reads locals rather than re-evaluating a computation.
+        if (cond is Condition.EqOrUnordered or Condition.OrderedNe)
+        {
+            var fk = left.Kind == ValueKind.R8 || right.Kind == ValueKind.R8 ? ValueKind.R8 : ValueKind.R4;
+            EmitOperand(ctx, left, fk);
+            EmitOperand(ctx, right, fk);
+            il.Add(CilOpCodes.Ceq);
+            EmitIsNaN(ctx, left, fk);
+            il.Add(CilOpCodes.Or);
+            EmitIsNaN(ctx, right, fk);
+            il.Add(CilOpCodes.Or);
+            if (cond == Condition.OrderedNe)
+            {
+                il.Add(CilOpCodes.Ldc_I4_0);
+                il.Add(CilOpCodes.Ceq);
+            }
+            return;
+        }
         var k = OperandKind(left, right, cond);
         EmitOperand(ctx, left, k);
         EmitOperand(ctx, right, k);
-        var il = ctx.IL;
         switch (cond)
         {
             case Condition.Eq: il.Add(CilOpCodes.Ceq); break;
@@ -495,11 +535,28 @@ public sealed class CompareExpr(Condition cond, Expr left, Expr right) : Expr
             case Condition.LtUn: il.Add(CilOpCodes.Clt_Un); break;
             case Condition.Gt: il.Add(CilOpCodes.Cgt); break;
             case Condition.GtUn: il.Add(CilOpCodes.Cgt_Un); break;
-            case Condition.Le: il.Add(CilOpCodes.Cgt); il.Add(CilOpCodes.Ldc_I4_0); il.Add(CilOpCodes.Ceq); break;
+            // Ordered <= / >=. On floats, negating the unordered-inclusive cgt.un / clt.un
+            // keeps NaN false (C# <= / >=); on integers those opcodes are unsigned compares,
+            // so signed <= / >= negate the signed cgt / clt instead.
+            case Condition.Le: il.Add(k is ValueKind.R4 or ValueKind.R8 ? CilOpCodes.Cgt_Un : CilOpCodes.Cgt); il.Add(CilOpCodes.Ldc_I4_0); il.Add(CilOpCodes.Ceq); break;
             case Condition.LeUn: il.Add(CilOpCodes.Cgt_Un); il.Add(CilOpCodes.Ldc_I4_0); il.Add(CilOpCodes.Ceq); break;
-            case Condition.Ge: il.Add(CilOpCodes.Clt); il.Add(CilOpCodes.Ldc_I4_0); il.Add(CilOpCodes.Ceq); break;
+            case Condition.Ge: il.Add(k is ValueKind.R4 or ValueKind.R8 ? CilOpCodes.Clt_Un : CilOpCodes.Clt); il.Add(CilOpCodes.Ldc_I4_0); il.Add(CilOpCodes.Ceq); break;
             case Condition.GeUn: il.Add(CilOpCodes.Clt_Un); il.Add(CilOpCodes.Ldc_I4_0); il.Add(CilOpCodes.Ceq); break;
+            // Unordered-inclusive <= / >= (x86 be after a float compare, ARM le/hs): !(a > b) / !(a < b).
+            case Condition.LeOrUnordered: il.Add(CilOpCodes.Cgt); il.Add(CilOpCodes.Ldc_I4_0); il.Add(CilOpCodes.Ceq); break;
+            case Condition.GeOrUnordered: il.Add(CilOpCodes.Clt); il.Add(CilOpCodes.Ldc_I4_0); il.Add(CilOpCodes.Ceq); break;
         }
+    }
+
+    private static void EmitIsNaN(EmitContext ctx, Expr e, ValueKind floatKind)
+    {
+        EmitOperand(ctx, e, floatKind);
+        var module = ctx.Module;
+        var f = module.CorLibTypeFactory;
+        var isDouble = floatKind == ValueKind.R8;
+        var type = new TypeReference(module, f.CorLibScope, "System", isDouble ? "Double" : "Single");
+        var sig = MethodSignature.CreateStatic(f.Boolean, [isDouble ? f.Double : f.Single]);
+        ctx.IL.Add(CilOpCodes.Call, new MemberReference(type, "IsNaN", sig));
     }
 
     public static ValueKind OperandKind(Expr a, Expr b) => OperandKind(a, b, Condition.Eq);
@@ -530,7 +587,20 @@ public sealed class CompareExpr(Condition cond, Expr left, Expr right) : Expr
         Convert(ctx, from, ValueKind.Ref, ctx.Module.CorLibTypeFactory.Object, sourceType);
 }
 
-public enum Condition { Eq, Ne, Lt, LtUn, Gt, GtUn, Le, LeUn, Ge, GeUn }
+/// <summary>
+/// Comparison conditions. On float operands the truth sets over {less, equal, greater, unordered}
+/// are: Eq {equal}, Ne {less, greater, unordered}, Lt {less}, LtUn {less, unordered},
+/// Gt {greater}, GtUn {greater, unordered}, Le {less, equal}, Ge {greater, equal},
+/// LeOrUnordered {less, equal, unordered}, GeOrUnordered {greater, equal, unordered},
+/// EqOrUnordered {equal, unordered}, OrderedNe {less, greater}, Unordered {unordered},
+/// Ordered {less, equal, greater}. LeUn/GeUn are the unsigned-integer &lt;= / &gt;= conditions;
+/// on float operands their emission coincides with ordered Le/Ge, so float producers use Le/Ge.
+/// </summary>
+public enum Condition
+{
+    Eq, Ne, Lt, LtUn, Gt, GtUn, Le, LeUn, Ge, GeUn,
+    LeOrUnordered, GeOrUnordered, EqOrUnordered, OrderedNe, Unordered, Ordered,
+}
 
 /// <summary>Value with no CIL equivalent; emitted as NativeIntrinsics.Asm("...") so the output stays honest.</summary>
 public sealed class NativeExpr(string text, ValueKind kind = ValueKind.I8) : Expr

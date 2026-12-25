@@ -607,7 +607,9 @@ public sealed class LifterStateTests
 
         regs.EnterBlock(join, isEntry: false);
         Assert.IsType<LocalExpr>(regs.Get(Iced.Intel.Register.R13));
-        Assert.Contains(il, i => i.OpCode.Code == CilCode.Newobj);
+        // The pending allocation materializes uninitialized; no constructor is recreated.
+        Assert.Contains(il, i => i.Operand?.ToString()?.Contains("GetUninitializedObject") == true);
+        Assert.DoesNotContain(il, i => i.OpCode.Code == CilCode.Newobj);
     }
 
     [Fact]

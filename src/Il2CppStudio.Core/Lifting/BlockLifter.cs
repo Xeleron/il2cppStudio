@@ -199,7 +199,7 @@ public sealed class BlockLifter(
             }
 
             var conditional = ins.ConditionCode != ConditionCode.None;
-            if (conditional && ins.Mnemonic.ToString().StartsWith("Set", StringComparison.Ordinal)) { branch.EmitSet(ins); continue; }
+            if (conditional && ins.Mnemonic.ToString().StartsWith("Set", StringComparison.Ordinal)) { branch.EmitSet(ctx, ins); continue; }
             if (conditional && ins.Mnemonic.ToString().StartsWith("Cmov", StringComparison.Ordinal))
             {
                 if (graph.TypeTestResults.TryGetValue(i, out var ttr)

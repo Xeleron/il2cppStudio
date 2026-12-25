@@ -826,6 +826,101 @@ public sealed class CompilePatternTests
         Assert.DoesNotContain("default(MyRef)", output);
     }
 
+    private static CastExpression PointerCast(AstType baseType, string asmText) =>
+        new(new ComposedType { BaseType = baseType, PointerRank = 1 },
+            Invoke("Asm", new PrimitiveExpression(asmText)));
+
+    [Fact]
+    public void SanitizerKeepsPointerDirectionWritesAimedAtOriginalStorage()
+    {
+        var call = new InvocationExpression(new IdentifierExpression("ComputeValue"),
+            new DirectionExpression(FieldDirection.Ref,
+                new UnaryOperatorExpression(UnaryOperatorType.Dereference,
+                    PointerCast(new SimpleType("Widget"), "ptr"))));
+        var tree = Tree(new ExpressionStatement(call));
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("ComputeValue(ref Il2CppStudio.Native.NativeIntrinsics.AsRef<Widget>(NativeIntrinsics.Asm(\"ptr\")))", output);
+        Assert.DoesNotContain("_outSlot", output);
+        Assert.DoesNotContain("default(Widget)", output);
+    }
+
+    [Fact]
+    public void SanitizerKeepsDereferenceStoresAndTheirRightSides()
+    {
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(
+                new UnaryOperatorExpression(UnaryOperatorType.Dereference,
+                    PointerCast(new PrimitiveType("int"), "ptr")),
+                new InvocationExpression(new IdentifierExpression("ComputeValue")))),
+            new ExpressionStatement(new AssignmentExpression(
+                new UnaryOperatorExpression(UnaryOperatorType.Dereference,
+                    PointerCast(new PrimitiveType("int"), "other")),
+                new PrimitiveExpression(5))),
+            new ExpressionStatement(new AssignmentExpression(
+                new PointerReferenceExpression(PointerCast(new SimpleType("Widget"), "widgetPtr"), "Value"),
+                new PrimitiveExpression(7))));
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("AsRef<int>(NativeIntrinsics.Asm(\"ptr\")) = ComputeValue();", output);
+        Assert.Contains("AsRef<int>(NativeIntrinsics.Asm(\"other\")) = 5;", output);
+        Assert.Contains("AsRef<Widget>(NativeIntrinsics.Asm(\"widgetPtr\")).Value = 7;", output);
+        Assert.DoesNotContain("_ptrSlot", output);
+    }
+
+    [Fact]
+    public void SanitizerKeepsDereferenceReadVisibleInsteadOfDefault()
+    {
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("value"),
+            new UnaryOperatorExpression(UnaryOperatorType.Dereference,
+                PointerCast(new SimpleType("Widget"), "ptr")))));
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("value = Il2CppStudio.Native.NativeIntrinsics.Reinterpret<Widget>(NativeIntrinsics.Asm(\"ptr\"));", output);
+        Assert.DoesNotContain("default(Widget)", output);
+    }
+
+    [Fact]
+    public void SanitizerDoesNotAssumeIdentifierIsIntegralForEquality()
+    {
+        var comparison = new BinaryOperatorExpression(
+            Invoke("Reinterpret", new IdentifierExpression("text"), typeArgument: new SimpleType("Widget")),
+            BinaryOperatorType.Equality, new NullReferenceExpression());
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("string"), "text",
+                new PrimitiveExpression("hi")),
+            new IfElseStatement(comparison, new BlockStatement()));
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Reinterpret<Widget>(text) == null", output);
+        Assert.DoesNotContain("text == 0L", output);
+    }
+
+    [Fact]
+    public void RepairRefReturns_KeepsLocalVisibleInsteadOfFabricatingStorage()
+    {
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("int"), "value",
+                new PrimitiveExpression(5)),
+            new ReturnStatement(new DirectionExpression(FieldDirection.Ref,
+                new IdentifierExpression("value"))));
+
+        CompilePatterns.Apply(tree, default, null);
+
+        var output = Render(tree);
+        Assert.Contains("return ref Il2CppStudio.Native.NativeIntrinsics.AsRef<int>(value);", output);
+        Assert.DoesNotContain("new int[1][0]", output);
+    }
+
     private static ComposedType ByteArrayType()
     {
         var t = new ComposedType { BaseType = new SimpleType("byte") };

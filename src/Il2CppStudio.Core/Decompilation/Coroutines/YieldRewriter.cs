@@ -210,8 +210,10 @@ public static class YieldRewriter
         {
             var resId = ExtractBoolResultId(finalRet.Expression)!;
             var name = resId.Identifier;
+            string? returnLabel = null;
             if (finalRet.PrevSibling is LabelStatement retLbl)
             {
+                returnLabel = retLbl.Label;
                 InlineSharedStateTrampolinesBeforeReturn(body, retLbl, name);
                 foreach (var g in OwnNodes<GotoStatement>(body).Where(g => g.Label == retLbl.Label).ToList())
                 {
@@ -231,10 +233,13 @@ public static class YieldRewriter
                         }
                         else
                         {
-                            g.Remove();
+                            // The result value on this path is not proven constant, so
+                            // return exactly what the shared tail would have returned
+                            // instead of inventing a value or dropping the jump.
+                            g.ReplaceWith(new ReturnStatement(finalRet.Expression.Clone()));
                         }
                     }
-                    else g.ReplaceWith(new ReturnStatement(new PrimitiveExpression(false)));
+                    else g.ReplaceWith(new ReturnStatement(finalRet.Expression.Clone()));
                 }
                 if (FindPrecedingConstAssign(retLbl, name, out var fallAssign, out var fv2))
                 {
@@ -248,7 +253,8 @@ public static class YieldRewriter
                 }
                 else if (retLbl.PrevSibling is Statement fallStmt)
                     RewriteFallthroughResultAssigns(fallStmt, name);
-                retLbl.Remove();
+                if (!OwnNodes<GotoStatement>(body).Any(g => g.Label == retLbl.Label))
+                    retLbl.Remove();
             }
             if (finalRet.PrevSibling is IfElseStatement prevIf)
             {
@@ -272,12 +278,210 @@ public static class YieldRewriter
                     InsertBeforeStmt(finalRet, new ReturnStatement(new PrimitiveExpression(dv != 0)));
                 }
             }
-            foreach (var s in OwnNodes<ExpressionStatement>(body).Where(s => s.Expression is AssignmentExpression { Left: IdentifierExpression l } && l.Identifier == name).ToList()) s.Remove();
-            foreach (var d in OwnNodes<VariableDeclarationStatement>(body).Where(d => d.Variables.Count == 1 && d.Variables.Single().Name == name).ToList()) d.Remove();
-            if (finalRet.NextSibling is ThrowStatement { Expression: NullReferenceExpression } unreachableThrow)
-                unreachableThrow.Remove();
-            finalRet.Remove();
+            // The shared tail is only removed when no path can still reach it: no
+            // surviving jump to its label and no fall-through from the preceding
+            // statement. Otherwise it, and every assignment feeding it, stays.
+            var labelJumpsRemain = returnLabel is not null
+                && OwnNodes<GotoStatement>(body).Any(g => g.Label == returnLabel);
+            if (labelJumpsRemain) continue;
+            var keepProvenReturn = false;
+            if (FinalReturnReachable(finalRet))
+            {
+                // A fall-through path may still have a proven result value: every
+                // write on every path that can reach the tail is a literal, and all
+                // such paths agree. Only then may the tail become a constant return;
+                // otherwise it and its feeding assignments stay exactly as written.
+                if (ProvenFallthroughResult(finalRet, name) is not { } proven) continue;
+                finalRet.Expression = new PrimitiveExpression(proven != 0);
+                keepProvenReturn = true;
+            }
+            // With the tail unreachable, literal assignments to the result and a
+            // literal-initialized declaration are dead only when nothing else reads
+            // the name. An assignment with a non-literal right side is never deleted
+            // here: its evaluation may have side effects the reconstruction must keep.
+            var stillRead = OwnNodes<IdentifierExpression>(body).Any(id => id.Identifier == name
+                && !finalRet.Descendants.Contains(id)
+                && !(id.Parent is AssignmentExpression assign && assign.Left == id));
+            if (!stillRead)
+            {
+                foreach (var s in OwnNodes<ExpressionStatement>(body).Where(s => s.Expression is AssignmentExpression
+                    {
+                        Operator: AssignmentOperatorType.Assign,
+                        Left: IdentifierExpression l,
+                        Right: PrimitiveExpression { Value: int },
+                    } && l.Identifier == name).ToList()) s.Remove();
+                foreach (var d in OwnNodes<VariableDeclarationStatement>(body).Where(d => d.Variables.Count == 1
+                    && d.Variables.Single().Name == name
+                    && d.Variables.Single().Initializer is null or PrimitiveExpression or NullReferenceExpression).ToList()) d.Remove();
+            }
+            if (!keepProvenReturn)
+            {
+                if (finalRet.NextSibling is ThrowStatement { Expression: NullReferenceExpression } unreachableThrow)
+                    unreachableThrow.Remove();
+                finalRet.Remove();
+            }
         }
+    }
+
+    /// <summary>
+    /// The single literal value the result variable provably holds on every
+    /// fall-through path into the shared return, or null when any such path is
+    /// unknown or paths disagree. Jump paths into the tail have already been
+    /// rewritten to their own returns, so only fall-through is evaluated here.
+    /// </summary>
+    private static int? ProvenFallthroughResult(ReturnStatement finalRet, string name)
+    {
+        if (finalRet.Parent is not BlockStatement block) return null;
+        HashSet<int>? values = null; // null: unknown
+        var falls = true;
+        foreach (var stmt in block.Statements.TakeWhile(s => s != finalRet))
+        {
+            if (!falls) break;
+            (falls, values) = EvalFallthrough(stmt, name, values);
+        }
+        return falls && values is { Count: 1 } ? values.Single() : null;
+    }
+
+    private static (bool Falls, HashSet<int>? Values) EvalFallthrough(
+        Statement stmt, string name, HashSet<int>? incoming)
+    {
+        switch (stmt)
+        {
+            case ReturnStatement or GotoStatement or ThrowStatement or YieldBreakStatement
+                or BreakStatement or ContinueStatement:
+                return (false, null);
+            case LabelStatement or EmptyStatement:
+                return (true, incoming);
+            case BlockStatement block:
+            {
+                var values = incoming;
+                foreach (var inner in block.Statements)
+                {
+                    var (falls, next) = EvalFallthrough(inner, name, values);
+                    if (!falls) return (false, null);
+                    values = next;
+                }
+                return (true, values);
+            }
+            case IfElseStatement ifs:
+            {
+                if (WritesResult(ifs.Condition, name)) incoming = null;
+                var (trueFalls, trueValues) = EvalFallthrough(ifs.TrueStatement, name, incoming);
+                var (falseFalls, falseValues) = ifs.FalseStatement is null
+                    ? (true, incoming)
+                    : EvalFallthrough(ifs.FalseStatement, name, incoming);
+                return Union(trueFalls, trueValues, falseFalls, falseValues);
+            }
+            case SwitchStatement sw:
+            {
+                if (WritesResult(sw.Expression, name)) incoming = null;
+                // A break bound to this switch reaches past it with whatever value
+                // held at the break; that path is not modelled, so stay unknown.
+                if (sw.SwitchSections.Any(sec => GotoRules.HasUnboundBreakOrContinue(sec)))
+                    return (true, null);
+                var falls = false;
+                HashSet<int>? values = null;
+                var first = true;
+                void Merge(bool sectionFalls, HashSet<int>? sectionValues)
+                {
+                    if (!sectionFalls) return;
+                    if (first) { falls = true; values = sectionValues; first = false; }
+                    else
+                    {
+                        var merged = Union(true, values, true, sectionValues);
+                        falls = merged.Falls;
+                        values = merged.Values;
+                    }
+                }
+                if (!sw.SwitchSections.Any(sec => sec.CaseLabels.Any(label => label.Expression is null)))
+                    Merge(true, incoming);
+                foreach (var section in sw.SwitchSections)
+                {
+                    var sectionValues = incoming;
+                    var sectionFalls = true;
+                    foreach (var inner in section.Statements)
+                    {
+                        var (innerFalls, next) = EvalFallthrough(inner, name, sectionValues);
+                        if (!innerFalls) { sectionFalls = false; break; }
+                        sectionValues = next;
+                    }
+                    Merge(sectionFalls, sectionValues);
+                }
+                return (falls, values);
+            }
+            case WhileStatement or DoWhileStatement or ForStatement or ForeachStatement:
+                return (true, WritesResult(stmt, name) ? null : incoming);
+            case VariableDeclarationStatement decl when decl.Variables.Count == 1
+                && decl.Variables.Single().Name == name:
+            {
+                var initializer = decl.Variables.Single().Initializer;
+                return (true, initializer switch
+                {
+                    PrimitiveExpression { Value: int v } => [v],
+                    null when decl.Type is PrimitiveType { Keyword: "int" or "long" or "byte" or "sbyte"
+                        or "short" or "ushort" or "uint" or "ulong" } => [0],
+                    _ => null,
+                });
+            }
+            case ExpressionStatement { Expression: AssignmentExpression
+                {
+                    Operator: AssignmentOperatorType.Assign,
+                    Left: IdentifierExpression lid,
+                    Right: PrimitiveExpression { Value: int v },
+                } } when lid.Identifier == name:
+                return (true, [v]);
+            default:
+                return (true, WritesResult(stmt, name) ? null : incoming);
+        }
+
+        static (bool Falls, HashSet<int>? Values) Union(
+            bool aFalls, HashSet<int>? a, bool bFalls, HashSet<int>? b)
+        {
+            if (!aFalls) return (bFalls, b);
+            if (!bFalls) return (true, a);
+            if (a is null || b is null) return (true, null);
+            var merged = new HashSet<int>(a);
+            merged.UnionWith(b);
+            return (true, merged);
+        }
+    }
+
+    private static bool WritesResult(AstNode node, string name) =>
+        node.DescendantsAndSelf.Any(n =>
+            n is AssignmentExpression { Left: IdentifierExpression w } && w.Identifier == name
+            || n is DirectionExpression { Expression: IdentifierExpression d } && d.Identifier == name
+            || n is UnaryOperatorExpression { Expression: IdentifierExpression u } un
+                && u.Identifier == name
+                && un.Operator is UnaryOperatorType.Increment or UnaryOperatorType.Decrement
+                    or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement);
+
+    /// <summary>True when control can fall through from the statement before the shared
+    /// result return into that return, so the return and its feeding assignments are live.</summary>
+    private static bool FinalReturnReachable(ReturnStatement finalRet) =>
+        finalRet.PrevSibling switch
+        {
+            null => true,
+            LabelStatement => true,
+            SwitchStatement sw => SwitchCanReachAfter(sw),
+            Statement prev => DispatchLayout.CanFallThrough(prev),
+            _ => true,
+        };
+
+    private static bool SwitchCanReachAfter(SwitchStatement sw)
+    {
+        // No default section: the switch may match nothing and fall through.
+        if (!sw.SwitchSections.Any(sec => sec.CaseLabels.Any(label => label.Expression is null)))
+            return true;
+        foreach (var section in sw.SwitchSections)
+        {
+            var last = section.Statements.LastOrDefault(s => s is not LabelStatement);
+            if (last is null or BreakStatement) return true;
+            if (DispatchLayout.CanFallThrough(last)) return true;
+            // A break bound to this switch reaches the statement after it even when
+            // the section's last statement does not fall through.
+            if (GotoRules.HasUnboundBreakOrContinue(section)) return true;
+        }
+        return false;
     }
 
     private static void RewriteSwitchBreakResultAssigns(SwitchStatement sw, string resultName)

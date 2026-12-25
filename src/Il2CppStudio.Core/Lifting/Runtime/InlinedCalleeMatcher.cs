@@ -7,9 +7,11 @@ namespace Il2CppStudio.Core.Lifting.Runtime;
 
 /// <summary>
 /// Matches out-of-line <c>_inline</c> method copies where the C++ compiler inlined the method's single direct
-/// non-helper callee <c>H</c> (e.g. <c>Mathf.RoundToInt</c> calling <c>bankers_round</c>, or
-/// <c>Vector3.get_normalized</c> calling <c>Vector3.Normalize</c>). Expanding <c>H</c>'s global/call token stream
-/// into the metadata method's token stream reproduces the inlined copy's exact token signature without PDBs.
+/// non-helper callee <c>H</c>. Expanding <c>H</c>'s token stream (globals, external calls, arithmetic forms,
+/// non-frame memory displacements, conversions, argument-read mask) into the metadata method's token stream
+/// reproduces the inlined copy's token signature without PDBs. A copy is attributed only when exactly one
+/// metadata method produces its signature; two distinct methods with the same signature leave the copy
+/// unattributed (visible native residue) rather than picking a winner by name shape.
 /// </summary>
 public static class InlinedCalleeMatcher
 {
@@ -45,11 +47,9 @@ public static class InlinedCalleeMatcher
             if (bySig.TryGetValue(Format(tokens, convs, EntryArgReadMask(fn)), out var copies))
                 foreach (var c in copies) matches.Add(new InlineCopyMatch(c.Va, s, c.Count));
         });
-        return [.. matches.GroupBy(m => m.Va).Select(g => g
-            .OrderBy(m => m.Original.MethodSpecIndex >= 0 ? 1 : 0)
-            .ThenBy(m => m.Original.DisplayName.EndsWith("::.ctor", StringComparison.Ordinal) ? 1 : 0)
-            .ThenBy(m => m.Original.DisplayName.Length)
-            .First())];
+        return [.. matches.GroupBy(m => m.Va)
+            .Where(g => g.Select(m => (m.Original.MethodIndex, m.Original.MethodSpecIndex)).Distinct().Count() == 1)
+            .Select(g => g.First())];
     }
 
     private static List<ulong> NonHelperCallees(DisassembledFunction fn, RuntimeHelperMap map)
@@ -57,7 +57,7 @@ public static class InlinedCalleeMatcher
         var list = new List<ulong>();
         foreach (var i in fn.Instructions)
         {
-            if (i.Mnemonic == Mnemonic.Int3) break;
+            if (i.Mnemonic == Mnemonic.Int3) continue;
             if (i.Mnemonic is not (Mnemonic.Call or Mnemonic.Jmp) || i.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)) continue;
             var t = i.NearBranchTarget;
             if (t >= fn.StartVa && t < fn.EndVa) continue;
@@ -75,7 +75,8 @@ public static class InlinedCalleeMatcher
         var convs = new HashSet<Mnemonic>();
         foreach (var i in fn.Instructions)
         {
-            if (i.Mnemonic == Mnemonic.Int3) break;
+            if (i.Mnemonic == Mnemonic.Int3) continue;
+            if (IsArithmetic(i.Mnemonic)) tokens.Add($"O{i.Mnemonic}");
             if (i.Mnemonic is Mnemonic.Cvtss2sd or Mnemonic.Cvtsd2ss or Mnemonic.Cvtps2pd or Mnemonic.Cvtpd2ps or Mnemonic.Cvttsd2si or Mnemonic.Cvttss2si or Mnemonic.Cvtsi2ss or Mnemonic.Cvtsi2sd)
                 convs.Add(i.Mnemonic);
             for (var op = 0; op < i.OpCount; op++)
@@ -85,6 +86,11 @@ public static class InlinedCalleeMatcher
                     tokens.Add($"M{i.IPRelativeMemoryAddress:X}");
                 else if (k == OpKind.Memory && i.MemoryBase == Register.None && i.MemoryIndex == Register.None && i.MemoryDisplacement32 != 0 && i.MemorySize != MemorySize.UInt8)
                     tokens.Add($"M{i.MemoryDisplacement32:X}");
+                else if (k == OpKind.Memory && i.MemoryBase is not (Register.None or Register.RSP or Register.RBP or Register.ESP or Register.EBP)
+                         && i.MemoryDisplacement64 != 0)
+                    // Field/element offsets are part of the computation and survive inlining; frame
+                    // displacements do not, so they are excluded above.
+                    tokens.Add($"D{i.MemoryDisplacement64:X}:{(int)i.MemorySize}");
                 else if (k is OpKind.NearBranch64 or OpKind.NearBranch32 or OpKind.NearBranch16
                          && i.Mnemonic is Mnemonic.Call or Mnemonic.Jmp && (i.NearBranchTarget < fn.StartVa || i.NearBranchTarget >= fn.EndVa))
                 {
@@ -107,7 +113,7 @@ public static class InlinedCalleeMatcher
         uint written = 0;
         foreach (var ins in fn.Instructions)
         {
-            if (ins.Mnemonic == Mnemonic.Int3) break;
+            if (ins.Mnemonic == Mnemonic.Int3) continue;
             var zeroIdiom = ins.Mnemonic is Mnemonic.Xor or Mnemonic.Xorps or Mnemonic.Pxor or Mnemonic.Xorpd
                 && ins.OpCount == 2 && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op0Register == ins.Op1Register;
             var info = factory.GetInfo(ins);
@@ -146,6 +152,19 @@ public static class InlinedCalleeMatcher
         _ => 0u,
     };
 
+    /// <summary>Arithmetic/logic forms whose identity distinguishes computations that touch the same
+    /// globals and callees (an add wrapper from a subtract wrapper, for example).</summary>
+    private static bool IsArithmetic(Mnemonic m) => m is
+        Mnemonic.Add or Mnemonic.Sub or Mnemonic.Imul or Mnemonic.Mul or Mnemonic.Idiv or Mnemonic.Div
+        or Mnemonic.And or Mnemonic.Or or Mnemonic.Xor or Mnemonic.Shl or Mnemonic.Shr or Mnemonic.Sar
+        or Mnemonic.Neg or Mnemonic.Not or Mnemonic.Inc or Mnemonic.Dec
+        or Mnemonic.Addss or Mnemonic.Addsd or Mnemonic.Subss or Mnemonic.Subsd
+        or Mnemonic.Mulss or Mnemonic.Mulsd or Mnemonic.Divss or Mnemonic.Divsd
+        or Mnemonic.Sqrtss or Mnemonic.Sqrtsd or Mnemonic.Minss or Mnemonic.Minsd
+        or Mnemonic.Maxss or Mnemonic.Maxsd or Mnemonic.Andps or Mnemonic.Andpd
+        or Mnemonic.Orps or Mnemonic.Orpd or Mnemonic.Xorps or Mnemonic.Xorpd;
+
     private static string Format(List<string> tokens, HashSet<Mnemonic> convs, uint argMask) =>
         string.Join(',', tokens) + "|" + string.Join(',', convs.OrderBy(c => c)) + $"|A{argMask:X}";
 }
+

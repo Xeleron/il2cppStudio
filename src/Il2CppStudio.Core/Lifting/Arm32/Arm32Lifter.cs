@@ -19,6 +19,73 @@ namespace Il2CppStudio.Core.Lifting.Arm32;
 public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, Arm32Disassembler disasm,
     IDiagnosticSink sink, Runtime.RuntimeHelperMap? helpers = null) : IMethodLifter
 {
+    /// <summary>What the current NZCV flags were computed from. Only the conditions each source
+    /// determines exactly are modeled; the rest become visible residue.</summary>
+    internal enum Arm32FlagKind { Unknown, Compare, ResultSignZero, FloatCompare }
+
+    /// <summary>
+    /// The exact condition a flag source determines, or visible residue for a condition it does not
+    /// determine (overflow vs/vc and sign mi/pl after a compare, carry/overflow conditions after an
+    /// arithmetic/logical result, any condition on unknown flags). Never a substituted comparison.
+    /// </summary>
+    internal static Expr Arm32Condition(Arm32FlagKind kind, Expr? left, Expr? right, string cond)
+    {
+        if (cond == "al") return new ConstExpr(1, ValueKind.I4);
+        if (kind == Arm32FlagKind.Unknown || left is null)
+            return new NativeExpr($"arm32_cond_{cond}", ValueKind.I4);
+        var r = right ?? new ConstExpr(0, left.Kind == ValueKind.R8 ? ValueKind.R8 : left.Kind == ValueKind.R4 ? ValueKind.R4 : ValueKind.I4);
+        Expr Residue() => new NativeExpr($"arm32_cond_{cond}", ValueKind.I4);
+        switch (kind)
+        {
+            case Arm32FlagKind.ResultSignZero:
+            {
+                var zero = new ConstExpr(0, ValueKind.I4);
+                return cond switch
+                {
+                    "eq" => new CompareExpr(Condition.Eq, left, zero),
+                    "ne" => new CompareExpr(Condition.Ne, left, zero),
+                    "mi" => new CompareExpr(Condition.Lt, left, zero),
+                    "pl" => new CompareExpr(Condition.Ge, left, zero),
+                    _ => Residue(),
+                };
+            }
+            case Arm32FlagKind.FloatCompare:
+                // After a float compare NZCV is 0110 (equal), 1000 (less), 0010 (greater) or
+                // 0011 (unordered), so several conditions include the unordered outcome.
+                return cond switch
+                {
+                    "eq" => new CompareExpr(Condition.Eq, left, r),
+                    "ne" => new CompareExpr(Condition.Ne, left, r),
+                    "lt" => new CompareExpr(Condition.LtUn, left, r),
+                    "mi" or "lo" or "cc" => new CompareExpr(Condition.Lt, left, r),
+                    "le" => new CompareExpr(Condition.LeOrUnordered, left, r),
+                    "ls" => new CompareExpr(Condition.Le, left, r),
+                    "gt" => new CompareExpr(Condition.Gt, left, r),
+                    "hi" => new CompareExpr(Condition.GtUn, left, r),
+                    "ge" => new CompareExpr(Condition.Ge, left, r),
+                    "pl" or "hs" or "cs" => new CompareExpr(Condition.GeOrUnordered, left, r),
+                    "vs" => new CompareExpr(Condition.Unordered, left, r),
+                    "vc" => new CompareExpr(Condition.Ordered, left, r),
+                    _ => Residue(),
+                };
+            default: // Compare: signed/unsigned order is exact; N (mi/pl) and V (vs/vc) are not the order.
+                return cond switch
+                {
+                    "eq" => new CompareExpr(Condition.Eq, left, r),
+                    "ne" => new CompareExpr(Condition.Ne, left, r),
+                    "lt" => new CompareExpr(Condition.Lt, left, r),
+                    "le" => new CompareExpr(Condition.Le, left, r),
+                    "ls" => new CompareExpr(Condition.LeUn, left, r),
+                    "gt" => new CompareExpr(Condition.Gt, left, r),
+                    "ge" => new CompareExpr(Condition.Ge, left, r),
+                    "hi" => new CompareExpr(Condition.GtUn, left, r),
+                    "lo" or "cc" => new CompareExpr(Condition.LtUn, left, r),
+                    "hs" or "cs" => new CompareExpr(Condition.GeUn, left, r),
+                    _ => Residue(),
+                };
+        }
+    }
+
     private readonly Dictionary<string, int> _typeIndex = MemoryResolver.BuildTypeIndex(sym.Model);
 
     private sealed class Block(int start, ulong va)
@@ -419,7 +486,7 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             if (baseMnem.Length >= 5 && !Translator.IsNonCondMnemonic(baseMnem))
             {
                 var tail = baseMnem[^2..];
-                if (tail is "eq" or "ne" or "lt" or "le" or "gt" or "ge" or "hi" or "ls" or "hs" or "cs" or "lo" or "cc" or "mi" or "pl")
+                if (tail is "eq" or "ne" or "lt" or "le" or "gt" or "ge" or "hi" or "ls" or "hs" or "cs" or "lo" or "cc" or "mi" or "pl" or "vs" or "vc")
                     baseMnem = baseMnem[..^2];
             }
             if (baseMnem is "movs" or "adds" or "subs") baseMnem = baseMnem[..^1];
@@ -910,7 +977,7 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
         private CilLocalVariable? _retBuf;
         private long _spDelta;
         private long _fpSlotKey = -8;
-        private bool _flagsFloat;
+        private Arm32FlagKind _flagKind;
         private Expr? _flagL, _flagR;
         private Expr? _carryExpr;
         private bool _carryIsBorrow;
@@ -1330,7 +1397,16 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
         private void TranslateOne(EmitContext ctx, in Arm32Insn ins)
         {
             var m = ins.Mnemonic;
-            if (m is "push" or "vpush" or "pop" or "vpop" or "nop" or "dmb" or "dsb" or "isb" or "clrex" or "pld")
+            if (m is "dmb" or "dsb" or "isb" or "clrex")
+            {
+                // Memory/exclusive-monitor barriers are ordering semantics; keep them visible residue
+                // instead of silently dropping them.
+                Unsupported++;
+                ctx.IL.Add(CilOpCodes.Ldstr, $"{m} {ins.Operands}".Trim());
+                ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+                return;
+            }
+            if (m is "push" or "vpush" or "pop" or "vpop" or "nop" or "pld")
             {
                 if (m is "push" or "vpush" or "pop" or "vpop")
                 {
@@ -1377,13 +1453,31 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                     ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.CallNative);
                     _regs["r0"] = StoreI64ToI32(ctx);
                 }
+                _flagKind = Arm32FlagKind.Unknown;
+                _flagL = _flagR = null;
                 return;
             }
-            if (m is "vmrs" or "vmsr") return;
+            if (m is "vmrs" or "vmsr")
+            {
+                // FPSCR transfer: the destination register (vmrs) must not keep its stale value, and
+                // writing FPSCR (vmsr) changes rounding/exception state. Both stay visible residue.
+                Unsupported++;
+                var vmOps = SplitArgs(ins.Operands);
+                if (m == "vmrs" && vmOps.Length >= 1 && IsRegisterName(vmOps[0]))
+                    _regs[vmOps[0]] = new NativeExpr($"unhandled:{m}", ValueKind.I4);
+                else
+                {
+                    ctx.IL.Add(CilOpCodes.Ldstr, $"{m} {ins.Operands}".Trim());
+                    ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+                }
+                return;
+            }
 
             var baseMnem = StripConditionSuffix(m, out var condSuffix);
             var setsFlags = false;
-            if (baseMnem is "movs" or "adds" or "subs" or "adcs" or "sbcs" or "rsbs" or "muls" or "ands" or "orrs" or "eors" or "bics" or "mvns" or "lsls" or "lsrs" or "asrs" or "rors")
+            var flagSetting = baseMnem is "movs" or "adds" or "subs" or "adcs" or "sbcs" or "rsbs" or "muls" or "ands" or "orrs" or "eors" or "bics" or "mvns" or "lsls" or "lsrs" or "asrs" or "rors";
+            var flagSettingMnemonic = flagSetting ? baseMnem : null;
+            if (flagSetting)
             {
                 setsFlags = baseMnem is "adds" or "subs";
                 baseMnem = baseMnem[..^1];
@@ -1609,6 +1703,13 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                     var rawR = ops.Length == 4 ? ReadShiftedOperand(ins, ops, 2) : ReadOperand(ins, ops[2], false);
                     var sl = isRsb ? rawR : rawL;
                     var sr = isRsb ? rawL : rawR;
+                    if (setsFlags || flagSettingMnemonic == "rsbs")
+                    {
+                        // subs/rsbs flags are a full compare of the subtraction operands.
+                        _flagKind = Arm32FlagKind.Compare;
+                        _flagL = sl;
+                        _flagR = sr;
+                    }
                     if (sl is ConstExpr slc && sr is ConstExpr src)
                     {
                         _regs[ops[0]] = new ConstExpr(unchecked(slc.Value - src.Value), ValueKind.I4);
@@ -1866,40 +1967,41 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                     break;
                 }
                 case "cmp" when ops.Length is 2 or 3:
-                    _flagsFloat = false;
+                    _flagKind = Arm32FlagKind.Compare;
                     _flagL = ReadOperand(ins, ops[0], false);
                     _flagR = ops.Length == 3 ? ReadShiftedOperand(ins, ops, 1) : ReadOperand(ins, ops[1], false);
                     break;
                 case "cmn" when ops.Length is 2 or 3:
                 {
-                    _flagsFloat = false;
-                    _flagL = ReadOperand(ins, ops[0], false);
-                    var rhs = ops.Length == 3 ? ReadShiftedOperand(ins, ops, 1) : ReadOperand(ins, ops[1], false);
-                    _flagR = rhs is ConstExpr rc ? new ConstExpr(-rc.Value, ValueKind.I4) : new UnaryExpr(CilOpCodes.Neg, rhs);
+                    // Flags come from the sum; only its sign/zero are modeled exactly.
+                    var cmnL = ReadOperand(ins, ops[0], false);
+                    var cmnR = ops.Length == 3 ? ReadShiftedOperand(ins, ops, 1) : ReadOperand(ins, ops[1], false);
+                    _flagKind = Arm32FlagKind.ResultSignZero;
+                    _flagL = new BinaryExpr(CilOpCodes.Add, cmnL, cmnR, ValueKind.I4);
+                    _flagR = new ConstExpr(0, ValueKind.I4);
                     break;
                 }
-                case "tst" when ops.Length is 2 or 3:
+                case "tst" or "teq" when ops.Length is 2 or 3:
                 {
-                    _flagsFloat = false;
                     var tl = ReadOperand(ins, ops[0], false);
                     var tr = ops.Length == 3 ? ReadShiftedOperand(ins, ops, 1) : ReadOperand(ins, ops[1], false);
-                    if (tr is ConstExpr { Value: 1 } && (tl is MarkerExpr { Marker: MarkerKind.InitFlag } || tl.Type?.FullName == "System.Boolean"
+                    _flagKind = Arm32FlagKind.ResultSignZero;
+                    if (baseMnem == "tst" && tr is ConstExpr { Value: 1 } && (tl is MarkerExpr { Marker: MarkerKind.InitFlag } || tl.Type?.FullName == "System.Boolean"
                         || tl is BinaryExpr { Op.Code: CilCode.And, Right: ConstExpr { Value: 1 } }))
                     {
                         _flagL = tl;
-                        _flagR = new ConstExpr(0, ValueKind.I4);
                     }
                     else
                     {
-                        _flagL = new BinaryExpr(CilOpCodes.And, tl, tr, ValueKind.I4);
-                        _flagR = new ConstExpr(0, ValueKind.I4);
+                        _flagL = new BinaryExpr(baseMnem == "tst" ? CilOpCodes.And : CilOpCodes.Xor, tl, tr, ValueKind.I4);
                     }
+                    _flagR = new ConstExpr(0, ValueKind.I4);
                     break;
                 }
                 case "vcmp.f32" or "vcmpe.f32" or "vcmp.f64" or "vcmpe.f64" when ops.Length == 2:
                 {
                     var isD = baseMnem.EndsWith(".f64", StringComparison.Ordinal);
-                    _flagsFloat = true;
+                    _flagKind = Arm32FlagKind.FloatCompare;
                     _flagL = ReadOperand(ins, ops[0], true, isD);
                     _flagR = ReadOperand(ins, ops[1], true, isD);
                     break;
@@ -1980,9 +2082,41 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                     break;
                 }
                 default:
+                {
+                    // Unsupported instruction: its destination must not keep the stale previous
+                    // value, and any memory/ordering effect stays visible residue.
                     Unsupported++;
                     _notes.Add($"unsupported instruction at 0x{ins.Address - _sym.Registration.Reader.ImageBase:X}: {m} {ins.Operands}");
+                    ctx.IL.Add(CilOpCodes.Ldstr, $"{m} {ins.Operands}".Trim());
+                    ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+                    if (ops.Length >= 1 && IsRegisterName(ops[0]))
+                        _regs[ops[0]] = new NativeExpr($"unhandled:{baseMnem}",
+                            ops[0].StartsWith('d') ? ValueKind.R8 : ops[0].StartsWith('s') ? ValueKind.R4 : ValueKind.I4);
+                    _flagKind = Arm32FlagKind.Unknown;
+                    _flagL = _flagR = null;
                     break;
+                }
+            }
+
+            // Flag-setting data-processing instructions update NZCV from their result (subs is a
+            // full compare of its operands). A conditionally executed flag update is not modeled:
+            // the flags afterwards are unknown rather than the unconditional result.
+            if (flagSettingMnemonic is not null || baseMnem is "cmp" or "cmn" or "tst" or "teq"
+                || baseMnem.StartsWith("vcmp", StringComparison.Ordinal))
+            {
+                if (condSuffix is not null)
+                {
+                    _flagKind = Arm32FlagKind.Unknown;
+                    _flagL = _flagR = null;
+                }
+                else if (flagSettingMnemonic is not null and not ("subs" or "rsbs") && ops.Length >= 1
+                         && ops[0] is not ("sp" or "pc")
+                         && _regs.TryGetValue(ops[0], out var flagResult))
+                {
+                    _flagKind = Arm32FlagKind.ResultSignZero;
+                    _flagL = flagResult;
+                    _flagR = new ConstExpr(0, ValueKind.I4);
+                }
             }
 
             if (skipCond is not null) skipCond.Instruction = ctx.IL.Add(CilOpCodes.Nop);
@@ -2286,7 +2420,7 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                     receiverIsNewObject: r0 is NewObjExpr { IsMaterialized: false },
                     receiverType: recvType, stubs: _stubs, module: _module,
                     context: icfCtx);
-                if (EmitManagedCall(ctx, s.MethodIndex, s.MethodSpecIndex)) return;
+                if (s is not null && EmitManagedCall(ctx, s.MethodIndex, s.MethodSpecIndex)) return;
             }
 
             var helperKind = _classifier.ClassifyWithSymbol(targetVa, out var symName);
@@ -2472,10 +2606,11 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
 
                 case Arm32HelperKind.IsAssignableFrom:
                 {
-                    // Runtime type check helper: fallback constant false unless needed in EH
-                    Elided++;
+                    // Runtime type check helper: the result is not modeled, so it stays visible
+                    // residue instead of a fabricated constant false.
+                    Unresolved++;
                     ClobberVolatiles();
-                    _regs["r0"] = new ConstExpr(0, ValueKind.I4);
+                    _regs["r0"] = new NativeExpr("is_assignable_from", ValueKind.I4);
                     return;
                 }
 
@@ -2545,16 +2680,31 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                     {
                         EmitDefaultValueForType(ctx, loc.VariableType);
                         ctx.IL.Add(CilOpCodes.Stloc, loc);
+                        Elided++;
                     }
-                    Elided++;
+                    else
+                    {
+                        // The memory write is not modeled; keep it visible residue instead of
+                        // eliding a side effect.
+                        Unresolved++;
+                        ctx.IL.Add(CilOpCodes.Ldstr, $"memset({dst.Describe()}, {fill.Describe()}, {ReadReg("r2").Describe()})");
+                        ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+                    }
                     ClobberVolatiles();
+                    _regs["r0"] = dst;
                     return;
                 }
 
                 case Arm32HelperKind.Memcpy:
-                    Elided++;
+                {
+                    var dst = ReadReg("r0");
+                    Unresolved++;
+                    ctx.IL.Add(CilOpCodes.Ldstr, $"memcpy({dst.Describe()}, {ReadReg("r1").Describe()}, {ReadReg("r2").Describe()})");
+                    ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
                     ClobberVolatiles();
+                    _regs["r0"] = dst;
                     return;
+                }
 
                 case Arm32HelperKind.DivI32 or Arm32HelperKind.ModI32 or Arm32HelperKind.DivU32 or Arm32HelperKind.ModU32:
                 {
@@ -2652,45 +2802,22 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
         private bool TryEmitCrtMathCall(EmitContext ctx, string symName)
         {
             var isFloat32 = symName.EndsWith('f') && symName is not "modf" and not "erf";
-            var netMethod = symName switch
+            var argCount = Runtime.CrtMath.ArgCount(symName);
+            if (argCount == 0) return false;
+            // Softfp calling convention: float args live in r0, r1 (doubles in r0:r1, r2:r3).
+            // The shared CRT table gives the expression its C semantics (fmod is the
+            // truncating remainder, round is ties away from zero).
+            var args = new Expr[argCount];
+            for (var i = 0; i < argCount; i++)
             {
-                "sin" or "sinf" => "Sin",
-                "cos" or "cosf" => "Cos",
-                "tan" or "tanf" => "Tan",
-                "asin" or "asinf" => "Asin",
-                "acos" or "acosf" => "Acos",
-                "atan" or "atanf" => "Atan",
-                "atan2" or "atan2f" => "Atan2",
-                "sinh" => "Sinh",
-                "cosh" or "coshf" => "Cosh",
-                "tanh" or "tanhf" => "Tanh",
-                "sqrt" or "sqrtf" => "Sqrt",
-                "pow" or "powf" => "Pow",
-                "exp" or "expf" => "Exp",
-                "log" or "logf" => "Log",
-                "log10" or "log10f" => "Log10",
-                "floor" or "floorf" => "Floor",
-                "ceil" or "ceilf" => "Ceiling",
-                "round" or "roundf" => "Round",
-                "trunc" or "truncf" => "Truncate",
-                "fabs" or "fabsf" => "Abs",
-                "fmod" or "fmodf" => "IEEERemainder",
-                _ => null,
-            };
-            if (netMethod is null) return false;
-            var twoArgs = netMethod is "Atan2" or "Pow" or "IEEERemainder";
-            var sysMath = new TypeReference(_f.CorLibScope, "System", "Math");
-            var mathParams = twoArgs ? [_f.Double, _f.Double] : new[] { _f.Double };
-            var mr = new MemberReference(sysMath, netMethod, MethodSignature.CreateStatic(_f.Double, mathParams));
-
-            // Android armeabi-v7a is softfp: float args live in r0, r1 (doubles in r0:r1, r2:r3)
+                args[i] = isFloat32
+                    ? new ConvExpr(AsSingleExpr(ReadReg(i == 0 ? "r0" : "r1")), _f.Double)
+                    : CombineDoublePair(ReadReg(i == 0 ? "r0" : "r2"), ReadReg(i == 0 ? "r1" : "r3"));
+            }
+            if (Runtime.CrtMath.BuildFromDoubleArgs(symName, args, _f) is not { } call) return false;
             if (isFloat32)
             {
-                Expr.EmitAs(ctx, AsSingleExpr(ReadReg("r0")), _f.Double);
-                if (twoArgs)
-                    Expr.EmitAs(ctx, AsSingleExpr(ReadReg("r1")), _f.Double);
-                ctx.IL.Add(CilOpCodes.Call, mr);
-                ctx.IL.Add(CilOpCodes.Conv_R4);
+                Expr.EmitAs(ctx, new ConvExpr(call, _f.Single), _f.Single);
                 var loc = NewLocal(_f.Single);
                 ctx.IL.Add(CilOpCodes.Stloc, loc);
                 Elided++;
@@ -2700,10 +2827,7 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             }
             else
             {
-                Expr.EmitAs(ctx, CombineDoublePair(ReadReg("r0"), ReadReg("r1")), _f.Double);
-                if (twoArgs)
-                    Expr.EmitAs(ctx, CombineDoublePair(ReadReg("r2"), ReadReg("r3")), _f.Double);
-                ctx.IL.Add(CilOpCodes.Call, mr);
+                Expr.EmitAs(ctx, call, _f.Double);
                 var loc = NewLocal(_f.Double);
                 ctx.IL.Add(CilOpCodes.Stloc, loc);
                 Elided++;
@@ -2826,10 +2950,11 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                 && DelegateCtorFor(inlined, target) is null
                 && inlined.Definition is not null && _stubs.GetMethodDef(methodIndex)?.DeclaringType != inlined.Definition)
             {
+                // Derived constructor inlined: materialize the uninitialized allocation and let the
+                // normal call path below run the base constructor with its real arguments.
                 var mat = inlined.Materialize(ctx);
                 ReplaceExprEverywhere(inlined, mat);
-                ClobberVolatiles();
-                return true;
+                thisExpr = mat;
             }
             var collapsingCtor = thisExpr is NewObjExpr { IsMaterialized: false } pendingNew && isCtor ? pendingNew : null;
 
@@ -2963,7 +3088,7 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                 return true;
             }
 
-            ctx.IL.Add(!shape.IsStatic && !shape.DeclaringIsValueType ? CilOpCodes.Callvirt : CilOpCodes.Call, target);
+            ctx.IL.Add(!shape.IsStatic && !shape.DeclaringIsValueType && target.Name != ".ctor" ? CilOpCodes.Callvirt : CilOpCodes.Call, target);
             ClobberVolatiles();
 
             var rk = Expr.KindOf(shape.ReturnType);
@@ -3179,23 +3304,12 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                 return new CompareExpr(cond == "cbz" ? Condition.Eq : Condition.Ne, rv, new ConstExpr(0, rv.Kind == ValueKind.Ref ? ValueKind.Ref : ValueKind.I4));
             }
             if (_flagL is MarkerExpr { Marker: MarkerKind.InitFlag }) return _flagL;
-            var l = _flagL ?? new ConstExpr(0, ValueKind.I4);
-            var r = _flagR ?? new ConstExpr(0, l.Kind == ValueKind.R8 ? ValueKind.R8 : l.Kind == ValueKind.R4 ? ValueKind.R4 : ValueKind.I4);
-            var c = cond switch
-            {
-                "eq" => Condition.Eq,
-                "ne" => Condition.Ne,
-                "lt" or "mi" => Condition.Lt,
-                "le" or "ls" => _flagsFloat || cond == "le" ? Condition.Le : Condition.LeUn,
-                "gt" => Condition.Gt,
-                "ge" or "pl" => Condition.Ge,
-                "hi" => _flagsFloat ? Condition.Gt : Condition.GtUn,
-                "lo" or "cc" => _flagsFloat ? Condition.Lt : Condition.LtUn,
-                "hs" or "cs" => _flagsFloat ? Condition.Ge : Condition.GeUn,
-                _ => Condition.Ne,
-            };
-            return new CompareExpr(c, l, r);
+            return Arm32Condition(_flagKind, _flagL, _flagR, cond);
         }
+
+        private static bool IsRegisterName(string name) =>
+            name.Length >= 2 && (name[0] is 'r' or 's' or 'd' or 'q')
+            && name[1..].All(char.IsAsciiDigit);
 
         private Expr ReadOperand(in Arm32Insn ins, string text, bool preferFloat, bool isDouble = false)
         {
@@ -3250,7 +3364,7 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             if (m.Length >= 5 && !IsNonCondMnemonic(m))
             {
                 var tail = m[^2..];
-                if (tail is "eq" or "ne" or "lt" or "le" or "gt" or "ge" or "hi" or "ls" or "hs" or "cs" or "lo" or "cc" or "mi" or "pl")
+                if (tail is "eq" or "ne" or "lt" or "le" or "gt" or "ge" or "hi" or "ls" or "hs" or "cs" or "lo" or "cc" or "mi" or "pl" or "vs" or "vc")
                 {
                     cond = tail;
                     return m[..^2];

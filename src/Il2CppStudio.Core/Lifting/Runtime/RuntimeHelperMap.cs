@@ -12,7 +12,9 @@ public enum Win32MathAbi { StackToSt0, XmmToXmm, X87ToSt0, XmmToInt64 }
 
 /// <summary>
 /// Address → runtime helper classification for one binary. API anchors win; otherwise call-site statistics
-/// decide (thresholds require ≥ 80 % of sites to agree, with at least 2 sites). Every classification is logged
+/// decide. The discriminating feature must appear at ≥ 80 % of sites for small samples and at a strict
+/// majority (≥ 50 %) once at least 10 sites are observed, because the scanner window cannot see the
+/// feature at every site; a minority feature never classifies. Every classification is logged
 /// with its evidence and written to <c>runtime-helpers.json</c> by the export.
 /// </summary>
 public sealed class RuntimeHelperMap
@@ -572,8 +574,13 @@ public sealed class RuntimeHelperMap
         return unchecked(va + (ulong)callEnd + (ulong)BinaryPrimitives.ReadInt32LittleEndian(code[before.Length..]));
     }
 
-    /// <summary>Loose threshold only with enough evidence (= 10 sites); small samples need 80 % agreement.</summary>
-    private static bool Agrees(int n, CallSiteStats s, double loose) => s.Sites >= 2 && Ratio(n, s) >= (s.Sites >= 10 ? loose : 0.8);
+    /// <summary>Whether the discriminating feature agrees at enough sites to classify: at least 80 %
+    /// for small samples, and never below a strict majority however many sites are observed. The
+    /// per-kind <paramref name="loose"/> value can only raise that floor, not lower it: a feature
+    /// seen at a minority of sites is evidence against the classification, not for it, and one
+    /// misclassification rewrites every call to the address.</summary>
+    internal static bool Agrees(int n, CallSiteStats s, double loose) =>
+        s.Sites >= 2 && Ratio(n, s) >= (s.Sites >= 10 ? Math.Max(loose, 0.5) : 0.8);
 
     private static double Ratio(int n, CallSiteStats s) => s.Sites == 0 ? 0 : (double)n / s.Sites;
 

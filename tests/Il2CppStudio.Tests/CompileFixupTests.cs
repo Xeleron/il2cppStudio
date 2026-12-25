@@ -23,7 +23,7 @@ namespace Il2CppStudio.Tests;
 public sealed class CompileFixupTests
 {
     [Theory]
-    [InlineData(typeof(StringBuilder), "throw new System.Exception();")]
+    [InlineData(typeof(StringBuilder), "throw Il2CppStudio.Native.NativeIntrinsics.Reinterpret<System.Exception>(this);")]
     [InlineData(typeof(Exception), "throw this;")]
     [InlineData(typeof(InvalidOperationException), "throw this;")]
     public void WrapThrowOperands_RepairsOnlyNonExceptionThis(Type receiverType, string expected)
@@ -38,6 +38,180 @@ public sealed class CompileFixupTests
         CompileFixups.Apply(tree);
 
         Assert.Contains(expected, Render(tree));
+    }
+
+    [Fact]
+    public void StringHashMemberCallIsNotRewrittenToGetHashCode()
+    {
+        // A member named like a string-hash computation is a different algorithm from
+        // the randomized managed hash; the original call stays visible.
+        var call = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("NativeLib"), "ComputeStringHash"),
+            new IdentifierExpression("text"));
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("hash"), call)));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("NativeLib.ComputeStringHash(text)", output);
+        Assert.DoesNotContain("GetHashCode", output);
+    }
+
+    [Fact]
+    public void DiscardedPositionReadsDoNotInventADistanceCallOrBranch()
+    {
+        var tree = Tree(
+            new ExpressionStatement(new MemberReferenceExpression(
+                new IdentifierExpression("alpha"), "position")),
+            new ExpressionStatement(new MemberReferenceExpression(
+                new IdentifierExpression("beta"), "position")));
+        var type = (TypeDeclaration)tree.Members.First();
+        type.Members.Add(new FieldDeclaration
+        {
+            ReturnType = new PrimitiveType("float"),
+            Variables = { new VariableInitializer("nearDistance") },
+        });
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("Distance(", output);
+        Assert.DoesNotContain("if (", output);
+    }
+
+    [Fact]
+    public void WrapThrowOperands_PreservesStringAndGetterOperands()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var stringType = compilation.FindType(KnownTypeCode.String);
+
+        var text = new IdentifierExpression("message");
+        text.AddAnnotation(new ResolveResult(stringType));
+        var getter = new MemberReferenceExpression(new IdentifierExpression("widget"), "Message");
+        getter.AddAnnotation(new ResolveResult(stringType));
+        var tree = Tree(new ThrowStatement(text), new ThrowStatement(getter));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Reinterpret<System.Exception>(message)", output);
+        Assert.Contains("Reinterpret<System.Exception>(widget.Message)", output);
+        Assert.DoesNotContain("new System.Exception", output);
+    }
+
+    [Fact]
+    public void FixNumericReferenceCasts_KeepsIdentityAndReinterpretsUnknown()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var stringType = compilation.FindType(KnownTypeCode.String);
+        var widgetType = compilation.FindType(typeof(StringBuilder));
+
+        CastExpression Cast(AstType type, Expression operand, IType target)
+        {
+            type.AddAnnotation(new TypeResolveResult(target));
+            return new CastExpression(type, operand);
+        }
+
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("a"),
+                Cast(new PrimitiveType("string"), new PrimitiveExpression("hi"), stringType))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("b"),
+                Cast(new SimpleType("Widget"), new PrimitiveExpression(0), widgetType))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("c"),
+                Cast(new PrimitiveType("string"), new PrimitiveExpression(5), stringType))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("d"),
+                Cast(new PrimitiveType("int"), new NullReferenceExpression(),
+                    compilation.FindType(KnownTypeCode.Int32)))));
+
+        CompileFixups.FixNumericReferenceCasts(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("a = (string)\"hi\";", output);
+        Assert.Contains("Reinterpret<Widget>(0)", output);
+        Assert.Contains("Reinterpret<string>(5)", output);
+        Assert.Contains("Reinterpret<int>(null)", output);
+        Assert.DoesNotContain("default(", output);
+    }
+
+    [Fact]
+    public void ZeroMemberReceiverBecomesReinterpretNotFabricatedStorage()
+    {
+        using var pe = new PEFile(typeof(StringBuilder).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var builder = compilation.FindType(typeof(StringBuilder));
+        var length = builder.GetProperties(p => p.Name == "Length").Single();
+        var member = new MemberReferenceExpression(new PrimitiveExpression(0), "Length");
+        member.AddAnnotation(new MemberResolveResult(null, length));
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("value"), member)));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Reinterpret<global::System.Text.StringBuilder>(0).Length", output);
+        Assert.DoesNotContain("AsRef", output);
+        Assert.DoesNotContain("null", output);
+    }
+
+    [Fact]
+    public void MaterializeRefArguments_CopiesBackIntoMemberAndStaticStorage()
+    {
+        using var pe = new PEFile(typeof(WidgetHolder).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var td = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(WidgetHolder));
+        var prop = td.GetProperties(p => p.Name == "Value").Single();
+        var member = new MemberReferenceExpression(new IdentifierExpression("widget"), "Value");
+        member.AddAnnotation(new MemberResolveResult(null, prop));
+        var tree = Tree(
+            new ExpressionStatement(Invoke("ComputeValue",
+                new DirectionExpression(FieldDirection.Ref, member))),
+            new ExpressionStatement(Invoke("ComputeValue",
+                new DirectionExpression(FieldDirection.Out,
+                    new MemberReferenceExpression(
+                        new TypeReferenceExpression(new SimpleType("Widget")), "Shared")))));
+
+        CompileFixups.MaterializeRefArguments(tree);
+
+        var output = Render(tree);
+        var callAt = output.IndexOf("Helper.ComputeValue(ref __ref", StringComparison.Ordinal);
+        var copyBackAt = output.IndexOf("widget.Value = __ref", StringComparison.Ordinal);
+        Assert.True(callAt >= 0 && copyBackAt > callAt, output);
+        Assert.Contains("Widget.Shared = __ref", output);
+    }
+
+    [Fact]
+    public void MaterializeRefArguments_RefusesNestedStorageAndGetOnlyProperty()
+    {
+        using var pe = new PEFile(typeof(PropertyHolder).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var td = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(PropertyHolder));
+        var prop = td.GetProperties(p => p.Name == "Rotation").Single();
+        var getOnly = new MemberReferenceExpression(new IdentifierExpression("holder"), "Rotation");
+        getOnly.AddAnnotation(new MemberResolveResult(null, prop));
+
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("result"),
+                Invoke("ComputeValue", new DirectionExpression(FieldDirection.Ref,
+                    new MemberReferenceExpression(new IdentifierExpression("widget"), "Value"))))),
+            new ExpressionStatement(Invoke("ComputeValue",
+                new DirectionExpression(FieldDirection.Ref, getOnly))));
+
+        CompileFixups.MaterializeRefArguments(tree, materializeAllNonAssignable: true);
+
+        var output = Render(tree);
+        // Nested in an assignment and get-only respectively: no copy-back can carry
+        // the callee's writes home, so both by-ref expressions stay visible.
+        Assert.Contains("ref widget.Value", output);
+        Assert.Contains("ref holder.Rotation", output);
+        Assert.DoesNotContain("__ref", output);
     }
 
     [Theory]
@@ -278,8 +452,12 @@ public sealed class CompileFixupTests
         CompileFixups.MaterializeRefArguments(tree);
 
         var output = Render(tree);
-        Assert.Equal(writable, output.Contains("Write(ref this)", StringComparison.Ordinal));
-        if (!writable) Assert.DoesNotContain("Write(ref this)", output);
+        // A writable `this` is passed by ref directly. A non-writable `this` cannot be
+        // copied into a temp either: the callee's writes would land in the copy, so the
+        // original by-ref expression stays visible instead.
+        Assert.Contains("Write(ref this)", output);
+        Assert.DoesNotContain("__ref", output);
+        _ = writable;
     }
 
     [Fact]
@@ -1322,6 +1500,11 @@ public sealed class CompileFixupTests
     {
         public int Direct = 0;
         public int Rotation => Direct;
+    }
+
+    private sealed class WidgetHolder
+    {
+        public int Value { get; set; }
     }
 
     [Fact]
@@ -3121,7 +3304,7 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
-    public void MaterializeRefArguments_CopiesMemberChainOfReadonlyVariables()
+    public void MaterializeRefArguments_RefusesMemberChainOfReadonlyVariables()
     {
         var tree = Tree();
         var method = tree.Descendants.OfType<MethodDeclaration>().Single();
@@ -3148,16 +3331,15 @@ public sealed class CompileFixupTests
         CompileFixups.MaterializeRefArguments(tree);
 
         var output = Render(tree);
-        Assert.DoesNotContain("ref value.Inner.Field", output);
-        Assert.DoesNotContain("ref item.Field", output);
-        Assert.Contains("var __ref", output);
-        Assert.Contains(" = value.Inner.Field;", output);
-        Assert.Contains(" = item.Field;", output);
-        Assert.Equal(2, output.Split("Helper.Mutate(ref __ref").Length - 1);
+        // Neither chain can take a copy-back assignment (readonly roots), so copying
+        // them into temps would lose the callee's writes; both stay visible as written.
+        Assert.Contains("Helper.Mutate(ref value.Inner.Field)", output);
+        Assert.Contains("Helper.Mutate(ref item.Field)", output);
+        Assert.DoesNotContain("__ref", output);
     }
 
     [Fact]
-    public void MaterializeRefArguments_LeavesLegalReferenceRootsAndCopiesValueRoots()
+    public void MaterializeRefArguments_LeavesLegalReferenceRootsAndRefusesValueRoots()
     {
         using var pe = new PEFile(typeof(ReadonlyRefBox).Assembly.Location);
         var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
@@ -3201,11 +3383,10 @@ public sealed class CompileFixupTests
         Assert.Contains("Helper.Mutate(ref box.Field)", output);
         Assert.Contains("Helper.Mutate(ref array[0])", output);
         Assert.Contains("Helper.Mutate(ref item.Field)", output);
-        Assert.Contains(" = shape.Field;", output);
-        Assert.DoesNotContain(" = box.Field;", output);
-        Assert.DoesNotContain(" = array[0];", output);
-        Assert.DoesNotContain(" = item.Field;", output);
-        Assert.Equal(1, output.Split("Helper.Mutate(ref __ref").Length - 1);
+        // The value-type `in` root cannot take a copy-back, so its chain is refused
+        // rather than copied into a temp whose writes would be lost.
+        Assert.Contains("Helper.Mutate(ref shape.Field)", output);
+        Assert.DoesNotContain("__ref", output);
     }
 
     [Fact]
@@ -4092,8 +4273,9 @@ public sealed class CompileFixupTests
         var output = Render(tree);
         Assert.Contains("(Vector3*)0", output);
         Assert.Contains("NativeIntrinsics.Reinterpret<nint>(1.5f)", output);
-        Assert.Contains("((object[])null)[i]", output);
-        Assert.Contains("throw new System.Exception();", output);
+        Assert.Contains("Reinterpret<object[]>(0)[i]", output);
+        Assert.DoesNotContain("null)[i]", output);
+        Assert.Contains("throw Il2CppStudio.Native.NativeIntrinsics.Reinterpret<System.Exception>(this);", output);
         Assert.Contains("n = 0;", output);
         Assert.DoesNotContain("n = 0f;", output);
     }

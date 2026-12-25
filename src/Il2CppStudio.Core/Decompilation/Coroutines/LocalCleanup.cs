@@ -60,6 +60,10 @@ public static class LocalCleanup
                 or DirectionExpression { FieldDirection: FieldDirection.Out or FieldDirection.Ref })) continue;
             var uses = body.Descendants.OfType<IdentifierExpression>().Where(i => i.Identifier == v.Name).ToList();
             if (uses.Count != 1 || !uses[0].Ancestors.Contains(next)) continue;
+            // Inlining moves the initializer's evaluation to the use site. A use inside
+            // a branch, loop body or short-circuited operand may never execute, so a
+            // side-effecting initializer must stay where it unconditionally ran.
+            if (!ConditionTools.IsPure(v.Initializer) && UseIsConditional(next, uses[0])) continue;
             // Everything in the next statement other than the temp must be pure: then evaluating the initializer at the
             // temp's position instead of before the statement cannot change any observable order.
             var probe = (Statement)next.Clone();
@@ -71,6 +75,15 @@ public static class LocalCleanup
             changed = true;
         }
         return changed;
+    }
+
+    private static bool UseIsConditional(Statement next, IdentifierExpression use)
+    {
+        if (next is IfElseStatement ifs && !use.Ancestors.Contains(ifs.Condition)) return true;
+        if (next is WhileStatement loop && !use.Ancestors.Contains(loop.Condition)) return true;
+        for (AstNode? node = use.Parent; node is not null && node != next; node = node.Parent)
+            if (node is Statement) return true;
+        return ConditionTools.UnderShortCircuit(use, next);
     }
 
     private static bool StatementIsPure(Statement s) => s switch

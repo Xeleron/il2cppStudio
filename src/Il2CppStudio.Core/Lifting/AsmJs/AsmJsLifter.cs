@@ -1133,7 +1133,7 @@ public sealed class AsmJsLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
 
                 case "!":
                     if (inner.Expr is CompareExpr ce)
-                        return new JsVal(new CompareExpr(NegateCondition(ce.Condition), ce.Left, ce.Right), ValueKind.I4);
+                        return new JsVal(new CompareExpr(NegateCondition(ce), ce.Left, ce.Right), ValueKind.I4);
                     return new JsVal(new CompareExpr(Condition.Eq, inner.Expr, new ConstExpr(0, ValueKind.I4)), ValueKind.I4);
             }
             return inner;
@@ -1621,12 +1621,9 @@ public sealed class AsmJsLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             var candidates = _sym.Map.CandidatesAt(targetVa);
             if (candidates.Count == 0)
             {
-                // Non-metadata helper passed a TypeInfo/MethodInfo/Il2CppType marker (ClassInit / NullCheck / MetadataInit)
-                if (evalArgs.Length == 1 && evalArgs[0].Expr is MarkerExpr { Marker: MarkerKind.TypeInfo or MarkerKind.Il2CppType or MarkerKind.MethodInfo })
-                {
-                    ElidedChecks++;
-                    return null;
-                }
+                // An unknown call taking a single metadata marker is not elided on shape alone: the
+                // same shape is an allocation whose classification was missed, and deleting it would
+                // silently drop the constructed object. It stays visible native residue.
                 UnresolvedCalls++;
                 Fallbacks++;
                 return EmitCallNativeFallback(calleeLabel, evalArgs.Select(e => e.Expr).ToList(), discard);
@@ -1664,6 +1661,12 @@ public sealed class AsmJsLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                 stubs: _stubs,
                 module: _module);
 
+            if (chosen is null)
+            {
+                UnresolvedCalls++;
+                Fallbacks++;
+                return EmitCallNativeFallback(calleeLabel, evalArgs.Select(e => e.Expr).ToList(), discard);
+            }
             var chosenMethodIndex = chosen.MethodIndex;
             var specIndex = chosen.MethodSpecIndex;
 
@@ -1975,20 +1978,26 @@ public sealed class AsmJsLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
         private static bool IsUnsignedExpr(AsmJsExpr left, AsmJsExpr right) =>
             left is BinaryExpr { Op: ">>>" } || right is BinaryExpr { Op: ">>>" };
 
-        private static Condition NegateCondition(Condition c) => c switch
+        private static Condition NegateCondition(CompareExpr ce)
         {
-            Condition.Eq => Condition.Ne,
-            Condition.Ne => Condition.Eq,
-            Condition.Lt => Condition.Ge,
-            Condition.Ge => Condition.Lt,
-            Condition.Gt => Condition.Le,
-            Condition.Le => Condition.Gt,
-            Condition.LtUn => Condition.GeUn,
-            Condition.GeUn => Condition.LtUn,
-            Condition.GtUn => Condition.LeUn,
-            Condition.LeUn => Condition.GtUn,
-            _ => Condition.Eq,
-        };
+            // Negating an ordered float comparison includes the unordered (NaN) outcome:
+            // !(a < b) is a >= b or unordered, !(a >= b) is a < b or unordered, and so on.
+            var floating = ce.Left.Kind is ValueKind.R4 or ValueKind.R8 || ce.Right.Kind is ValueKind.R4 or ValueKind.R8;
+            return ce.Condition switch
+            {
+                Condition.Eq => Condition.Ne,
+                Condition.Ne => Condition.Eq,
+                Condition.Lt => floating ? Condition.GeOrUnordered : Condition.Ge,
+                Condition.Ge => floating ? Condition.LtUn : Condition.Lt,
+                Condition.Gt => floating ? Condition.LeOrUnordered : Condition.Le,
+                Condition.Le => floating ? Condition.GtUn : Condition.Gt,
+                Condition.LtUn => Condition.GeUn,
+                Condition.GeUn => Condition.LtUn,
+                Condition.GtUn => Condition.LeUn,
+                Condition.LeUn => Condition.GtUn,
+                _ => Condition.Eq,
+            };
+        }
 
         private static bool TryEvalConstInt(AsmJsExpr e, out long value)
         {

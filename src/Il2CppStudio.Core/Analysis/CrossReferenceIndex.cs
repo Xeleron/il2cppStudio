@@ -381,7 +381,7 @@ public sealed class CrossReferenceIndex
                                         : -1;
                                     var chosen = IcfResolver.Choose(candidates, recvTd, md, reg, names,
                                         context: new IcfCallContext(CallerTypeDef: primaryOwner.TypeIndex, CallerMethodIndex: primaryOwner.MethodIndex));
-                                    chosenMethodIndex = chosen.MethodIndex;
+                                    chosenMethodIndex = chosen?.MethodIndex ?? -1;
                                 }
                             }
 

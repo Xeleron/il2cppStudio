@@ -134,8 +134,12 @@ public sealed class CallEmitter(
             && DelegateCtorFor(inlined, target) is null
             && inlined.Definition is not null && stubs.GetMethodDef(methodIndex)?.DeclaringType != inlined.Definition)
         {
-            // Base .ctor on a fresh object: the derived constructor was inlined. Create the object (implies base .ctor).
-            inlined.Materialize(ctx);
+            // Base .ctor on a fresh object: the derived constructor was inlined. Materialize the
+            // uninitialized allocation, then run the base constructor with its real arguments.
+            var inlinedLocal = inlined.Materialize(ctx);
+            inlinedLocal.Emit(ctx);
+            for (var i = 0; i < shape.Parameters.Count; i++) EmitParameter(ctx, shape.Parameters[i], shape.FirstParameterPosition + i);
+            ctx.IL.Add(CilOpCodes.Call, target);
             regs.ClobberVolatiles(Volatile);
             return true;
         }

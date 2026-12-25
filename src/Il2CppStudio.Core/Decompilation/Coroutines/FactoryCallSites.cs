@@ -101,6 +101,11 @@ public static class FactoryCallSites
         ObjectCreateExpression oce,
         AstType[] typeArguments)
     {
+        // Collapsing into a factory call restarts the machine from its initial
+        // state, so an allocation primed with any other state must stand as written.
+        if (oce.Arguments.Count > 1) return false;
+        if (oce.Arguments.Count == 1 && oce.Arguments.Single() is not PrimitiveExpression { Value: 0 })
+            return false;
         var args = new Dictionary<string, Expression>();
         var setup = new List<Statement>();
         var siblings = block.Statements.ToList();
@@ -119,6 +124,13 @@ public static class FactoryCallSites
                 && id.Identifier == activeVar)
             {
                 var param = m.MemberName.StartsWith("<>3__", StringComparison.Ordinal) ? m.MemberName[5..] : m.MemberName;
+                if (m.MemberName is StateMachineInfo.StateField
+                    && a.Right is not PrimitiveExpression { Value: 0 })
+                {
+                    // A setup store that primes a resume state is not factory setup;
+                    // consuming it would silently restart the coroutine.
+                    return false;
+                }
                 if (m.MemberName is StateMachineInfo.StateField) { }
                 else if (m.MemberName is StateMachineInfo.ThisField
                     && (a.Right is ThisReferenceExpression
@@ -223,6 +235,41 @@ public static class FactoryCallSites
                 { Left: MemberReferenceExpression { MemberName: StateMachineInfo.StateField }, Right: not PrimitiveExpression { Value: 0 } } })
             || args.Values.Any(a => a is not (IdentifierExpression or PrimitiveExpression or NullReferenceExpression))))
             return false;
+
+        // The argument expressions move from their setup stores to the single use
+        // site. That delay is only exact when the use immediately follows the setup,
+        // or when every moved expression still denotes the same value at the use:
+        // a literal, this, or a local nothing between setup and use assigns to.
+        // An argument reading the machine variable itself can never move, because
+        // the allocation it reads is removed.
+        if (args.Values.Any(a => a.DescendantsAndSelf.OfType<IdentifierExpression>()
+                .Any(id => aliases.Contains(id.Identifier))))
+            return false;
+        var useSibling = siblings.FirstOrDefault(sib => sib.DescendantsAndSelf.Contains(uses[0]));
+        var setupEnd = setup.Count > 0 ? siblings.IndexOf(setup[^1]) : declIndex;
+        var useIndex = useSibling is null ? -1 : siblings.IndexOf(useSibling);
+        if (useIndex < 0 || useIndex > setupEnd + 1)
+        {
+            var between = useIndex < 0
+                ? siblings.Skip(setupEnd + 1).ToList()
+                : siblings.Skip(setupEnd + 1).Take(useIndex - setupEnd - 1).ToList();
+            bool DelaySafe(Expression e) => e switch
+            {
+                PrimitiveExpression or NullReferenceExpression or ThisReferenceExpression
+                    or DefaultValueExpression => true,
+                IdentifierExpression id => !between.Any(sib => sib.DescendantsAndSelf.Any(n =>
+                    n is AssignmentExpression { Left: IdentifierExpression w } && w.Identifier == id.Identifier
+                    || n is VariableDeclarationStatement vd && vd.Variables.Any(v => v.Name == id.Identifier)
+                    || n is DirectionExpression { Expression: IdentifierExpression d } && d.Identifier == id.Identifier
+                    || n is UnaryOperatorExpression { Expression: IdentifierExpression u } un
+                        && u.Identifier == id.Identifier
+                        && un.Operator is UnaryOperatorType.Increment or UnaryOperatorType.Decrement
+                            or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement)),
+                _ => false,
+            };
+            if (!args.Values.All(DelaySafe)) return false;
+            if (receiver is IdentifierExpression receiverId && !DelaySafe(receiverId)) return false;
+        }
 
         Expression target = receiver is null or ThisReferenceExpression
             ? new IdentifierExpression(factory.Name, typeArguments)

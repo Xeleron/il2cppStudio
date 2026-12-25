@@ -309,7 +309,7 @@ public sealed class X86InstructionAndHelperTests
         h.Regs.Set(Register.ECX, ecx);
         h.Regs.Set(Register.EDX, edx);
         Assert.True(h.Branch.Observe(Decode64One(0x85, 0xD1))); // test ecx,edx
-        h.Branch.EmitSet(Decode64One(0x0F, 0x97, 0xC0)); // seta al
+        h.Branch.EmitSet(h.Ctx, Decode64One(0x0F, 0x97, 0xC0)); // seta al
         var captured = h.Regs.Get(Register.AL);
         var compare = Assert.IsType<CompareExpr>(captured);
         Assert.Equal(Condition.Ne, compare.Condition);
@@ -322,7 +322,7 @@ public sealed class X86InstructionAndHelperTests
         h2.Regs.Set(Register.ECX, new LocalExpr(h2.Regs.NewLocal(h2.CorLib.Int32)));
         h2.Regs.Set(Register.EDX, new LocalExpr(h2.Regs.NewLocal(h2.CorLib.Int32)));
         Assert.True(h2.Branch.Observe(Decode64One(0x85, 0xD1)));
-        h2.Branch.EmitSet(Decode64One(0x0F, 0x96, 0xC0)); // setbe al
+        h2.Branch.EmitSet(h2.Ctx, Decode64One(0x0F, 0x96, 0xC0)); // setbe al
         var beCompare = Assert.IsType<CompareExpr>(h2.Regs.Get(Register.AL));
         Assert.Equal(Condition.Eq, beCompare.Condition);
     }
@@ -336,7 +336,7 @@ public sealed class X86InstructionAndHelperTests
         var eax = new LocalExpr(h.Regs.NewLocal(h.CorLib.Int32));
         h.Regs.Set(Register.EAX, eax);
         Assert.True(h.Branch.Observe(Decode64One(0x85, 0xC0))); // test eax,eax
-        h.Branch.EmitSet(Decode64One(0x0F, 0x94, 0xC0)); // sete al
+        h.Branch.EmitSet(h.Ctx, Decode64One(0x0F, 0x94, 0xC0)); // sete al
         var captured = h.Regs.Get(Register.AL);
         var compare = Assert.IsType<CompareExpr>(captured);
         Assert.Equal(Condition.Eq, compare.Condition);

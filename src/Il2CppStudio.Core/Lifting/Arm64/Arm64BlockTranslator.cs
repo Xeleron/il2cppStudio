@@ -59,7 +59,10 @@ internal sealed class Arm64BlockTranslator
     private CilLocalVariable? _retBuf;
     private long _spDelta;
 
-    private enum FlagKind { None, Compare, FloatCompare, Test }
+    /// <summary>What the current NZCV flags were computed from. Only the conditions each source
+    /// determines exactly are modeled; the rest become visible residue instead of a fabricated
+    /// unconditional/constant condition.</summary>
+    internal enum FlagKind { Unknown, Compare, FloatCompare, Test, ResultSignZero, ResultLogical }
     private FlagKind _flagKind;
     private Expr? _flagLeft, _flagRight;
     private ulong[]? _curBlockLiveAfter;
@@ -158,7 +161,7 @@ internal sealed class Arm64BlockTranslator
     public void EnterBlock(Arm64Block block, bool isEntry)
     {
         _regs.Clear();
-        _flagKind = FlagKind.None;
+        _flagKind = FlagKind.Unknown;
         _flagLeft = _flagRight = null;
         _inPrologue = false;
         _activeBound = isEntry ? null : _fallthroughBounds.GetValueOrDefault(block);
@@ -689,7 +692,7 @@ internal sealed class Arm64BlockTranslator
                     ? (Expr)new UnaryExpr(CilOpCodes.Not, src)
                     : new UnaryExpr(CilOpCodes.Neg, src);
                 SetReg(Arm64Lifter.RegKey(dst), expr);
-                if (m == Arm64Mnemonic.NEGS) SetCompareResult(expr);
+                if (m == Arm64Mnemonic.NEGS) SetFlagCompare(new ConstExpr(0, k), src);
                 return;
             }
             case Arm64Mnemonic.UBFX or Arm64Mnemonic.SBFX or Arm64Mnemonic.UBFIZ or Arm64Mnemonic.SBFIZ or Arm64Mnemonic.BFI or Arm64Mnemonic.BFXIL:
@@ -781,26 +784,46 @@ internal sealed class Arm64BlockTranslator
                     if (leftVal is ConstExpr baseC)
                     {
                         var addr = unchecked(baseC.Value + disp);
-                        if (ResolveUsageAt(unchecked((ulong)addr)) is { } uExpr)
-                        { SetReg(Arm64Lifter.RegKey(dst), uExpr); return; }
                         var ck = dst.Value.Kind == Arm64RegisterKind.X ? ValueKind.I8 : ValueKind.I4;
+                        if (ResolveUsageAt(unchecked((ulong)addr)) is { } uExpr)
+                        {
+                            SetReg(Arm64Lifter.RegKey(dst), uExpr);
+                            if (m == Arm64Mnemonic.ADDS) SetFlagResult(new ConstExpr(addr, ck), logical: false);
+                            return;
+                        }
                         SetReg(Arm64Lifter.RegKey(dst), new ConstExpr(addr, ck));
+                        if (m == Arm64Mnemonic.ADDS) SetFlagResult(new ConstExpr(addr, ck), logical: false);
                         return;
                     }
-                    if (leftVal is StackAddrPlaceholder sp) { SetReg(Arm64Lifter.RegKey(dst), new StackAddrPlaceholder(sp.Key + disp)); return; }
-                    if (TryResolveArrayElementAddress(leftVal, disp) is { } aea) { SetReg(Arm64Lifter.RegKey(dst), aea); return; }
-                    if (_mem.ResolveFieldAddress(leftVal, disp) is { } fa) { SetReg(Arm64Lifter.RegKey(dst), fa); return; }
+                    if (leftVal is StackAddrPlaceholder sp)
+                    {
+                        SetReg(Arm64Lifter.RegKey(dst), new StackAddrPlaceholder(sp.Key + disp));
+                        if (m == Arm64Mnemonic.ADDS) SetFlagUnknown();
+                        return;
+                    }
+                    if (TryResolveArrayElementAddress(leftVal, disp) is { } aea)
+                    {
+                        SetReg(Arm64Lifter.RegKey(dst), aea);
+                        if (m == Arm64Mnemonic.ADDS) SetFlagUnknown();
+                        return;
+                    }
+                    if (_mem.ResolveFieldAddress(leftVal, disp) is { } fa)
+                    {
+                        SetReg(Arm64Lifter.RegKey(dst), fa);
+                        if (m == Arm64Mnemonic.ADDS) SetFlagUnknown();
+                        return;
+                    }
                     var k = dst.Value.Kind == Arm64RegisterKind.X ? ValueKind.I8 : ValueKind.I4;
                     var res = new BinaryExpr(CilOpCodes.Add, leftVal, new ConstExpr(disp, k), k);
                     SetReg(Arm64Lifter.RegKey(dst), res);
-                    if (m == Arm64Mnemonic.ADDS) SetCompareResult(res);
+                    if (m == Arm64Mnemonic.ADDS) SetFlagResult(res, logical: false);
                     return;
                 }
                 var rhs = ReadShifted(ins, 2);
                 var kind = dst.Value.Kind == Arm64RegisterKind.X ? ValueKind.I8 : ValueKind.I4;
                 var sum = new BinaryExpr(CilOpCodes.Add, leftVal, rhs, kind);
                 SetReg(Arm64Lifter.RegKey(dst), sum);
-                if (m == Arm64Mnemonic.ADDS) SetCompareResult(sum);
+                if (m == Arm64Mnemonic.ADDS) SetFlagResult(sum, logical: false);
                 return;
             }
             case Arm64Mnemonic.SUB or Arm64Mnemonic.SUBS:
@@ -824,7 +847,7 @@ internal sealed class Arm64BlockTranslator
                 var kind = dst.Value.Kind == Arm64RegisterKind.X ? ValueKind.I8 : ValueKind.I4;
                 var diff = new BinaryExpr(CilOpCodes.Sub, leftVal, rightVal, kind);
                 SetReg(Arm64Lifter.RegKey(dst), diff);
-                if (m == Arm64Mnemonic.SUBS) SetCompareResult(diff);
+                if (m == Arm64Mnemonic.SUBS) SetFlagCompare(leftVal, rightVal);
                 return;
             }
             case Arm64Mnemonic.MUL or Arm64Mnemonic.SDIV or Arm64Mnemonic.UDIV
@@ -854,7 +877,7 @@ internal sealed class Arm64BlockTranslator
                     };
                     var bitRes = new BinaryExpr(combOp, l, new UnaryExpr(CilOpCodes.Not, r), kind);
                     SetReg(Arm64Lifter.RegKey(dst), bitRes);
-                    if (m == Arm64Mnemonic.BICS) SetCompareResult(bitRes);
+                    if (m == Arm64Mnemonic.BICS) SetFlagResult(bitRes, logical: true);
                     return;
                 }
                 if (m == Arm64Mnemonic.ROR)
@@ -896,7 +919,7 @@ internal sealed class Arm64BlockTranslator
                 };
                 var res = new BinaryExpr(cil, l, r, kind);
                 SetReg(Arm64Lifter.RegKey(dst), res);
-                if (m == Arm64Mnemonic.ANDS) SetCompareResult(res);
+                if (m == Arm64Mnemonic.ANDS) SetFlagResult(res, logical: true);
                 return;
             }
             case Arm64Mnemonic.MADD or Arm64Mnemonic.MSUB:
@@ -1000,13 +1023,16 @@ internal sealed class Arm64BlockTranslator
                     GetReg((Arm64RegisterOperand)ins.GetOperand(1)), GetReg((Arm64RegisterOperand)ins.GetOperand(2))));
                 return;
             }
-            case Arm64Mnemonic.FRINTM or Arm64Mnemonic.FRINTP or Arm64Mnemonic.FRINTN or Arm64Mnemonic.FRINTZ:
+            case Arm64Mnemonic.FRINTM or Arm64Mnemonic.FRINTP or Arm64Mnemonic.FRINTN or Arm64Mnemonic.FRINTZ or Arm64Mnemonic.FRINTA:
             {
                 var dst = (Arm64RegisterOperand)ins.GetOperand(0);
                 var isD = dst.Value.VKind == Arm64RegisterVKind.D;
                 var arg = GetReg((Arm64RegisterOperand)ins.GetOperand(1));
-                var fnName = m switch { Arm64Mnemonic.FRINTM => "Floor", Arm64Mnemonic.FRINTP => "Ceiling", Arm64Mnemonic.FRINTN => "Round", _ => "Truncate" };
-                Expr call = new MathCallExpr(fnName, _f.Double, isD ? arg : new ConvExpr(arg, _f.Double));
+                var fnName = m switch { Arm64Mnemonic.FRINTM => "Floor", Arm64Mnemonic.FRINTP => "Ceiling", Arm64Mnemonic.FRINTN or Arm64Mnemonic.FRINTA => "Round", _ => "Truncate" };
+                Expr call = new MathCallExpr(fnName, _f.Double, isD ? arg : new ConvExpr(arg, _f.Double))
+                {
+                    RoundAwayFromZero = m == Arm64Mnemonic.FRINTA,
+                };
                 SetReg(Arm64Lifter.RegKey(dst), isD ? call : new ConvExpr(call, _f.Single));
                 return;
             }
@@ -1034,7 +1060,10 @@ internal sealed class Arm64BlockTranslator
                         : m is Arm64Mnemonic.FCVTMS or Arm64Mnemonic.FCVTMU ? "Floor"
                         : "Round";
                     var srcDouble = srcOp.Value.VKind == Arm64RegisterVKind.D ? srcExpr : new ConvExpr(srcExpr, _f.Double);
-                    var rounded = new MathCallExpr(fn, _f.Double, srcDouble);
+                    var rounded = new MathCallExpr(fn, _f.Double, srcDouble)
+                    {
+                        RoundAwayFromZero = m is Arm64Mnemonic.FCVTAS or Arm64Mnemonic.FCVTAU,
+                    };
                     SetReg(Arm64Lifter.RegKey(dst), new ConvExpr(rounded, dst.Value.Kind == Arm64RegisterKind.X ? _f.Int64 : _f.Int32));
                     return;
                 }
@@ -1044,32 +1073,42 @@ internal sealed class Arm64BlockTranslator
                 SetReg(Arm64Lifter.RegKey(dst), new ConvExpr(srcExpr, target));
                 return;
             }
-            case Arm64Mnemonic.CMP or Arm64Mnemonic.CCMP:
+            case Arm64Mnemonic.CMP:
                 _flagKind = FlagKind.Compare;
                 _flagLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
-                _flagRight = m == Arm64Mnemonic.CCMP ? ReadOpOrImm(ins, 1) : ReadShifted(ins, 1);
+                _flagRight = ReadShifted(ins, 1);
+                return;
+            case Arm64Mnemonic.CCMP:
+                // Conditional compare: the flags depend on the prior condition, which is not modeled.
+                SetFlagUnknown();
                 return;
             case Arm64Mnemonic.CMN:
-                _flagKind = FlagKind.Compare;
-                _flagLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
-                var cr = ReadShifted(ins, 1);
-                _flagRight = cr is ConstExpr cc ? new ConstExpr(-cc.Value, cc.Kind) : new UnaryExpr(CilOpCodes.Neg, cr);
+            {
+                // Flags come from the sum; only its sign/zero are modeled exactly.
+                var cmnLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
+                var cmnRight = ReadShifted(ins, 1);
+                SetFlagResult(new BinaryExpr(CilOpCodes.Add, cmnLeft, cmnRight,
+                    cmnLeft.Kind == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4), logical: false);
                 return;
+            }
             case Arm64Mnemonic.TST:
                 _flagKind = FlagKind.Test;
                 _flagLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
                 _flagRight = ReadShifted(ins, 1);
                 return;
-            case Arm64Mnemonic.FCMP or Arm64Mnemonic.FCMPE or Arm64Mnemonic.FCCMP:
+            case Arm64Mnemonic.FCMP or Arm64Mnemonic.FCMPE:
                 _flagKind = FlagKind.FloatCompare;
                 _flagLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
                 _flagRight = ReadOpOrImm(ins, 1);
+                return;
+            case Arm64Mnemonic.FCCMP:
+                SetFlagUnknown();
                 return;
             case Arm64Mnemonic.CSET:
             {
                 var dst = RegOp(ins, 0);
                 var cond = ((Arm64EnumOperand)ins.GetOperand(1)).AsConditional;
-                SetReg(dst, (Expr?)BuildFlagCompare(cond) ?? new ConstExpr(0, ValueKind.I4));
+                SetReg(dst, BuildFlagCompare(cond));
                 return;
             }
             case Arm64Mnemonic.CINC or Arm64Mnemonic.CINV or Arm64Mnemonic.CNEG:
@@ -1178,11 +1217,13 @@ internal sealed class Arm64BlockTranslator
                 _inPrologue = false;
                 var target = Arm64Lifter.BranchTarget(pc, ins, 0);
                 EmitCallTarget(ctx, target, pc);
+                SetFlagUnknown();
                 return;
             }
             case Arm64Mnemonic.BLR:
             {
                 _inPrologue = false;
+                SetFlagUnknown();
                 if (curBlock?.InterfaceCall is { } ic && ins.GetOperand(0).Kind == Arm64OperandKind.Register
                     && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0)) == ic.CallReg
                     && GetRegRaw(ic.IfaceReg) is MarkerExpr { Index: >= 0 and var ifaceTd }
@@ -1202,26 +1243,44 @@ internal sealed class Arm64BlockTranslator
                 _regs[0] = new LocalExpr(tmp);
                 return;
             }
-            default:
-                // Non-critical barrier / hint instructions ignored cleanly; others noted.
-                if (m is not (Arm64Mnemonic.DMB or Arm64Mnemonic.DSB or Arm64Mnemonic.ISB or Arm64Mnemonic.PRFM or Arm64Mnemonic.HINT or Arm64Mnemonic.BTI or Arm64Mnemonic.CLREX))
-                {
-                    if (ins.OperandCount > 0 && ins.GetOperand(0).Kind == Arm64OperandKind.Register)
-                    {
-                        var dk = Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0));
-                        if (dk >= 0 && _regs.TryGetValue(dk, out var prev) && prev is AddressExpr { Target: ThisStructExpr })
-                            _regs[dk] = new NativeExpr($"unhandled:{m}", ValueKind.I4);
-                    }
-                    Unsupported++;
-                    _notes.Add($"unsupported instruction at 0x{pc - _sym.Registration.Reader.ImageBase:X}: {ins}");
-                }
+            case Arm64Mnemonic.PRFM or Arm64Mnemonic.HINT or Arm64Mnemonic.BTI:
+                // Prefetch/hint/landing-pad instructions have no architectural effect to model.
                 return;
+            case Arm64Mnemonic.DMB or Arm64Mnemonic.DSB or Arm64Mnemonic.ISB or Arm64Mnemonic.CLREX:
+                // Memory/exclusive-monitor barriers are ordering semantics; dropping them silently
+                // would claim a weaker program than the native code. Keep them visible residue.
+                Unsupported++;
+                ctx.IL.Add(CilOpCodes.Ldstr, ins.ToString());
+                ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+                return;
+            default:
+            {
+                // Unsupported instruction: its destination must not keep the stale previous value.
+                // Clobber every register operand to visible residue and emit a residue statement for
+                // any memory or ordering effect, so later uses degrade honestly instead of flowing
+                // a fabricated value into the reconstruction.
+                Unsupported++;
+                _notes.Add($"unsupported instruction at 0x{pc - _sym.Registration.Reader.ImageBase:X}: {ins}");
+                ctx.IL.Add(CilOpCodes.Ldstr, ins.ToString());
+                ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+                for (var oi = 0; oi < ins.OperandCount; oi++)
+                {
+                    if (ins.GetOperand(oi).Kind != Arm64OperandKind.Register) continue;
+                    var rop = (Arm64RegisterOperand)ins.GetOperand(oi);
+                    var dk = Arm64Lifter.RegKey(rop);
+                    if (dk < 0 || dk == 99) continue;
+                    var kind = dk >= 32 ? ValueKind.R8 : rop.Value.Kind == Arm64RegisterKind.W ? ValueKind.I4 : ValueKind.I8;
+                    _regs[dk] = new NativeExpr($"unhandled:{m}", kind);
+                }
+                SetFlagUnknown();
+                return;
+            }
         }
     }
 
     private void EmitCondSelect(EmitContext ctx, in Arm64RegisterOperand dst, Expr? condExpr, Expr vTrue, Expr vFalse)
     {
-        if (condExpr is null) { SetReg(Arm64Lifter.RegKey(dst), vTrue); return; }
+        condExpr ??= new NativeExpr("arm64_cond_unknown", ValueKind.I4);
         var fallbackType = dst.Value.Kind >= Arm64RegisterKind.VScalar
             ? (dst.Value.VKind == Arm64RegisterVKind.D ? _f.Double : _f.Single)
             : (dst.Value.Kind == Arm64RegisterKind.X ? _f.Int64 : _f.Int32);
@@ -1667,7 +1726,7 @@ internal sealed class Arm64BlockTranslator
                                      || (_method.Name == ".ctor" && x0 is ArgExpr { Parameter.Index: -1 } or AddressExpr { Target: ThisStructExpr }),
                 receiverType: recvType, stubs: _stubs, module: _module,
                 context: icfCtx);
-            if (EmitManagedCall(ctx, s.MethodIndex, s.MethodSpecIndex, null)) return;
+            if (s is not null && EmitManagedCall(ctx, s.MethodIndex, s.MethodSpecIndex, null)) return;
         }
 
         // Runtime helpers via anchor map or heuristic argument shape
@@ -1804,31 +1863,47 @@ internal sealed class Arm64BlockTranslator
         var symName = _helpers?.ExportNames.GetValueOrDefault(targetVa) ?? _symbolNames?.GetValueOrDefault(targetVa);
         if (symName is not null)
         {
-            if (symName is "modf" or "modff")
+            // Decline modf when the out-pointer cannot be resolved to a store target, so the
+            // call stays visible residue instead of silently dropping the integral part.
+            if (symName is "modf" or "modff" && GetRegRaw(0) is StackAddrPlaceholder or AddressExpr)
             {
-                Elided++;
                 var isSingle = symName == "modff";
                 var floatSig = isSingle ? _f.Single : _f.Double;
-                var valArg = GetRegRaw(32);
-                var valD = isSingle ? new ConvExpr(valArg, _f.Double) : valArg;
+                var intPartPtr = GetRegRaw(0);
+                // Materialize the value before storing the integral part: the out-pointer may
+                // alias the memory the value was read from.
+                var valLocal = NewLocal(floatSig);
+                Expr.EmitAs(ctx, GetRegRaw(32), floatSig);
+                ctx.IL.Add(CilOpCodes.Stloc, valLocal);
+                var valExpr = new LocalExpr(valLocal);
+                Expr valD = isSingle ? new ConvExpr(valExpr, _f.Double) : valExpr;
                 Expr truncD = new MathCallExpr("Truncate", _f.Double, valD);
                 Expr truncTyped = isSingle ? new ConvExpr(truncD, _f.Single) : truncD;
-                var intPartPtr = GetRegRaw(0);
                 var intLocal = NewLocal(floatSig);
                 Expr.EmitAs(ctx, truncTyped, floatSig);
                 ctx.IL.Add(CilOpCodes.Stloc, intLocal);
                 var intLocalExpr = new LocalExpr(intLocal);
+                bool stored;
                 if (intPartPtr is StackAddrPlaceholder modfSp)
+                {
                     StoreStackSlot(ctx, modfSp.Key, isSingle ? 4 : 8, intLocalExpr);
-                else if (intPartPtr is AddressExpr modfAe)
-                    _mem.Store(ctx, modfAe, null, 1, 0, isSingle ? 4 : 8, intLocalExpr);
-                var frac = new BinaryExpr(CilOpCodes.Sub, valArg, intLocalExpr, isSingle ? ValueKind.R4 : ValueKind.R8);
-                var fracLocal = NewLocal(floatSig);
-                Expr.EmitAs(ctx, frac, floatSig);
-                ctx.IL.Add(CilOpCodes.Stloc, fracLocal);
-                ClobberVolatiles();
-                _regs[32] = new LocalExpr(fracLocal);
-                return;
+                    stored = true;
+                }
+                else
+                {
+                    stored = _mem.Store(ctx, (AddressExpr)intPartPtr, null, 1, 0, isSingle ? 4 : 8, intLocalExpr);
+                }
+                if (stored)
+                {
+                    Elided++;
+                    var frac = new BinaryExpr(CilOpCodes.Sub, valExpr, intLocalExpr, isSingle ? ValueKind.R4 : ValueKind.R8);
+                    var fracLocal = NewLocal(floatSig);
+                    Expr.EmitAs(ctx, frac, floatSig);
+                    ctx.IL.Add(CilOpCodes.Stloc, fracLocal);
+                    ClobberVolatiles();
+                    _regs[32] = new LocalExpr(fracLocal);
+                    return;
+                }
             }
             if (BuildArm64Math(symName) is { } symMath)
             {
@@ -2288,16 +2363,8 @@ internal sealed class Arm64BlockTranslator
         var single = name.EndsWith('f');
         var list = new Expr[args];
         for (var i = 0; i < args; i++) list[i] = single ? new ConvExpr(GetRegRaw(32 + i), _f.Double) : GetRegRaw(32 + i);
-        var mname = name.TrimEnd('f') switch
-        {
-            "sqrt" => "Sqrt", "sin" => "Sin", "cos" => "Cos", "tan" => "Tan",
-            "asin" => "Asin", "acos" => "Acos", "atan" => "Atan", "atan2" => "Atan2",
-            "pow" => "Pow", "exp" => "Exp", "log" => "Log", "log10" => "Log10",
-            "floor" => "Floor", "ceil" => "Ceiling", "fabs" => "Abs", "fmod" => "IEEERemainder",
-            var o => char.ToUpperInvariant(o[0]) + o[1..],
-        };
-        Expr call = new MathCallExpr(mname, _f.Double, list);
-        return single ? new ConvExpr(call, _f.Single) : call;
+        var call = Runtime.CrtMath.BuildFromDoubleArgs(name, list, _f);
+        return call is null ? null : single ? new ConvExpr(call, _f.Single) : call;
     }
 
     private bool EmitManagedCall(EmitContext ctx, int methodIndex, int specIndex, Expr? explicitThis)
@@ -2344,7 +2411,12 @@ internal sealed class Arm64BlockTranslator
             && DelegateCtorFor(inlined, target) is null
             && inlined.Definition is not null && _stubs.GetMethodDef(methodIndex)?.DeclaringType != inlined.Definition)
         {
+            // Derived constructor inlined: materialize the uninitialized allocation, then run the
+            // base constructor with its real arguments instead of dropping the call.
             var inlinedLocal = inlined.Materialize(ctx);
+            inlinedLocal.Emit(ctx);
+            for (var i = 0; i < shape.Parameters.Count; i++) EmitCallParam(ctx, shape.Parameters[i], ref xIdx, ref vIdx, ref hfaStackOff);
+            ctx.IL.Add(CilOpCodes.Call, target);
             ClobberVolatiles();
             foreach (var k in _regs.Where(e => ReferenceEquals(e.Value, inlined)).Select(e => e.Key).ToList()) _regs[k] = inlinedLocal;
             return true;
@@ -2709,52 +2781,115 @@ internal sealed class Arm64BlockTranslator
         return true;
     }
 
-    private CompareExpr? BuildFlagCompare(Arm64ConditionalKind c)
+    private Expr BuildFlagCompare(Arm64ConditionalKind c) =>
+        Arm64Condition(_flagKind, _flagLeft, _flagRight, c);
+
+    /// <summary>
+    /// The exact condition a flag source determines, or visible residue for a condition it does not
+    /// determine (overflow/carry after an arithmetic result, sign/overflow after a compare, any
+    /// condition on unknown flags). Never an unconditional branch, a constant, or a substituted
+    /// comparison: those fabricate control flow the native code does not have.
+    /// </summary>
+    internal static Expr Arm64Condition(FlagKind kind, Expr? left, Expr? right, Arm64ConditionalKind c)
     {
-        if (_flagKind == FlagKind.None || _flagLeft is null) return null;
-        var right = _flagRight ?? ZeroLike(_flagLeft);
-        if (_flagKind == FlagKind.Test)
+        if (c == Arm64ConditionalKind.AL) return new ConstExpr(1, ValueKind.I4);
+        if (kind == FlagKind.Unknown || left is null)
+            return new NativeExpr($"arm64_cond_{c.ToString().ToLowerInvariant()}", ValueKind.I4);
+        var r = right ?? ZeroLike(left);
+        Expr Residue() => new NativeExpr($"arm64_cond_{c.ToString().ToLowerInvariant()}", ValueKind.I4);
+        switch (kind)
         {
-            Expr tested = _flagLeft;
-            if (!(_flagRight is ConstExpr { Value: -1 } || SameValue(_flagLeft, right)))
-                tested = new BinaryExpr(CilOpCodes.And, _flagLeft, right, _flagLeft.Kind == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4);
-            return c switch
+            case FlagKind.Test:
+            case FlagKind.ResultLogical:
             {
-                Arm64ConditionalKind.EQ => new CompareExpr(Condition.Eq, tested, ZeroLike(tested)),
-                Arm64ConditionalKind.NE => new CompareExpr(Condition.Ne, tested, ZeroLike(tested)),
-                _ => null,
-            };
-        }
-        if (_flagKind == FlagKind.FloatCompare)
-        {
-            return c switch
+                // Logical flag-setting clears carry and overflow, so every condition is exact
+                // over the tested/result value.
+                Expr tested = left;
+                if (kind == FlagKind.Test && !(right is ConstExpr { Value: -1 } || SameValue(left, r)))
+                    tested = new BinaryExpr(CilOpCodes.And, left, r, left.Kind == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4);
+                var zero = ZeroLike(tested);
+                return c switch
+                {
+                    Arm64ConditionalKind.EQ => new CompareExpr(Condition.Eq, tested, zero),
+                    Arm64ConditionalKind.NE => new CompareExpr(Condition.Ne, tested, zero),
+                    Arm64ConditionalKind.MI or Arm64ConditionalKind.LT => new CompareExpr(Condition.Lt, tested, zero),
+                    Arm64ConditionalKind.PL or Arm64ConditionalKind.GE => new CompareExpr(Condition.Ge, tested, zero),
+                    Arm64ConditionalKind.GT => new CompareExpr(Condition.Gt, tested, zero),
+                    Arm64ConditionalKind.LE => new CompareExpr(Condition.Le, tested, zero),
+                    Arm64ConditionalKind.VS or Arm64ConditionalKind.HS or Arm64ConditionalKind.HI => new ConstExpr(0, ValueKind.I4),
+                    Arm64ConditionalKind.VC or Arm64ConditionalKind.LO or Arm64ConditionalKind.LS => new ConstExpr(1, ValueKind.I4),
+                    _ => Residue(),
+                };
+            }
+            case FlagKind.ResultSignZero:
             {
-                Arm64ConditionalKind.EQ => new CompareExpr(Condition.Eq, _flagLeft, right),
-                Arm64ConditionalKind.NE => new CompareExpr(Condition.Ne, _flagLeft, right),
-                Arm64ConditionalKind.GT or Arm64ConditionalKind.HI => new CompareExpr(Condition.Gt, _flagLeft, right),
-                Arm64ConditionalKind.GE or Arm64ConditionalKind.HS or Arm64ConditionalKind.PL => new CompareExpr(Condition.Ge, _flagLeft, right),
-                Arm64ConditionalKind.LT or Arm64ConditionalKind.LO or Arm64ConditionalKind.MI => new CompareExpr(Condition.Lt, _flagLeft, right),
-                Arm64ConditionalKind.LE or Arm64ConditionalKind.LS => new CompareExpr(Condition.Le, _flagLeft, right),
-                _ => null,
-            };
+                // Arithmetic result: N and Z are exact; carry and overflow are not modeled.
+                var zero = ZeroLike(left);
+                return c switch
+                {
+                    Arm64ConditionalKind.EQ => new CompareExpr(Condition.Eq, left, zero),
+                    Arm64ConditionalKind.NE => new CompareExpr(Condition.Ne, left, zero),
+                    Arm64ConditionalKind.MI => new CompareExpr(Condition.Lt, left, zero),
+                    Arm64ConditionalKind.PL => new CompareExpr(Condition.Ge, left, zero),
+                    _ => Residue(),
+                };
+            }
+            case FlagKind.FloatCompare:
+                // fcmp sets NZCV to 0110 (equal), 1000 (less), 0010 (greater) or 0011
+                // (unordered); each condition below is the exact truth set over those outcomes.
+                return c switch
+                {
+                    Arm64ConditionalKind.EQ => new CompareExpr(Condition.Eq, left, r),
+                    Arm64ConditionalKind.NE => new CompareExpr(Condition.Ne, left, r),
+                    Arm64ConditionalKind.GT => new CompareExpr(Condition.Gt, left, r),
+                    Arm64ConditionalKind.HI => new CompareExpr(Condition.GtUn, left, r),
+                    Arm64ConditionalKind.GE => new CompareExpr(Condition.Ge, left, r),
+                    Arm64ConditionalKind.HS or Arm64ConditionalKind.PL => new CompareExpr(Condition.GeOrUnordered, left, r),
+                    Arm64ConditionalKind.LT => new CompareExpr(Condition.LtUn, left, r),
+                    Arm64ConditionalKind.LO or Arm64ConditionalKind.MI => new CompareExpr(Condition.Lt, left, r),
+                    Arm64ConditionalKind.LE => new CompareExpr(Condition.LeOrUnordered, left, r),
+                    Arm64ConditionalKind.LS => new CompareExpr(Condition.Le, left, r),
+                    Arm64ConditionalKind.VS => new CompareExpr(Condition.Unordered, left, r),
+                    Arm64ConditionalKind.VC => new CompareExpr(Condition.Ordered, left, r),
+                    _ => Residue(),
+                };
+            default: // Compare: signed/unsigned order is exact; N (mi/pl) and V (vs/vc) are not the order.
+                return c switch
+                {
+                    Arm64ConditionalKind.EQ => SimplifyCompare(Condition.Eq, left, r),
+                    Arm64ConditionalKind.NE => SimplifyCompare(Condition.Ne, left, r),
+                    Arm64ConditionalKind.LT => new CompareExpr(Condition.Lt, left, r),
+                    Arm64ConditionalKind.LE => new CompareExpr(Condition.Le, left, r),
+                    Arm64ConditionalKind.GT => new CompareExpr(Condition.Gt, left, r),
+                    Arm64ConditionalKind.GE => new CompareExpr(Condition.Ge, left, r),
+                    Arm64ConditionalKind.LO => new CompareExpr(Condition.LtUn, left, r),
+                    Arm64ConditionalKind.LS => new CompareExpr(Condition.LeUn, left, r),
+                    Arm64ConditionalKind.HI => new CompareExpr(Condition.GtUn, left, r),
+                    Arm64ConditionalKind.HS => new CompareExpr(Condition.GeUn, left, r),
+                    _ => Residue(),
+                };
         }
-        return c switch
-        {
-            Arm64ConditionalKind.EQ => SimplifyCompare(Condition.Eq, _flagLeft, right),
-            Arm64ConditionalKind.NE => SimplifyCompare(Condition.Ne, _flagLeft, right),
-            Arm64ConditionalKind.LT or Arm64ConditionalKind.MI => new CompareExpr(Condition.Lt, _flagLeft, right),
-            Arm64ConditionalKind.LE => new CompareExpr(Condition.Le, _flagLeft, right),
-            Arm64ConditionalKind.GT => new CompareExpr(Condition.Gt, _flagLeft, right),
-            Arm64ConditionalKind.GE or Arm64ConditionalKind.PL => new CompareExpr(Condition.Ge, _flagLeft, right),
-            Arm64ConditionalKind.LO => new CompareExpr(Condition.LtUn, _flagLeft, right),
-            Arm64ConditionalKind.LS => new CompareExpr(Condition.LeUn, _flagLeft, right),
-            Arm64ConditionalKind.HI => new CompareExpr(Condition.GtUn, _flagLeft, right),
-            Arm64ConditionalKind.HS => new CompareExpr(Condition.GeUn, _flagLeft, right),
-            _ => null,
-        };
     }
 
-    private void SetCompareResult(Expr res) { _flagKind = FlagKind.Compare; _flagLeft = res; _flagRight = ZeroLike(res); }
+    private void SetFlagCompare(Expr left, Expr right)
+    {
+        _flagKind = FlagKind.Compare;
+        _flagLeft = left;
+        _flagRight = right;
+    }
+
+    private void SetFlagResult(Expr res, bool logical)
+    {
+        _flagKind = logical ? FlagKind.ResultLogical : FlagKind.ResultSignZero;
+        _flagLeft = res;
+        _flagRight = ZeroLike(res);
+    }
+
+    private void SetFlagUnknown()
+    {
+        _flagKind = FlagKind.Unknown;
+        _flagLeft = _flagRight = null;
+    }
 
     private static CompareExpr SimplifyCompare(Condition cond, Expr left, Expr right)
     {
@@ -3263,7 +3398,7 @@ internal sealed class Arm64BlockTranslator
                     newArgs[i] = fn(mc.Args[i]);
                     if (!ReferenceEquals(newArgs[i], mc.Args[i])) changed = true;
                 }
-                return !changed ? mc : new MathCallExpr(mc.Name, mc.Type!, newArgs);
+                return !changed ? mc : new MathCallExpr(mc.Name, mc.Type!, newArgs) { RoundAwayFromZero = mc.RoundAwayFromZero };
             }
             case ArrayElementExpr ae:
             {

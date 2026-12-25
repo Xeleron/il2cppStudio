@@ -97,7 +97,7 @@ internal static class ToolCommands
         var target = new Option<string>("--target") { Description = "IL2CPP game folder to lift.", Required = true };
         var report = new Option<string>("--report") { Description = "Output JSON report.", DefaultValueFactory = _ => "accuracy.json" };
         var asms = new Option<string[]>("--assembly") { Description = "Assemblies to compare (default: Assembly-CSharp*).", AllowMultipleArgumentsPerToken = true };
-        var cmd = new Command("test-accuracy", "Differential IL accuracy: ground-truth CIL vs lifted CIL (opcode sequence, stack evaluation, CFG).") { gt, target, report, asms };
+        var cmd = new Command("test-accuracy", "Differential IL accuracy: ground-truth CIL vs lifted CIL (operand/intrinsic-aware score, opcode-shape similarity, stack evaluation, CFG).") { gt, target, report, asms };
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
             using var ws = CliHost.Load(pr.GetValue(target)!, sink, substituteBcl: true);
@@ -123,12 +123,24 @@ internal static class ToolCommands
             if (pr.GetValue(json)) CliHost.WriteJson(result with { Methods = [] }, CliHost.JsonContext.AccuracyReport);
             else
             {
-                Console.WriteLine($"Opcode Sequence Match Rate      : {result.OpcodeSequenceMatchRate,6:F2} %   (strict {result.StrictOpcodeSequenceMatchRate:F2} %)");
+                Console.WriteLine($"Score (operand/intrinsic-aware) : {result.Score,6:F2} %   (strict {result.StrictScore:F2} %, instruction-weighted {result.InstructionWeightedScore:F2} % / strict {result.StrictInstructionWeightedScore:F2} %)");
+                Console.WriteLine($"Operand Sequence Match Rate     : {result.OperandSequenceMatchRate,6:F2} %   (strict {result.StrictOperandSequenceMatchRate:F2} %)");
+                Console.WriteLine($"Opcode-Shape Similarity         : {result.OpcodeSequenceMatchRate,6:F2} %   (strict {result.StrictOpcodeSequenceMatchRate:F2} %; operands ignored)");
                 Console.WriteLine($"Stack Delta / Evaluation Acc.   : {result.StackEvaluationAccuracy,6:F2} %   (strict {result.StrictStackEvaluationAccuracy:F2} %)");
-                Console.WriteLine($"Branch & CFG Match Rate         : {result.ControlFlowMatchRate,6:F2} %   (strict {result.StrictControlFlowMatchRate:F2} %)");
-                Console.WriteLine($"Lift coverage                   : {result.LiftCoverage,6:F2} %");
+                Console.WriteLine($"Branch & CFG Match Rate         : {result.ControlFlowMatchRate,6:F2} %   (strict {result.StrictControlFlowMatchRate:F2} %; exception handlers included)");
+                Console.WriteLine($"Native intrinsics in lifted IL  : {result.IntrinsicCount:N0}   ({result.IntrinsicDensity:F2} % of lifted instructions" +
+                    (result.IntrinsicKinds is { Count: > 0 } kinds ? $"; {string.Join(", ", kinds.Select(k => $"{k.Key} {k.Value:N0}"))}" : "") + ")");
+                if (result.UnmeasuredAssemblies > 0)
+                    Console.WriteLine($"Unmeasured assemblies           : {result.UnmeasuredAssemblies} ({string.Join(", ", result.UnmeasuredAssemblyNames ?? [])}; {result.UnmeasuredMethods:N0} lifted methods score 0 in strict rates)");
+                if (result.MethodKeyCollisions > 0)
+                    Console.WriteLine($"Method-key collisions           : {result.MethodKeyCollisions} (ambiguous matches declined)");
+                if (result.TruncatedComparisons > 0)
+                    Console.WriteLine($"Truncated comparisons           : {result.TruncatedComparisons} (lower-bound scores)");
+                Console.WriteLine($"Lift coverage                   : {result.LiftCoverage,6:F2} %   (of ground-truth plus unmeasured methods)");
                 foreach (var x in result.Assemblies)
-                    Console.WriteLine($"  {x.Assembly}: {x.LiftedMethods}/{x.GroundTruthMethods} lifted, opcode {x.OpcodeSequenceMatchRate:F2}%, stack {x.StackEvaluationAccuracy:F2}%, CFG {x.ControlFlowMatchRate:F2}%");
+                    Console.WriteLine(x.Measured
+                        ? $"  {x.Assembly}: {x.LiftedMethods}/{x.GroundTruthMethods} lifted, score {x.Score:F2}%, operand {x.OperandSequenceMatchRate:F2}%, opcode-shape {x.OpcodeSequenceMatchRate:F2}%, stack {x.StackEvaluationAccuracy:F2}%, CFG {x.ControlFlowMatchRate:F2}%, intrinsics {x.IntrinsicCount:N0}"
+                        : $"  {x.Assembly}: unmeasured (no ground truth), {x.UnmeasuredMethods} lifted methods, intrinsics {x.IntrinsicCount:N0}");
                 Console.WriteLine($"Report: {Path.GetFullPath(pr.GetValue(report)!)}");
             }
             return 0;

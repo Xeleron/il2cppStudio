@@ -7,9 +7,12 @@ namespace Il2CppStudio.Core.Lifting;
 
 /// <summary>
 /// Result of il2cpp_codegen_object_new before its constructor runs. When the next call is a .ctor of this exact
-/// type, <see cref="CallEmitter"/> fuses both into one <c>newobj</c>. When IL2CPP inlined the constructor (only a
-/// base .ctor is called, or none), the object is created with the type's simplest constructor, using default
-/// arguments for its parameters; the field stores of the inlined body follow as normal statements.
+/// type, the call emitter fuses both into one <c>newobj</c> with the real arguments. When the constructor was
+/// inlined (only a base .ctor is called, or none), the allocation is materialized with uninitialized-object
+/// semantics — exactly what object_new produces: a zeroed object no constructor has run on — and the inlined
+/// constructor body (field stores and any base .ctor call) follows as normal statements. No constructor is
+/// recreated with invented default arguments: that would run a possibly different constructor, with fabricated
+/// values, on top of the inlined body that already performs its effects.
 /// </summary>
 public sealed class NewObjExpr(TypeSignature type, TypeDefinition? definition, RegisterTracker regs) : Expr
 {
@@ -27,26 +30,43 @@ public sealed class NewObjExpr(TypeSignature type, TypeDefinition? definition, R
         ctx.IL.Add(CilOpCodes.Ldloc, _local!);
     }
 
-    /// <summary>Creates the object with the simplest constructor (default arguments) and stores it in a local.</summary>
+    /// <summary>Materializes the zeroed allocation into a local without running any constructor.</summary>
     public LocalExpr Materialize(EmitContext ctx) => MaterializeInto(ctx, null);
 
     internal LocalExpr MaterializeInto(EmitContext ctx, CilLocalVariable? target)
     {
-        if (_local is not null) return new LocalExpr(_local);
-        _local = target ?? regs.NewLocal(type);
-        var ctor = definition?.Methods.Where(m => m.IsConstructor && !m.IsStatic).OrderBy(m => m.Parameters.Count).FirstOrDefault();
-        if (ctor is not null)
+        if (_local is not null)
         {
-            foreach (var p in ctor.Signature!.ParameterTypes) PushDefault(ctx, p);
-            ctx.IL.Add(CilOpCodes.Newobj, Reference(ctx.Module, ctor));
-            if (ctor.Parameters.Count > 0)
-                ctx.InfoLog?.Invoke($"constructor of {type.Name} was inlined by IL2CPP; recreated as new {type.Name}({string.Join(", ", ctor.Parameters.Select(p => p.Name))}) with default arguments, followed by the inlined field stores");
+            if (target is null || target == _local) return new LocalExpr(_local);
+            // Already materialized into a different local: copy it into the requested target
+            // instead of silently returning the wrong local to a join/phi materialization.
+            ctx.IL.Add(CilOpCodes.Ldloc, _local);
+            ctx.IL.Add(CilOpCodes.Stloc, target);
+            return new LocalExpr(target);
+        }
+        _local = target ?? regs.NewLocal(type);
+        if (CanMaterializeUninitialized())
+        {
+            var module = ctx.Module;
+            var corlib = module.CorLibTypeFactory;
+            var typeRef = corlib.CorLibScope.CreateTypeReference("System", "Type");
+            ctx.IL.Add(CilOpCodes.Ldtoken, TypeToken(type));
+            ctx.IL.Add(CilOpCodes.Call, new MemberReference(typeRef, "GetTypeFromHandle",
+                MethodSignature.CreateStatic(typeRef.ToTypeSignature(false), [corlib.CorLibScope.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)])));
+            var runtimeHelpers = corlib.CorLibScope.CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers");
+            ctx.IL.Add(CilOpCodes.Call, new MemberReference(runtimeHelpers, "GetUninitializedObject",
+                MethodSignature.CreateStatic(corlib.Object, [typeRef.ToTypeSignature(false)])));
+            ctx.IL.Add(type.IsValueType ? CilOpCodes.Unbox_Any : CilOpCodes.Castclass, TypeToken(type));
+            if (definition is null || definition.Methods.Any(m => m.IsConstructor && !m.IsStatic && m.Parameters.Count > 0))
+                ctx.InfoLog?.Invoke($"constructor of {type.Name} was inlined; allocation materialized as an uninitialized object, followed by the inlined constructor body");
         }
         else
         {
+            // Types an uninitialized allocation cannot honestly represent (string, arrays, delegates,
+            // abstract/interface and open generic types) stay visible native residue.
             ctx.Native($"il2cpp_codegen_object_new({type.FullName})");
             ctx.IL.Add(CilOpCodes.Call, new MethodSpecification(ctx.Intrinsics.Reinterpret, new GenericInstanceMethodSignature([type])));
-            ConversionLog.Record(ctx, $"no constructor available for {type.FullName}; allocation kept as a native intrinsic");
+            ConversionLog.Record(ctx, $"allocation of {type.FullName} kept as a native intrinsic; no constructor was recreated");
         }
         ctx.IL.Add(CilOpCodes.Stloc, _local);
         var result = new LocalExpr(_local);
@@ -54,22 +74,10 @@ public sealed class NewObjExpr(TypeSignature type, TypeDefinition? definition, R
         return result;
     }
 
-    private static void PushDefault(EmitContext ctx, TypeSignature t)
-    {
-        switch (KindOf(t))
-        {
-            case ValueKind.I8: ctx.IL.Add(CilOpCodes.Ldc_I8, 0L); break;
-            case ValueKind.R4: ctx.IL.Add(CilOpCodes.Ldc_R4, 0f); break;
-            case ValueKind.R8: ctx.IL.Add(CilOpCodes.Ldc_R8, 0d); break;
-            case ValueKind.Ref: ctx.IL.Add(CilOpCodes.Ldnull); break;
-            default: ctx.IL.Add(CilOpCodes.Ldc_I4_0); break;
-        }
-    }
-
-    private IMethodDescriptor Reference(ModuleDefinition module, MethodDefinition ctor)
-    {
-        if (ctor.DeclaringModule == module && type is TypeDefOrRefSignature) return ctor;
-        var parent = (IMemberRefParent)(type is GenericInstanceTypeSignature ? new TypeSpecification(type) : type.ToTypeDefOrRef());
-        return new MemberReference(parent, ".ctor", MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, ctor.Signature!.ParameterTypes));
-    }
+    private bool CanMaterializeUninitialized() =>
+        type is not (GenericParameterSignature or ByReferenceTypeSignature or PointerTypeSignature
+                     or SzArrayTypeSignature or ArrayTypeSignature)
+        && type.FullName != "System.String"
+        && definition is not { IsAbstract: true }
+        && definition?.BaseType?.FullName != "System.MulticastDelegate";
 }

@@ -15,7 +15,7 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 
 /// <summary>
 /// Expression-level rewrites that turn lifted-but-unidiomatic constructs into compilable C#:
-/// property/indexer sugar, implicit base ctor removal, dead-distance restoration, discard/native escape purging,
+/// property/indexer sugar, implicit base ctor removal, discard/native escape purging,
 /// open generic placeholder cleanup, and delegate fallback annotations.
 /// </summary>
 public static class CompileFixups
@@ -116,7 +116,6 @@ public static class CompileFixups
 
         var eulerStmts = new List<ExpressionStatement>();
         var coroutineDecls = new List<VariableDeclarationStatement>();
-        var distBlocks = new List<BlockStatement>();
         AstWalk.ForEachNode(tree, n =>
         {
             switch (n)
@@ -128,14 +127,12 @@ public static class CompileFixups
                     when vds.Variables.FirstOrDefault() is { Initializer: ObjectCreateExpression { Type: MemberType } }:
                     coroutineDecls.Add(vds);
                     break;
-                case BlockStatement bs when bs.Statements.Count >= 2:
-                    distBlocks.Add(bs);
-                    break;
             }
         });
         MergeEulerRotationDefault(eulerStmts);
         CollapseCrossTypeCoroutineFactories(coroutineDecls);
-        RestoreDeadVectorDistance(distBlocks);
+        // Discarded position reads are not evidence for an invented distance call or
+        // branch; they stay discarded reads for the dead-statement purge to judge.
 
         NativeEscapeSanitizer.Apply(tree, in flags);
         DropZeroByteCopyBlockUnaligned(tree);
@@ -404,8 +401,9 @@ public static class CompileFixups
                 call.ReplaceWith(new ObjectCreateExpression(new PrimitiveType("string"), args.Select(a => a.Detach())));
             else if (target.MemberName == "GetTextContainerLocalCorners" && args.Count == 0 && call.Parent is ExpressionStatement)
                 target.MemberName = "ForceMeshUpdate";
-            else if (target.MemberName == "ComputeStringHash" && args.Count == 1)
-                call.ReplaceWith(new CastExpression(new PrimitiveType("uint"), new InvocationExpression(new MemberReferenceExpression(args[0].Detach(), "GetHashCode"))));
+            // A member named like a string-hash computation is not rewritten to GetHashCode:
+            // the algorithms differ and the managed hash is randomized per process, so the
+            // original call stays visible unless identity and algorithm are both proven.
             else if (target.MemberName == "AsPointer" && args.Count == 1 && IsUnsafeTarget(target.Target))
                 ReinterpretFixups.RewriteUnsafePointerCall(call, target.Target, args[0], compilation, visibleInReference);
             else if (target.MemberName == "As" && target.TypeArguments.Count == 2 && args.Count == 1
@@ -1134,70 +1132,6 @@ public static class CompileFixups
         }
     }
 
-    private static void RestoreDeadVectorDistance(List<BlockStatement> blocks)
-    {
-        foreach (var block in blocks)
-        {
-            for (Statement? s = block.Statements.FirstOrDefault(); s is not null && s.NextSibling is Statement next;)
-            {
-                var nextNext = next.NextSibling as Statement;
-                if (s is ExpressionStatement s1 && next is ExpressionStatement s2
-                    && UnwrapDiscard(s1.Expression) is MemberReferenceExpression { MemberName: "position" } e1
-                    && UnwrapDiscard(s2.Expression) is MemberReferenceExpression { MemberName: "position" } e2
-                    && e1.ToString() != e2.ToString())
-                {
-                    var v3Dist = new InvocationExpression(new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("Vector3")), "Distance"), e1.Detach(), e2.Detach());
-                    var distField = FindUnusedDistanceField(block);
-                    if (distField is not null)
-                    {
-                        var varName = PickFreeName(block, "num");
-                        var decl = new VariableDeclarationStatement(new PrimitiveType("float"), varName, v3Dist);
-                        s1.ReplaceWith(decl);
-                        var emptyIf = new IfElseStatement(new BinaryOperatorExpression(new IdentifierExpression(varName), BinaryOperatorType.LessThan, new IdentifierExpression(distField)), new BlockStatement());
-                        s2.ReplaceWith(emptyIf);
-                    }
-                    else
-                    {
-                        s1.Expression = v3Dist;
-                        s2.Remove();
-                    }
-                    s = nextNext;
-                    continue;
-                }
-                s = next;
-            }
-        }
-    }
-
-    private static string? FindUnusedDistanceField(BlockStatement block)
-    {
-        var method = block.GetParent<MethodDeclaration>();
-        var type = method?.GetParent<TypeDeclaration>();
-        if (method is null || type is null) return null;
-        var used = new HashSet<string>(StringComparer.Ordinal);
-        AstWalk.ForEachNode(method, n =>
-        {
-            if (n is IdentifierExpression id) used.Add(id.Identifier);
-            else if (n is MemberReferenceExpression mr) used.Add(mr.MemberName);
-        });
-        return type.Members.OfType<FieldDeclaration>()
-            .Where(f => f.ReturnType is PrimitiveType { Keyword: "float" })
-            .SelectMany(f => f.Variables)
-            .Select(v => v.Name)
-            .FirstOrDefault(n => n.EndsWith("Distance", StringComparison.OrdinalIgnoreCase) && !used.Contains(n));
-    }
-
-    private static string PickFreeName(BlockStatement block, string baseName)
-    {
-        var method = block.GetParent<MethodDeclaration>();
-        var taken = new HashSet<string>(StringComparer.Ordinal);
-        AstWalk.Visit<VariableInitializer>(method ?? (AstNode)block, v => taken.Add(v.Name));
-        if (method is not null)
-            foreach (var p in method.Parameters) taken.Add(p.Name);
-        if (!taken.Contains(baseName)) return baseName;
-        for (var n = 1; ; n++) { var c = $"distance{(n == 1 ? "" : n.ToString())}"; if (!taken.Contains(c)) return c; }
-    }
-
     private static void PurgeDiscardsAndDeadStatements(SyntaxTree tree)
     {
         foreach (var s in AstWalk.Collect<ExpressionStatement>(tree))
@@ -1660,9 +1594,6 @@ public static class CompileFixups
                 return false;
         }
     }
-
-    private static Expression UnwrapDiscard(Expression e) =>
-        e is AssignmentExpression { Left: IdentifierExpression { Identifier: "_" } } a ? Unwrap(a.Right) : Unwrap(e);
 
     private static Expression UnwrapLdftn(Expression e) => e switch
     {
@@ -4020,6 +3951,13 @@ public static class CompileFixups
     /// but a lifted native fallback hands over a value (<c>ref NativeIntrinsics.Reinterpret&lt;T&gt;(this)</c>,
     /// <c>in new Vector3(...)</c>). Materialize it in a local so the callee still sees a reference; only for a call
     /// that is a statement of its own, where the local has a scope to live in.
+    ///
+    /// When the original expression denotes storage (a member, indexer or identifier),
+    /// the temp is only used when the callee's writes can be copied back into that storage
+    /// right after the enclosing statement; otherwise materialization is refused and the
+    /// original by-ref expression stays visible instead of silently losing the writes.
+    /// A plain value expression has no storage to lose, so its temp is the spill slot.
+    /// An <c>in</c> argument cannot be written through, so a copy needs no copy-back.
     /// </summary>
     internal static void MaterializeRefArguments(SyntaxTree tree, bool materializeAllNonAssignable = false, ICompilation? compilation = null)
     {
@@ -4043,6 +3981,7 @@ public static class CompileFixups
             {
                 InvocationExpression inv => inv,
                 NamedArgumentExpression nae when nae.Parent is InvocationExpression ninv => ninv,
+                NamedArgumentExpression nae when nae.Parent is ObjectCreateExpression noce => noce,
                 ObjectCreateExpression oce => oce,
                 _ => null,
             };
@@ -4053,22 +3992,29 @@ public static class CompileFixups
                 continue;
             }
             // A member/indexer chain rooted at a readonly variable (`in` parameter, foreach iteration
-            // variable, using resource, or `ref readonly` local) is not assignable by ref (CS8329/CS8330):
-            // copy it first.
+            // variable, using resource, or `ref readonly` local) is not assignable by ref (CS8329/CS8330),
+            // and a copy-back assignment into it would not bind either, so a writable by-ref
+            // argument rooted there is left visible rather than copied into a temp whose
+            // writes would be lost.
             var readonlyRef = dir.FieldDirection is FieldDirection.Ref or FieldDirection.Out
                 && IsReadonlyRooted(dir.Expression, compilation);
             if (!readonlyRef && IsAssignableVariable(dir.Expression)) continue;
+            var storageCopyBack = dir.FieldDirection is FieldDirection.Ref or FieldDirection.Out
+                && IsStorageExpression(dir.Expression);
+            if (storageCopyBack && (readonlyRef || !CanCopyBackTo(dir.Expression))) continue;
             // A call that is not the whole statement is reached through a condition or a nested expression; the temp
             // still has to be declared before the innermost statement inside a block that contains the call
             // (`else if (F(ref 0f))`: the declaration goes in front of the whole `if`, not of its `else` branch).
             // Only a literal is taken there: any other by-ref value is a reinterpret the later by-ref passes rewrite.
             var statement = FindOwnScopeStatement(host, out var expressionLambda);
-            var wholeStatement = host is InvocationExpression && statement is ExpressionStatement es && es.Expression == host;
-            // A static property passed by ref (CS0206) hoists like a literal: the value is copied
-            // into the temp either way, and the declaration lands before the enclosing statement.
-            var nestedStaticRef = dir.FieldDirection is FieldDirection.Ref or FieldDirection.Out
-                && UnwrapParens(dir.Expression) is MemberReferenceExpression { Target: TypeReferenceExpression };
-            if (!wholeStatement && dir.Expression is not PrimitiveExpression && !nestedStaticRef && !readonlyRef
+            var wholeStatement = statement is ExpressionStatement es && es.Expression == host;
+            // Copy-back lands after the enclosing statement, so it is only exact when the
+            // call is that whole statement: nested in a larger expression, a later read in
+            // the same expression would still see the pre-call value, and in a condition or
+            // return there is no point after the call that always runs before the value is
+            // observed. Refuse those instead of losing or delaying the write.
+            if (storageCopyBack && !wholeStatement) continue;
+            if (!wholeStatement && dir.Expression is not PrimitiveExpression && !readonlyRef
                 && !(materializeAllNonAssignable && dir.FieldDirection is FieldDirection.Ref or FieldDirection.Out && dir.Expression is not NullReferenceExpression))
             {
                 // An `in` parameter accepts a plain expression (the compiler makes its own
@@ -4089,9 +4035,60 @@ public static class CompileFixups
                 if (dir.FieldDirection == FieldDirection.In) dir.ReplaceWith(dir.Expression.Detach());
                 continue;
             }
-            Materialize(block, statement, dir, used, ref seq, compilation);
+            var copyBackTarget = storageCopyBack
+                ? (Expression)UnwrapParens(dir.Expression).Clone()
+                : null;
+            var tempName = Materialize(block, statement, dir, used, ref seq, compilation);
+            if (copyBackTarget is not null)
+                block.Statements.InsertAfter(statement, new ExpressionStatement(
+                    new AssignmentExpression(copyBackTarget, new IdentifierExpression(tempName))));
         }
     }
+
+    /// <summary>True when the expression denotes storage a callee could write through a
+    /// by-ref parameter, as opposed to a plain value with no home to write back to.</summary>
+    private static bool IsStorageExpression(Expression e) => UnwrapParens(e) is
+        IdentifierExpression or MemberReferenceExpression or IndexerExpression or ThisReferenceExpression;
+
+    /// <summary>True when a copy-back assignment into this storage can be emitted: the
+    /// target is assignable as far as its annotations prove, and re-evaluating its
+    /// receiver/index parts for the assignment repeats no call or other side effect.</summary>
+    private static bool CanCopyBackTo(Expression e) => UnwrapParens(e) switch
+    {
+        IdentifierExpression id => IsWritableMember(
+            id.Annotation<MemberResolveResult>()?.Member ?? id.GetSymbol() as IMember),
+        MemberReferenceExpression mr => IsWritableMember(
+                mr.Annotation<MemberResolveResult>()?.Member ?? mr.GetSymbol() as IMember)
+            && IsRepeatableTargetPart(mr.Target),
+        IndexerExpression ix => IsWritableMember(
+                ix.Annotation<MemberResolveResult>()?.Member ?? ix.GetSymbol() as IMember)
+            && IsRepeatableTargetPart(ix.Target)
+            && ix.Arguments.All(IsRepeatableTargetPart),
+        _ => false,
+    };
+
+    private static bool IsWritableMember(IMember? member) => member switch
+    {
+        null => true,
+        IProperty property => property.Setter is not null
+            || property.ReturnType.Kind == TypeKind.ByReference,
+        IField field => !field.IsReadOnly && !field.IsConst,
+        _ => false,
+    };
+
+    private static bool IsRepeatableTargetPart(Expression e) => UnwrapParens(e) switch
+    {
+        IdentifierExpression or ThisReferenceExpression or BaseReferenceExpression
+            or TypeReferenceExpression or PrimitiveExpression or NullReferenceExpression => true,
+        MemberReferenceExpression mr => IsRepeatableTargetPart(mr.Target),
+        IndexerExpression ix => IsRepeatableTargetPart(ix.Target)
+            && ix.Arguments.All(IsRepeatableTargetPart),
+        CastExpression cast => IsRepeatableTargetPart(cast.Expression),
+        BinaryOperatorExpression bin => IsRepeatableTargetPart(bin.Left)
+            && IsRepeatableTargetPart(bin.Right),
+        UnaryOperatorExpression unary => IsRepeatableTargetPart(unary.Expression),
+        _ => false,
+    };
 
     /// <summary>Bitwise-not on a floating-point operand (CS0023): native code negates the bit pattern held in the
     /// register, so reinterpret the bits as the same-width integer before negating.</summary>
@@ -4298,10 +4295,10 @@ public static class CompileFixups
     /// <summary>An assignment whose right side's static type the erased shared code left as <c>object</c> (or an
     /// integral/float type the source spelled differently) does not convert to the left's type (CS0266).
     /// The native move carried the same bits, so cast to the left type.</summary>
-    // A throw whose operand register was reused by the lifter for a non-exception
-    // value (the unreachable tail after a noreturn call) does not bind (CS0029).
-    // String operands become the exception message; other dropped operands were
-    // register junk in an unreachable tail, so a parameterless exception is exact.
+    // A throw whose operand's proven type is not an exception type does not bind
+    // (CS0029). The operand is preserved under a visible reinterpretation: inventing
+    // an exception type or message, or dropping a getter's side effects, would
+    // fabricate what was thrown. An operand of unknown type stays as written.
     private static void WrapThrowOperands(SyntaxTree tree)
     {
         foreach (var ts in AstWalk.Collect<ThrowStatement>(tree))
@@ -4321,18 +4318,16 @@ public static class CompileFixups
                 || type.GetAllBaseTypes().Any(bt => bt.FullName == "System.Exception"))
                 continue;
             var exceptionType = new MemberType(new SimpleType("System"), "Exception");
-            if (type.IsKnownType(KnownTypeCode.String))
-                ts.Expression = new ObjectCreateExpression(exceptionType, operand.Detach());
-            else if (operand is IdentifierExpression or MemberReferenceExpression or ThisReferenceExpression)
-                ts.Expression = new ObjectCreateExpression(exceptionType);
+            ts.Expression = NativeIntrinsicsAst.Reinterpret(exceptionType, ts.Expression.Detach());
         }
     }
 
-    // `0L as IObjPooled` / `(IObjPooled)0L`: an isinst/cast whose operand the lifter
-    // proved to be the numeric constant zero. No reference conversion exists from a
-    // numeric literal (CS0039); the value is null, spelled as the default.
-    // `(int)null`: an erased operand spelled null against a value-type target does
-    // not bind either (CS0037); the erased register held zero, spelled as the default.
+    // `0L as Widget` / `(Widget)0L`: no reference conversion exists from a numeric
+    // literal (CS0039), and `(int)null` does not bind either (CS0037). Both keep the
+    // operand under a visible reinterpretation instead of being replaced with a
+    // fabricated default. Identity and otherwise known-compatible casts (a string
+    // literal cast to string, a boxed value cast to an interface it implements)
+    // are genuine conversions and stay untouched.
     internal static void FixNumericReferenceCasts(SyntaxTree tree, ICompilation? compilation = null)
     {
         string? enclosingNs = null;
@@ -4400,16 +4395,23 @@ public static class CompileFixups
             if (operand is PrimitiveExpression or DefaultValueExpression)
             {
                 // `object` is exempt: a numeric operand boxes legally, it is not null.
-                if (target is null || target.Kind is not (TypeKind.Class or TypeKind.Interface or TypeKind.Delegate)
+                if (target is null || target.Kind is not (TypeKind.Class or TypeKind.Interface or TypeKind.Delegate or TypeKind.Array)
                     || target.IsKnownType(KnownTypeCode.Object)) continue;
-                node.ReplaceWith(new DefaultValueExpression(typeNode.Clone()));
+                if (operand is PrimitiveExpression { Value: null }) continue;
+                if (operand is DefaultValueExpression { Type: null }) continue;
+                if (IsKnownCompatibleOperand(operand, target, typeNode, compilation)) continue;
+                node.ReplaceWith(NativeIntrinsicsAst.Reinterpret(typeNode.Clone(), rawOperand.Detach()));
             }
             else if (operand is NullReferenceExpression && !IsNullableTarget(target))
             {
                 // PrimitiveType also spells the reference keywords object/string/dynamic.
-                if (typeNode is PrimitiveType { Keyword: not ("object" or "string" or "dynamic") }) { node.ReplaceWith(new DefaultValueExpression(typeNode.Clone())); continue; }
+                if (typeNode is PrimitiveType { Keyword: not ("object" or "string" or "dynamic") })
+                {
+                    node.ReplaceWith(NativeIntrinsicsAst.Reinterpret(typeNode.Clone(), rawOperand.Detach()));
+                    continue;
+                }
                 if (target is null || target.Kind is not (TypeKind.Struct or TypeKind.Enum)) continue;
-                node.ReplaceWith(new DefaultValueExpression(typeNode.Clone()));
+                node.ReplaceWith(NativeIntrinsicsAst.Reinterpret(typeNode.Clone(), rawOperand.Detach()));
             }
         }
 
@@ -4418,6 +4420,52 @@ public static class CompileFixups
                 ? target.Kind is TypeKind.Class or TypeKind.Interface or TypeKind.Delegate or TypeKind.Array
                     || target.IsKnownType(KnownTypeCode.Object)
                 : printedType is not PrimitiveType;
+
+        // Identity and known-compatible conversions are genuine casts: a string
+        // literal cast to string (or to a base/interface of string), a numeric
+        // literal boxed to an interface its type implements, and a default of the
+        // target type itself. Anything not proven compatible stays residue.
+        static bool IsKnownCompatibleOperand(Expression operand, IType target, AstType typeNode,
+            ICompilation? compilation)
+        {
+            if (operand is DefaultValueExpression { Type: { } defaultType }
+                && defaultType.ToString() == typeNode.ToString())
+                return true;
+            var source = operand.Annotation<ResolveResult>()?.Type
+                ?? operand.Annotation<LocalResolveResult>()?.Type
+                ?? (operand is DefaultValueExpression { Type: { } printed }
+                    ? printed.Annotation<TypeResolveResult>()?.Type
+                    : null)
+                ?? PrimitiveLiteralType(operand, compilation);
+            if (source is null || source.Kind is TypeKind.Unknown or TypeKind.TypeParameter)
+                return false;
+            return source.Equals(target)
+                || source.GetAllBaseTypes().Any(b => b.Equals(target));
+        }
+
+        static IType? PrimitiveLiteralType(Expression operand, ICompilation? compilation)
+        {
+            if (compilation is null || operand is not PrimitiveExpression primitive) return null;
+            var code = primitive.Value switch
+            {
+                string => KnownTypeCode.String,
+                bool => KnownTypeCode.Boolean,
+                char => KnownTypeCode.Char,
+                sbyte => KnownTypeCode.SByte,
+                byte => KnownTypeCode.Byte,
+                short => KnownTypeCode.Int16,
+                ushort => KnownTypeCode.UInt16,
+                int => KnownTypeCode.Int32,
+                uint => KnownTypeCode.UInt32,
+                long => KnownTypeCode.Int64,
+                ulong => KnownTypeCode.UInt64,
+                float => KnownTypeCode.Single,
+                double => KnownTypeCode.Double,
+                decimal => KnownTypeCode.Decimal,
+                _ => KnownTypeCode.None,
+            };
+            return code == KnownTypeCode.None ? null : compilation.FindType(code);
+        }
 
         // A resolved source type that cannot convert to the target at all makes the
         // `as` a CS0039 (a value boxed to object, then `as` an interface it does not
@@ -5337,7 +5385,7 @@ public static class CompileFixups
             ? CompilePatterns.ArgumentType(oce.Arguments, ctor.Parameters, arg)
             : null;
 
-    private static void Materialize(BlockStatement block, Statement before, DirectionExpression argument,
+    private static string Materialize(BlockStatement block, Statement before, DirectionExpression argument,
         HashSet<string> used, ref int seq, ICompilation? compilation = null)
     {
         string name;
@@ -5354,6 +5402,7 @@ public static class CompileFixups
         }
         block.Statements.InsertBefore(before, new VariableDeclarationStatement(varType, name, init));
         argument.Expression = new IdentifierExpression(name);
+        return name;
     }
 
     private static IType? ResolveMaterializedDefaultType(DirectionExpression argument, DefaultValueExpression dve, ICompilation? compilation)
@@ -6038,6 +6087,11 @@ public static class CompileFixups
     private static bool IsZeroIntLiteral(Expression e) =>
         UnwrapParens(e) is PrimitiveExpression { Value: 0 or 0L or 0u or 0UL };
 
+    // `0[i]` / `0.member`: the receiver register was erased to a zero literal. The
+    // zero stays as the operand of a visible reinterpretation to the receiver type
+    // the annotations prove; a fabricated null array or a reference to address zero
+    // would present invented storage as recovered code. When no receiver type is
+    // proven for a member access, the zero receiver stays exactly as written.
     private static void RepairZeroIndexersAndMembers(SyntaxTree tree)
     {
         var typeBuilder = new TypeSystemAstBuilder { AlwaysUseGlobal = true };
@@ -6058,7 +6112,7 @@ public static class CompileFixups
                 : new PrimitiveType("object");
             var arrType = new ComposedType { BaseType = elemAst };
             arrType.ArraySpecifiers.Add(new ArraySpecifier());
-            idx.Target = new ParenthesizedExpression(new CastExpression(arrType, new NullReferenceExpression()));
+            idx.Target = NativeIntrinsicsAst.Reinterpret(arrType, idx.Target.Detach());
         }
 
         foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree))
@@ -6066,7 +6120,7 @@ public static class CompileFixups
             if (mr.Parent is null || !IsZeroIntLiteral(mr.Target)) continue;
             var member = mr.Annotation<MemberResolveResult>()?.Member ?? mr.GetSymbol() as IMember;
             if (member is null || member.IsStatic || member.DeclaringType is not { Kind: not TypeKind.Unknown } declType) continue;
-            mr.Target = NativeIntrinsicsAst.AsRef(typeBuilder.ConvertType(declType), new PrimitiveExpression(0));
+            mr.Target = NativeIntrinsicsAst.Reinterpret(typeBuilder.ConvertType(declType), mr.Target.Detach());
         }
     }
 
