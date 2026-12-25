@@ -1,4 +1,5 @@
 using System.CommandLine;
+using Il2CppStudio.Core.Provenance;
 using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Cli.Commands;
@@ -75,6 +76,9 @@ internal static class CodeCommands
                         foreach (var line in cleanliness.FormatSummaryLines())
                             Console.WriteLine(line);
                     }
+                    Console.WriteLine($"Census: {summary.CensusEmptySilent:N0} empty-silent, {summary.CensusRestored:N0} restored, " +
+                        $"{summary.CensusPartial:N0} partial, {summary.CensusMarkerOnly:N0} marker-only, {summary.CensusStub:N0} stub, " +
+                        $"{summary.CensusLegitEmpty:N0} legit-empty, {summary.CensusIntrinsics:N0} intrinsic call(s). Bundle: census.json");
                 }
             }
             else if (pr.GetValue(json)) CliHost.WriteJson(new CliLoadOutput(ws.ModeLabel, CliGameFiles.From(ws.Files), s, ws.Environment, ws.Toolchain), CliHost.JsonContext.CliLoadOutput);
@@ -129,5 +133,102 @@ internal static class CodeCommands
             return 0;
         }));
         return cmd;
+    }
+
+    /// <summary>
+    /// <c>census &lt;folder&gt; [--out &lt;dir&gt;] [--assembly NAME] [--substitute-bcl]</c>:
+    /// lift the selected assemblies and report the census bundle (category counts with
+    /// empty-silent as headline, intrinsic counts by kind, per-method reason codes and
+    /// provenance ledgers). With <c>--out</c>, census.json + census-summary.txt are written
+    /// there; with <c>--json</c> the bundle goes to stdout.
+    /// </summary>
+    public static Command Census(Option<bool> verbose, Option<bool> json)
+    {
+        var path = new Argument<string>("folder-path") { Description = "Game folder (containing GameAssembly.dll and *_Data)." };
+        var outDir = new Option<string?>("--out") { Description = "Write census.json and census-summary.txt to this directory." };
+        var only = new Option<string[]>("--assembly") { Description = "Restrict census to these assemblies (repeatable).", AllowMultipleArgumentsPerToken = true };
+        var bcl = new Option<bool>("--substitute-bcl") { Description = "Substitute BCL (Clean/Fast): substituted assemblies census as legit-empty." };
+        var noBackup = new Option<bool>("--no-backup") { Description = "Ignore any detected build backup folder (force pure native lifting)." };
+        var xorKey = new Option<string?>("--metadata-xor-key") { Description = "Hex XOR key to decrypt obfuscated global-metadata.dat (e.g. 5A or DEADBEEF)." };
+
+        var cmd = new Command("census", "Lift and census reconstruction residue: empty-silent headline, categories, intrinsics, provenance ledger.")
+            { path, outDir, only, bcl, noBackup, xorKey };
+        cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
+        {
+            using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl),
+                useBuildBackup: !pr.GetValue(noBackup), metadataXorKey: pr.GetValue(xorKey));
+            WorkspaceSetup.Attach(ws);
+            var filter = pr.GetValue(only) is { Length: > 0 } names
+                ? (Func<Core.Metadata.AssemblyModel, bool>)(a => names.Any(n =>
+                    a.Name.Equals(n, StringComparison.OrdinalIgnoreCase)
+                    || a.ImageName.Equals(n, StringComparison.OrdinalIgnoreCase)))
+                : null;
+            var census = WorkspaceCensus.Build(ws, filter, ensureLifted: true);
+            if (pr.GetValue(outDir) is { } dir)
+            {
+                Directory.CreateDirectory(dir);
+                WorkspaceSerializer.WriteJson(Path.Combine(dir, "census.json"), census,
+                    WorkspaceSerializer.JsonContext.CensusReport);
+                File.WriteAllText(Path.Combine(dir, "census-summary.txt"), census.SummaryText());
+            }
+            if (pr.GetValue(json)) CliHost.WriteJson(census, CliHost.JsonContext.CensusReport);
+            else Console.Write(census.SummaryText());
+            return sink.HasErrors ? 1 : 0;
+        }));
+        return cmd;
+    }
+
+    /// <summary>
+    /// <c>census-gate [--baseline &lt;file&gt;] [--update-baseline]</c>: the synthetic-corpus
+    /// exit gate — census ratchet against the checked-in baseline, compile check with
+    /// syntax/binding separation, and a determinism double-run. Exit code 1 on any violation.
+    /// <c>--update-baseline</c> rewrites the baseline from the current corpus (deliberate
+    /// ratchet moves only; see docs/provenance-census.md).
+    /// </summary>
+    public static Command CensusGateCommand(Option<bool> verbose, Option<bool> json)
+    {
+        var baseline = new Option<string?>("--baseline")
+            { Description = "Baseline file (default: tests/corpus/census-baseline.json, searched upward from the working directory)." };
+        var update = new Option<bool>("--update-baseline")
+            { Description = "Rewrite the baseline from the current synthetic corpus instead of checking against it." };
+
+        var cmd = new Command("census-gate",
+            "Synthetic-corpus gate: census ratchet + compile check + determinism double-run.")
+            { baseline, update };
+        cmd.SetAction(pr =>
+        {
+            var baselinePath = pr.GetValue(baseline) ?? FindBaseline()
+                ?? (pr.GetValue(update)
+                    ? Path.Combine(Directory.GetCurrentDirectory(), "tests", "corpus", "census-baseline.json")
+                    : null);
+            if (baselinePath is null)
+            {
+                Console.Error.WriteLine("census-gate: baseline not found; pass --baseline <file>.");
+                return 2;
+            }
+            if (pr.GetValue(update))
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(baselinePath))!);
+                CensusGate.WriteBaseline(baselinePath, CensusBaseline.FromReport(SyntheticCorpus.BuildReport()));
+                Console.WriteLine($"Baseline written: {baselinePath}");
+            }
+            var result = CensusGate.Run(CensusGate.ReadBaseline(baselinePath));
+            if (pr.GetValue(json)) CliHost.WriteJson(result.Report, CliHost.JsonContext.CensusReport);
+            else Console.Write(result.SummaryText());
+            return result.Passed ? 0 : 1;
+        });
+        return cmd;
+    }
+
+    private static string? FindBaseline()
+    {
+        var dir = new DirectoryInfo(Directory.GetCurrentDirectory());
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, "tests", "corpus", "census-baseline.json");
+            if (File.Exists(candidate)) return candidate;
+            dir = dir.Parent;
+        }
+        return null;
     }
 }

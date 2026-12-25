@@ -636,7 +636,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             progress: new Progress<string>(m => Ui?.Post(() => Status = m)), includeScripts: IncludeAnnotationScripts), activity: "Exporting");
         if (summary is null) return null;
         ShowArtifacts(summary.Artifacts);
-        return $"Exported {summary.Assemblies.Count} assemblies to {dir} in {summary.Elapsed.TotalSeconds:F1}s.";
+        return $"Exported {summary.Assemblies.Count} assemblies to {dir} in {summary.Elapsed.TotalSeconds:F1}s. " +
+            $"Census: {summary.CensusEmptySilent:N0} empty-silent, {summary.CensusPartial:N0} partial, " +
+            $"{summary.CensusMarkerOnly:N0} marker-only, {summary.CensusStub:N0} stub, {summary.CensusIntrinsics:N0} intrinsics (census.json).";
     });
 
     [RelayCommand]
@@ -665,7 +667,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     AssemblyClosure.Filter(set), new Progress<string>(m => Ui?.Post(() => Status = m)), includeScripts: IncludeAnnotationScripts), activity: "Exporting");
                 if (summary is null) return null;
                 ShowArtifacts(summary.Artifacts);
-                return $"Exported {summary.Assemblies.Count} assemblies ({string.Join(", ", set.Select(a => a.Name).Take(6))}{(set.Count > 6 ? ", …" : "")}) to {dir} in {summary.Elapsed.TotalSeconds:F1}s.";
+                return $"Exported {summary.Assemblies.Count} assemblies ({string.Join(", ", set.Select(a => a.Name).Take(6))}{(set.Count > 6 ? ", …" : "")}) to {dir} in {summary.Elapsed.TotalSeconds:F1}s. " +
+                    $"Census: {summary.CensusEmptySilent:N0} empty-silent, {summary.CensusPartial:N0} partial, {summary.CensusIntrinsics:N0} intrinsics (census.json).";
             });
     }
 

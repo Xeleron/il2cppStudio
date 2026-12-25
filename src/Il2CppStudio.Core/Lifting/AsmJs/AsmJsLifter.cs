@@ -74,7 +74,8 @@ public sealed class AsmJsLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                 var fallbacks = emitter.Fallbacks;
                 var unresolved = emitter.UnresolvedCalls;
                 var elided = emitter.ElidedChecks;
-                return new LiftResult(methodIndex, true, Math.Max(1, ast.Body.Count), body.Instructions.Count, fallbacks, unresolved, elided, null);
+                return new LiftResult(methodIndex, true, Math.Max(1, ast.Body.Count), body.Instructions.Count, fallbacks, unresolved, elided, null)
+                { Ledger = Provenance.LedgerBuilder.FromCounts(null, Math.Max(1, ast.Body.Count), fallbacks, unresolved, elided) };
             }
             finally
             {

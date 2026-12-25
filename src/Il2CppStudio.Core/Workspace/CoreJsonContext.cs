@@ -1,6 +1,7 @@
 using System.Text.Json.Serialization;
 using Il2CppStudio.Core.Accuracy;
 using Il2CppStudio.Core.Diagnostics;
+using Il2CppStudio.Core.Provenance;
 
 namespace Il2CppStudio.Core.Workspace;
 
@@ -35,4 +36,6 @@ namespace Il2CppStudio.Core.Workspace;
 [JsonSerializable(typeof(IReadOnlyList<ulong>))]
 [JsonSerializable(typeof(StringLiteralJsonEntry))]
 [JsonSerializable(typeof(List<StringLiteralJsonEntry>))]
+[JsonSerializable(typeof(CensusReport))]
+[JsonSerializable(typeof(CensusBaseline))]
 public sealed partial class CoreJsonContext : JsonSerializerContext;

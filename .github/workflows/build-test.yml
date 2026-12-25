@@ -60,6 +60,18 @@ jobs:
           set -o pipefail
           dotnet tests/Il2CppStudio.Tests/bin/Debug/net11.0/Il2CppStudio.Tests.dll -noColor -xml test-results.xml 2>&1 | tee test-output.log
 
+      # Census/compile/determinism gate over the checked-in synthetic corpus
+      # (tests/corpus/census-baseline.json). The verb double-runs corpus generation and
+      # byte-compares the bundle internally; running it twice and diffing the output also
+      # proves the gate is deterministic across processes.
+      - name: Census gate
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet src/Il2CppStudio.Cli/bin/Debug/net11.0/il2cppstudio.dll census-gate | tee census-gate-1.log
+          dotnet src/Il2CppStudio.Cli/bin/Debug/net11.0/il2cppstudio.dll census-gate > census-gate-2.log
+          diff census-gate-1.log census-gate-2.log
+
       - name: Upload test results
         if: failure()
         uses: actions/upload-artifact@v4

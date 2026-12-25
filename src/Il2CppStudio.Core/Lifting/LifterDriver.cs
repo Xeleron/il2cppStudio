@@ -7,6 +7,7 @@ using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Disassembly;
+using Il2CppStudio.Core.Provenance;
 using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Core.Lifting;
@@ -17,6 +18,14 @@ public sealed record LiftResult(int MethodIndex, bool Success, int NativeInstruc
     /// <summary>Conversion / fallback notes collected during emission (written to the per-assembly error log).</summary>
     public IReadOnlyList<string> Notes { get; init; } = [];
     public int LoadsMaterialized { get; init; }
+
+    /// <summary>
+    /// Per-method provenance ledger: every native instruction classified as reconstructed,
+    /// boilerplate-elided under a named proof rule, inlined-callee, unresolved with evidence,
+    /// or explicitly unaccounted. Identity is filled in by the census builder, which knows the
+    /// assembly/type/signature; lifters book the accounting only.
+    /// </summary>
+    public MethodLedger? Ledger { get; init; }
 }
 
 /// <summary>
@@ -36,6 +45,13 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     // metadata method, its implementation does. Resolve the chain before deciding a call is
     // native plumbing — otherwise cold-guard elision mistakes managed calls (e.g. a base
     // constructor call in the cold block) for init plumbing and deletes them.
+    /// <summary>Native instruction count for declaration bodies that are accounted but not lifted; 0 when unreadable.</summary>
+    private int NativeInstructionCount(ulong va)
+    {
+        try { return disasm.Disassemble(va).Instructions.Count; }
+        catch { return 0; }
+    }
+
     private bool IsManagedCallTarget(ulong targetVa)
     {
         if (sym.Map.SymbolAt(targetVa) is not null) return true;
@@ -64,7 +80,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         ArgumentLocations.Abi = abi;   // per-thread: argument registers, volatile set, struct passing rules
         var md = sym.Metadata;
         var image = stubs.ImageOfType(md.Methods[methodIndex].DeclaringType);
-        if (image < 0) return new(methodIndex, false, 0, 0, 0, 0, 0, "no image");
+        if (image < 0) return new(methodIndex, false, 0, 0, 0, 0, 0, "no image")
+            { Ledger = LedgerBuilder.Unlifted(null, 0, LedgerReasonCodes.NoNativeCode, "the declaring type belongs to no image") };
         var stub = stubs.GetModule(image);   // builds the stub module (and its MethodDefinitions) on first use
         var method = stubs.GetMethodDef(methodIndex);
         var va = sym.Map.GetMethodVa(methodIndex);
@@ -74,7 +91,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             va = donorVa;
             donorSpec = specIdx;
         }
-        if (method is null || va == 0 || method.IsAbstract) return new(methodIndex, false, 0, 0, 0, 0, 0, "no native code");
+        if (method is null || va == 0 || method.IsAbstract) return new(methodIndex, false, 0, 0, 0, 0, 0, "no native code")
+            { Ledger = LedgerBuilder.Unlifted(null, 0, LedgerReasonCodes.NoNativeCode, "no native body address is known for this method") };
         var loc = (ulong ip) => new DiagnosticLocation { Rva = ip - sym.Registration.Reader.ImageBase, MethodName = sym.MethodName(methodIndex) };
         // An internal-call declaration has no managed body: the native body is the runtime's resolver wrapper,
         // not source logic. Keep the declaration (StubAssemblyBuilder retains MethodImplOptions.InternalCall).
@@ -83,7 +101,14 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             stub.MarkLifted(methodIndex);
             sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.LiftCompleted,
                 "Internal call declaration", loc(va));
-            return new(methodIndex, true, 0, 0, 0, 0, 0, null);
+            var nativeCount = NativeInstructionCount(va);
+            return new(methodIndex, true, nativeCount, 0, 0, 0, 0, null)
+            {
+                Ledger = LedgerBuilder.Build(null, nativeCount,
+                    [new LedgerEntry(LedgerDisposition.BoilerplateElided, nativeCount,
+                        ProofRuleId: LedgerProofRules.RuntimeHelperCall,
+                        Evidence: new LedgerEvidence(Target: "internal-call resolver wrapper"))]),
+            };
         }
         // A [DllImport] method has no managed body: IL2CPP compiles it to a marshalling stub that caches the resolved
         // function pointer, and the PInvokeArguments it builds are the declaration the source had. Recovering them
@@ -100,11 +125,19 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             stub.MarkLifted(methodIndex);
             sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.LiftCompleted,
                 $"P/Invoke declaration recovered: [DllImport(\"{import.Module}\", EntryPoint = \"{import.EntryPoint}\")]", loc(va));
-            return new(methodIndex, true, 0, 0, 0, 0, 0, null);
+            var stubCount = NativeInstructionCount(va);
+            return new(methodIndex, true, stubCount, 0, 0, 0, 0, null)
+            {
+                Ledger = LedgerBuilder.Build(null, stubCount,
+                    [new LedgerEntry(LedgerDisposition.InlinedCallee, stubCount,
+                        Evidence: new LedgerEvidence(Target: $"{import.Module}!{import.EntryPoint}"))]),
+            };
         }
+        var nativeTotal = 0;
         try
         {
             var fn = disasm.Disassemble(va);
+            nativeTotal = fn.Instructions.Count;
             var icallScan = helpers is null ? null : InternalCallScan.Scan(fn.Instructions, sym, helpers, _internalCallSignatures.Value);
             var body = new CilMethodBody { InitializeLocals = true };
             var notes = new List<string>();
@@ -148,11 +181,13 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var helperEmitter = helpers is null ? null : new Runtime.RuntimeHelperEmitter(helpers, stubs, stub.Module, regs, binder, slots, mem);
             Dictionary<ulong, int>? inlinedImports = null;
             HashSet<ulong>? elidedResolvers = null;
+            List<Runtime.PInvokeStubReader.InlinedSite>? inlinedSites = null;
             Dictionary<ulong, int> InlinedMap()
             {
                 if (inlinedImports is not null) return inlinedImports;
-                var map = InlinedImports(fn.Instructions, out var resolvers);
+                var map = InlinedImports(fn.Instructions, out var resolvers, out var sites);
                 elidedResolvers = resolvers;
+                inlinedSites = sites;
                 return inlinedImports = map;
             }
             var calls = new CallDispatcher(sym, emitter, regs, sink, loc, helperEmitter, helpers)
@@ -184,9 +219,74 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     && (Expr.KindOf(shape.ReturnType) == ValueKind.I8 || (Expr.KindOf(shape.ReturnType) == ValueKind.Struct && mem.ValueSize(shape.ReturnType) == 8))
                     ? new[] { Register.RAX, Register.RDX }
                 : null;
+            // Proven P/Invoke cache-probe elision (docs/reconstruction-rules.md): when a marshalling
+            // stub was inlined here and its declaration was recovered, the probe block is runtime
+            // plumbing the recovered extern call already implies. Plan it before the block graph so
+            // control flow and liveness see the body without the probe. The candidate gate is
+            // syntactic (a direct call plus an indirect call/jump) so bodies without an inlined
+            // stub never build the declaration index for this.
+            HashSet<int>? probeElided = null;
+            var probeSitesElided = 0;
+            if (abi == NativeAbi.Win64
+                && fn.Instructions.Any(ins => ins.FlowControl == FlowControl.Call
+                    && ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32)
+                && fn.Instructions.Any(ins => ins.FlowControl is FlowControl.IndirectCall or FlowControl.IndirectBranch))
+            {
+                InlinedMap();
+                if (inlinedSites is { Count: > 0 })
+                {
+                    var plan = Runtime.PInvokeProbeElision.Plan(fn.Instructions, inlinedSites,
+                        _pinvokeIndex.ResolverVa(), site =>
+                        {
+                            var declaration = _pinvokeIndex.FindUnique(site.Import.Module, site.Import.EntryPoint);
+                            if (declaration < 0) return (declaration, Array.Empty<Register>());
+                            if (stubs.MethodRefFor(stub.Module, declaration, -1) is null)
+                                return (-3, Array.Empty<Register>());
+                            var declarationShape = MethodShape.Create(md, sym.Registration, stubs, mem, stub.Module, declaration, -1);
+                            var callIns = fn.Instructions.FirstOrDefault(ins => ins.IP == site.CallVa);
+                            if (callIns.Mnemonic == Mnemonic.Jmp
+                                && !CallDispatcher.CanForwardPInvokeResult(declarationShape.ReturnType, shape.ReturnType))
+                                return (-4, Array.Empty<Register>());
+                            var argumentRegisters = new List<Register>();
+                            for (var i = 0; i < declarationShape.Parameters.Count; i++)
+                            {
+                                var position = declarationShape.FirstParameterPosition + i;
+                                var parameter = declarationShape.Parameters[i];
+                                var reg = parameter is not ByReferenceTypeSignature && MethodShape.IsFloat(parameter)
+                                    ? ArgumentLocations.FloatRegister(position)
+                                    : ArgumentLocations.IntRegister(position);
+                                if (reg != Register.None) argumentRegisters.Add(reg);
+                            }
+                            if (declarationShape.HasReturnBuffer
+                                && ArgumentLocations.IntRegister(0) is { } bufferReg && bufferReg != Register.None)
+                                argumentRegisters.Add(bufferReg);
+                            return (declaration, argumentRegisters.ToArray());
+                        });
+                    probeElided = plan.Elided;
+                    probeSitesElided = plan.SitesElided;
+                    var imageBase = sym.Registration.Reader.ImageBase;
+                    foreach (var decline in plan.Declines)
+                    {
+                        notes.Add($"probe-not-elided:{decline.Reason} {decline.Import.Module}!{decline.Import.EntryPoint} " +
+                            $"cell RVA 0x{decline.Cell - imageBase:X} call RVA 0x{decline.CallVa - imageBase:X}");
+                        sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.PInvokeProbeNotElided,
+                            $"P/Invoke probe not elided for {decline.Import.Module}!{decline.Import.EntryPoint} " +
+                            $"cell RVA 0x{decline.Cell - imageBase:X} call RVA 0x{decline.CallVa - imageBase:X}: " +
+                            $"{decline.Reason} at RVA 0x{decline.AtVa - imageBase:X}.",
+                            loc(decline.AtVa));
+                    }
+                }
+            }
+            HashSet<int>? preElided = null;
+            if (icallScan?.PreElided is { Count: > 0 } || probeElided is { Count: > 0 })
+            {
+                preElided = [];
+                if (icallScan?.PreElided is { } icallElided) preElided.UnionWith(icallElided);
+                if (probeElided is not null) preElided.UnionWith(probeElided);
+            }
             var graph = new BlockGraph(fn.Instructions, sym.Registration, helpers is null ? null : helpers.KindOf, returnReg, ins => CallRegisters(ins, stub.Module, mem, icallScan), returnRegs, IsManagedCallTarget,
                 elideColdGuards: method.Name != ".ctor",
-                preElided: icallScan?.PreElided, preElidedGuards: icallScan?.ElidedGuards ?? 0,
+                preElided: preElided, preElidedGuards: (icallScan?.ElidedGuards ?? 0) + probeSitesElided,
                 tryGetUsage: va => sym.TryGetUsage(va, out var usage) ? usage : null,
                 typeHierarchyOffset: mem.TypeHierarchyOffset64,
                 typeHierarchyDepthOffset: mem.TypeHierarchyDepthOffset64);
@@ -268,7 +368,11 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.LiftFailed,
                         "Generic donor body rejected: unbound generic parameter after reparameterization", loc(va));
                     return new LiftResult(methodIndex, false, fn.Instructions.Count, 0, 0, 0, 0,
-                        "unbound generic parameter in donor body");
+                        "unbound generic parameter in donor body")
+                    {
+                        Ledger = LedgerBuilder.Unlifted(null, fn.Instructions.Count, LedgerReasonCodes.LiftFailed,
+                            "generic donor body does not generalize to this definition (unbound generic parameter)"),
+                    };
                 }
             }
             else if (method.GenericParameters.Count > 0)
@@ -287,7 +391,12 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             method.CilMethodBody = body;
             stub.MarkLifted(methodIndex);
             var result = new LiftResult(methodIndex, true, fn.Instructions.Count, body.Instructions.Count,
-                blocks.Unsupported, calls.Unresolved, graph.ElidedGuards + branch.ElidedChecks + calls.Elided, null) { Notes = notes, LoadsMaterialized = loads.Materialized };
+                blocks.Unsupported, calls.Unresolved, graph.ElidedGuards + branch.ElidedChecks + calls.Elided, null)
+            {
+                Notes = notes,
+                LoadsMaterialized = loads.Materialized,
+                Ledger = BuildLedger(fn, graph, blocks, calls, probeElided, icallScan?.PreElided, inlinedSites, inlinedImports),
+            };
             sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.LiftCompleted,
                 $"{result.NativeInstructions} native -> {result.CilInstructions} CIL, {result.NativeFallbacks} unsupported, " +
                 $"{result.UnresolvedCalls} unresolved calls, {result.ElidedRuntimeChecks} runtime checks elided.", loc(va));
@@ -304,8 +413,105 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         {
             StubAssemblyBuilder.SetPlaceholderBody(method);
             sink.Warn(DiagnosticCategory.Lifting, DiagnosticCodes.LiftFailed, $"Lifting failed: {ex.Message}", loc(va), ex);
-            return new(methodIndex, false, 0, 0, 0, 0, 0, ex.Message);
+            return new(methodIndex, false, nativeTotal, 0, 0, 0, 0, ex.Message)
+            {
+                Ledger = LedgerBuilder.Unlifted(null, nativeTotal, LedgerReasonCodes.LiftFailed,
+                    $"lifting threw {ex.GetType().Name}: {ex.Message}"),
+            };
         }
+    }
+
+    /// <summary>
+    /// Books every native instruction of a successful lift into exactly one ledger disposition.
+    /// Claims run in a fixed priority order over instruction indices (probe elision, internal-call
+    /// guard, runtime guards, trap/padding, recovered inlined calls, boilerplate helper calls,
+    /// unresolved sites, unsupported instructions); visited-but-unclaimed instructions are
+    /// reconstructed, and anything never visited is explicitly unaccounted. Detailed unresolved
+    /// evidence is capped per method, with the remainder aggregated under its own reason code so
+    /// the count stays exact.
+    /// </summary>
+    private MethodLedger BuildLedger(Disassembly.DisassembledFunction fn, BlockGraph graph, BlockLifter blocks,
+        CallDispatcher calls, HashSet<int>? probeElided, HashSet<int>? icallElided,
+        List<Runtime.PInvokeStubReader.InlinedSite>? inlinedSites, Dictionary<ulong, int>? inlinedImports)
+    {
+        const int maxDetailedSites = 32;
+        var imageBase = sym.Registration.Reader.ImageBase;
+        string Rva(ulong ip) => $"0x{ip - imageBase:X}";
+        var indexOfVa = new Dictionary<ulong, int>();
+        for (var i = 0; i < fn.Instructions.Count; i++) indexOfVa.TryAdd(fn.Instructions[i].IP, i);
+        var claimed = new HashSet<int>();
+        var entries = new List<LedgerEntry>();
+
+        void Claim(IEnumerable<int> indices, LedgerDisposition disposition, string? reason, string? rule, LedgerEvidence? evidence)
+        {
+            var count = indices.Count(i => (uint)i < (uint)fn.Instructions.Count && claimed.Add(i));
+            if (count > 0) entries.Add(new LedgerEntry(disposition, count, reason, rule, evidence));
+        }
+
+        // The plan's elided index set is authoritative for the probe count; site names are evidence only.
+        if (probeElided is { Count: > 0 })
+        {
+            var targets = inlinedSites is null ? null
+                : string.Join(", ", inlinedSites.Select(site => $"{site.Import.Module}!{site.Import.EntryPoint}").Distinct());
+            Claim(probeElided, LedgerDisposition.BoilerplateElided, null, LedgerProofRules.PInvokeCacheProbe,
+                new LedgerEvidence(Target: targets));
+        }
+        if (icallElided is { Count: > 0 })
+            Claim(icallElided, LedgerDisposition.BoilerplateElided, null, LedgerProofRules.InternalCallCacheGuard, null);
+        Claim(graph.Elided, LedgerDisposition.BoilerplateElided, null, LedgerProofRules.RuntimeGuard, null);
+        Claim(graph.Blocks.Where(b => b.IsTrap || b.IsPadding)
+                .SelectMany(b => Enumerable.Range(b.Start, b.End - b.Start)),
+            LedgerDisposition.BoilerplateElided, null, LedgerProofRules.TrapOrPadding, null);
+        if (inlinedSites is not null && inlinedImports is not null)
+            foreach (var site in inlinedSites)
+            {
+                if (!inlinedImports.ContainsKey(site.CallVa)) continue;
+                if (indexOfVa.TryGetValue(site.CallVa, out var callIndex))
+                    Claim([callIndex], LedgerDisposition.InlinedCallee, null, null,
+                        new LedgerEvidence(Target: $"{site.Import.Module}!{site.Import.EntryPoint}", SiteRva: Rva(site.CallVa)));
+            }
+        Claim(calls.BoilerplateCallSites.Where(ip => indexOfVa.ContainsKey(ip)).Select(ip => indexOfVa[ip]),
+            LedgerDisposition.BoilerplateElided, null, LedgerProofRules.RuntimeHelperCall, null);
+
+        var detailed = 0;
+        var aggregatedUnresolved = new List<int>();
+        foreach (var site in calls.UnresolvedSites)
+        {
+            if (!indexOfVa.TryGetValue(site.Ip, out var index) || claimed.Contains(index)) continue;
+            if (detailed >= maxDetailedSites) { aggregatedUnresolved.Add(index); continue; }
+            detailed++;
+            Claim([index], LedgerDisposition.Unresolved,
+                site.Code == DiagnosticCodes.UnresolvedVTableCall
+                    ? LedgerReasonCodes.UnresolvedVTableCall : LedgerReasonCodes.UnresolvedCall,
+                null,
+                new LedgerEvidence(Target: site.Message, SiteRva: Rva(site.Ip),
+                    MissingProof: "call target identity was not proven to be a metadata method or known runtime helper"));
+        }
+        Claim(aggregatedUnresolved, LedgerDisposition.Unresolved, LedgerReasonCodes.AdditionalUnresolvedSites, null,
+            new LedgerEvidence(MissingProof:
+                $"more than {maxDetailedSites} unresolved sites in this method; see diagnostics for each target"));
+
+        detailed = 0;
+        var aggregatedUnsupported = new List<int>();
+        foreach (var index in blocks.UnsupportedIndices)
+        {
+            if ((uint)index >= (uint)fn.Instructions.Count || claimed.Contains(index)) continue;
+            if (detailed >= maxDetailedSites) { aggregatedUnsupported.Add(index); continue; }
+            detailed++;
+            var ins = fn.Instructions[index];
+            Claim([index], LedgerDisposition.Unresolved, LedgerReasonCodes.UnsupportedInstruction, null,
+                new LedgerEvidence(Target: ins.ToString(), SiteRva: Rva(ins.IP),
+                    MissingProof: "no translation rule covers this instruction shape"));
+        }
+        Claim(aggregatedUnsupported, LedgerDisposition.Unresolved, LedgerReasonCodes.AdditionalUnresolvedSites, null,
+            new LedgerEvidence(MissingProof:
+                $"more than {maxDetailedSites} unsupported instructions in this method; see conversion notes for each"));
+
+        var reconstructed = blocks.VisitedIndices.Count(i => !claimed.Contains(i));
+        if (reconstructed > 0)
+            entries.Insert(0, new LedgerEntry(LedgerDisposition.Reconstructed, reconstructed));
+        // LedgerBuilder books any shortfall (never-visited instructions) as explicit unaccounted.
+        return LedgerBuilder.Build(null, fn.Instructions.Count, entries);
     }
 
     /// <summary>
@@ -407,12 +613,14 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     /// The P/Invoke declarations whose marshalling stub the compiler inlined into the body at <paramref name="va"/>,
     /// keyed by the address of the native call that ends each inlined copy.
     /// </summary>
-    private Dictionary<ulong, int> InlinedImports(IReadOnlyList<Instruction> instructions, out HashSet<ulong> resolversToElide)
+    private Dictionary<ulong, int> InlinedImports(IReadOnlyList<Instruction> instructions, out HashSet<ulong> resolversToElide,
+        out List<Runtime.PInvokeStubReader.InlinedSite> sites)
     {
         var map = new Dictionary<ulong, int>();
         var resolvers = new HashSet<ulong>();
         var complete = true;
-        foreach (var site in Runtime.PInvokeStubReader.FindInlined(sym.Registration.Reader, instructions, sym.Describe))
+        sites = Runtime.PInvokeStubReader.FindInlined(sym.Registration.Reader, instructions, sym.Describe);
+        foreach (var site in sites)
         {
             if (site.ResolverVa != _pinvokeIndex.ResolverVa()) continue;
             if (_pinvokeIndex.Find(site.Import.Module, site.Import.EntryPoint) is >= 0 and var method)

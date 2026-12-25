@@ -24,6 +24,8 @@ root.Subcommands.Add(mcpCmd);
 
 root.Subcommands.Add(CodeCommands.Load(verbose, json));
 root.Subcommands.Add(CodeCommands.Inspect(verbose, json));
+root.Subcommands.Add(CodeCommands.Census(verbose, json));
+root.Subcommands.Add(CodeCommands.CensusGateCommand(verbose, json));
 root.Subcommands.Add(XrefCommands.Xrefs(verbose, json));
 root.Subcommands.Add(XrefCommands.ExportScripts(verbose, json));
 root.Subcommands.Add(ToolCommands.Extract(verbose, json));

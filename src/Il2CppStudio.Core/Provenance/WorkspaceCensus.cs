@@ -1,0 +1,207 @@
+using AsmResolver.PE.DotNet.Cil;
+using Il2CppStudio.Core.Accuracy;
+using Il2CppStudio.Core.Decompilation;
+using Il2CppStudio.Core.Lifting;
+using Il2CppStudio.Core.Metadata;
+using Il2CppStudio.Core.Workspace;
+
+namespace Il2CppStudio.Core.Provenance;
+
+/// <summary>
+/// Builds the census report bundle for a loaded workspace from lift results, stub bodies and
+/// declaration flags. Methods that were never lifted are booked as visible stubs (or
+/// legit-empty for substituted assemblies), never omitted: the bundle accounts for every
+/// method in the selected assemblies.
+/// </summary>
+public static class WorkspaceCensus
+{
+    /// <summary>
+    /// Census over the selected assemblies (all when <paramref name="filter"/> is null).
+    /// When <paramref name="ensureLifted"/> is set, selected non-substituted methods are
+    /// lifted first, mirroring export; otherwise the current lift state is reported as-is.
+    /// </summary>
+    public static CensusReport Build(Il2CppWorkspace ws, Func<AssemblyModel, bool>? filter = null,
+        bool ensureLifted = false, CancellationToken ct = default)
+    {
+        var assemblies = ws.Model.Assemblies
+            .Where(a => filter is null || filter(a))
+            .OrderBy(a => a.Name, StringComparer.Ordinal)
+            .ToList();
+
+        if (ensureLifted && ws.BodyProvider is { } provider)
+        {
+            var todo = new List<int>();
+            foreach (var asm in assemblies)
+            {
+                if (IsSubstituted(ws, asm)) continue;
+                foreach (var type in AllTypes(asm))
+                    todo.AddRange(type.Methods.Select(m => m.Index));
+            }
+            if (todo.Count > 0) provider.EnsureLifted(todo, ct);
+        }
+
+        var results = ws.BodyProvider is LiftingBodyProvider lifting ? lifting.Results : null;
+        var methods = new List<(string, CensusMethod)>();
+        foreach (var asm in assemblies)
+        {
+            var substituted = IsSubstituted(ws, asm);
+            foreach (var type in AllTypes(asm))
+                foreach (var method in type.Methods)
+                    methods.Add((asm.Name, Classify(ws, asm, type, method, substituted,
+                        results is not null && results.TryGetValue(method.Index, out var r) ? r : null)));
+        }
+        return CensusClassifier.BuildReport(methods);
+    }
+
+    private static bool IsSubstituted(Il2CppWorkspace ws, AssemblyModel asm) =>
+        ws.SubstituteBcl && BclReferenceProvider.IsBclAssembly(asm.Name);
+
+    private static IEnumerable<TypeModel> AllTypes(AssemblyModel asm)
+    {
+        foreach (var ns in asm.Namespaces)
+            foreach (var type in ns.Types)
+            {
+                yield return type;
+                foreach (var nested in Nested(type)) yield return nested;
+            }
+
+        static IEnumerable<TypeModel> Nested(TypeModel type)
+        {
+            foreach (var child in type.NestedTypes)
+            {
+                yield return child;
+                foreach (var grandchild in Nested(child)) yield return grandchild;
+            }
+        }
+    }
+
+    private static CensusMethod Classify(Il2CppWorkspace ws, AssemblyModel asm, TypeModel type,
+        MethodModel method, bool substituted, LiftResult? result)
+    {
+        var rva = ws.GetMethodRva(method);
+        var identity = new MethodIdentity(
+            asm.Name,
+            type.FullName,
+            method.Name,
+            Signature(ws, method),
+            $"0x{method.Token:X8}",
+            rva != 0 ? $"0x{rva:X}" : null);
+
+        var def = substituted ? null : ws.Stubs.GetMethodDef(method.Index);
+        var body = def?.CilMethodBody;
+        var significant = body is null ? [] : CilFeatures.Significant(body);
+        var intrinsicCounts = CilFeatures.IntrinsicCounts(significant);
+        var isPlaceholder = significant.Count == 2
+            && significant[0].OpCode.Code == CilCode.Ldnull
+            && significant[1].OpCode.Code == CilCode.Throw;
+        var isTrivial = body is null || CilFeatures.IsPlaceholderBody(significant);
+        var nonMarker = significant.Count(ins => !CilFeatures.IsIntrinsicCall(ins) && !IsPlumbing(ins.OpCode.Code));
+        var declarationOnly = method.IsAbstract
+            || (method.ImplFlags & 0x1000) != 0
+            || def is { IsPInvokeImpl: true }
+            || (def is not null && (def.ImplAttributes & AsmResolver.PE.DotNet.Metadata.Tables.MethodImplAttributes.InternalCall) != 0);
+
+        var ledger = result?.Ledger
+            ?? (result is null
+                ? LedgerBuilder.Unlifted(null, 0, LedgerReasonCodes.NotLifted,
+                    substituted ? "assembly is substituted, not lifted" : "method was not selected for lifting")
+                : LedgerBuilder.FromCounts(null, result.NativeInstructions, result.NativeFallbacks,
+                    result.UnresolvedCalls, 0));
+        ledger = EnrichEvidence(ws, method, body, ledger);
+
+        var extraReasons = new List<string>();
+        if (result is not null)
+            foreach (var note in result.Notes)
+                if (note.StartsWith("probe-not-elided:", StringComparison.Ordinal))
+                    extraReasons.Add(CensusReasonCodes.ProbeNotElided);
+
+        return CensusClassifier.Classify(new CensusMethodInput(
+            identity,
+            ledger,
+            LiftAttempted: result is not null,
+            LiftSucceeded: result?.Success ?? false,
+            LiftError: result?.Error,
+            HasBody: body is not null,
+            IsPlaceholderBody: isPlaceholder,
+            IsTrivialBody: isTrivial,
+            CilInstructions: significant.Count,
+            NonMarkerInstructions: nonMarker,
+            IntrinsicCounts: intrinsicCounts,
+            IsDeclarationOnly: declarationOnly,
+            IsSubstitutedAssembly: substituted,
+            ExtraReasonCodes: extraReasons));
+    }
+
+    private static string Signature(Il2CppWorkspace ws, MethodModel method)
+    {
+        var parameters = method.ParameterTypeIndices
+            .Select((typeIndex, i) => $"{ws.Names.CSharpName(typeIndex)} {method.ParameterNames.ElementAtOrDefault(i)}".Trim());
+        var generics = method.GenericParameters.Count > 0 ? $"<{string.Join(", ", method.GenericParameters)}>" : "";
+        return $"{ws.Names.CSharpName(method.ReturnTypeIndex)} {method.Name}{generics}({string.Join(", ", parameters)})";
+    }
+
+    /// <summary>Return/argument plumbing that does not by itself count as reconstructed work.</summary>
+    private static bool IsPlumbing(CilCode code) => code is
+        CilCode.Ret or CilCode.Throw or CilCode.Rethrow or CilCode.Ldnull or CilCode.Pop
+        or CilCode.Br or CilCode.Br_S or CilCode.Nop or CilCode.Leave or CilCode.Leave_S
+        or CilCode.Ldarg_0 or CilCode.Ldarg_1 or CilCode.Ldarg_2 or CilCode.Ldarg_3
+        or CilCode.Ldarg or CilCode.Ldarg_S or CilCode.Ldarga or CilCode.Ldarga_S
+        or CilCode.Ldloc_0 or CilCode.Ldloc_1 or CilCode.Ldloc_2 or CilCode.Ldloc_3
+        or CilCode.Ldloc or CilCode.Ldloc_S or CilCode.Ldloca or CilCode.Ldloca_S
+        or CilCode.Stloc_0 or CilCode.Stloc_1 or CilCode.Stloc_2 or CilCode.Stloc_3
+        or CilCode.Stloc or CilCode.Stloc_S or CilCode.Starg or CilCode.Starg_S
+        or CilCode.Ldc_I4_M1 or CilCode.Ldc_I4_0 or CilCode.Ldc_I4_1 or CilCode.Ldc_I4_2
+        or CilCode.Ldc_I4_3 or CilCode.Ldc_I4_4 or CilCode.Ldc_I4_5 or CilCode.Ldc_I4_6
+        or CilCode.Ldc_I4_7 or CilCode.Ldc_I4_8 or CilCode.Ldc_I4_S or CilCode.Ldc_I4
+        or CilCode.Ldc_I8 or CilCode.Ldc_R4 or CilCode.Ldc_R8 or CilCode.Ldstr
+        or CilCode.Conv_I or CilCode.Conv_I4 or CilCode.Conv_I8 or CilCode.Conv_U
+        or CilCode.Conv_U4 or CilCode.Conv_U8 or CilCode.Conv_R4 or CilCode.Conv_R8;
+
+    /// <summary>
+    /// Attaches bounded callers/callees to the first unresolved evidence package when they are
+    /// cheaply available: callees from the lifted body's call operands, callers only when the
+    /// cross-reference index has already been built (building it just for a census would cost
+    /// more than the census).
+    /// </summary>
+    private static MethodLedger EnrichEvidence(Il2CppWorkspace ws, MethodModel method,
+        AsmResolver.DotNet.Code.Cil.CilMethodBody? body, MethodLedger ledger)
+    {
+        var index = -1;
+        for (var i = 0; i < ledger.Entries.Count; i++)
+            if (ledger.Entries[i].Disposition == LedgerDisposition.Unresolved) { index = i; break; }
+        if (index < 0) return ledger;
+
+        var callees = body is null ? null : body.Instructions
+            .Select(ins => ins.Operand switch
+            {
+                AsmResolver.DotNet.MethodSpecification spec => spec.Method,
+                AsmResolver.DotNet.IMethodDescriptor descriptor => descriptor,
+                _ => null,
+            })
+            .Where(m => m is not null)
+            .Select(m => $"{m!.DeclaringType?.FullName}::{m.Name}")
+            .Distinct(StringComparer.Ordinal)
+            .Take(LedgerBuilder.MaxEvidenceNeighbours)
+            .ToList();
+        var callers = ws.HasCrossReferenceIndex
+            ? ws.CrossReferences.FindCallers(method.Index, LedgerBuilder.MaxEvidenceNeighbours)
+                .Select(c => $"{c.CallerType}::{c.CallerSignature}")
+                .Distinct(StringComparer.Ordinal)
+                .Take(LedgerBuilder.MaxEvidenceNeighbours)
+                .ToList()
+            : null;
+        if ((callees is null or { Count: 0 }) && (callers is null or { Count: 0 })) return ledger;
+
+        var entries = ledger.Entries.ToList();
+        var entry = entries[index];
+        entries[index] = entry with
+        {
+            Evidence = (entry.Evidence ?? new LedgerEvidence()) with
+            {
+                Callers = callers is { Count: > 0 } ? callers : entry.Evidence?.Callers,
+                Callees = callees is { Count: > 0 } ? callees : entry.Evidence?.Callees,
+            },
+        };
+        return ledger with { Entries = entries };
+    }
+}

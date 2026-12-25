@@ -20,6 +20,16 @@ public sealed class BlockLifter(
 
     public int Unsupported { get; private set; }
 
+    /// <summary>Native instruction indices with no translation rule, for the provenance ledger.</summary>
+    public List<int> UnsupportedIndices { get; } = [];
+
+    /// <summary>
+    /// Native instruction indices the lifter actually processed (including ranges folded into a
+    /// recovered pair). Anything outside this set and outside the elided/trap sets is booked as
+    /// unaccounted in the provenance ledger rather than claimed as reconstructed.
+    /// </summary>
+    public HashSet<int> VisitedIndices { get; } = [];
+
     /// <summary>
     /// Elides the <c>mov [frame+8], rbx</c> / <c>mov rbx, [rsp+70h]</c> pair that saves and restores a callee-saved
     /// register around a method body. They are pure ABI plumbing: without elision the epilogue loads surface as
@@ -67,6 +77,7 @@ public sealed class BlockLifter(
     {
         for (var i = block.Start; i < block.End; i++)
         {
+            VisitedIndices.Add(i);
             if (graph.Elided.Contains(i)) continue;
             var ins = graph.Instructions[i];
             if (graph.TypeTestCaptures.TryGetValue(i, out var capReg))
@@ -81,16 +92,19 @@ public sealed class BlockLifter(
                 {
                     if (calls.TryEmitDelegateAllocation(ctx, graph, block, i) is var delegateConstructor && delegateConstructor > i)
                     {
+                        for (var k = i; k <= delegateConstructor; k++) VisitedIndices.Add(k);
                         i = delegateConstructor;
                         continue;
                     }
                     if (calls.TryEmitInterfaceInvokePair(ctx, graph, block, i) is var indirect && indirect > i)
                     {
+                        for (var k = i; k <= indirect; k++) VisitedIndices.Add(k);
                         i = indirect;
                         continue;
                     }
                     if (calls.TryEmitInterfaceDelegate(ctx, graph, block, i) is var constructor && constructor > i)
                     {
+                        for (var k = i; k <= constructor; k++) VisitedIndices.Add(k);
                         i = constructor;
                         continue;
                     }
@@ -224,6 +238,7 @@ public sealed class BlockLifter(
             }
             if (ins.Mnemonic is Mnemonic.Nop or Mnemonic.Int3 or Mnemonic.Prefetchw or Mnemonic.Prefetcht0) continue;
             Unsupported++;
+            UnsupportedIndices.Add(i);
             ConversionLog.Record(ctx, $"unsupported instruction at 0x{ins.IP:X}: {ins}");
             if (ins.Op0Kind == OpKind.Register && ins.OpCount > 0) regs.Set(ins.Op0Register, new NativeExpr(ins.ToString()));
         }

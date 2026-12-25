@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Il2CppStudio.Core.Diagnostics;
+using Il2CppStudio.Core.Provenance;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Workspace;
 using Serilog.Core;
@@ -19,13 +20,27 @@ public sealed class McpServer : IDisposable
     private const string DefaultProtocolVersion = "2024-11-05";
     private static readonly JsonSerializerOptions WireJson = new() { WriteIndented = false };
 
+    /// <summary>Default per-tool response cap in characters; longer responses are truncated with a notice.</summary>
+    public const int DefaultMaxResponseChars = 65_536;
+
+    /// <summary>Default per-tool timeout. A timed-out tool keeps running in isolation; later calls wait for it.</summary>
+    public static readonly TimeSpan DefaultToolTimeout = TimeSpan.FromSeconds(300);
+
     private readonly Logger _logger;
     private readonly DiagnosticCollector _sink;
+    private readonly int _maxResponseChars;
+    private readonly TimeSpan _toolTimeout;
+    private readonly SemaphoreSlim _toolGate = new(1, 1);
     private Il2CppWorkspace? _workspace;
     private string? _workspacePath;
 
-    public McpServer()
+    public McpServer(int? maxResponseChars = null, TimeSpan? toolTimeout = null)
     {
+        _maxResponseChars = maxResponseChars
+            ?? EnvInt("IL2CPPSTUDIO_MCP_MAX_RESPONSE_CHARS", DefaultMaxResponseChars);
+        _toolTimeout = toolTimeout
+            ?? TimeSpan.FromSeconds(EnvInt("IL2CPPSTUDIO_MCP_TIMEOUT_SECONDS",
+                (int)DefaultToolTimeout.TotalSeconds));
         var logDir = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_LOG_DIR") ?? LoggingOptions.DefaultLogDirectory;
         _logger = LoggingSetup.CreateLogger(new LoggingOptions
         {
@@ -211,6 +226,11 @@ public sealed class McpServer : IDisposable
                     ("limit", "integer", "Maximum results to return (default: 50).")),
                 "query"),
             ToolSchema("export_scripts", "Generate IDA Pro (ida_il2cpp.py), Ghidra (ghidra_il2cpp.py), il2cpp.h, script.json, and stringliteral.json.",
+            ToolSchema("census", "Census reconstruction residue for the loaded workspace: empty-silent headline, category/intrinsic/reason counts, ledger totals and bounded unresolved evidence. Lifts the selected assemblies first unless ensure_lifted is false.",
+                Props(
+                    ("assembly", "string", "Optional assembly name or image filename filter (recommended for large workspaces)."),
+                    ("limit", "integer", "Maximum unresolved evidence entries to return (default: 20, max: 100)."),
+                    ("ensure_lifted", "boolean", "Lift selected assemblies before census (default: true)."))),
                 Props(
                     ("output_dir", "string", "Destination output directory for generated scripts, header, and JSON sidecars."),
                     ("ida", "boolean", "Generate ida_il2cpp.py (default: true)."),
@@ -231,9 +251,15 @@ public sealed class McpServer : IDisposable
             throw new ArgumentException("Invalid params: missing tool 'name'.");
 
         var args = @params["arguments"] as JsonObject ?? new JsonObject();
+        var (text, isError) = RunBounded(() => DispatchTool(name, args), _toolTimeout, _toolGate);
+        return ToolResponse(text, isError);
+    }
+
+    private string DispatchTool(string name, JsonObject args)
+    {
         try
         {
-            var text = name switch
+            return name switch
             {
                 "load_workspace" => ToolLoadWorkspace(args),
                 "list_assemblies" => ToolListAssemblies(),
@@ -248,19 +274,66 @@ public sealed class McpServer : IDisposable
                 "find_callers" => ToolFindCallers(args),
                 "find_field_refs" => ToolFindFieldRefs(args),
                 "find_string_refs" => ToolFindStringRefs(args),
+                "census" => ToolCensus(args),
                 "export_scripts" => ToolExportScripts(args),
                 _ => throw new McpToolException($"Unknown tool '{name}'."),
             };
-            return ToolResponse(text, isError: false);
         }
         catch (McpToolException ex)
         {
-            return ToolResponse(ex.Message, isError: true);
+            throw new McpToolFailure(ex.Message);
         }
         catch (Exception ex)
         {
-            return ToolResponse($"{ex.GetType().Name}: {ex.Message}", isError: true);
+            throw new McpToolFailure($"{ex.GetType().Name}: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Runs one tool call in isolation: calls are serialized through <paramref name="gate"/>
+    /// (the workspace is not thread-safe), and a call that exceeds
+    /// <paramref name="timeout"/> reports a timeout error while the work itself keeps
+    /// running to completion in the background — the gate is only released when it actually
+    /// finishes, so a later call can never race a timed-out one. A call that cannot even
+    /// start within the timeout (a previous timed-out call is still running) errors too.
+    /// </summary>
+    internal static (string Text, bool IsError) RunBounded(Func<string> work, TimeSpan timeout, SemaphoreSlim gate)
+    {
+        if (!gate.Wait(timeout))
+            return ($"Tool call did not start within {timeout.TotalSeconds:0}s: a previous tool call is still running.", true);
+        var task = Task.Run(work);
+        _ = task.ContinueWith(_ => gate.Release(), TaskScheduler.Default);
+        try
+        {
+            return task.Wait(timeout)
+                ? (task.Result, false)
+                : ($"Tool call timed out after {timeout.TotalSeconds:0}s. The work continues in isolation; " +
+                   "the next call waits for it to finish. Narrow the request (assembly filter, smaller limit) and retry.", true);
+        }
+        catch (AggregateException ex) when (ex.InnerException is McpToolFailure failure)
+        {
+            return (failure.Message, true);
+        }
+        catch (AggregateException ex)
+        {
+            return ($"{ex.InnerException?.GetType().Name}: {ex.InnerException?.Message}", true);
+        }
+    }
+
+    private sealed class McpToolFailure(string message) : Exception(message);
+
+    private static int EnvInt(string name, int fallback) =>
+        int.TryParse(Environment.GetEnvironmentVariable(name), out var value) && value > 0 ? value : fallback;
+
+    /// <summary>Caps a tool response, appending an explicit truncation notice with both sizes.</summary>
+    internal static string CapResponse(string text, int maxChars)
+    {
+        if (maxChars <= 0 || text.Length <= maxChars) return text;
+        var notice = $"\n[truncated: response was {text.Length} characters, cap is {maxChars}; " +
+                     "narrow the request (assembly/type filter, smaller limit) to see the rest]";
+        if (notice.Length >= maxChars)
+            notice = $"\n[truncated from {text.Length} chars]";
+        return text[..Math.Max(0, maxChars - notice.Length)] + notice;
     }
 
     private string ToolLoadWorkspace(JsonObject args)
@@ -616,6 +689,49 @@ public sealed class McpServer : IDisposable
         return JsonSerializer.Serialize(refs, McpJsonContext.Default.ListMcpStringRefItem);
     }
 
+    private string ToolCensus(JsonObject args)
+    {
+        var ws = RequireWorkspace();
+        var assembly = OptionalString(args, "assembly");
+        var limit = Math.Clamp(OptionalInt(args, "limit", 20), 1, 100);
+        var ensureLifted = OptionalBool(args, "ensure_lifted", defaultValue: true);
+
+        var census = WorkspaceCensus.Build(ws,
+            assembly is null ? null : a => MatchesAssembly(a.ImageName, assembly)
+                || a.Name.Equals(assembly, StringComparison.OrdinalIgnoreCase),
+            ensureLifted: ensureLifted);
+        var unresolved = census.Assemblies
+            .SelectMany(a => a.Methods.Select(m => (Assembly: a.Name, Method: m)))
+            .Where(x => x.Method.Category is CensusCategory.Partial or CensusCategory.MarkerOnly
+                or CensusCategory.Stub or CensusCategory.EmptySilent)
+            .Take(limit)
+            .Select(x =>
+            {
+                var evidence = x.Method.Ledger.Entries
+                    .FirstOrDefault(e => e.Disposition == LedgerDisposition.Unresolved)?.Evidence;
+                return new McpCensusEvidenceItem(
+                    x.Assembly,
+                    x.Method.Identity.Type,
+                    x.Method.Identity.Signature,
+                    x.Method.Identity.Rva,
+                    CensusReport.CategoryName(x.Method.Category),
+                    x.Method.ReasonCodes,
+                    evidence?.Target,
+                    evidence?.SiteRva,
+                    evidence?.MissingProof);
+            })
+            .ToList();
+        var result = new McpCensusOutput(
+            census.EmptySilent,
+            census.Methods,
+            census.CategoryCounts,
+            census.IntrinsicCounts,
+            census.ReasonCounts,
+            census.Ledger,
+            unresolved);
+        return JsonSerializer.Serialize(result, McpJsonContext.Default.McpCensusOutput);
+    }
+
     private string ToolExportScripts(JsonObject args)
     {
         var ws = RequireWorkspace();
@@ -724,12 +840,12 @@ public sealed class McpServer : IDisposable
         return obj;
     }
 
-    private static JsonObject ToolResponse(string text, bool isError) => new()
+    private JsonObject ToolResponse(string text, bool isError) => new()
     {
         ["content"] = new JsonArray(new JsonObject
         {
             ["type"] = "text",
-            ["text"] = text,
+            ["text"] = CapResponse(text, _maxResponseChars),
         }),
         ["isError"] = isError,
     };
@@ -756,6 +872,7 @@ public sealed class McpServer : IDisposable
     {
         _workspace?.Dispose();
         _workspace = null;
+        _toolGate.Dispose();
         _logger.Dispose();
     }
 

@@ -21,6 +21,19 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     public int Unresolved { get; private set; }
     public int Elided { get; private set; }
 
+    /// <summary>One unresolved call site: where it is, its diagnostic code, and the traceable target identity.</summary>
+    public sealed record UnresolvedSite(ulong Ip, string Code, string Message);
+
+    /// <summary>Every unresolved call site in emission order, for the provenance ledger's evidence packages.</summary>
+    public List<UnresolvedSite> UnresolvedSites { get; } = [];
+
+    /// <summary>
+    /// Call sites deleted as runtime boilerplate (proven resolver/helper calls whose meaning the
+    /// reconstructed code already implies), for the provenance ledger. Recovered managed calls
+    /// that merely increment <see cref="Elided"/> are not listed: they are reconstruction.
+    /// </summary>
+    public List<ulong> BoilerplateCallSites { get; } = [];
+
     /// <summary>True while lifting an instance constructor (calls on `this` then prefer base constructors under ICF).</summary>
     public bool InConstructor { get; init; }
 
@@ -442,7 +455,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         if (ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32 or OpKind.NearBranch16)
         {
             var target = ResolveThunkChain(ins.NearBranchTarget);
-            if (ElidedCall?.Invoke(target, ins.IP) == true) { Elided++; return false; }
+            if (ElidedCall?.Invoke(target, ins.IP) == true) { Elided++; BoilerplateCallSites.Add(ins.IP); return false; }
             if (sym.Map.SymbolAt(target) is { } primary)
             {
                 var candidates = sym.Map.CandidatesAt(target);
@@ -513,6 +526,14 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         if (ins.Op0Kind == OpKind.Register && TryEmitCachedInternalCall(ctx, regs.Get(ins.Op0Register)))
             return false;
 
+        // The address may be the marshalling stub of a P/Invoke declaration that the compiler
+        // inlined here. The reader proves the sequence (frame-built PInvokeArguments, the
+        // resolver call, the cached store and the native call) and the recovered declaration
+        // is then the call the source had. Checked before the unresolved reports below: a
+        // recovered call is not residue and must not be counted or diagnosed as one.
+        if (InlinedImport?.Invoke(ins.IP) is >= 0 and var importMethod && emitter.Emit(ctx, importMethod, -1, null))
+            return false;
+
         if (ins.Op0Kind == OpKind.Memory && !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None)
         {
             var baseExpr = memoryBase(ins.MemoryBase, ArgumentLocations.PointerSize == 4 && ins.MemoryDisplacement64 > int.MaxValue
@@ -564,12 +585,6 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             Report(DiagnosticCodes.UnresolvedCall, $"Call through import/function pointer at RVA 0x{ins.IPRelativeMemoryAddress - sym.Registration.Reader.ImageBase:X}.", ins.IP);
         }
         else Report(DiagnosticCodes.UnresolvedVTableCall, $"Indirect call through register {ins.Op0Register}.", ins.IP);
-
-        // Last chance before the native call: the address may be the marshalling stub of a P/Invoke declaration that
-        // the compiler inlined here. The reader proves the sequence (frame-built PInvokeArguments, the resolver call,
-        // the cached store and the native call) and the recovered declaration is then the call the source had.
-        if (InlinedImport?.Invoke(ins.IP) is >= 0 and var importMethod && emitter.Emit(ctx, importMethod, -1, null))
-            return false;
 
         EmitNative(ctx, $"indirect@{ins.IP - sym.Registration.Reader.ImageBase:X}", tailFloatKind);
         return false;
@@ -724,7 +739,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         }
         switch (helpers?.Emit(ctx, target, resultNullTested))
         {
-            case Runtime.HelperOutcome.Handled: Elided++; return false;
+            case Runtime.HelperOutcome.Handled: Elided++; BoilerplateCallSites.Add(ip); return false;
             case Runtime.HelperOutcome.Terminated: return true;
         }
         if (helperMap?.KindOf(target) == Runtime.RuntimeHelperKind.ResolveInternalCall)
@@ -1322,6 +1337,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     private void Report(string code, string message, ulong ip)
     {
         Unresolved++;
+        UnresolvedSites.Add(new UnresolvedSite(ip, code, message));
         sink.Report(DiagnosticSeverity.Debug, DiagnosticCategory.Lifting, code, message, loc(ip));
     }
 }

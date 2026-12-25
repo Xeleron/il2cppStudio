@@ -17,6 +17,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Il2CppStudio.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Il2CppStudio.Core\Il2CppStudio.Core.csproj" />
     <PackageReference Include="System.CommandLine" />
   </ItemGroup>

@@ -1,0 +1,293 @@
+using System.Text;
+
+namespace Il2CppStudio.Core.Provenance;
+
+/// <summary>
+/// Queue taxonomy for reconstructed methods. Every method in a census lands in exactly one
+/// category, checked in the order documented on <see cref="CensusClassifier"/>.
+/// <see cref="EmptySilent"/> is the headline metric: a body that came out empty/trivial with
+/// no recorded reason is silent data loss, unlike a visible <see cref="Stub"/>.
+/// </summary>
+public enum CensusCategory
+{
+    /// <summary>Real reconstructed body, no intrinsic residue, no unresolved/unsupported/unaccounted instructions.</summary>
+    Restored,
+
+    /// <summary>Real reconstructed body that still carries visible residue (intrinsics, unresolved sites, unaccounted instructions).</summary>
+    Partial,
+
+    /// <summary>Visible placeholder body (<c>throw null</c>) with a recorded reason: lift failure, no native code, or not lifted.</summary>
+    Stub,
+
+    /// <summary>Body contains only native-intrinsic marker calls and return plumbing; nothing was reconstructed.</summary>
+    MarkerOnly,
+
+    /// <summary>Empty/trivial body with no recorded reason although a real body was expected. Headline metric; target zero.</summary>
+    EmptySilent,
+
+    /// <summary>Empty/trivial body that is correct: abstract/extern/internal-call/P/Invoke declaration, substituted assembly, or a genuinely trivial native body.</summary>
+    LegitEmpty,
+}
+
+/// <summary>Stable per-method census reason codes. A method may carry several; order is deterministic.</summary>
+public static class CensusReasonCodes
+{
+    public const string IntrinsicResidue = "IntrinsicResidue";
+    public const string UnresolvedCall = LedgerReasonCodes.UnresolvedCall;
+    public const string UnresolvedVTableCall = LedgerReasonCodes.UnresolvedVTableCall;
+    public const string UnsupportedInstruction = LedgerReasonCodes.UnsupportedInstruction;
+    public const string ProbeNotElided = LedgerReasonCodes.ProbeNotElided;
+    public const string UnaccountedInstructions = LedgerReasonCodes.UnaccountedInstructions;
+    public const string LiftFailed = LedgerReasonCodes.LiftFailed;
+    public const string NoNativeCode = LedgerReasonCodes.NoNativeCode;
+    public const string NotLifted = LedgerReasonCodes.NotLifted;
+    public const string PlaceholderBody = "PlaceholderBody";
+    public const string MarkerOnlyBody = "MarkerOnlyBody";
+    public const string EmptyBodyWithoutReason = "EmptyBodyWithoutReason";
+    public const string DeclarationOnly = "DeclarationOnly";
+    public const string SubstitutedAssembly = "SubstitutedAssembly";
+    public const string TrivialNativeBody = "TrivialNativeBody";
+}
+
+/// <summary>
+/// Everything the classifier needs about one method, gathered by the workspace census (or by
+/// the synthetic corpus) from the lift result, the stub body and the declaration flags.
+/// </summary>
+public sealed record CensusMethodInput(
+    MethodIdentity Identity,
+    MethodLedger Ledger,
+    bool LiftAttempted,
+    bool LiftSucceeded,
+    string? LiftError,
+    bool HasBody,
+    bool IsPlaceholderBody,
+    bool IsTrivialBody,
+    int CilInstructions,
+    int NonMarkerInstructions,
+    IReadOnlyDictionary<string, int> IntrinsicCounts,
+    bool IsDeclarationOnly,
+    bool IsSubstitutedAssembly,
+    IReadOnlyList<string>? ExtraReasonCodes = null);
+
+/// <summary>One method in the census bundle: category, reason codes, intrinsic counts and its ledger.</summary>
+public sealed record CensusMethod(
+    MethodIdentity Identity,
+    CensusCategory Category,
+    IReadOnlyList<string> ReasonCodes,
+    IReadOnlyDictionary<string, int> IntrinsicCounts,
+    int IntrinsicTotal,
+    int CilInstructions,
+    MethodLedger Ledger);
+
+/// <summary>Per-assembly census rollup with its methods (sorted deterministically).</summary>
+public sealed record CensusAssembly(
+    string Name,
+    IReadOnlyDictionary<string, int> CategoryCounts,
+    IReadOnlyDictionary<string, int> IntrinsicCounts,
+    IReadOnlyDictionary<string, int> ReasonCounts,
+    LedgerTotals Ledger,
+    IReadOnlyList<CensusMethod> Methods);
+
+/// <summary>
+/// The census report bundle: headline empty-silent count, category/intrinsic/reason counts,
+/// ledger totals, and per-assembly per-method detail. No timestamps or paths: the same input
+/// produces byte-identical JSON, which is what the determinism gate compares.
+/// </summary>
+public sealed record CensusReport(
+    int SchemaVersion,
+    int EmptySilent,
+    int Methods,
+    IReadOnlyDictionary<string, int> CategoryCounts,
+    IReadOnlyDictionary<string, int> IntrinsicCounts,
+    IReadOnlyDictionary<string, int> ReasonCounts,
+    LedgerTotals Ledger,
+    IReadOnlyList<CensusAssembly> Assemblies)
+{
+    public const int CurrentSchemaVersion = 1;
+
+    /// <summary>Human-readable summary. Residue is always shown, never folded away.</summary>
+    public string SummaryText()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine(FormattableString.Invariant($"Census: {Methods:N0} methods in {Assemblies.Count:N0} assemblies"));
+        sb.AppendLine(FormattableString.Invariant($"  empty-silent (headline): {EmptySilent:N0}"));
+        foreach (var category in Enum.GetValues<CensusCategory>())
+            sb.AppendLine(FormattableString.Invariant(
+                $"  {CategoryName(category),-14} {CategoryCounts.GetValueOrDefault(CategoryName(category)):N0}"));
+        var intrinsics = IntrinsicCounts.Values.Sum();
+        sb.AppendLine(FormattableString.Invariant($"  intrinsic residue: {intrinsics:N0} call(s)") +
+            (intrinsics > 0 ? $" ({string.Join(", ", IntrinsicCounts.Select(kv => $"{kv.Key} {kv.Value:N0}"))})" : ""));
+        sb.AppendLine(FormattableString.Invariant(
+            $"  ledger: {Ledger.TotalNativeInstructions:N0} native instructions = {Ledger.Reconstructed:N0} reconstructed + {Ledger.BoilerplateElided:N0} boilerplate-elided + {Ledger.InlinedCallee:N0} inlined-callee + {Ledger.Unresolved:N0} unresolved + {Ledger.Unaccounted:N0} unaccounted"));
+        if (ReasonCounts.Count > 0)
+            sb.AppendLine(FormattableString.Invariant(
+                $"  reasons: {string.Join(", ", ReasonCounts.Select(kv => $"{kv.Key} {kv.Value:N0}"))}"));
+        return sb.ToString();
+    }
+
+    /// <summary>Stable kebab-case category name used in JSON keys, baselines and summaries.</summary>
+    public static string CategoryName(CensusCategory category) => category switch
+    {
+        CensusCategory.Restored => "restored",
+        CensusCategory.Partial => "partial",
+        CensusCategory.Stub => "stub",
+        CensusCategory.MarkerOnly => "marker-only",
+        CensusCategory.EmptySilent => "empty-silent",
+        CensusCategory.LegitEmpty => "legit-empty",
+        _ => category.ToString(),
+    };
+}
+
+/// <summary>Classifies methods into the census taxonomy and aggregates report bundles.</summary>
+public static class CensusClassifier
+{
+    /// <summary>
+    /// Classification order (first match wins):
+    /// 1. declaration-only / substituted assembly with no real body → legit-empty;
+    /// 2. placeholder body, failed lift, or never lifted → stub (visible, reason recorded);
+    /// 3. empty/trivial body: legit-empty when the native body itself is trivial, otherwise
+    ///    empty-silent (a real body was expected and none, and no reason, was produced);
+    /// 4. intrinsic markers but no reconstructed instructions → marker-only;
+    /// 5. any residue (intrinsics, unresolved, unaccounted) → partial;
+    /// 6. otherwise restored.
+    /// </summary>
+    public static CensusMethod Classify(CensusMethodInput input)
+    {
+        var reasons = new SortedSet<string>(StringComparer.Ordinal);
+        if (input.ExtraReasonCodes is not null)
+            foreach (var reason in input.ExtraReasonCodes) reasons.Add(reason);
+        var intrinsicTotal = input.IntrinsicCounts.Values.Sum();
+        if (intrinsicTotal > 0) reasons.Add(CensusReasonCodes.IntrinsicResidue);
+        foreach (var entry in input.Ledger.Entries)
+            if (entry.Disposition == LedgerDisposition.Unresolved && entry.ReasonCode is { } code)
+                reasons.Add(code);
+        if (input.Ledger.Unaccounted > 0) reasons.Add(CensusReasonCodes.UnaccountedInstructions);
+
+        var trivialNative = input.Ledger.TotalNativeInstructions <= 2;
+        CensusCategory category;
+        if ((input.IsDeclarationOnly || input.IsSubstitutedAssembly) && (input.IsTrivialBody || !input.HasBody))
+        {
+            category = CensusCategory.LegitEmpty;
+            reasons.Add(input.IsSubstitutedAssembly && !input.IsDeclarationOnly
+                ? CensusReasonCodes.SubstitutedAssembly : CensusReasonCodes.DeclarationOnly);
+        }
+        else if (input.IsPlaceholderBody || (input.LiftAttempted && !input.LiftSucceeded) || !input.LiftAttempted)
+        {
+            // A placeholder with a recorded reason is a visible stub. The one exception: a
+            // placeholder for a genuinely trivial native body is legitimately empty.
+            if (input.IsPlaceholderBody && trivialNative && input.LiftSucceeded)
+            {
+                category = CensusCategory.LegitEmpty;
+                reasons.Add(CensusReasonCodes.TrivialNativeBody);
+            }
+            else
+            {
+                category = CensusCategory.Stub;
+                reasons.Add(CensusReasonCodes.PlaceholderBody);
+                reasons.Add(!input.LiftAttempted ? CensusReasonCodes.NotLifted
+                    : input.LiftError is "no native code" or "no image" ? CensusReasonCodes.NoNativeCode
+                    : CensusReasonCodes.LiftFailed);
+            }
+        }
+        else if (!input.HasBody || input.IsTrivialBody)
+        {
+            if (trivialNative)
+            {
+                category = CensusCategory.LegitEmpty;
+                reasons.Add(CensusReasonCodes.TrivialNativeBody);
+            }
+            else
+            {
+                category = CensusCategory.EmptySilent;
+                reasons.Add(CensusReasonCodes.EmptyBodyWithoutReason);
+            }
+        }
+        else if (intrinsicTotal > 0 && input.NonMarkerInstructions <= 0)
+        {
+            category = CensusCategory.MarkerOnly;
+            reasons.Add(CensusReasonCodes.MarkerOnlyBody);
+        }
+        else if (intrinsicTotal > 0
+                 || input.Ledger.CountOf(LedgerDisposition.Unresolved) > 0
+                 || input.Ledger.Unaccounted > 0)
+        {
+            category = CensusCategory.Partial;
+        }
+        else
+        {
+            category = CensusCategory.Restored;
+        }
+
+        return new CensusMethod(
+            input.Identity,
+            category,
+            reasons.ToList(),
+            SortedCounts(input.IntrinsicCounts),
+            intrinsicTotal,
+            input.CilInstructions,
+            input.Ledger.WithIdentity(input.Identity));
+    }
+
+    /// <summary>Aggregates classified methods (grouped by assembly name) into a deterministic report.</summary>
+    public static CensusReport BuildReport(IEnumerable<(string Assembly, CensusMethod Method)> methods)
+    {
+        var assemblies = methods
+            .GroupBy(m => m.Assembly, StringComparer.Ordinal)
+            .OrderBy(g => g.Key, StringComparer.Ordinal)
+            .Select(g =>
+            {
+                var sorted = g.Select(m => m.Method)
+                    .OrderBy(m => m.Identity.Type, StringComparer.Ordinal)
+                    .ThenBy(m => m.Identity.Method, StringComparer.Ordinal)
+                    .ThenBy(m => m.Identity.Signature, StringComparer.Ordinal)
+                    .ThenBy(m => m.Identity.Rva, StringComparer.Ordinal)
+                    .ToList();
+                return new CensusAssembly(
+                    g.Key,
+                    CategoryCounts(sorted),
+                    SumCounts(sorted.Select(m => m.IntrinsicCounts)),
+                    ReasonCounts(sorted),
+                    LedgerTotals.Sum(sorted.Select(m => m.Ledger)),
+                    sorted);
+            })
+            .ToList();
+        var all = assemblies.SelectMany(a => a.Methods).ToList();
+        return new CensusReport(
+            CensusReport.CurrentSchemaVersion,
+            all.Count(m => m.Category == CensusCategory.EmptySilent),
+            all.Count,
+            CategoryCounts(all),
+            SumCounts(all.Select(m => m.IntrinsicCounts)),
+            ReasonCounts(all),
+            LedgerTotals.Sum(all.Select(m => m.Ledger)),
+            assemblies);
+    }
+
+    private static IReadOnlyDictionary<string, int> CategoryCounts(IReadOnlyList<CensusMethod> methods)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var category in Enum.GetValues<CensusCategory>())
+            counts[CensusReport.CategoryName(category)] = methods.Count(m => m.Category == category);
+        return counts;
+    }
+
+    private static IReadOnlyDictionary<string, int> ReasonCounts(IReadOnlyList<CensusMethod> methods) =>
+        SortedCounts(methods.SelectMany(m => m.ReasonCodes)
+            .GroupBy(r => r, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal));
+
+    private static IReadOnlyDictionary<string, int> SumCounts(IEnumerable<IReadOnlyDictionary<string, int>> sources)
+    {
+        var sums = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var source in sources)
+            foreach (var (key, value) in source)
+                sums[key] = sums.GetValueOrDefault(key) + value;
+        return SortedCounts(sums);
+    }
+
+    /// <summary>Ordinal-sorted copy so JSON serialization order is deterministic.</summary>
+    public static IReadOnlyDictionary<string, int> SortedCounts(IReadOnlyDictionary<string, int> counts) =>
+        counts.Where(kv => kv.Value != 0)
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
+}

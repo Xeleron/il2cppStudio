@@ -19,11 +19,20 @@ internal sealed class PInvokeStubIndex(NativeSymbolizer sym)
 {
     private readonly object _gate = new();
     private Dictionary<(string Module, string EntryPoint), int>? _byKey;
+    private HashSet<(string Module, string EntryPoint)>? _ambiguous;
     private ulong _resolverVa;
 
     /// <summary>The method carrying the declaration for <paramref name="module"/>+<paramref name="entryPoint"/>, or -1.</summary>
     public int Find(string module, string entryPoint) =>
         Table().GetValueOrDefault((module, entryPoint), -1);
+
+    /// <summary>As <see cref="Find"/>, but -2 when two different methods carry a declaration for the same pair:
+    /// the pair then does not identify one declaration, and a proof that needs identity must decline.</summary>
+    public int FindUnique(string module, string entryPoint)
+    {
+        var method = Find(module, entryPoint);
+        return method >= 0 && _ambiguous!.Contains((module, entryPoint)) ? -2 : method;
+    }
 
     /// <summary>
     /// The address of the marshalling resolver every stub calls. A body that calls it has a marshalling stub either
@@ -42,6 +51,7 @@ internal sealed class PInvokeStubIndex(NativeSymbolizer sym)
         {
             if (_byKey is { } raced) return raced;
             var table = new Dictionary<(string, string), int>();
+            var ambiguous = new HashSet<(string, string)>();
             var md = sym.Metadata;
             var reader = sym.Registration.Reader;
             for (var i = 0; i < md.Methods.Length; i++)
@@ -53,8 +63,11 @@ internal sealed class PInvokeStubIndex(NativeSymbolizer sym)
                         PInvokeStubReader.TailArgumentMask(md, sym.Registration, i, ArgumentLocations.Abi, out var stackArrays),
                         stackArrays) is not { } import) continue;
                 if (_resolverVa == 0) _resolverVa = resolverAddress;
-                table.TryAdd((import.Module, import.EntryPoint), i);   // first method wins: stable across runs
+                if (!table.TryAdd((import.Module, import.EntryPoint), i)
+                    && table[(import.Module, import.EntryPoint)] != i)
+                    ambiguous.Add((import.Module, import.EntryPoint));
             }
+            _ambiguous = ambiguous;
             return _byKey = table;
         }
     }

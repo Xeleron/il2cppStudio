@@ -8,6 +8,7 @@ using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Fingerprinting;
 using Il2CppStudio.Core.Lifting.Runtime;
 using Il2CppStudio.Core.Metadata;
+using Il2CppStudio.Core.Provenance;
 using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Cli;
@@ -206,6 +207,7 @@ internal sealed record McpStringRefItem(
 [JsonSerializable(typeof(ScriptExportSummary))]
 [JsonSerializable(typeof(SerializationSummary))]
 [JsonSerializable(typeof(AccuracyReport))]
+[JsonSerializable(typeof(CensusReport))]
 [JsonSerializable(typeof(CliLoadOutput))]
 [JsonSerializable(typeof(List<CliInspectEntry>))]
 [JsonSerializable(typeof(CliMetadataOutput))]
@@ -235,6 +237,26 @@ internal sealed partial class CliJsonContext : JsonSerializerContext
     });
 }
 
+internal sealed record McpCensusEvidenceItem(
+    string assembly,
+    string type,
+    string signature,
+    string? rva,
+    string category,
+    IReadOnlyList<string> reasonCodes,
+    string? evidenceTarget,
+    string? evidenceSiteRva,
+    string? missingProof);
+
+internal sealed record McpCensusOutput(
+    int emptySilent,
+    int methods,
+    IReadOnlyDictionary<string, int> categoryCounts,
+    IReadOnlyDictionary<string, int> intrinsicCounts,
+    IReadOnlyDictionary<string, int> reasonCounts,
+    LedgerTotals ledger,
+    IReadOnlyList<McpCensusEvidenceItem> unresolved);
+
 [JsonSourceGenerationOptions(
     WriteIndented = true,
     UseStringEnumConverter = true)]
@@ -252,4 +274,6 @@ internal sealed partial class CliJsonContext : JsonSerializerContext
 [JsonSerializable(typeof(DirtyFileEntry))]
 [JsonSerializable(typeof(IReadOnlyList<DirtyFileEntry>))]
 [JsonSerializable(typeof(ScriptExportSummary))]
+[JsonSerializable(typeof(CensusReport))]
+[JsonSerializable(typeof(McpCensusOutput))]
 internal sealed partial class McpJsonContext : JsonSerializerContext;

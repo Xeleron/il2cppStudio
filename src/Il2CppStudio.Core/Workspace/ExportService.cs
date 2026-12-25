@@ -6,6 +6,7 @@ using System.Threading.Channels;
 using Il2CppStudio.Core.Decompilation;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
+using Il2CppStudio.Core.Provenance;
 
 namespace Il2CppStudio.Core.Workspace;
 
@@ -13,7 +14,17 @@ public sealed record ExportedAssembly(string Name, bool Substituted, int Types, 
 
 public sealed record ExportSummary(
     string OutputDirectory, string Mode, bool SubstituteBcl, IReadOnlyList<ExportedAssembly> Assemblies, SerializationSummary Artifacts,
-    int Warnings, int Errors, TimeSpan Elapsed, ExportCleanlinessReport? Cleanliness = null);
+    int Warnings, int Errors, TimeSpan Elapsed, ExportCleanlinessReport? Cleanliness = null)
+{
+    /// <summary>Census headline counts for the exported assemblies (full bundle in census.json).</summary>
+    public int CensusEmptySilent { get; init; }
+    public int CensusRestored { get; init; }
+    public int CensusPartial { get; init; }
+    public int CensusStub { get; init; }
+    public int CensusMarkerOnly { get; init; }
+    public int CensusLegitEmpty { get; init; }
+    public int CensusIntrinsics { get; init; }
+}
 
 /// <summary>
 /// "Export All": for each assembly writes the lifted stub DLL, C# per top-level type, IL per type and one C++
@@ -305,9 +316,25 @@ public static class ExportService
             WorkspaceSerializer.WriteJson(Path.Combine(outDir, "diagnostics.json"), collector.Snapshot(), WorkspaceSerializer.JsonContext.IReadOnlyListDiagnostic);
 
         var cleanlinessReport = cleanliness.Build();
+        // Census bundle: per-method category, reason codes, intrinsic counts and provenance
+        // ledger for exactly the exported assemblies. Residue stays visible in the summary.
+        var exportedNames = new HashSet<string>(assemblies.Select(a => a.Name), StringComparer.Ordinal);
+        var census = WorkspaceCensus.Build(ws, a => exportedNames.Contains(a.Name), ct: ct);
+        WorkspaceSerializer.WriteJson(Path.Combine(outDir, "census.json"), census, WorkspaceSerializer.JsonContext.CensusReport);
+        File.WriteAllText(Path.Combine(outDir, "census-summary.txt"), census.SummaryText());
+
         var summary = new ExportSummary(outDir, ws.ModeLabel, ws.SubstituteBcl, results, artifacts,
             collector?.CountOf(DiagnosticSeverity.Warning) ?? 0, (collector?.CountOf(DiagnosticSeverity.Error) ?? 0) + (collector?.CountOf(DiagnosticSeverity.Fatal) ?? 0),
-            sw.Elapsed, cleanlinessReport.TotalFiles > 0 ? cleanlinessReport : null);
+            sw.Elapsed, cleanlinessReport.TotalFiles > 0 ? cleanlinessReport : null)
+        {
+            CensusEmptySilent = census.EmptySilent,
+            CensusRestored = census.CategoryCounts.GetValueOrDefault("restored"),
+            CensusPartial = census.CategoryCounts.GetValueOrDefault("partial"),
+            CensusStub = census.CategoryCounts.GetValueOrDefault("stub"),
+            CensusMarkerOnly = census.CategoryCounts.GetValueOrDefault("marker-only"),
+            CensusLegitEmpty = census.CategoryCounts.GetValueOrDefault("legit-empty"),
+            CensusIntrinsics = census.IntrinsicCounts.Values.Sum(),
+        };
         WorkspaceSerializer.WriteJson(Path.Combine(outDir, "export-summary.json"), summary, WorkspaceSerializer.JsonContext.ExportSummary);
         ws.Sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExportCompleted,
             $"Exported {results.Count} assemblies to '{outDir}' in {sw.Elapsed.TotalSeconds:F1}s.", new() { File = outDir });

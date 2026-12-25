@@ -48,7 +48,7 @@ public sealed class McpServerTests
             "load_workspace", "list_assemblies", "search_types", "search_methods",
             "search_strings", "inspect_type", "decompile_type", "decompile_method",
             "disassemble_method", "export_assembly",
-            "find_callers", "find_field_refs", "find_string_refs", "export_scripts",
+            "find_callers", "find_field_refs", "find_string_refs", "census", "export_scripts",
         ];
         foreach (var name in expected)
             Assert.Contains(name, toolNames);
@@ -191,5 +191,59 @@ public sealed class McpServerTests
             if (Directory.Exists(exportDir))
                 Directory.Delete(exportDir, recursive: true);
         }
+    }
+
+    [Fact]
+    public void ToolResponse_IsCappedWithTruncationNotice()
+    {
+        var capped = McpServer.CapResponse(new string('x', 10_000), 500);
+        Assert.True(capped.Length <= 500, $"capped length {capped.Length}");
+        Assert.Contains("truncated: response was 10000 characters, cap is 500", capped);
+        Assert.Equal("short", McpServer.CapResponse("short", 500));
+
+        using var server = new McpServer(maxResponseChars: 80);
+        var raw = server.HandleMessage(
+            """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"no_such_tool_with_a_long_name_to_force_truncation_padding_padding_padding_padding_padding_padding","arguments":{}}}""");
+        var text = ParseLine(raw!)["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert.True(text.Length <= 80, $"response length {text.Length}: {text}");
+        Assert.Contains("truncated", text);
+    }
+
+    [Fact]
+    public void ToolCall_TimesOutAndNextCallWaitsForIsolation()
+    {
+        using var gate = new SemaphoreSlim(1, 1);
+        using var started = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var (text, isError) = McpServer.RunBounded(
+            () => { started.Set(); release.Wait(TimeSpan.FromSeconds(30)); return "done"; },
+            TimeSpan.FromMilliseconds(100), gate);
+        Assert.True(isError);
+        Assert.Contains("timed out", text);
+        Assert.True(started.IsSet);
+
+        // The timed-out work still holds the gate: a second call cannot start (and so
+        // cannot race the workspace) until the first actually finishes.
+        var (secondText, secondError) = McpServer.RunBounded(
+            () => "second", TimeSpan.FromMilliseconds(100), gate);
+        Assert.True(secondError);
+        Assert.Contains("still running", secondText);
+
+        release.Set();
+        var (thirdText, thirdError) = McpServer.RunBounded(
+            () => "third", TimeSpan.FromSeconds(30), gate);
+        Assert.False(thirdError);
+        Assert.Equal("third", thirdText);
+    }
+
+    [Fact]
+    public void CensusTool_BeforeWorkspaceLoaded_ReturnsIsErrorTrue()
+    {
+        using var server = new McpServer();
+        var raw = server.HandleMessage(
+            """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"census","arguments":{}}}""");
+        var resp = ParseLine(raw!);
+        Assert.True(resp["result"]!["isError"]!.GetValue<bool>());
+        Assert.Contains("No workspace loaded", resp["result"]!["content"]![0]!["text"]!.GetValue<string>());
     }
 }

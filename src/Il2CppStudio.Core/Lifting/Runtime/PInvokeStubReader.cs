@@ -64,7 +64,9 @@ public static partial class PInvokeStubReader
     /// <summary>A tracked value: an immediate, a byte offset from the entry RSP, or an absolute address.</summary>
     private readonly record struct Loc(Kind Kind, long Value);
 
-    internal readonly record struct InlinedSite(ulong ResolverVa, ulong ResolverSite, ulong CallVa, PInvokeImport Import);
+    /// <summary>One inlined stub copy: the resolver it calls, where, the native call it ends in, the declaration
+    /// its <c>PInvokeArguments</c> names, and the RIP-relative cell the resolved pointer is cached in.</summary>
+    internal readonly record struct InlinedSite(ulong ResolverVa, ulong ResolverSite, ulong CallVa, PInvokeImport Import, ulong Cell);
 
     /// <summary>Decodes the <c>PInvokeArguments</c> of the marshalling stub at <paramref name="va"/>, or null.</summary>
     /// <param name="names">
@@ -272,10 +274,10 @@ public static partial class PInvokeStubReader
 
                 case Mnemonic.Call when ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32:
                     if (Resolver(reader, insns, k, segmentStart, limit, regs, frame, names, requireTail, tailArgumentMask, stackArrays,
-                            out var callIndex) is { } import)
+                            out var callIndex, out var cell) is { } import)
                     {
                         first ??= import;
-                        found.Add(new(ins.NearBranchTarget, ins.IP, insns[callIndex].IP, import));
+                        found.Add(new(ins.NearBranchTarget, ins.IP, insns[callIndex].IP, import, cell));
                     }
                     foreach (var r in Volatile) regs.Remove(r);
                     continue;
@@ -316,9 +318,10 @@ public static partial class PInvokeStubReader
     /// <summary>The call at <paramref name="k"/> if RCX addresses a complete <c>PInvokeArguments</c>.</summary>
     private static PInvokeImport? Resolver(VirtualReader reader, IReadOnlyList<Instruction> insns, int k, int start, int limit,
         Dictionary<Register, Loc> regs, Dictionary<long, (int Size, Loc Value)> frame, Func<ulong, string?>? names,
-        bool requireTail, int tailArgumentMask, ulong stackArrays, out int callIndex)
+        bool requireTail, int tailArgumentMask, ulong stackArrays, out int callIndex, out ulong cell)
     {
         callIndex = -1;
+        cell = 0;
         if (!regs.TryGetValue(Register.RCX, out var rcx) || rcx.Kind != Kind.Frame) return null;
         var values = new Loc[Fields.Length];
         for (var i = 0; i < Fields.Length; i++)
@@ -339,7 +342,7 @@ public static partial class PInvokeStubReader
         // The resolved pointer is cached in a RIP-relative cell right after the call; the compiler may first move it
         // to another register. Requiring that store is what distinguishes the resolver from any other stack-consuming
         // call in the same shape.
-        if (!CachedStore(insns, k, out var storeIndex, out var cell)) return null;
+        if (!CachedStore(insns, k, out var storeIndex, out cell)) return null;
         // Everything past the native call is marshalling of the result and the epilogue. When the stub was inlined
         // into a method that has its own work to do -- a wrapper that also writes a field, builds an exception or
         // calls into the managed world -- that work sits there, and replacing the method with a declaration would

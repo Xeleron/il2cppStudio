@@ -1,0 +1,32 @@
+{
+  "SchemaVersion": 1,
+  "CategoryCounts": {
+    "empty-silent": 1,
+    "legit-empty": 2,
+    "marker-only": 1,
+    "partial": 1,
+    "restored": 2,
+    "stub": 1
+  },
+  "IntrinsicCounts": {
+    "Asm": 2,
+    "CallNative": 1
+  },
+  "ReasonCounts": {
+    "DeclarationOnly": 1,
+    "EmptyBodyWithoutReason": 1,
+    "IntrinsicResidue": 2,
+    "LiftFailed": 1,
+    "MarkerOnlyBody": 1,
+    "PlaceholderBody": 1,
+    "TrivialNativeBody": 1,
+    "UnresolvedCall": 1,
+    "UnsupportedInstruction": 2
+  },
+  "LedgerCounts": {
+    "boilerplate-elided": 12,
+    "inlined-callee": 13,
+    "reconstructed": 115,
+    "unresolved": 31
+  }
+}

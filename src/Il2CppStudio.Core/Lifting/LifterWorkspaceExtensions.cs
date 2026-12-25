@@ -45,8 +45,14 @@ public sealed class LiftingBodyProvider(IMethodLifter driver, IDiagnosticSink si
         if (!r.Success && r.Error is not ("no native code" or "no image"))
             ErrorLog.Add(asm, "LiftFailure", member, rvaText, r.Error ?? "unknown error", "Body replaced by `throw null;` with an explanatory comment.");
         foreach (var note in r.Notes)
-            ErrorLog.Add(asm, note.StartsWith("unsupported") ? "UnsupportedInstruction" : "TypeConversion", member, rvaText, note,
-                note.StartsWith("unsupported") ? "Destination register set to NativeIntrinsics.Asm(\"<instruction>\")." : "Value reinterpreted with NativeIntrinsics.Reinterpret<T>.");
+            ErrorLog.Add(asm,
+                note.StartsWith("unsupported") ? "UnsupportedInstruction"
+                : note.StartsWith("probe-not-elided:") ? "ProbeNotElided" : "TypeConversion",
+                member, rvaText, note,
+                note.StartsWith("unsupported") ? "Destination register set to NativeIntrinsics.Asm(\"<instruction>\")."
+                : note.StartsWith("probe-not-elided:")
+                    ? "Cache probe left as visible residue; the reason code names the unproven obligation (docs/reconstruction-rules.md)."
+                    : "Value reinterpreted with NativeIntrinsics.Reinterpret<T>.");
         if (r.UnresolvedCalls > 0)
             ErrorLog.Add(asm, "UnresolvedCall", member, rvaText, $"{r.UnresolvedCalls} call(s) to functions without a metadata method or known helper.",
                 "Emitted as NativeIntrinsics.CallNative(\"sub_RVA\", …); see diagnostics (IS8001/IS8002) for targets.");

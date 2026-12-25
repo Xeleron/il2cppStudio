@@ -111,6 +111,7 @@ public static class DiagnosticCodes
     public const string LiftFailed = "IS8006";
     public const string StackImbalance = "IS8007";
     public const string UnliftedReturn = "IS8008";
+    public const string PInvokeProbeNotElided = "IS8009";
 
     // Decompilation / accuracy (9xxx)
     public const string DecompilationFailed = "IS9000";
