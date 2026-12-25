@@ -24,6 +24,8 @@ public static class ProjectReferences
         BclReferenceProvider sharedBcl,
         ConcurrentDictionary<string, Lazy<string?>> materialized)
     {
+        var profile = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_PROFILE_EXPORT") == "1";
+        var swTotal = System.Diagnostics.Stopwatch.StartNew();
         var fullRefDir = Path.GetFullPath(referencesDir);
         var uniqueDeps = new Dictionary<string, AssemblyModel>(StringComparer.OrdinalIgnoreCase);
         foreach (var asm in assemblies)
@@ -54,10 +56,14 @@ public static class ProjectReferences
                 LazyThreadSafetyMode.ExecutionAndPublication)));
         }
 
+        var depsMs = swTotal.ElapsedMilliseconds;
         if (tasks.Count > 1)
             Parallel.ForEach(tasks, static lazy => _ = lazy.Value);
         else if (tasks.Count == 1)
             _ = tasks[0].Value;
+        if (profile)
+            Console.Error.WriteLine(
+                $"  ProjectRefs WarmAll: deps {depsMs}ms, materialize {swTotal.ElapsedMilliseconds - depsMs}ms, {uniqueDeps.Count} unique deps, {tasks.Count} tasks");
     }
 
     public static IReadOnlyList<string> Materialize(
@@ -358,20 +364,30 @@ public static class ProjectReferences
             var duplicateHomes = DuplicateTypeHomesFor(ws.Model);
             var preferredHomes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             CollectReferencedTypes(module, directNames, referencedTypes, duplicateHomes, asm.Name, preferredHomes);
-            foreach (var dep in directDeps)
+            // Per-dependency signature-scope collection is independent; run it
+            // in parallel and apply results in the original dependency order
+            // (scope names sorted) so the closure order stays deterministic.
+            var depScopes = new HashSet<string>?[directDeps.Count];
+            Parallel.For(0, directDeps.Count, i =>
             {
+                var dep = directDeps[i];
                 var depImage = ws.Stubs.FindImage(dep.ImageName);
-                if (depImage < 0) continue;
+                if (depImage < 0) return;
                 var depBytes = ws.Decompiler.GetStubImage(depImage);
-                if (depBytes is null) continue;
+                if (depBytes is null) return;
                 var scopeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 try
                 {
                     var depModule = AsmResolver.DotNet.ModuleDefinition.FromBytes(depBytes);
                     CollectSignatureScopes(depModule, scopeNames, referencedTypes);
                 }
-                catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException) { continue; }
-                foreach (var scopeName in scopeNames)
+                catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException) { return; }
+                depScopes[i] = scopeNames;
+            });
+            foreach (var scopeNames in depScopes)
+            {
+                if (scopeNames is null) continue;
+                foreach (var scopeName in scopeNames.OrderBy(n => n, StringComparer.OrdinalIgnoreCase))
                 {
                     if (!known.Add(scopeName)) continue;
                     if (bySimpleName.TryGetValue(scopeName, out var dep2) && dep2.Name != asm.Name)
@@ -432,7 +448,7 @@ public static class ProjectReferences
         if (image >= 0 && ws.Decompiler.GetStubImage(image) is { } bytes)
         {
             var key = ws.Stubs.GetVerifiedAssemblyPublicKey(image);
-            WriteAtomic(target, referencesDir, ReferencePublicizer.Publicize(bytes,
+            WriteAtomic(target, referencesDir, PublicizeCached(bytes,
                 SkipPublicizingFor(ws.Model, dep.Name), key, isIl2CppStub: true));
             return target;
         }
@@ -456,10 +472,51 @@ public static class ProjectReferences
         if (File.Exists(target)) return target;
         try
         {
-            WriteAtomic(target, referencesDir, ReferencePublicizer.Publicize(File.ReadAllBytes(pristine), skipTypeFullNames));
+            WriteAtomic(target, referencesDir, PublicizeCached(File.ReadAllBytes(pristine), skipTypeFullNames, null, isIl2CppStub: false));
             return target;
         }
         catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException) { return pristine; }
+    }
+
+    /// <summary>
+    /// Content-addressed cache for publicized references: the publicizer is a
+    /// pure function of (input bytes, skip set, public key, stub flag, this
+    /// build), so a warm export reuses the exact bytes a cold export produced
+    /// instead of re-parsing and re-writing every BCL/stub reference. Keyed by
+    /// SHA-256 over all inputs plus the Core MVID; IL2CPPSTUDIO_NO_CACHE=1
+    /// disables it together with the decompile cache (cold measurement).
+    /// </summary>
+    private static byte[] PublicizeCached(byte[] bytes, ISet<string>? skipTypeFullNames, byte[]? publicKey, bool isIl2CppStub)
+    {
+        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE") == "1")
+            return ReferencePublicizer.Publicize(bytes, skipTypeFullNames, publicKey, isIl2CppStub);
+        try
+        {
+            var skipTag = skipTypeFullNames is null
+                ? ""
+                : string.Join("\n", skipTypeFullNames.OrderBy(n => n, StringComparer.Ordinal));
+            var mvid = typeof(ProjectReferences).Assembly.ManifestModule.ModuleVersionId.ToByteArray();
+            var key = SecureCache.ContentKey(
+                $"reference-publicize-v1\0{(isIl2CppStub ? "stub" : "bcl")}\0{skipTag}",
+                bytes, publicKey ?? [], mvid);
+            var dir = Path.Combine(SecureCache.Root, "reference-cache");
+            var path = Path.Combine(dir, key + ".dll");
+            if (File.Exists(path) && !SecureCache.IsSymlink(path))
+                return File.ReadAllBytes(path);
+            var publicized = ReferencePublicizer.Publicize(bytes, skipTypeFullNames, publicKey, isIl2CppStub);
+            Directory.CreateDirectory(dir);
+            if (!SecureCache.IsSymlink(dir))
+            {
+                var tmp = Path.Combine(dir, key + "." + Guid.NewGuid().ToString("N") + ".tmp");
+                File.WriteAllBytes(tmp, publicized);
+                File.Move(tmp, path, overwrite: true);
+            }
+            return publicized;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ReferencePublicizer.Publicize(bytes, skipTypeFullNames, publicKey, isIl2CppStub);
+        }
     }
 
     // Full names (AsmResolver '/' nested separator) defined by more than one assembly, mapped to their home

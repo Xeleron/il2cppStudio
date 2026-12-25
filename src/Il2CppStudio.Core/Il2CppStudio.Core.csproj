@@ -5,7 +5,18 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <IsAotCompatible>true</IsAotCompatible>
+    <!-- NuGet-style packaging metadata: `dotnet pack` produces a local package.
+         Nothing is published by CI; see docs/library-api.md. -->
+    <PackageId>Il2CppStudio.Core</PackageId>
+    <Description>Unity IL2CPP decompilation and binary-analysis core: metadata/registration parsing, native-to-CIL lifting with provenance ledger and residue census, C# reconstruction, export/validate/interop surfaces.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageTags>il2cpp;unity;decompiler;reverse-engineering</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="Il2CppStudio.Tests" />

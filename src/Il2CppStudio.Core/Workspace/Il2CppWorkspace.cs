@@ -56,6 +56,20 @@ public sealed record WorkspaceOptions
 
     /// <summary>Optional manual override for Il2CppMetadataRegistration virtual address.</summary>
     public ulong? MetadataRegistrationVa { get; init; }
+    /// <summary>
+    /// Optional user-generated helper signature library (docs/helper-signatures.md),
+    /// applied to targets role discovery leaves unknown. Keyed exactly by the
+    /// detected Unity version and binary architecture unless
+    /// <see cref="HelperSignaturesClosestFallback"/> is set.
+    /// </summary>
+    public Lifting.Runtime.HelperSignatureLibrary? HelperSignatures { get; init; }
+
+    /// <summary>
+    /// Explicit opt-in: when no signature entries match the detected Unity version
+    /// exactly, apply the closest library version instead. Reported in
+    /// <c>info</c>; never enabled silently.
+    /// </summary>
+    public bool HelperSignaturesClosestFallback { get; init; }
 }
 
 /// <summary>

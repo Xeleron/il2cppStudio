@@ -11,7 +11,7 @@ namespace Il2CppStudio.Core.Decompilation;
 /// // Token: 0x0600000B RID: 11 RVA: 0x0023FA00 File Offset: 0x0023E000
 /// // Token: 0x04000002 RID: 2 Offset: 0x20
 /// </code>
-/// and an explanation inside every <c>throw null;</c> fallback body.
+/// and an explanation inside every typed-gap / <c>throw null;</c> fallback body.
 /// </summary>
 public sealed class AstAnnotator(AnnotationContext ctx, EntityMapper map)
 {
@@ -37,9 +37,11 @@ public sealed class AstAnnotator(AnnotationContext ctx, EntityMapper map)
     {
         var (rva, offset) = ctx.MethodLocation(m);
         if (ctx.FallbackReason(m) is { } reason && node.GetChild(Slots.Body) is {} body
-            && body.Statements.FirstOrDefault() is ThrowStatement first)
+            && body.Statements.FirstOrDefault() is { } first
+            && (first is ThrowStatement
+                || first.ToString().Contains("NativeIntrinsics.Stmt", StringComparison.Ordinal)))
         {
-            first.AddLeadingTrivia(new Comment($" Il2CppStudio Decompilation Fallback: throw null; emitted because {reason}" +
+            first.AddLeadingTrivia(new Comment($" Il2CppStudio Decompilation Fallback: typed gap marker; emitted because {reason}" +
                 (rva != 0 ? $" (RVA 0x{rva:X8}, file offset 0x{offset:X8})." : "."), CommentType.SingleLine));
         }
         return Token(m.Token) + (rva != 0 ? $" RVA: 0x{rva:X8} File Offset: 0x{offset:X8}" : "");

@@ -45,6 +45,7 @@ public sealed class BlockGraph
     public Dictionary<int, Register> TypeTestCaptures { get; } = [];
     public int ElidedGuards { get; private set; }
     internal bool HasUnresolvedIndirectBranch { get; private set; }
+    internal IReadOnlyList<Register> ReturnRegs => _returnRegs;
     private readonly Dictionary<ulong, int> _indexOfVa = [];
     private readonly Dictionary<ulong, NativeBlock> _blockAt = [];
     private readonly HashSet<int> _elidedColdStarts = [];
@@ -117,6 +118,9 @@ public sealed class BlockGraph
         ComputeLiveness();
     }
 
+    /// <summary>Registers a call instruction actually reads as arguments (signature-aware).</summary>
+    internal Register[] CallReads(in Instruction ins) => _callReads(ins);
+
     private Runtime.RuntimeHelperKind CallKind(in Instruction ins) =>
         ins.FlowControl == FlowControl.Call && ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32 ? _helperKind(ins.NearBranchTarget) : Runtime.RuntimeHelperKind.Unknown;
 
@@ -145,29 +149,52 @@ public sealed class BlockGraph
 
     private static bool IsMemoryFenceOrNop(in Instruction ins) =>
         ins.Mnemonic == Mnemonic.Nop
+        // `lock or [rsp], 0` and the register form `lock or [rsp], reg` are the same
+        // compiler memory-fence idiom: an atomic read-modify-write of the dead
+        // top-of-stack scratch slot. The value ORed in is unobservable either way —
+        // the slot is outgoing-argument scratch at this point — so the register
+        // form needs no zero proof for the register. A non-locked OR, or any other
+        // displacement, is a real store and declines.
         || (ins.Mnemonic == Mnemonic.Or && ins.HasLockPrefix && ins.Op0Kind == OpKind.Memory
             && ins.MemoryBase == Register.RSP && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == 0
-            && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 && ins.GetImmediate(1) == 0);
+            && (ins.Op1Kind == OpKind.Register
+                || ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 && ins.GetImmediate(1) == 0));
 
     private const RflagsBits ArithmeticFlags = RflagsBits.OF | RflagsBits.SF | RflagsBits.ZF
         | RflagsBits.AF | RflagsBits.CF | RflagsBits.PF;
 
-    private static bool CanSkipBetweenCmpAndBranch(in Instruction ins) =>
+    /// <summary>
+    /// Instructions the compiler may interleave between a guard compare and its branch.
+    /// They execute on both paths and are kept verbatim when the guard is elided, so the
+    /// obligations are only: arithmetic flags (the compare result) are preserved, control
+    /// falls through, and the flag cell itself is not touched (its value is the guard's
+    /// own state; reading it here would observe the elided store). SSE arithmetic and
+    /// shuffles satisfy this exactly like the SSE moves already allowed.
+    /// </summary>
+    private static bool CanSkipBetweenCmpAndBranch(in Instruction ins, ulong flag) =>
         (ins.RflagsModified & ArithmeticFlags) == 0
         && ins.FlowControl == FlowControl.Next
+        && DirectGlobalAddr(ins) != flag
         && ins.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Movsxd
             or Mnemonic.Lea or Mnemonic.Nop or Mnemonic.Push
-            or Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movss or Mnemonic.Movsd;
+            or Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movss or Mnemonic.Movsd
+            or Mnemonic.Movdqa or Mnemonic.Movdqu or Mnemonic.Movq or Mnemonic.Movd
+            or Mnemonic.Unpcklps or Mnemonic.Unpckhps or Mnemonic.Shufps or Mnemonic.Pxor
+            or Mnemonic.Cvtdq2ps or Mnemonic.Cvtps2pd or Mnemonic.Cvtpd2ps
+            or Mnemonic.Cvtss2sd or Mnemonic.Cvtsd2ss
+            or Mnemonic.Addss or Mnemonic.Addsd or Mnemonic.Subss or Mnemonic.Subsd
+            or Mnemonic.Mulss or Mnemonic.Mulsd or Mnemonic.Divss or Mnemonic.Divsd
+            or Mnemonic.Minss or Mnemonic.Maxss or Mnemonic.Minsd or Mnemonic.Maxsd;
 
-    private int FindBranchAfterCmp(int cmpIndex)
+    private int FindBranchAfterCmp(int cmpIndex, ulong flag)
     {
-        var limit = Math.Min(Instructions.Count, cmpIndex + 9);
+        var limit = Math.Min(Instructions.Count, cmpIndex + 17);
         for (var b = cmpIndex + 1; b < limit; b++)
         {
             var ins = Instructions[b];
             if (ins.FlowControl == FlowControl.ConditionalBranch)
                 return ins.Mnemonic is Mnemonic.Jne or Mnemonic.Je ? b : -1;
-            if (!CanSkipBetweenCmpAndBranch(ins))
+            if (!CanSkipBetweenCmpAndBranch(ins, flag))
                 return -1;
         }
         return -1;
@@ -182,7 +209,7 @@ public sealed class BlockGraph
                 continue;
             var flag = DirectGlobalAddr(c);
             if (flag == 0) continue;
-            var brIndex = FindBranchAfterCmp(i);
+            var brIndex = FindBranchAfterCmp(i, flag);
             if (brIndex < 0) continue;
             if (c.Op1Kind == OpKind.Register && c.Op1Register.IsGPR8())
             {

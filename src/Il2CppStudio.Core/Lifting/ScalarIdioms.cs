@@ -257,6 +257,34 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                 writer.Write(ctx, ins, new ConvExpr(ops.Read(ins, 1), f.Double)); return true;
             case Mnemonic.Cvtpd2ps:
                 writer.Write(ctx, ins, new ConvExpr(ops.Read(ins, 1), f.Single)); return true;
+            case Mnemonic.Sqrtpd:
+            {
+                // Packed double sqrt: lane-wise Math.Sqrt over the two double lanes;
+                // a scalar source is lane 0 only.
+                var src = ops.Read(ins, 1);
+                if (src is PackedFloatsExpr pf)
+                    writer.Write(ctx, ins, new PackedFloatsExpr(
+                        new MathCallExpr("Sqrt", f.Double, pf.Lane0),
+                        new MathCallExpr("Sqrt", f.Double, pf.Lane1), f.Double));
+                else if (src.Kind == ValueKind.R8)
+                    writer.Write(ctx, ins, new MathCallExpr("Sqrt", f.Double, src));
+                else
+                    return false;
+                return true;
+            }
+            case Mnemonic.Cvtdq2pd:
+            {
+                // Packed int32 -> double conversion of the low two lanes.
+                var src = ops.Read(ins, 1);
+                if (src is PackedIntsExpr pi)
+                    writer.Write(ctx, ins, new PackedFloatsExpr(
+                        new ConvExpr(pi.Lo, f.Double), new ConvExpr(pi.Hi, f.Double), f.Double));
+                else if (src.Kind == ValueKind.I4)
+                    writer.Write(ctx, ins, new ConvExpr(src, f.Double));
+                else
+                    return false;
+                return true;
+            }
             case Mnemonic.Sqrtsd:
                 writer.Write(ctx, ins, new MathCallExpr("Sqrt", f.Double, ops.Read(ins, 1))); return true;
             case Mnemonic.Sqrtss:

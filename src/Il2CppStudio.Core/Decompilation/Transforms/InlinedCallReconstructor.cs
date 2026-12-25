@@ -42,6 +42,7 @@ public static class InlinedCallReconstructor
         IInlinedCallTemplateProvider? provider = null,
         string? declaringTypeFullName = null)
     {
+        var tSetup = ExportProfiler.Start();
         var callerTypes = AstWalk.Collect<TypeDeclaration>(tree);
         if (callerTypes.Count == 0 && declaringTypeFullName is null)
             return false;
@@ -100,13 +101,16 @@ public static class InlinedCallReconstructor
                 if (!initialLocalTemplatesByType.ContainsKey(typeName)
                     || (declaringTypeFullName == typeName && singleMemberCaller))
                 {
+                    var tFetch = ExportProfiler.Start();
                     var ext = provider.GetTemplatesForType(typeName);
+                    ExportProfiler.RecordTemplateFetch(tFetch);
                     if (ext.Count > 0)
                         externalTemplatesByType[typeName] = ext;
                 }
             }
         }
 
+        ExportProfiler.RecordApplySetup(tSetup);
         if (initialLocalTemplatesByType.Count == 0 && externalTemplatesByType.Count == 0)
             return false;
 
@@ -157,7 +161,14 @@ public static class InlinedCallReconstructor
             });
 
             var stmtTemplates = roundTemplates.Where(static t => t.Statements.Count > 0).ToList();
+            // Single-if templates are the only ones the if-tail split can match;
+            // indexing them once per round keeps that sweep off every template.
+            var singleIfTemplates = stmtTemplates
+                .Where(static t => t.Statements.Count == 1
+                    && t.Statements[0] is IfElseStatement { FalseStatement: null })
+                .ToList();
             var exprTemplates = roundTemplates.Where(static t => t.PureReturnExpression is not null).ToList();
+            var exprIndex = new TemplateIndex(exprTemplates);
             if (stmtTemplates.Count == 0 && exprTemplates.Count == 0)
                 break;
 
@@ -207,6 +218,7 @@ public static class InlinedCallReconstructor
                     continue;
                 }
 
+                tSetup = ExportProfiler.Start();
                 var ownerTd = entity.Ancestors.OfType<TypeDeclaration>().FirstOrDefault();
                 var ownerDef = ownerTd?.GetSymbol() as ITypeDefinition
                     ?? (entity.GetSymbol() as IMember)?.DeclaringTypeDefinition
@@ -229,14 +241,23 @@ public static class InlinedCallReconstructor
                     CollectDeclaredMemberNames(ownerTd, ownerDef),
                     CollectLocalNames(body, callerParamNames));
 
+                ExportProfiler.RecordEntitySetup(tSetup);
                 var budget = new MatchBudget(MaxMatchAttemptsPerBody);
                 for (var pass = 0; pass < MaxOutliningPasses; pass++)
                 {
                     var passChanged = false;
                     if (exprTemplates.Count > 0)
-                        passChanged |= OutlineExpressions(body, exprTemplates, callerInfo, budget);
+                    {
+                        var tExpr = ExportProfiler.Start();
+                        passChanged |= OutlineExpressions(body, exprIndex, callerInfo, budget);
+                        ExportProfiler.RecordExprOutline(tExpr);
+                    }
                     if (stmtTemplates.Count > 0)
-                        passChanged |= OutlineStatements(body, stmtTemplates, callerInfo, budget);
+                    {
+                        var tStmt = ExportProfiler.Start();
+                        passChanged |= OutlineStatements(body, stmtTemplates, singleIfTemplates, callerInfo, budget);
+                        ExportProfiler.RecordStmtOutline(tStmt);
+                    }
 
                     if (!passChanged) break;
                     roundChanged = true;
@@ -289,7 +310,132 @@ public static class InlinedCallReconstructor
 
     // ------------------------------------------------------------------ expression outlining
 
-    private static bool OutlineExpressions(BlockStatement body, List<CalleeTemplate> templates, CallerContext caller, MatchBudget budget)
+    /// <summary>
+    /// Root-shape index over expression templates. Matching every template against every
+    /// expression node is quadratic and dominated export cost
+    /// (profiled: the getter/reconstruct bucket was ~3/4 of export CPU). A template can
+    /// only match a node whose root shape is compatible with the template's root shape
+    /// (see <see cref="MatchExpr"/>): member name, invocation target name, operator, cast
+    /// type, and so on. Templates whose root can match anything (a bare parameter or
+    /// identifier, a named-argument wrapper, an unrecognised shape) stay in an always-list
+    /// tried for every node, and the known MatchExpr look-throughs (this-member vs bare
+    /// identifier, Add template vs Subtract node, lossless int cast, alias expansion,
+    /// named-argument unwrap) add their extra candidate keys. Candidate order is the
+    /// original template priority order, so which template wins a node never changes;
+    /// only hopeless attempts are skipped (and no longer spend match budget).
+    /// </summary>
+    private sealed class TemplateIndex
+    {
+        private readonly Dictionary<string, List<(int Order, CalleeTemplate Template)>> _buckets =
+            new(StringComparer.Ordinal);
+        private readonly List<(int Order, CalleeTemplate Template)> _always = [];
+
+        public List<CalleeTemplate> ChainTemplates { get; } = [];
+
+        public TemplateIndex(List<CalleeTemplate> templates)
+        {
+            for (var i = 0; i < templates.Count; i++)
+            {
+                var tmpl = templates[i];
+                if (tmpl.PureReturnExpression is BinaryOperatorExpression
+                    { Operator: BinaryOperatorType.ConditionalAnd })
+                    ChainTemplates.Add(tmpl);
+                var key = TemplateRootKey(tmpl);
+                if (key is null) _always.Add((i, tmpl));
+                else
+                {
+                    if (!_buckets.TryGetValue(key, out var bucket))
+                        _buckets[key] = bucket = [];
+                    bucket.Add((i, tmpl));
+                }
+            }
+        }
+
+        public List<CalleeTemplate> CandidatesFor(
+            Expression node, Dictionary<string, Expression> aliases)
+        {
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            CollectNodeKeys(node, aliases, keys, depth: 0);
+            var merged = new List<(int Order, CalleeTemplate Template)>(_always);
+            foreach (var key in keys)
+                if (_buckets.TryGetValue(key, out var bucket))
+                    merged.AddRange(bucket);
+            merged.Sort(static (a, b) => a.Order.CompareTo(b.Order));
+            var result = new List<CalleeTemplate>(merged.Count);
+            var seen = new HashSet<int>();
+            foreach (var (order, tmpl) in merged)
+                if (seen.Add(order))
+                    result.Add(tmpl);
+            return result;
+        }
+
+        private static string? TemplateRootKey(CalleeTemplate tmpl)
+        {
+            var expr = Unparen(tmpl.PureReturnExpression!)!;
+            // A bare parameter/identifier root binds against any node shape.
+            if (expr is IdentifierExpression) return null;
+            return RootKey(expr);
+        }
+
+        private static string? RootKey(Expression expr) => expr switch
+        {
+            MemberReferenceExpression { Target: ThisReferenceExpression } m => "this-member:" + m.MemberName,
+            MemberReferenceExpression m => "member:" + m.MemberName,
+            InvocationExpression { Target: MemberReferenceExpression m } => "invoke:" + m.MemberName,
+            InvocationExpression => "invoke:?",
+            BinaryOperatorExpression b => "bin:" + b.Operator,
+            UnaryOperatorExpression u => "un:" + u.Operator,
+            AssignmentExpression a => "assign:" + a.Operator,
+            IndexerExpression => "indexer",
+            ObjectCreateExpression o => "new:" + o.Type,
+            CastExpression c => "cast:" + c.Type,
+            PrimitiveExpression => "prim",
+            NullReferenceExpression => "null",
+            ThisReferenceExpression => "this",
+            TypeReferenceExpression t => "type:" + t.Type,
+            _ => null,
+        };
+
+        private static void CollectNodeKeys(
+            Expression node, Dictionary<string, Expression> aliases,
+            HashSet<string> keys, int depth)
+        {
+            if (depth > 4) return;
+            node = Unparen(node)!;
+            if (RootKey(node) is { } key) keys.Add(key);
+            switch (node)
+            {
+                case MemberReferenceExpression member:
+                    // this.member templates also match recv.member.
+                    keys.Add("this-member:" + member.MemberName);
+                    break;
+                case IdentifierExpression id:
+                    // this.member templates also match a bare member identifier, and an
+                    // aliased local matches through its aliased expression.
+                    keys.Add("this-member:" + id.Identifier);
+                    if (aliases.TryGetValue(id.Identifier, out var aliased))
+                        CollectNodeKeys(aliased, aliases, keys, depth + 1);
+                    break;
+                case BinaryOperatorExpression { Operator: BinaryOperatorType.Subtract }:
+                    // Add(x, const) templates match Subtract nodes with a negatable constant.
+                    keys.Add("bin:" + BinaryOperatorType.Add);
+                    break;
+                case CastExpression { Type: PrimitiveType { Keyword: "int" } } cast:
+                    // Lossless int casts are looked through on the caller side.
+                    CollectNodeKeys(cast.Expression, aliases, keys, depth + 1);
+                    break;
+                case NamedArgumentExpression named:
+                    CollectNodeKeys(named.Expression, aliases, keys, depth + 1);
+                    break;
+                case DirectionExpression direction:
+                    CollectNodeKeys(direction.Expression, aliases, keys, depth + 1);
+                    break;
+            }
+        }
+    }
+
+
+    private static bool OutlineExpressions(BlockStatement body, TemplateIndex templates, CallerContext caller, MatchBudget budget)
     {
         var baseAliases = BuildBlockAliasMap(body, caller);
         return OutlineExpressionsInBlock(body, templates, caller, baseAliases, budget);
@@ -297,7 +443,7 @@ public static class InlinedCallReconstructor
 
     private static bool OutlineExpressionsInBlock(
         BlockStatement block,
-        List<CalleeTemplate> templates,
+        TemplateIndex templates,
         CallerContext caller,
         Dictionary<string, Expression> baseAliases,
         MatchBudget budget)
@@ -339,7 +485,7 @@ public static class InlinedCallReconstructor
 
     private static bool OutlineDirectExprsInStatement(
         Statement stmt,
-        List<CalleeTemplate> templates,
+        TemplateIndex templates,
         CallerContext caller,
         Dictionary<string, Expression> aliases,
         MatchBudget budget)
@@ -358,7 +504,9 @@ public static class InlinedCallReconstructor
                 if (node.Parent is DirectionExpression) continue;
                 if (node is MemberReferenceExpression member && InlinedGetterRestorer.IsWrite(member)) continue;
 
-                foreach (var tmpl in templates)
+                var candidates = templates.CandidatesFor(node, aliases);
+                ExportProfiler.CountExprNode(candidates.Count);
+                foreach (var tmpl in candidates)
                 {
                     if (!budget.Spend()) return changed;
                     if (IsSameCallee(tmpl, caller) || tmpl.PureReturnExpression is null) continue;
@@ -414,7 +562,7 @@ public static class InlinedCallReconstructor
 
     private static bool OutlineChainsInStatement(
         Statement stmt,
-        List<CalleeTemplate> templates,
+        TemplateIndex templates,
         CallerContext caller,
         Dictionary<string, Expression> aliases,
         MatchBudget budget)
@@ -445,9 +593,10 @@ public static class InlinedCallReconstructor
                     madeProgress = false;
                     for (var idx = 0; idx + 1 < chain.Count; idx++)
                     {
-                        foreach (var tmpl in templates)
+                        foreach (var tmpl in templates.ChainTemplates)
                         {
                             if (!budget.Spend()) return changed;
+                            ExportProfiler.CountChainAttempt();
                             if (IsSameCallee(tmpl, caller) || tmpl.PureReturnExpression is not BinaryOperatorExpression tBin)
                                 continue;
                             if (IsSingleReturnPeerOutline(tmpl, caller, curBin)) continue;
@@ -730,9 +879,35 @@ public static class InlinedCallReconstructor
 
     // ------------------------------------------------------------------ statement-sequence outlining
 
-    private static bool OutlineStatements(BlockStatement body, List<CalleeTemplate> templates, CallerContext caller, MatchBudget budget)
+    private static bool OutlineStatements(
+        BlockStatement body, List<CalleeTemplate> templates,
+        List<CalleeTemplate> singleIfTemplates, CallerContext caller, MatchBudget budget)
     {
         var changed = false;
+        // Candidate templates for this body, computed once per call: every member
+        // name in a template must occur somewhere in the body (as a member
+        // reference, a bare identifier, or inside an alias definition, all of
+        // which live in the body) for any run in any block to match it. This is
+        // the same necessary condition FirstStatementMayMatch checks per block,
+        // hoisted so the per-block sweep only walks plausible templates. Order
+        // is preserved, so which template wins never changes.
+        var bodyNames = new HashSet<string>(StringComparer.Ordinal);
+        AstWalk.Visit<MemberReferenceExpression>(body, m => bodyNames.Add(m.MemberName));
+        AstWalk.Visit<IdentifierExpression>(body, id => bodyNames.Add(id.Identifier));
+        var candidates = templates
+            .Where(t =>
+            {
+                var names = TemplateMemberNames(t);
+                return names.Length == 0 || names.All(bodyNames.Contains);
+            })
+            .ToList();
+        var singleIfCandidates = singleIfTemplates
+            .Where(t =>
+            {
+                var names = TemplateMemberNames(t);
+                return names.Length == 0 || names.All(bodyNames.Contains);
+            })
+            .ToList();
         // Collect deepest blocks first (bottom-up outlining).
         var blocks = new List<BlockStatement> { body };
         AstWalk.CollectInto(body, blocks);
@@ -753,7 +928,7 @@ public static class InlinedCallReconstructor
                 for (var i = 0; i < stmts.Count; i++)
                 {
                     if (stmts[i] is IfElseStatement { FalseStatement: null } ifs
-                        && TrySplitIfTailConjunctMatch(ifs, templates, caller, aliases, stmts, i, out var rewrittenIf))
+                        && TrySplitIfTailConjunctMatch(ifs, singleIfCandidates, caller, aliases, stmts, i, out var rewrittenIf))
                     {
                         ifs.ReplaceWith(rewrittenIf);
                         blockProgress = true;
@@ -765,13 +940,53 @@ public static class InlinedCallReconstructor
 
                 // Second: match contiguous runs of normalized statements, trying higher-Weight templates before earlier offsets
                 // so a smaller prefix helper at `i` cannot split a larger callee starting at `i + 1` (e.g., `ConfirmReset` -> `ResetToDefaults`).
-                foreach (var tmpl in templates)
+                // Prefilter: a template whose first statement is an expression statement
+                // mentioning member names that appear nowhere in this block cannot match
+                // any run in it (member names are matched literally); skipping it here
+                // keeps the quadratic sweep off hopeless templates without changing which
+                // template wins. All other first-statement shapes are always tried.
+                var blockMemberNames = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var stmt in stmts)
+                {
+                    AstWalk.Visit<MemberReferenceExpression>(stmt, m => blockMemberNames.Add(m.MemberName));
+                    AstWalk.Visit<IdentifierExpression>(stmt, id => blockMemberNames.Add(id.Identifier));
+                }
+                // A template member can also match through an aliased local whose
+                // defining expression lives in an outer block.
+                foreach (var aliased in aliases.Values)
+                {
+                    AstWalk.Visit<MemberReferenceExpression>(aliased, m => blockMemberNames.Add(m.MemberName));
+                    AstWalk.Visit<IdentifierExpression>(aliased, id => blockMemberNames.Add(id.Identifier));
+                }
+                var blockRootNames = new HashSet<string>(StringComparer.Ordinal);
+                var blockKinds = new HashSet<Type>();
+                foreach (var stmt in stmts)
+                {
+                    blockKinds.Add(stmt.GetType());
+                    if (stmt is ExpressionStatement { Expression: { } rootExpr }
+                        && StatementRootName(rootExpr) is { } rootName)
+                        blockRootNames.Add(rootName);
+                    // Embedded assignments normalize into a leading expression
+                    // statement (`T v = (lhs = rhs);`, `if ((x = rhs) op k)`).
+                    if (stmt is VariableDeclarationStatement decl)
+                        foreach (var variable in decl.Variables)
+                            if (variable.Initializer is { } init
+                                && StatementRootName(init) is { } declRoot)
+                                blockRootNames.Add(declRoot);
+                    if (stmt is IfElseStatement { Condition: { } condition }
+                        && StatementRootName(condition) is { } condRoot)
+                        blockRootNames.Add(condRoot);
+                }
+                foreach (var tmpl in candidates.Where(t =>
+                             t.Statements.Count <= stmts.Count
+                             && FirstStatementMayMatch(t, blockMemberNames, blockRootNames, blockKinds)))
                 {
                     if (IsSameCallee(tmpl, caller) || tmpl.Statements.Count == 0) continue;
 
                     for (var i = 0; i < stmts.Count; i++)
                     {
                         if (!budget.Spend()) return changed;
+                        ExportProfiler.CountStmtAttempt();
                         if (TryMatchStatementRun(block, stmts, i, tmpl, caller, aliases, out var endIdx, out var callStmt, out var preservedDecls))
                         {
                             foreach (var decl in preservedDecls)
@@ -789,6 +1004,61 @@ public static class InlinedCallReconstructor
             }
         }
         return changed;
+    }
+
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<CalleeTemplate, string[]>
+        FirstStatementNames = new();
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<CalleeTemplate, string[]>
+        AllStatementNames = new();
+
+    /// <summary>Every member name mentioned anywhere in the template body.</summary>
+    private static string[] TemplateMemberNames(CalleeTemplate tmpl) =>
+        AllStatementNames.GetValue(tmpl, static t =>
+        {
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var stmt in t.Statements)
+                AstWalk.Visit<MemberReferenceExpression>(stmt, m => names.Add(m.MemberName));
+            return names.ToArray();
+        });
+
+    /// <summary>Conservative statement-template prefilter; see OutlineStatements.</summary>
+    private static bool FirstStatementMayMatch(
+        CalleeTemplate tmpl, HashSet<string> blockMemberNames,
+        HashSet<string> blockRootNames, HashSet<Type> blockKinds)
+    {
+        if (tmpl.Statements.Count == 0) return false;
+        var first = tmpl.Statements[0];
+        if (first is not ExpressionStatement { Expression: { } expr })
+        {
+            // Declaration-first templates match through hoisted/alias skipping;
+            // other kinds must literally occur in the block (the if-tail split is
+            // tried separately over the unfiltered template list). Either way the
+            // whole-template member names must occur in the block.
+            if (first is not VariableDeclarationStatement && !blockKinds.Contains(first.GetType()))
+                return false;
+            var declNames = TemplateMemberNames(tmpl);
+            return declNames.Length == 0 || declNames.All(blockMemberNames.Contains);
+        }
+        // The run's first expression statement root name must occur as some
+        // statement root in the block (or as the swap partner's root).
+        if (StatementRootName(expr) is { } rootName && !blockRootNames.Contains(rootName))
+        {
+            var swapRoot = tmpl.Statements.Count > 1
+                && tmpl.Statements[1] is ExpressionStatement { Expression: { } second }
+                ? StatementRootName(second) : null;
+            if (swapRoot is null || !blockRootNames.Contains(swapRoot))
+                return false;
+        }
+        // No member names (parameter/identifier arithmetic): always try. Otherwise
+        // every member name in the whole template must occur in the block (as a
+        // member reference or a bare identifier for this-members, or through an
+        // alias): MatchExpr compares member names literally and every template
+        // statement must match a caller statement in this block, so a missing
+        // name anywhere in the template is a proof the run cannot match here.
+        var names = TemplateMemberNames(tmpl);
+        return names.Length == 0 || names.All(blockMemberNames.Contains);
     }
 
     private static bool TrySplitIfTailConjunctMatch(
@@ -827,10 +1097,20 @@ public static class InlinedCallReconstructor
         }
         var synthIf = new IfElseStatement(tailCond.Clone(), (Statement)callerIf.TrueStatement.Clone());
 
+        var synthNames = new HashSet<string>(StringComparer.Ordinal);
+        AstWalk.Visit<MemberReferenceExpression>(synthIf, m => synthNames.Add(m.MemberName));
+        AstWalk.Visit<IdentifierExpression>(synthIf, id => synthNames.Add(id.Identifier));
+        foreach (var aliased in aliases.Values)
+        {
+            AstWalk.Visit<MemberReferenceExpression>(aliased, m => synthNames.Add(m.MemberName));
+            AstWalk.Visit<IdentifierExpression>(aliased, id => synthNames.Add(id.Identifier));
+        }
         foreach (var tmpl in templates)
         {
             if (IsSameCallee(tmpl, caller) || tmpl.Statements.Count != 1) continue;
             if (tmpl.Statements[0] is not IfElseStatement { FalseStatement: null }) continue;
+            var tmplNames = TemplateMemberNames(tmpl);
+            if (tmplNames.Length > 0 && !tmplNames.All(synthNames.Contains)) continue;
 
             var bindings = new MatchBindings();
             Expression? receiver = null;
@@ -853,6 +1133,55 @@ public static class InlinedCallReconstructor
         return false;
     }
 
+
+    /// <summary>
+    /// Cheap first-statement reject for statement runs, before any alias/binding
+    /// allocation: statement kinds must be compatible (allowing the known
+    /// normalizations: hoisted/alias declarations, embedded-assign if-split), and
+    /// expression-statement root member names must agree (allowing the adjacent
+    /// field-assign swap). Anything unrecognised is always tried.
+    /// </summary>
+    private static bool FirstRunMayMatch(
+        IReadOnlyList<Statement> tStmts, List<Statement> stmts, int startIdx)
+    {
+        var t0 = tStmts[0];
+        var c0 = stmts[startIdx];
+        // Hoisted default declarations and alias declarations are skipped inside a run.
+        if (c0 is VariableDeclarationStatement) return true;
+        if (t0 is VariableDeclarationStatement) return true;
+        if (t0.GetType() != c0.GetType())
+        {
+            // Embedded-assign normalization: caller if-statement splits into two
+            // statements matching the template's first two.
+            if (c0 is IfElseStatement && tStmts.Count > 1) return true;
+            return false;
+        }
+        if (t0 is ExpressionStatement { Expression: { } tExpr }
+            && c0 is ExpressionStatement { Expression: { } cExpr })
+        {
+            var tRoot = StatementRootName(tExpr);
+            var cRoot = StatementRootName(cExpr);
+            if (tRoot is null || cRoot is null || tRoot == cRoot) return true;
+            // Adjacent independent field-assign swap.
+            if (tStmts.Count > 1 && startIdx + 1 < stmts.Count
+                && tStmts[1] is ExpressionStatement { Expression: { } t1Expr }
+                && stmts[startIdx + 1] is ExpressionStatement { Expression: { } c1Expr })
+                return StatementRootName(t1Expr) == cRoot && StatementRootName(c1Expr) == tRoot;
+            return false;
+        }
+        return true;
+    }
+
+    private static string? StatementRootName(Expression expr) => Unparen(expr) switch
+    {
+        InvocationExpression { Target: MemberReferenceExpression m } => m.MemberName,
+        AssignmentExpression { Left: MemberReferenceExpression m } => m.MemberName,
+        AssignmentExpression { Left: IdentifierExpression id } => id.Identifier,
+        MemberReferenceExpression m => m.MemberName,
+        UnaryOperatorExpression u => StatementRootName(u.Expression),
+        _ => null,
+    };
+
     private static bool TryMatchStatementRun(
         BlockStatement block,
         List<Statement> stmts,
@@ -870,6 +1199,7 @@ public static class InlinedCallReconstructor
 
         var tStmts = tmpl.Statements;
         if (startIdx + tStmts.Count > stmts.Count) return false;
+        if (!FirstRunMayMatch(tStmts, stmts, startIdx)) return false;
 
         var bindings = new MatchBindings();
         var tempAliases = new Dictionary<string, Expression>(baseAliases, StringComparer.Ordinal);

@@ -41,7 +41,7 @@ public sealed class OutputFeatureTests(TemplateBuildFixture fx)
     }
 
     [Fact]
-    public void Fallback_ThrowNullIsExplained()
+    public void Fallback_TypedGapIsExplained()
     {
         var ws = fx.Workspace;
         var candidate = (
@@ -61,8 +61,8 @@ public sealed class OutputFeatureTests(TemplateBuildFixture fx)
                 && ws.GetMethodRva(m) == 0
             select (t, m)).First();
         var cs = ws.Render(candidate.t, candidate.m, CodeView.CSharp);
-        Assert.Contains("throw null;", cs);
-        Assert.Contains("Il2CppStudio Decompilation Fallback: throw null; emitted because", cs);
+        Assert.Contains("NativeIntrinsics.Stmt(\"gap: body not reconstructed\")", cs);
+        Assert.Contains("Il2CppStudio Decompilation Fallback: typed gap marker; emitted because", cs);
     }
 
     [Fact]

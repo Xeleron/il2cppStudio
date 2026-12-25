@@ -24,7 +24,9 @@ public sealed partial class Il2CppWorkspace
             {
                 if (_runtimeHelpers is not null) return _runtimeHelpers;
                 var exports = Binary.GetSymbols().Select(e => (e.Name, Binary.ImageBase + e.Rva));
-                var map = RuntimeHelperMap.Build(Symbolizer, Disassembler, exports, Sink, Abi);
+                var (sigVersion, sigArch) = SignatureKeying();
+                var map = RuntimeHelperMap.Build(Symbolizer, Disassembler, exports, Sink, Abi,
+                    Options.HelperSignatures, sigVersion, sigArch);
                 var iatNames = Binary is Binary.PeBinaryImage pe ? pe.GetImportSlotNames() : null;
                 CrtMathDiscovery.Discover(Symbolizer, Disassembler, map, iatNames);
 
@@ -71,4 +73,36 @@ public sealed partial class Il2CppWorkspace
 
     /// <summary>Non-metadata functions proven identical to managed method bodies (see <see cref="InlineCopyMatcher"/>).</summary>
     public IReadOnlyList<InlineCopyMatch> InlineCopies { get; private set; } = [];
+
+    /// <summary>Canonical signature architecture key for this binary ("x64", "arm64", …).</summary>
+    public string SignatureArchitecture =>
+        Binary?.Architecture.ToString().ToLowerInvariant() ?? "unknown";
+
+    /// <summary>
+    /// Signature keying for this workspace: detected Unity version + architecture,
+    /// or the closest library version when the user explicitly opted into the
+    /// fallback and no exact-version entries exist. The status is always
+    /// reportable via <see cref="SignatureLibraryStatus"/>; fallback is never silent.
+    /// </summary>
+    public (string? UnityVersion, string? Architecture) SignatureKeying()
+    {
+        var version = Environment.UnityVersion;
+        var arch = SignatureArchitecture;
+        if (Options.HelperSignatures is { } library
+            && Options.HelperSignaturesClosestFallback
+            && version is not null)
+        {
+            var status = library.StatusFor(version, arch);
+            if (status.ExactKeyEntries == 0 && status.ClosestUnityVersion is { } closest)
+                return (closest, arch);
+        }
+        return (version, arch);
+    }
+
+    /// <summary>Loaded signature library keying status, or null when no library was supplied.</summary>
+    public HelperSignatureLibraryStatus? SignatureLibraryStatus =>
+        Options.HelperSignatures?.StatusFor(
+            Environment.UnityVersion, SignatureArchitecture,
+            Options.HelperSignaturesClosestFallback
+            && SignatureKeying().UnityVersion != Environment.UnityVersion);
 }

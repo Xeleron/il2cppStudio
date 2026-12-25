@@ -140,6 +140,30 @@ public sealed class PlatformMatrixTests
     }
 
     [Fact]
+    public void BinaryVersionStrings_RequireMajorityAgreementAndMetadataCompatibility()
+    {
+        static byte[] Embed(params string[] versions) =>
+            Encoding.ASCII.GetBytes(string.Join("\0\0padding\0", versions));
+
+        // Repeated runtime version strings with one stray candidate: majority wins.
+        Assert.Equal("6000.0.58f2", EnvironmentDetector.ReadVersionFromBinaryBytes(
+            Embed("6000.0.58f2", "6000.0.58f2", "6000.0.58f2", "6000.0.58f2", "2019.4.40f1"), metadataMajor: 31));
+        // A single occurrence proves nothing.
+        Assert.Null(EnvironmentDetector.ReadVersionFromBinaryBytes(Embed("6000.0.58f2"), metadataMajor: 31));
+        // Split candidates decline rather than guessing.
+        Assert.Null(EnvironmentDetector.ReadVersionFromBinaryBytes(
+            Embed("6000.0.58f2", "6000.0.58f2", "6000.0.58f2", "2022.3.62f3", "2022.3.62f3"), metadataMajor: 31));
+        // Metadata-incompatible winner declines.
+        Assert.Null(EnvironmentDetector.ReadVersionFromBinaryBytes(
+            Embed("2019.4.40f1", "2019.4.40f1", "2019.4.40f1", "2019.4.40f1"), metadataMajor: 31));
+        // 31.1 is inferred from a proven Unity 6000.x version, never a header fact.
+        Assert.Equal("31.1 (inferred from Unity version; header stores 31)",
+            EnvironmentDetector.DisplayMetadataVersion("31", "6000.0.58f2"));
+        Assert.Equal("31", EnvironmentDetector.DisplayMetadataVersion("31", "2022.3.62f3"));
+        Assert.Equal("31", EnvironmentDetector.DisplayMetadataVersion("31", null));
+    }
+
+    [Fact]
     public void SwitchNsoPlugin_DecompressesLz4AndAppliesMod0Relocations()
     {
         var text = new byte[0x80];

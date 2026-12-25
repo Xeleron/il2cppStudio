@@ -129,14 +129,17 @@ internal static class InfoCommands
         var path = new Argument<string>("folder-path");
         var unclassified = new Option<int>("--unclassified") { Description = "Also list the N most-called unclassified targets with raw statistics.", DefaultValueFactory = _ => 0 };
         var binOv = BinaryOverrideOptions.Create();
-        var cmd = new Command("helpers", "Identify IL2CPP runtime helpers (write barrier, object_new, casts, raise…) and show the evidence.") { path, unclassified };
+        var signatures = new Option<string?>("--signatures") { Description = "User-generated helper signature library (generate-signatures output)." };
+        var signaturesClosest = new Option<bool>("--signatures-closest") { Description = "Explicit closest-Unity-version signature fallback (stated, never silent)." };
+        var cmd = new Command("helpers", "Identify IL2CPP runtime helpers (write barrier, object_new, casts, raise…) and show the evidence.") { path, unclassified, signatures, signaturesClosest };
         binOv.AddTo(cmd);
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
             if (!binOv.TryParse(pr, out var isDump, out var imgBase, out var arch, out var codeReg, out var metaReg, out var parseErr))
             { Console.Error.WriteLine(parseErr); return 2; }
             using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: true,
-                isMemoryDump: isDump, imageBaseOverride: imgBase, archOverride: arch, codeRegVa: codeReg, metaRegVa: metaReg);
+                isMemoryDump: isDump, imageBaseOverride: imgBase, archOverride: arch, codeRegVa: codeReg, metaRegVa: metaReg,
+                signaturesPath: pr.GetValue(signatures), signaturesClosest: pr.GetValue(signaturesClosest));
             var map = ws.RuntimeHelpers;
             if (map is null) { Console.Error.WriteLine("No native code available."); return 2; }
             var rows = map.Helpers.OrderBy(h => h.Kind).ThenByDescending(h => h.CallSites).ToList();
@@ -154,6 +157,8 @@ internal static class InfoCommands
                 $"{discovery.Count(d => d.Status == Core.Lifting.Runtime.HelperDiscoveryStatus.Ambiguous)} ambiguous, " +
                 $"{discovery.Count(d => d.Status == Core.Lifting.Runtime.HelperDiscoveryStatus.InsufficientEvidence)} insufficient-evidence; " +
                 $"{identifiedSites:N0}/{totalSites:N0} call sites role-identified ({(totalSites == 0 ? 0 : 100.0 * identifiedSites / totalSites):F1}%)");
+            if (pr.GetValue(signatures) is not null)
+                Console.WriteLine($"Signatures: {map.SignatureIdentified} identified, {map.SignatureAmbiguous} ambiguous (declined), {map.SignatureNoMatch} no match");
             if (pr.GetValue(unclassified) is var n and > 0)
             {
                 Console.WriteLine($"\n{"target",-13} {"sites",6} {"wbar",6} {"int3",6} {"rcxSet",6} {"rdxTI",6} {"leaUse",6} {"raxUse",6}  top next call");

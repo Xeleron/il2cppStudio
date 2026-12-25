@@ -166,6 +166,22 @@ public sealed class DecompilerService : IDisposable
         Transforms.IInlinedCallTemplateProvider? templateProvider = null, string? declaringTypeFullName = null,
         ICompilation? compilation = null)
     {
+        var (flags, skipAstTransforms) = PrepareTree(tree, image, annotate, noAstTransforms, declaringTypeFullName, compilation);
+        return FinishPrepared(tree, image, annotate, in flags, skipAstTransforms, select, crossTypeTokens,
+            templateProvider, declaringTypeFullName, compilation);
+    }
+
+    /// <summary>
+    /// First half of <see cref="Finish"/>: identifier normalization, annotation, annotation-dependent
+    /// repair passes and the core/loop transforms. Split out so a batch export can prepare every
+    /// type's tree once, extract inlined-call templates from clones of the prepared trees (instead
+    /// of re-decompiling and re-transforming each callee type on first reference), and then finish
+    /// the same trees. The prepared tree must not be finished twice.
+    /// </summary>
+    private (Transforms.TreeFlags Flags, bool SkipAstTransforms) PrepareTree(
+        ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree tree, int image, bool annotate,
+        bool? noAstTransforms, string? declaringTypeFullName, ICompilation? compilation)
+    {
         // Identifier tokens the decompiler leaves unset (real null) on unresolved names are
         // normalized to empty strings here and again before the hygiene stage, so passes that
         // key dictionaries or render type names never see a null name.
@@ -208,6 +224,18 @@ public sealed class DecompilerService : IDisposable
             ApplyCoreAndLoopTransforms(tree, image, in flags, compilation: compilation);
             flags = Transforms.AstWalk.ScanFlags(tree);
         }
+        return (flags, skipAstTransforms);
+    }
+
+    /// <summary>Second half of <see cref="Finish"/>: hygiene, reconstruction, print and scrub.</summary>
+    private string FinishPrepared(ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree tree, int image, bool annotate,
+        in Transforms.TreeFlags flagsIn, bool skipAstTransforms,
+        Func<ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree, ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree?>? select,
+        HashSet<uint>? crossTypeTokens,
+        Transforms.IInlinedCallTemplateProvider? templateProvider, string? declaringTypeFullName,
+        ICompilation? compilation)
+    {
+        var flags = flagsIn;
         var tHyg = ExportProfiler.Start();
         if (annotate)
         {
@@ -220,7 +248,10 @@ public sealed class DecompilerService : IDisposable
             ExportProfiler.RecordHygExplicitImpl(tSub);
 
             tSub = ExportProfiler.Start();
+            var tGetter = ExportProfiler.Start();
             if (Transforms.PassSwitch.IsEnabled("InlinedGetterRestorer.Apply")) Transforms.InlinedGetterRestorer.Apply(tree, in flags);
+            ExportProfiler.RecordGetterRestorer(tGetter);
+            var tReconstruct = ExportProfiler.Start();
             if (!skipAstTransforms && templateProvider is not null && Transforms.PassSwitch.IsEnabled("InlinedCallReconstructor.Apply"))
             {
                 if (Transforms.PassSwitch.IsEnabled("LocalDeclarationCleaner.PruneUnreachable")) Transforms.LocalDeclarationCleaner.PruneUnreachable(tree);
@@ -235,6 +266,7 @@ public sealed class DecompilerService : IDisposable
                     flags = Transforms.AstWalk.ScanFlags(tree);
                 }
             }
+            ExportProfiler.RecordReconstruct(tReconstruct);
             ExportProfiler.RecordHygGetter(tSub);
 
             tSub = ExportProfiler.Start();
@@ -736,7 +768,15 @@ public sealed class DecompilerService : IDisposable
         var settings = isPristine ? CreateBclSettings() : CreateSettings();
         var typeSystem = new DecompilerTypeSystem(file, _sharedResolver, settings);
         var templateProvider = isPristine ? null : new TemplateProvider(this, imageIndex, typeSystem, ct);
-        var options = new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism ?? Environment.ProcessorCount, CancellationToken = ct };
+        var options = new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism ?? ExportDegree(), CancellationToken = ct };
+        if (templateProvider is not null
+            && TryDecompilePreparedBatch(imageIndex, types.ToList(), file, includeIl, crossTypeTokens, noAstTransforms,
+                typeSystem, settings, templateProvider, sink, ct, options))
+        {
+            RetryStaleAccessDecls(imageIndex, types, crossTypeTokens, (t, union) =>
+                DecompileSingleType(CreateDecompiler(typeSystem, settings, isPristine), file, imageIndex, t, isPristine, includeIl, union, noAstTransforms, templateProvider), sink);
+            return;
+        }
         // Schedule heaviest types first without range-chunk buffering so no worker is stranded on a huge class at the tail.
         var ordered = new int[types.Count];
         var weights = new int[types.Count];
@@ -839,7 +879,7 @@ public sealed class DecompilerService : IDisposable
 
         var options = new ParallelOptions
         {
-            MaxDegreeOfParallelism = maxDegreeOfParallelism ?? Environment.ProcessorCount,
+            MaxDegreeOfParallelism = maxDegreeOfParallelism ?? ExportDegree(),
             CancellationToken = ct,
         };
 
@@ -938,21 +978,30 @@ public sealed class DecompilerService : IDisposable
                 var key = cacheKeys[reqIdx];
                 var cacheBuf = key is not null ? new CachedDecompiledType[types.Count] : null;
 
-                Parallel.ForEach(
-                    Partitioner.Create(ordered, EnumerablePartitionerOptions.NoBuffering),
-                    options,
-                    () => CreateDecompiler(typeSystem, isPristine ? CreateBclSettings() : CreateSettings(), isPristine),
-                    (slot, _, decompiler) =>
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        var t = types[slot];
-                        var (cs, il) = DecompileSingleType(decompiler, file, req.ImageIndex, t, isPristine, effectiveIl, crossTypeTokens, noAstTransforms, templateProvider);
-                        onTypeDecompiled(reqIdx, t, cs, il);
-                        if (cacheBuf is not null)
-                            cacheBuf[slot] = new CachedDecompiledType(t.Index, Workspace.WorkspaceSerializer.Sanitize(t.Name), cs, il);
-                        return decompiler;
-                    },
-                    _ => { });
+                void SinkSlot(int slot, TypeModel t, string cs, string il)
+                {
+                    onTypeDecompiled(reqIdx, t, cs, il);
+                    if (cacheBuf is not null)
+                        cacheBuf[slot] = new CachedDecompiledType(t.Index, Workspace.WorkspaceSerializer.Sanitize(t.Name), cs, il);
+                }
+                if (templateProvider is null
+                    || !TryDecompilePreparedBatch(req.ImageIndex, types.ToList(), file, effectiveIl, crossTypeTokens,
+                        noAstTransforms, typeSystem, settings, templateProvider, SinkSlot, ct, options))
+                {
+                    Parallel.ForEach(
+                        Partitioner.Create(ordered, EnumerablePartitionerOptions.NoBuffering),
+                        options,
+                        () => CreateDecompiler(typeSystem, isPristine ? CreateBclSettings() : CreateSettings(), isPristine),
+                        (slot, _, decompiler) =>
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            var t = types[slot];
+                            var (cs, il) = DecompileSingleType(decompiler, file, req.ImageIndex, t, isPristine, effectiveIl, crossTypeTokens, noAstTransforms, templateProvider);
+                            SinkSlot(slot, t, cs, il);
+                            return decompiler;
+                        },
+                        _ => { });
+                }
 
                 RetryStaleAccessDecls(req.ImageIndex, types, crossTypeTokens, (t, union) =>
                     DecompileSingleType(CreateDecompiler(typeSystem, settings, isPristine), file, req.ImageIndex, t, isPristine, effectiveIl, union, noAstTransforms, templateProvider),
@@ -1036,6 +1085,207 @@ public sealed class DecompilerService : IDisposable
         }
     }
 
+    // ------------------------------------------------------------------ prepared-tree batch
+
+    /// <summary>
+    /// Whether a batch may hold every type's prepared syntax tree in memory so templates are
+    /// extracted from clones of those trees instead of re-decompiling each callee type on first
+    /// reference. Bounded by type/method counts (a whole main assembly stays on the lazy path);
+    /// <c>IL2CPPSTUDIO_NO_PREPARED_TREES=1</c> forces the lazy path for A/B measurement.
+    /// </summary>
+    private static bool UsePreparedTrees(IReadOnlyList<TypeModel> types, bool noAstTransforms)
+    {
+        if (noAstTransforms || types.Count < 2 || types.Count > 512) return false;
+        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_PREPARED_TREES") == "1") return false;
+        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_TEMPLATE_MODE") is not null) return false;
+        var methods = 0;
+        foreach (var t in types)
+        {
+            methods += CountMethods(t);
+            if (methods > 60_000) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Extracts inlined-call templates for a top-level type and its nested types from a clone of
+    /// its prepared tree (core/loop transforms already applied in <see cref="PrepareTree"/>),
+    /// populating the per-image template cache. This replaces the lazy path's fresh decompile +
+    /// core/loop transform of the same type; the clone is pruned, extracted (pre), locally
+    /// reconstructed and extracted again (post), exactly as the lazy extraction does after its
+    /// own transform stage. Cache entries are keyed by (image, type) and cleared when the image
+    /// finishes, so a later batch with more lifted bodies re-extracts.
+    /// </summary>
+    private void PrewarmTemplatesFromPrepared(
+        int imageIndex, TypeModel top, ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree prepared,
+        IReadOnlySet<string>? referencedTypeNames = null)
+    {
+        var targets = new List<TypeModel>();
+        void Collect(TypeModel t)
+        {
+            if (!t.Name.Contains('<') && t.GenericParameters.Count == 0
+                && (referencedTypeNames is null || referencedTypeNames.Contains(t.FullName))
+                && !_inlinedTemplateCache.ContainsKey((imageIndex, t.FullName)))
+                targets.Add(t);
+            foreach (var n in t.NestedTypes) Collect(n);
+        }
+        Collect(top);
+        if (targets.Count == 0) return;
+        try
+        {
+            var clone = (ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree)prepared.Clone();
+            var flags = Transforms.AstWalk.ScanFlags(clone);
+            var pre = new Dictionary<string, IReadOnlyList<Transforms.CalleeTemplate>>(StringComparer.Ordinal);
+            if (flags.HasBodies)
+            {
+                if (Transforms.PassSwitch.IsEnabled("LocalDeclarationCleaner.PruneUnreachable"))
+                    Transforms.LocalDeclarationCleaner.PruneUnreachable(clone);
+                var tExt = ExportProfiler.Start();
+                foreach (var t in targets)
+                    pre[t.FullName] = Transforms.TemplateExtractor.ExtractFromType(clone, t.FullName);
+                ExportProfiler.RecordTemplateExtract(tExt);
+                if (Transforms.PassSwitch.IsEnabled("InlinedCallReconstructor.Apply"))
+                {
+                    var tLocal = ExportProfiler.Start();
+                    Transforms.InlinedCallReconstructor.Apply(clone, provider: null, declaringTypeFullName: top.FullName);
+                    ExportProfiler.RecordTemplateLocalReconstruct(tLocal);
+                }
+            }
+            var tPost = ExportProfiler.Start();
+            foreach (var t in targets)
+            {
+                var post = Transforms.TemplateExtractor.ExtractFromType(clone, t.FullName);
+                var extracted = pre.TryGetValue(t.FullName, out var preList) && preList.Count > 0
+                    ? Transforms.TemplateExtractor.MergeTemplates(post, preList)
+                    : post;
+                var key = (imageIndex, t.FullName);
+                _inlinedTemplateCache[key] = new TemplateCacheEntry(extracted);
+                _inlinedTemplateOrder.Enqueue(key);
+                ExportProfiler.CountTemplateExtraction(extracted.Count);
+            }
+            ExportProfiler.RecordTemplateExtract(tPost);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            // A failed prewarm only loses the cache entry; the lazy provider re-extracts on demand.
+        }
+    }
+
+    /// <summary>
+    /// Two-phase batch decompilation over prepared trees: (1) decompile + prepare every type in
+    /// parallel, (2) prewarm the template cache from clones of the prepared trees in parallel,
+    /// (3) finish every tree in parallel with template fetches served from the cache. Scheduling
+    /// is heaviest-first in each phase and results are sunk by input index, so file contents do
+    /// not depend on worker order. Returns false when the batch is not eligible (see
+    /// <see cref="UsePreparedTrees"/>), leaving the caller on the lazy path.
+    /// </summary>
+    private bool TryDecompilePreparedBatch(
+        int imageIndex, IReadOnlyList<TypeModel> types, MetadataFile file, bool includeIl,
+        HashSet<uint>? crossTypeTokens, bool noAstTransforms, DecompilerTypeSystem typeSystem,
+        DecompilerSettings settings, TemplateProvider templateProvider,
+        Action<int, TypeModel, string, string> sink, CancellationToken ct, ParallelOptions options)
+    {
+        if (!UsePreparedTrees(types, noAstTransforms)) return false;
+        var ordered = new int[types.Count];
+        var weights = new int[types.Count];
+        for (var idx = 0; idx < types.Count; idx++)
+        {
+            ordered[idx] = idx;
+            weights[idx] = CountMethods(types[idx]);
+        }
+        Array.Sort(weights, ordered);
+        Array.Reverse(ordered);
+
+        var prepared = new (ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree? Tree, Transforms.TreeFlags Flags, bool Skip, string? ErrorCs)[types.Count];
+        Parallel.ForEach(Partitioner.Create(ordered, EnumerablePartitionerOptions.NoBuffering), options,
+            () => CreateDecompiler(typeSystem, settings, isPristine: false),
+            (i, _, decompiler) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var t = types[i];
+                try
+                {
+                    var tNat = ExportProfiler.Start();
+                    var syntax = decompiler.DecompileType(new FullTypeName(t.FullName));
+                    ExportProfiler.RecordIlspyNative(tNat);
+                    var (flags, skip) = PrepareTree(syntax, imageIndex, annotate: true, noAstTransforms, t.FullName, decompiler.TypeSystem);
+                    prepared[i] = (syntax, flags, skip, null);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
+                {
+                    prepared[i] = (null, default, false,
+                        Guard(() => throw ex, t.FullName));
+                }
+                return decompiler;
+            },
+            _ => { });
+
+        // Only types some caller actually references need templates; extracting every type in
+        // the image wastes the local-reconstruction stage on unreferenced callees. The scan
+        // mirrors InlinedCallReconstructor.Apply's referenced-type collection.
+        var referenced = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        Parallel.ForEach(Partitioner.Create(ordered, EnumerablePartitionerOptions.NoBuffering), options, i =>
+        {
+            ct.ThrowIfCancellationRequested();
+            if (prepared[i].Tree is not { } tree) return;
+            referenced.TryAdd(types[i].FullName, 0);
+            Transforms.AstWalk.Visit<ICSharpCode.Decompiler.CSharp.Syntax.MemberReferenceExpression>(tree, mr =>
+            {
+                if (mr.Annotation<ICSharpCode.Decompiler.Semantics.ResolveResult>()?.Type is { } rt)
+                    referenced.TryAdd(rt.FullName, 0);
+                var targetType = mr.Target.Annotation<ICSharpCode.Decompiler.Semantics.ResolveResult>()?.Type
+                    ?? (mr.Target is ICSharpCode.Decompiler.CSharp.Syntax.ParenthesizedExpression pe
+                        ? pe.Expression.Annotation<ICSharpCode.Decompiler.Semantics.ResolveResult>()?.Type : null);
+                if (targetType is not null)
+                    referenced.TryAdd(targetType.FullName, 0);
+            });
+            Transforms.AstWalk.Visit<ICSharpCode.Decompiler.CSharp.Syntax.VariableDeclarationStatement>(tree, vd =>
+            {
+                var t = vd.Type?.Annotation<ICSharpCode.Decompiler.Semantics.TypeResolveResult>()?.Type
+                    ?? vd.Variables.FirstOrDefault()?.Initializer?.Annotation<ICSharpCode.Decompiler.Semantics.ResolveResult>()?.Type;
+                if (t is not null)
+                    referenced.TryAdd(t.FullName, 0);
+            });
+        });
+        var referencedSet = new HashSet<string>(referenced.Keys, StringComparer.Ordinal);
+
+        Parallel.ForEach(Partitioner.Create(ordered, EnumerablePartitionerOptions.NoBuffering), options, i =>
+        {
+            ct.ThrowIfCancellationRequested();
+            if (prepared[i].Tree is { } tree)
+                PrewarmTemplatesFromPrepared(imageIndex, types[i], tree, referencedSet);
+        });
+
+        Parallel.ForEach(Partitioner.Create(ordered, EnumerablePartitionerOptions.NoBuffering), options, i =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var t = types[i];
+            var (tree, flags, skip, errorCs) = prepared[i];
+            var cs = errorCs ?? Guard(() => FinishPrepared(tree!, imageIndex, annotate: true, in flags, skip,
+                select: null, crossTypeTokens, templateProvider, t.FullName, typeSystem), t.FullName);
+            var il = includeIl ? Guard(() =>
+            {
+                var tIl = ExportProfiler.Start();
+                var h = FindType(file, t);
+                if (h.IsNil) { ExportProfiler.RecordIlDisasm(tIl); return ""; }
+                var (dis, w) = NewDisassembler(file);
+                dis.DisassembleType(file, h);
+                ExportProfiler.RecordIlDisasm(tIl);
+                return w.ToString();
+            }, t.FullName) : "";
+            sink(i, t, cs, il);
+        });
+        return true;
+    }
+
+    /// <summary>Export parallelism; <c>IL2CPPSTUDIO_EXPORT_DEGREE</c> overrides for measurement on CPU-capped hosts.</summary>
+    internal static int ExportDegree() =>
+        int.TryParse(Environment.GetEnvironmentVariable("IL2CPPSTUDIO_EXPORT_DEGREE"), out var d) && d > 0
+            ? d
+            : Environment.ProcessorCount;
+
     private static int CountMethods(TypeModel t)
     {
         var count = t.Methods.Count;
@@ -1073,6 +1323,7 @@ public sealed class DecompilerService : IDisposable
             if (owner._inlinedTemplateCache.TryGetValue(key, out var cached))
             {
                 Interlocked.Increment(ref cached.Uses);
+                ExportProfiler.CountTemplateHit();
                 return cached.Templates;
             }
 
@@ -1105,8 +1356,10 @@ public sealed class DecompilerService : IDisposable
                         liftedNow = owner.BodyProvider.EnsureLifted(methodIndices, ct);
                 }
 
+                var tGate = ExportProfiler.Start();
                 lock (owner._inlinedTemplateGates.GetOrAdd(key, static _ => new Lock()))
                 {
+                    ExportProfiler.RecordTemplateGateWait(tGate);
                     if (owner._inlinedTemplateCache.TryGetValue(key, out cached))
                     {
                         Interlocked.Increment(ref cached.Uses);
@@ -1123,24 +1376,40 @@ public sealed class DecompilerService : IDisposable
                     try
                     {
                         var decompiler = CreateDecompiler(ts, CreateSettings(), isPristine: false, ct);
+                        var tDec = ExportProfiler.Start();
                         var syntax = decompiler.DecompileType(new FullTypeName(TopLevelOf(tm).FullName));
+                        ExportProfiler.RecordTemplateDecompile(tDec);
                         var flags = Transforms.AstWalk.ScanFlags(syntax);
+                        // Diagnostic: IL2CPPSTUDIO_TEMPLATE_MODE=raw|pre skips template-preparation
+                        // stages so their cost/output effect can be measured; default is full.
+                        var tmplMode = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_TEMPLATE_MODE");
                         IReadOnlyList<Transforms.CalleeTemplate> preTemplates = [];
-                        if (flags.HasBodies)
+                        if (flags.HasBodies && tmplMode != "raw")
                         {
+                            var tCore = ExportProfiler.Start();
                             owner.ApplyCoreAndLoopTransforms(syntax, imageIndex, in flags, recordErrorLog: false);
+                            ExportProfiler.RecordTemplateCore(tCore);
                             if (Transforms.PassSwitch.IsEnabled("LocalDeclarationCleaner.PruneUnreachable")) Transforms.LocalDeclarationCleaner.PruneUnreachable(syntax);
+                            var tExt = ExportProfiler.Start();
                             preTemplates = Transforms.TemplateExtractor.ExtractFromType(syntax, tm.FullName);
-                            if (Transforms.PassSwitch.IsEnabled("InlinedCallReconstructor.Apply"))
+                            ExportProfiler.RecordTemplateExtract(tExt);
+                            if (tmplMode != "pre" && Transforms.PassSwitch.IsEnabled("InlinedCallReconstructor.Apply"))
+                            {
+                                var tLocal = ExportProfiler.Start();
                                 Transforms.InlinedCallReconstructor.Apply(syntax, provider: null, declaringTypeFullName: tm.FullName);
+                                ExportProfiler.RecordTemplateLocalReconstruct(tLocal);
+                            }
                         }
+                        var tPost = ExportProfiler.Start();
                         var postTemplates = Transforms.TemplateExtractor.ExtractFromType(syntax, tm.FullName);
+                        ExportProfiler.RecordTemplateExtract(tPost);
                         var extracted = preTemplates.Count > 0
                             ? Transforms.TemplateExtractor.MergeTemplates(postTemplates, preTemplates)
                             : postTemplates;
                         owner._inlinedTemplateCache[key] = new TemplateCacheEntry(extracted);
                         owner._inlinedTemplateOrder.Enqueue(key);
                         owner.TrimInlinedTemplateCache(imageIndex);
+                        ExportProfiler.CountTemplateExtraction(extracted.Count);
                         return extracted;
                     }
                     catch (OperationCanceledException) { throw; }

@@ -16,7 +16,7 @@ public enum CensusCategory
     /// <summary>Real reconstructed body that still carries visible residue (intrinsics, unresolved sites, unaccounted instructions).</summary>
     Partial,
 
-    /// <summary>Visible placeholder body (<c>throw null</c>) with a recorded reason: lift failure, no native code, or not lifted.</summary>
+    /// <summary>Visible placeholder body (typed gap marker; legacy <c>throw null</c>) with a recorded reason: lift failure, no native code, or not lifted.</summary>
     Stub,
 
     /// <summary>Body contains only native-intrinsic marker calls and return plumbing; nothing was reconstructed.</summary>
@@ -39,6 +39,7 @@ public static class CensusReasonCodes
     public const string ProbeNotElided = LedgerReasonCodes.ProbeNotElided;
     public const string UnaccountedInstructions = LedgerReasonCodes.UnaccountedInstructions;
     public const string LiftFailed = LedgerReasonCodes.LiftFailed;
+    public const string LiftBudgetExceeded = LedgerReasonCodes.LiftBudgetExceeded;
     public const string NoNativeCode = LedgerReasonCodes.NoNativeCode;
     public const string NotLifted = LedgerReasonCodes.NotLifted;
     public const string PlaceholderBody = "PlaceholderBody";
@@ -81,7 +82,24 @@ public sealed record CensusMethod(
     IReadOnlyDictionary<string, int> IntrinsicCounts,
     int IntrinsicTotal,
     int CilInstructions,
-    MethodLedger Ledger);
+    MethodLedger Ledger)
+{
+    /// <summary>
+    /// Typed-promotion score for this method, percent: how much of the emitted IL
+    /// is typed reconstruction rather than native-intrinsic residue. Restored and
+    /// legit-empty are 100; partial is the non-intrinsic share of its IL
+    /// instructions; marker-only, stub and empty-silent are 0. This measures the
+    /// SSA-provenance → typed IL promotion outcome per method; it is not a claim
+    /// that a shared SSA/HIR exists for every lifter.
+    /// </summary>
+    public double TypedPromotionPercent => Category switch
+    {
+        CensusCategory.Restored or CensusCategory.LegitEmpty => 100.0,
+        CensusCategory.Partial when CilInstructions > 0 =>
+            Math.Round(100.0 * Math.Max(0, CilInstructions - IntrinsicTotal) / CilInstructions, 1),
+        _ => 0.0,
+    };
+}
 
 /// <summary>Per-assembly census rollup with its methods (sorted deterministically).</summary>
 public sealed record CensusAssembly(
@@ -109,6 +127,26 @@ public sealed record CensusReport(
 {
     public const int CurrentSchemaVersion = 1;
 
+    /// <summary>Methods that needed promotion (everything except legit-empty).</summary>
+    public int PromotionDenominator =>
+        Methods - CategoryCounts.GetValueOrDefault("legit-empty");
+
+    /// <summary>Percent of promotion-denominator methods fully promoted (restored).</summary>
+    public double FullyPromotedPercent => PromotionDenominator == 0 ? 100.0
+        : Math.Round(100.0 * CategoryCounts.GetValueOrDefault("restored") / PromotionDenominator, 1);
+
+    /// <summary>Mean per-method typed-promotion score over the promotion denominator.</summary>
+    public double MeanTypedPromotionPercent
+    {
+        get
+        {
+            var scored = Assemblies.SelectMany(a => a.Methods)
+                .Where(m => m.Category != CensusCategory.LegitEmpty).ToList();
+            return scored.Count == 0 ? 100.0
+                : Math.Round(scored.Average(m => m.TypedPromotionPercent), 1);
+        }
+    }
+
     /// <summary>Human-readable summary. Residue is always shown, never folded away.</summary>
     public string SummaryText()
     {
@@ -118,6 +156,8 @@ public sealed record CensusReport(
         foreach (var category in Enum.GetValues<CensusCategory>())
             sb.AppendLine(FormattableString.Invariant(
                 $"  {CategoryName(category),-14} {CategoryCounts.GetValueOrDefault(CategoryName(category)):N0}"));
+        sb.AppendLine(FormattableString.Invariant(
+            $"  typed promotion: {FullyPromotedPercent:F1}% fully promoted (restored / {PromotionDenominator:N0} needing promotion), mean per-method {MeanTypedPromotionPercent:F1}%"));
         var intrinsics = IntrinsicCounts.Values.Sum();
         sb.AppendLine(FormattableString.Invariant($"  intrinsic residue: {intrinsics:N0} call(s)") +
             (intrinsics > 0 ? $" ({string.Join(", ", IntrinsicCounts.Select(kv => $"{kv.Key} {kv.Value:N0}"))})" : ""));

@@ -8,7 +8,7 @@ namespace Il2CppStudio.Core.Lifting.Runtime;
 /// <summary>Per-target call-site statistics gathered by <see cref="CallSiteScanner"/>.</summary>
 public sealed class CallSiteStats
 {
-    public int Sites, WriteBarrierShape, FollowedByInt3, FollowedByTrap, RcxSetJustBefore, RdxFromTypeInfo, RcxLeaUsage, RaxUsedAfter, FollowedByIndirectCallAtRax, RcxLeaStack, RcxFromTypeInfo, Xmm0SetBefore, Xmm1SetBefore, FollowedByRad2Deg, FollowedByInitFlagWrite, MemZeroShape, RcxFromStringLiteral, RcxFromIl2CppType, RdxFromIl2CppType;
+    public int Sites, WriteBarrierShape, FollowedByInt3, FollowedByTrap, RcxSetJustBefore, RdxFromTypeInfo, RcxLeaUsage, RaxUsedAfter, FollowedByIndirectCallAtRax, RcxLeaStack, RcxFromTypeInfo, Xmm0SetBefore, Xmm1SetBefore, FollowedByRad2Deg, FollowedByInitFlagWrite, MemZeroShape, RcxFromStringLiteral, RcxFromIl2CppType, RdxFromIl2CppType, RdxConst, ResultKlassUse, ResultByvalUse;
     public readonly ConcurrentDictionary<ulong, int> NextCalls = new();
     public void Inc(ref int field) => Interlocked.Increment(ref field);
 }
@@ -173,6 +173,10 @@ public static class CallSiteScanner
             if (a0Usage is { Kind: MetadataUsageKind.TypeInfo }) s.Inc(ref s.RcxFromTypeInfo);
             if (a0Usage is { Kind: MetadataUsageKind.StringLiteral }) s.Inc(ref s.RcxFromStringLiteral);
             if (a0Usage is { Kind: MetadataUsageKind.Il2CppType }) s.Inc(ref s.RcxFromIl2CppType);
+            if (a1 != Register.None && IsConstSetBefore(ins, i, a1)) s.Inc(ref s.RdxConst);
+            var klassUse = ResultUsedAsKlass(ins, i);
+            if (klassUse > 0) s.Inc(ref s.ResultKlassUse);
+            if (klassUse == 2) s.Inc(ref s.ResultByvalUse);
             if (i > 0 && ins[i - 1].Mnemonic == Mnemonic.Lea && ins[i - 1].Op0Register == a0 && ins[i - 1].MemoryBase == Register.RSP)
                 s.Inc(ref s.RcxLeaStack);
             var rcxUsage = false;
@@ -243,6 +247,58 @@ public static class CallSiteScanner
                 break;
             }
         }
+    }
+
+    /// <summary>True when <paramref name="reg"/> is set to a small constant shortly before the call
+    /// (<c>mov edx,1</c> / <c>xor edx,edx</c>), with no intervening write.</summary>
+    private static bool IsConstSetBefore(IReadOnlyList<Instruction> ins, int i, Register reg)
+    {
+        for (var k = i - 1; k >= Math.Max(0, i - 6); k--)
+        {
+            var x = ins[k];
+            if (x.FlowControl != FlowControl.Next) return false;
+            if (x.Op0Kind != OpKind.Register || x.Op0Register.GetFullRegister() != reg) continue;
+            return x.Mnemonic == Mnemonic.Mov && x.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32
+                || x.Mnemonic == Mnemonic.Xor && x.Op1Kind == OpKind.Register
+                    && x.Op1Register.GetFullRegister() == reg;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// True when the call result is consumed at a klass-descriptor offset shortly after the call:
+    /// <c>lea rcx,[rax+20h]</c> (byval_arg), <c>mov reg,[rax+0B8h]</c> (static_fields),
+    /// <c>mov reg,[rax+0C0h]</c> (rgctx_data), <c>mov reg,[rax+40h]</c> (element_class), or the
+    /// same through one register copy of the result. A reflection Type object result is
+    /// dereferenced as an object header / fields, never at these descriptor offsets, so this
+    /// separates class-from-type from type-object where argument shape alone cannot.
+    /// </summary>
+    /// <returns>0 = no klass-descriptor use, 1 = descriptor-field load, 2 = byval_arg lea.</returns>
+    private static int ResultUsedAsKlass(IReadOnlyList<Instruction> ins, int i)
+    {
+        var holders = new HashSet<Register> { Register.RAX };
+        for (var k = i + 1; k < Math.Min(ins.Count, i + 12); k++)
+        {
+            var x = ins[k];
+            if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall
+                or FlowControl.Return or FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch)
+                return 0;
+            if (x.Op1Kind == OpKind.Memory && x.MemoryIndex == Register.None
+                && holders.Contains(x.MemoryBase.GetFullRegister()))
+            {
+                var disp = (long)x.MemoryDisplacement64;
+                if (x.Mnemonic == Mnemonic.Lea && disp == 0x20) return 2;
+                if (x.Mnemonic == Mnemonic.Mov && disp is 0xB8 or 0x98 or 0xC0 or 0xA0 or 0x40) return 1;
+            }
+            if (x.Op0Kind == OpKind.Register && x.Mnemonic == Mnemonic.Mov
+                && x.Op1Kind == OpKind.Register && holders.Contains(x.Op1Register.GetFullRegister()))
+                holders.Add(x.Op0Register.GetFullRegister());
+            else if (x.Op0Kind == OpKind.Register && holders.Contains(x.Op0Register.GetFullRegister())
+                && x.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test))
+                holders.Remove(x.Op0Register.GetFullRegister());
+            if (holders.Count == 0) return 0;
+        }
+        return 0;
     }
 
     private static bool OverwritesRaxWithoutReading(in Instruction ins)

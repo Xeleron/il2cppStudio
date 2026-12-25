@@ -185,8 +185,22 @@ public static class CilFeatures
     public static int IntrinsicCount(IReadOnlyList<CilInstruction> ins) => IntrinsicCounts(ins).Values.Sum();
 
     /// <summary>
+    /// Typed gap body: <c>ldstr "gap: …"; call NativeIntrinsics.Stmt; &lt;typed default&gt;; ret</c>
+    /// (the placeholder for a body that was not reconstructed). The legacy
+    /// <c>ldnull; throw</c> shape is recognised separately by callers censusing old DLLs.
+    /// </summary>
+    public static bool IsGapBody(IReadOnlyList<CilInstruction> ins) =>
+        ins.Count >= 3
+        && ins[0].OpCode.Code == CilCode.Ldstr
+        && ins[0].Operand is string text
+        && text.StartsWith("gap:", StringComparison.Ordinal)
+        && IsIntrinsicCall(ins[1])
+        && ins[^1].OpCode.Code == CilCode.Ret;
+
+    /// <summary>
     /// Trivial fallback bodies that count as "not lifted" when they differ from the ground truth:
-    /// empty, bare <c>ret</c>, <c>ldnull; throw</c>, <c>throw new …</c> (with a literal/null argument),
+    /// typed gap bodies (<see cref="IsGapBody"/>), empty, bare <c>ret</c>, <c>ldnull; throw</c>,
+    /// <c>throw new …</c> (with a literal/null argument),
     /// <c>return default</c> shapes (<c>ldnull</c>/zero constant then <c>ret</c>, or an
     /// <c>initobj</c> default-struct temp), and a lone <c>throw</c>/<c>rethrow</c>. The caller must not
     /// apply this when the lifted body is token-identical to the ground truth: a genuinely trivial
@@ -194,6 +208,7 @@ public static class CilFeatures
     /// </summary>
     public static bool IsPlaceholderBody(IReadOnlyList<CilInstruction> ins)
     {
+        if (IsGapBody(ins)) return true;
         CilCode Code(int i) => ins[i].OpCode.Code;
         bool IsZeroConstant(int i) => Code(i) switch
         {

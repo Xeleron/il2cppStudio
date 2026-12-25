@@ -142,11 +142,24 @@ public static class HelperDiscoveryScorer
                 [$"string-literal-arg {s.RcxFromStringLiteral}/{s.Sites}", "result-used"]);
 
         // Runtime-type descriptor argument: reflection Type object vs class descriptor cannot be
-        // separated by call-site shape alone, so both score and the margin rule declines unless
-        // an anchor or body fact separates them. That decline is the honest answer.
-        if (s.Sites >= 2 && Ratio(s.RcxFromIl2CppType) >= 0.5 && Ratio(s.RaxUsedAfter) >= 0.8
-            && s.FollowedByInt3 == 0)
+        // separated by argument shape alone, so both score and the margin rule declines unless a
+        // discriminating signal separates them. That signal is result use at klass-descriptor
+        // offsets (byval_arg lea, static_fields/rgctx/element_class loads) together with a
+        // constant second argument (the initialise flag): a Type object result is consumed as
+        // a managed object, never at descriptor offsets, and the type-object helper takes no
+        // flag argument. All three obligations must agree at majority strength; any one
+        // missing keeps the ambiguous decline.
+        if (s.Sites >= 2 && s.FollowedByInt3 == 0
+            && (Ratio(s.RaxUsedAfter) >= 0.8 || Ratio(s.ResultKlassUse) >= 0.5)
+            && (Ratio(s.RcxFromIl2CppType) >= 0.5 || Ratio(s.ResultByvalUse) >= 0.5))
         {
+            var klassUse = Ratio(s.ResultKlassUse);
+            var constFlag = Ratio(s.RdxConst);
+            if (klassUse >= 0.5 && constFlag >= 0.5)
+                Add(RuntimeHelperKind.ClassFromType, 45 + 30 * klassUse + 15 * constFlag, true,
+                    [$"runtime-type-arg {s.RcxFromIl2CppType}/{s.Sites}",
+                     $"const-flag {s.RdxConst}/{s.Sites}",
+                     $"result-klass-use {s.ResultKlassUse}/{s.Sites}", $"result-byval-use {s.ResultByvalUse}/{s.Sites}"]);
             Add(RuntimeHelperKind.TypeObject, 30 + 35 * Ratio(s.RcxFromIl2CppType), false,
                 [$"runtime-type-arg {s.RcxFromIl2CppType}/{s.Sites}", "result-used"]);
             Add(RuntimeHelperKind.ClassFromType, 30 + 35 * Ratio(s.RcxFromIl2CppType), false,

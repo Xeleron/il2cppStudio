@@ -3282,6 +3282,7 @@ internal sealed class Arm64BlockTranslator
             ArrayElementExpr ae => ContainsReadOf(ae.Array, fieldExpr, excludeExact) || ContainsReadOf(ae.Index, fieldExpr, excludeExact),
             ArrayLengthExpr al => ContainsReadOf(al.Array, fieldExpr, excludeExact),
             StringLengthExpr sl => ContainsReadOf(sl.String, fieldExpr, excludeExact),
+            StringCharExpr sc => ContainsReadOf(sc.String, fieldExpr, excludeExact) || ContainsReadOf(sc.Index, fieldExpr, excludeExact),
             IndirectExpr ie => ContainsReadOf(ie.Pointer, fieldExpr, excludeExact),
             IndirectStructExpr ise => ContainsReadOf(ise.Address, fieldExpr, excludeExact),
             StructChunkExpr sc => ContainsReadOf(sc.Source, fieldExpr, excludeExact),
@@ -3325,6 +3326,7 @@ internal sealed class Arm64BlockTranslator
         ArrayElementExpr ae => ContainsLocal(ae.Array, local) || ContainsLocal(ae.Index, local),
         ArrayLengthExpr al => ContainsLocal(al.Array, local),
         StringLengthExpr sl => ContainsLocal(sl.String, local),
+        StringCharExpr sc => ContainsLocal(sc.String, local) || ContainsLocal(sc.Index, local),
         IndirectExpr ie => ContainsLocal(ie.Pointer, local),
         IndirectStructExpr ise => ContainsLocal(ise.Address, local),
         StructChunkExpr sc => ContainsLocal(sc.Source, local),
@@ -3415,6 +3417,12 @@ internal sealed class Arm64BlockTranslator
             {
                 var ns = fn(sl.String);
                 return ReferenceEquals(ns, sl.String) ? sl : new StringLengthExpr(ns);
+            }
+            case StringCharExpr sc:
+            {
+                var ns = fn(sc.String);
+                var ni = fn(sc.Index);
+                return ReferenceEquals(ns, sc.String) && ReferenceEquals(ni, sc.Index) ? sc : new StringCharExpr(ns, ni);
             }
             case IndirectExpr ie:
             {

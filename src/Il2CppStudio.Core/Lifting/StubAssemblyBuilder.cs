@@ -69,7 +69,7 @@ public sealed class StubAssemblyBuilder
     private readonly StubModule?[] _modules;
     private readonly Dictionary<(ModuleDefinition, int), ITypeDefOrRef> _typeRefCache = [];
     private readonly Dictionary<ITypeDefOrRef, int> _typeIndexByReference = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<(ModuleDefinition, int), AssemblyReference> _asmRefCache = [];
+    private readonly Dictionary<(ModuleDefinition, int), IResolutionScope> _asmRefCache = [];
     private readonly Lock _gate = new();
     private Dictionary<string, int>? _typeByFullName;
 
@@ -242,6 +242,7 @@ public sealed class StubAssemblyBuilder
         var corlib = MakeAssemblyRef(_corlibAsm, _corlibName);
         var module = new ModuleDefinition(ImageName(imageIndex), corlib);
         var assembly = new AssemblyDefinition(asmName, new Version(Math.Max(0, asmDef.Major), Math.Max(0, asmDef.Minor), Math.Max(0, asmDef.Build), Math.Max(0, asmDef.Revision)));
+        assembly.Modules.Add(module);
         // Unity's own assemblies carry this assembly-level attribute (byte-identical blob).
         var rsrType = new TypeReference(module, module.CorLibTypeFactory.CorLibScope,
             "System.Runtime.CompilerServices", "RefSafetyRulesAttribute");
@@ -256,7 +257,6 @@ public sealed class StubAssemblyBuilder
             assembly.PublicKey = EcmaPublicKey;
             assembly.HasPublicKey = true;
         }
-        assembly.Modules.Add(module);
         for (var r = 0; r < asmDef.ReferencedAssemblyCount; r++)
         {
             var ri = asmDef.ReferencedAssemblyStart + r;
@@ -288,8 +288,15 @@ public sealed class StubAssemblyBuilder
             else module.TopLevelTypes.Add(_typeDefs[t]!);
         }
 
+        // The corlib stub is its own corlib: once the type shells exist, scope its
+        // type factory to the module itself instead of a self assembly reference,
+        // or csc rejects it as a corlib (CS0518) and its types duplicate any
+        // other corlib identity (CS0433). See CorLibSelfScope.
+        if (asmName == _corlibName) CorLibSelfScope.Apply(module);
+
         // Pass 2: base types, interfaces, members.
         for (var t = start; t < end; t++) PopulateType(module, t, attrTargets);
+        if (asmName == _corlibName) EnsureCompilerBclMembers(module);
         // Accessibility is a declaration property of the stub itself: a public/protected member whose
         // signature names a private nested type would be CS0050/CS0052 after ILSpy prints it. Widen
         // here so the decompilation tree never has to recover it from printed C# type names.
@@ -321,6 +328,122 @@ public sealed class StubAssemblyBuilder
         AttachCustomAttributes(module, imageIndex, attrTargets);
         NormalizeOptionalParameters(module);
         return stub;
+    }
+
+    /// <summary>
+    /// IL2CPP metadata strips compiler-only BCL members that reconstructed code
+    /// still names: <c>MethodImplAttribute</c>/<c>MethodImplOptions</c> (printed
+    /// from custom-attribute blobs) and
+    /// <c>RuntimeHelpers.GetUninitializedObject</c> (emitted for allocations
+    /// whose constructor was inlined). Without them the exported reference set
+    /// cannot bind the exported sources (CS0246/CS0117), and a missing
+    /// well-known attribute type additionally suppresses unrelated binding
+    /// diagnostics in csc, hiding the true count. The exact BCL shapes are
+    /// restored on the corlib stub only when the model lacks them; a pristine
+    /// BCL reference that already defines them is untouched.
+    /// </summary>
+    internal static void EnsureCompilerBclMembers(ModuleDefinition module)
+    {
+        const string ns = "System.Runtime.CompilerServices";
+        TypeDefinition? Find(string name) => module.TopLevelTypes.FirstOrDefault(
+            t => t.Namespace == ns && t.Name == name);
+
+        var options = Find("MethodImplOptions");
+        if (options is null)
+        {
+            options = new TypeDefinition(ns, "MethodImplOptions",
+                TypeAttributes.Public | TypeAttributes.Sealed)
+            {
+                BaseType = module.CorLibTypeFactory.CorLibScope
+                    .CreateTypeReference("System", "Enum"),
+            };
+            options.Fields.Add(new FieldDefinition("value__",
+                FieldAttributes.Public | FieldAttributes.SpecialName,
+                new FieldSignature(module.CorLibTypeFactory.Int32)));
+            (string Name, int Value)[] values =
+            [
+                ("Unmanaged", 4), ("NoInlining", 8), ("ForwardRef", 16),
+                ("Synchronized", 32), ("NoOptimization", 64), ("PreserveSig", 128),
+                ("AggressiveInlining", 256), ("AggressiveOptimization", 512),
+                ("InternalCall", 4096),
+            ];
+            foreach (var (name, value) in values)
+            {
+                options.Fields.Add(new FieldDefinition(name,
+                    FieldAttributes.Public | FieldAttributes.Static
+                    | FieldAttributes.Literal | FieldAttributes.HasDefault,
+                    new FieldSignature(options.ToTypeSignature()))
+                { Constant = AsmResolver.DotNet.Constant.FromValue(value) });
+            }
+            module.TopLevelTypes.Add(options);
+        }
+
+        if (Find("MethodImplAttribute") is null)
+        {
+            var attribute = new TypeDefinition(ns, "MethodImplAttribute",
+                TypeAttributes.Public | TypeAttributes.Sealed)
+            {
+                BaseType = module.CorLibTypeFactory.CorLibScope
+                    .CreateTypeReference("System", "Attribute"),
+            };
+            var ctor = new MethodDefinition(".ctor",
+                MethodAttributes.Public | MethodAttributes.HideBySig
+                | MethodAttributes.SpecialName,
+                MethodSignature.CreateInstance(
+                    module.CorLibTypeFactory.Void, [options.ToTypeSignature()]));
+            SetPlaceholderBody(ctor);
+            attribute.Methods.Add(ctor);
+            var value = new MethodDefinition("get_Value",
+                MethodAttributes.Public | MethodAttributes.HideBySig
+                | MethodAttributes.SpecialName,
+                MethodSignature.CreateInstance(options.ToTypeSignature()));
+            SetPlaceholderBody(value);
+            attribute.Methods.Add(value);
+            var property = new PropertyDefinition("Value",
+                PropertyAttributes.None,
+                PropertySignature.CreateInstance(options.ToTypeSignature(), []));
+            property.Semantics.Add(new MethodSemantics(value, MethodSemanticsAttributes.Getter));
+            attribute.Properties.Add(property);
+            module.TopLevelTypes.Add(attribute);
+        }
+
+        var helpers = Find("RuntimeHelpers");
+        if (helpers is null)
+        {
+            helpers = new TypeDefinition(ns, "RuntimeHelpers",
+                TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed)
+            {
+                BaseType = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Object"),
+            };
+            module.TopLevelTypes.Add(helpers);
+        }
+        // Stripped BCL constants named by reconstructed sources (Math.PI).
+        var math = module.TopLevelTypes.FirstOrDefault(
+            t => t.Namespace == "System" && t.Name == "Math");
+        if (math is not null)
+        {
+            foreach (var (name, value) in new[] { ("PI", Math.PI), ("E", Math.E) })
+            {
+                if (math.Fields.Any(f => f.Name == name)) continue;
+                math.Fields.Add(new FieldDefinition(name,
+                    FieldAttributes.Public | FieldAttributes.Static
+                    | FieldAttributes.Literal | FieldAttributes.HasDefault,
+                    new FieldSignature(module.CorLibTypeFactory.Double))
+                { Constant = AsmResolver.DotNet.Constant.FromValue(value) });
+            }
+        }
+
+        if (!helpers.Methods.Any(m => m.Name == "GetUninitializedObject"))
+        {
+            var typeRef = module.CorLibTypeFactory.CorLibScope
+                .CreateTypeReference("System", "Type");
+            var method = new MethodDefinition("GetUninitializedObject",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                MethodSignature.CreateStatic(
+                    module.CorLibTypeFactory.Object, [typeRef.ToTypeSignature(false)]));
+            SetPlaceholderBody(method);
+            helpers.Methods.Add(method);
+        }
     }
 
     /// <summary>
@@ -936,13 +1059,94 @@ public sealed class StubAssemblyBuilder
         })
         | (import.ExactSpelling ? ImplementationMapAttributes.NoMangle : 0);
 
-    /// <summary>Default body for methods that have not been lifted (or have no native code): <c>throw null;</c>.</summary>
+    /// <summary>Marker text carried by every typed gap body (see <see cref="SetPlaceholderBody"/>).</summary>
+    public const string GapMarkerText = "gap: body not reconstructed";
+
+    /// <summary>
+    /// Typed gap body for methods that have not been lifted (or have no native code):
+    /// <c>NativeIntrinsics.Stmt("gap: body not reconstructed"); return default;</c>
+    /// with the default spelled for the method's exact return type. This replaces the
+    /// old <c>ldnull; throw</c> placeholder: a gap is visible, counted residue with a
+    /// reason, not fabricated control flow — nothing here claims the original threw,
+    /// and the DLL/C# views agree on the marker. The intrinsic marker definitions
+    /// themselves get a bare typed default (they are the marker, not a gap).
+    /// </summary>
     public static void SetPlaceholderBody(MethodDefinition method)
     {
         var body = new CilMethodBody();
-        body.Instructions.Add(CilOpCodes.Ldnull);
-        body.Instructions.Add(CilOpCodes.Throw);
+        var module = method.DeclaringType?.DeclaringModule;
+        var isMarkerDefinition = method.DeclaringType?.FullName == "Il2CppStudio.Native.NativeIntrinsics";
+        if (!isMarkerDefinition && module is not null
+            && module.TopLevelTypes.FirstOrDefault(t =>
+                t.FullName == "Il2CppStudio.Native.NativeIntrinsics") is { } intrinsics
+            && intrinsics.Methods.FirstOrDefault(m => m.Name == "Stmt") is { } stmt)
+        {
+            body.Instructions.Add(CilOpCodes.Ldstr, GapMarkerText);
+            body.Instructions.Add(CilOpCodes.Call, stmt);
+        }
+        AddTypedDefaultReturn(body, method, module);
+        body.Instructions.Add(CilOpCodes.Ret);
         method.CilMethodBody = body;
+    }
+
+    private static void AddTypedDefaultReturn(CilMethodBody body, MethodDefinition method, ModuleDefinition? module)
+    {
+        var returnType = method.Signature?.ReturnType;
+        if (returnType is null) return;
+        switch (returnType.ElementType)
+        {
+            case ElementType.Void:
+                return;
+            case ElementType.Boolean or ElementType.Char
+                or ElementType.I1 or ElementType.U1 or ElementType.I2 or ElementType.U2
+                or ElementType.I4 or ElementType.U4:
+                body.Instructions.Add(CilOpCodes.Ldc_I4_0);
+                return;
+            case ElementType.I8 or ElementType.U8:
+                body.Instructions.Add(CilOpCodes.Ldc_I8, 0L);
+                return;
+            case ElementType.R4:
+                body.Instructions.Add(CilOpCodes.Ldc_R4, 0f);
+                return;
+            case ElementType.R8:
+                body.Instructions.Add(CilOpCodes.Ldc_R8, 0d);
+                return;
+            case ElementType.String or ElementType.Class or ElementType.Object
+                or ElementType.SzArray or ElementType.Array:
+                body.Instructions.Add(CilOpCodes.Ldnull);
+                return;
+            case ElementType.Ptr or ElementType.FnPtr or ElementType.I or ElementType.U:
+                body.Instructions.Add(CilOpCodes.Ldc_I4_0);
+                body.Instructions.Add(CilOpCodes.Conv_I);
+                return;
+            case ElementType.ByRef when returnType is ByReferenceTypeSignature byRef:
+                // ref T default: the existing AsRef marker hands over a managed
+                // reference; without the marker type, ldnull is the honest residue.
+                // The AsRef definition itself must not call itself.
+                if (method.DeclaringType?.FullName != "Il2CppStudio.Native.NativeIntrinsics"
+                    && module?.TopLevelTypes.FirstOrDefault(t =>
+                        t.FullName == "Il2CppStudio.Native.NativeIntrinsics") is { } intrinsics
+                    && intrinsics.Methods.FirstOrDefault(m => m.Name == "AsRef") is { } asRef)
+                {
+                    body.Instructions.Add(CilOpCodes.Ldnull);
+                    body.Instructions.Add(CilOpCodes.Call,
+                        new MethodSpecification(asRef, new GenericInstanceMethodSignature([byRef.BaseType])));
+                }
+                else
+                {
+                    body.Instructions.Add(CilOpCodes.Ldnull);
+                }
+                return;
+            default:
+                // Value types, generic parameters/instantiations, typed references:
+                // default(T) via an initobj temp of the exact return type.
+                var local = new CilLocalVariable(returnType);
+                body.LocalVariables.Add(local);
+                body.Instructions.Add(CilOpCodes.Ldloca, local);
+                body.Instructions.Add(CilOpCodes.Initobj, Expr.TypeToken(returnType));
+                body.Instructions.Add(CilOpCodes.Ldloc, local);
+                return;
+        }
     }
 
     private void AddGenericParameters(ModuleDefinition module, IList<GenericParameter> target, int containerIndex, bool skipConstraints = false)
@@ -1350,12 +1554,15 @@ public sealed class StubAssemblyBuilder
         var f = module.CorLibTypeFactory;
         var type = new TypeDefinition("Il2CppStudio.Native", "NativeIntrinsics",
             TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.Class | TypeAttributes.BeforeFieldInit, f.Object.Type);
+        module.TopLevelTypes.Add(type);
         MethodDefinition Make(string name, TypeSignature ret, params TypeSignature[] ps)
         {
             var m = new MethodDefinition(name, MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig, MethodSignature.CreateStatic(ret, ps));
             for (var i = 0; i < ps.Length; i++) m.ParameterDefinitions.Add(new ParameterDefinition((ushort)(i + 1), i == 0 ? "native" : $"arg{i}", 0));
-            SetPlaceholderBody(m);
             type.Methods.Add(m);
+            // After adding: placeholder logic must see the declaring type/module
+            // to recognise marker definitions and give them a bare typed default.
+            SetPlaceholderBody(m);
             return m;
         }
         var asm = Make("Asm", f.Int64, f.String);
@@ -1367,17 +1574,16 @@ public sealed class StubAssemblyBuilder
         // anti-constraint, or every such use is CS9244 (same precedent as Unsafe.As).
         reinterpret.GenericParameters.Add(new GenericParameter("T") { HasAllowByRefLike = true });
         reinterpret.ParameterDefinitions.Add(new ParameterDefinition(1, "value", 0));
-        SetPlaceholderBody(reinterpret);
         type.Methods.Add(reinterpret);
+        SetPlaceholderBody(reinterpret);
         // ref T AsRef<T>(object): the same reinterpretation, but handed over as a managed reference. A reference type
         // argument is not expressible in C#, so a byref reinterpretation is emitted through this helper instead.
         var asRef = new MethodDefinition("AsRef", MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
             MethodSignature.CreateStatic(new ByReferenceTypeSignature(new GenericParameterSignature(GenericParameterType.Method, 0)), 1, [f.Object]));
         asRef.GenericParameters.Add(new GenericParameter("T") { HasAllowByRefLike = true });
         asRef.ParameterDefinitions.Add(new ParameterDefinition(1, "value", 0));
-        SetPlaceholderBody(asRef);
         type.Methods.Add(asRef);
-        module.TopLevelTypes.Add(type);
+        SetPlaceholderBody(asRef);
         return new NativeIntrinsics { Type = type, Asm = asm, Stmt = stmt, CallNative = call, Reinterpret = reinterpret, AsRef = asRef };
     }
 
@@ -1585,9 +1791,9 @@ public sealed class StubAssemblyBuilder
         }
     }
 
-    private AssemblyReference? AssemblyRefFor(ModuleDefinition ctx, int imageIndex)
+    private IResolutionScope? AssemblyRefFor(ModuleDefinition ctx, int imageIndex)
     {
-        if (_asmRefCache.TryGetValue((ctx, imageIndex), out var r)) return r;
+        if (_asmRefCache.TryGetValue((ctx, imageIndex), out var cachedScope)) return cachedScope;
         // A stripped assembly (types survive in metadata, assembly record does not)
         // cannot scope a reference: FirstOrDefault would yield the default record
         // with an empty name, poisoning the module with a nameless reference that
@@ -1598,10 +1804,19 @@ public sealed class StubAssemblyBuilder
         if (asm is null) return null;
         var name = _md.GetString(asm.Value.NameIndex);
         if (name.Length == 0) return null;
-        r = name == _corlibName && ctx.CorLibTypeFactory.CorLibScope is AssemblyReference corlib
+        // A module never references itself: types in the corlib stub scope to the
+        // module (see CorLibSelfScope), not to a self assembly reference.
+        if (ctx.Assembly?.Name?.Value is { } ctxName
+            && ctxName.Equals(name, StringComparison.OrdinalIgnoreCase))
+        {
+            _asmRefCache[(ctx, imageIndex)] = ctx;
+            return ctx;
+        }
+        IResolutionScope r = name == _corlibName && ctx.CorLibTypeFactory.CorLibScope is AssemblyReference corlib
             ? corlib
             : ctx.AssemblyReferences.FirstOrDefault(a => a.Name == name) ?? MakeAssemblyRef(asm.Value, name);
-        if (!ctx.AssemblyReferences.Contains(r)) ctx.AssemblyReferences.Add(r);
+        if (r is AssemblyReference asmRef && !ctx.AssemblyReferences.Contains(asmRef))
+            ctx.AssemblyReferences.Add(asmRef);
         _asmRefCache[(ctx, imageIndex)] = r;
         return r;
     }

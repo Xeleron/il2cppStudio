@@ -101,6 +101,37 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private RuntimeLogFilter _selectedLogFilter = RuntimeLogFilter.All;
     [ObservableProperty] private bool _captureFirstChanceExceptions;
 
+    /// <summary>
+    /// Features the GUI does not implement, each with the exact CLI command that performs it
+    /// (current game folder substituted when one is loaded). Shown in the UI instead of a
+    /// dead end; see <see cref="CliCommandCatalog"/>.
+    /// </summary>
+    public IReadOnlyList<string> CliOnlyFeatureCommands =>
+        CliCommandCatalog.MissingFromGui.Select(e =>
+            $"{e.Title}: {CliCommandCatalog.Format(e, CliPlaceholders())}").ToList();
+
+    private Dictionary<string, string> CliPlaceholders() => new()
+    {
+        ["game"] = _ws?.Files.Root ?? "<game-folder>",
+        ["out"] = "<output-dir>",
+        ["export"] = "<export-dir>",
+        ["census"] = "<export-dir>/census.json",
+        ["assembly"] = "<assembly>",
+        ["type"] = ContextTarget?.Text ?? "<type>",
+        ["method"] = "<method>",
+    };
+
+    /// <summary>Shows the exact CLI command for a feature the GUI does not implement.</summary>
+    [RelayCommand]
+    private void ShowCliCommand(string featureId)
+    {
+        var entry = CliCommandCatalog.Find(featureId);
+        if (entry is null) return;
+        var command = CliCommandCatalog.Format(entry, CliPlaceholders());
+        Status = $"{entry.Title} is not in the GUI yet. Run: {command}";
+        InspectionText = $"{entry.Title}\n\nExact CLI command:\n{command}\n";
+    }
+
     private TreeNodeViewModel? ContextTarget => ContextNode ?? SelectedNode;
     public bool ContextHasMenu => ContextTarget?.HasMenu ?? false;
     public bool ContextHasCode => ContextTarget?.HasCode ?? false;

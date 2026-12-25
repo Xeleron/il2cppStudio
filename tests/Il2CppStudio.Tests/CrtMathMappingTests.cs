@@ -126,6 +126,33 @@ public sealed class CrtMathMappingTests
     }
 
     [Fact]
+    public void Sqrtf_StaysSinglePrecision()
+    {
+        using var h = new X86MathHarness();
+        h.Regs.Set(Register.XMM0, new FloatExpr(2.0f, true));
+        var expr = CrtMath.Build("sqrtf", h.Regs, h.Module.CorLibTypeFactory);
+        Assert.NotNull(expr);
+        // Single precision: the result is a float, not a double.
+        Assert.Equal(MathF.Sqrt(2.0f), Assert.IsType<float>(SyntheticIl.Evaluate(expr)));
+    }
+
+    [Theory]
+    [InlineData("_allshr", CilCode.Shr)]
+    [InlineData("_aullshr", CilCode.Shr_Un)]
+    public void Win32Shift64_ArithmeticVsLogical(string name, CilCode expectedShift)
+    {
+        using var h = new X86MathHarness();
+        // EDX:EAX = -16 (0xFFFF_FFFF_FFFF_FFF0), shift right by 4.
+        h.Regs.Set(Register.EAX, new ConstExpr(unchecked((int)0xFFFF_FFF0), ValueKind.I4));
+        h.Regs.Set(Register.EDX, new ConstExpr(-1, ValueKind.I4));
+        h.Regs.Set(Register.ECX, new ConstExpr(4, ValueKind.I4));
+        Assert.True(CrtMath.TryEmitWin32Shift64(name, h.Ctx, h.Regs, h.Module.CorLibTypeFactory));
+        // The 64-bit shift itself: arithmetic (sign-extending) for _allshr,
+        // logical for _aullshr. (The later RDX split always uses Shr_Un.)
+        Assert.Contains(h.Body.Instructions, i => i.OpCode.Code == expectedShift);
+    }
+
+    [Fact]
     public void ModF_UnresolvableOutPointer_DeclinesWithoutEmitting()
     {
         using var h = new X86MathHarness();

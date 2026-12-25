@@ -85,6 +85,13 @@ public static partial class EnvironmentDetector
             }
         }
 
+        if (version is null && binaryPath is not null && File.Exists(binaryPath)
+            && ReadVersionFromBinaryFile(binaryPath, MetadataMajor(model)) is { } binaryVersion)
+        {
+            version = binaryVersion;
+            source = "native binary version strings (majority agreement)";
+        }
+
         if (version is not null)
             sink.Info(DiagnosticCategory.Fingerprint, DiagnosticCodes.UnityVersionDetected, $"Unity {version} (from {source}).", new() { File = gameRoot });
         else
@@ -128,7 +135,7 @@ public static partial class EnvironmentDetector
             PlayerLogPath = playerLog,
             ScriptingBackend = backend,
             ScriptingAssemblies = scripting,
-            MetadataVersion = model?.Statistics.Version,
+            MetadataVersion = DisplayMetadataVersion(model?.Statistics.Version, version),
             ApiCompatibility = model is null ? null : EstimateApiCompatibility(model, sink),
             StrippingLevel = model is null ? null : EstimateStripping(model, sink),
         };
@@ -160,6 +167,94 @@ public static partial class EnvironmentDetector
             ascii[i] = slice[i] is >= 0x20 and < 0x7F ? slice[i] : (byte)' ';
         var m = UnityVersionRegex().Match(Encoding.ASCII.GetString(ascii));
         return m.Success ? m.Groups["v"].Value : null;
+    }
+
+    private static int? MetadataMajor(MetadataModel? model) =>
+        model is not null && int.TryParse(model.Statistics.Version.Split('.')[0], out var major) ? major : null;
+
+    /// <summary>
+    /// The metadata header stores only the major version. Unity 6000.x writes the
+    /// 31.1 layout while 2022.2+ writes 31.0, so with a proven Unity 6000.x version
+    /// the minor is reported as inferred, never as a header fact.
+    /// </summary>
+    public static string? DisplayMetadataVersion(string? metadataVersion, string? unityVersion)
+    {
+        if (metadataVersion == "31" && unityVersion is not null
+            && int.TryParse(unityVersion.Split('.')[0], out var unityMajor) && unityMajor >= 6000)
+            return "31.1 (inferred from Unity version; header stores 31)";
+        return metadataVersion;
+    }
+
+    /// <summary>Metadata major a Unity major writes, or null when the table has no entry.</summary>
+    public static int? ExpectedMetadataMajor(int unityMajor) => unityMajor switch
+    {
+        >= 6000 => 31,
+        2022 or 2023 => 31,
+        2021 => 29,
+        2020 => 27,
+        2019 or 2018 => 24,
+        _ => null,
+    };
+
+    /// <summary>
+    /// Exact Unity version from version strings embedded in the native binary.
+    /// The runtime embeds its version repeatedly; a single stray match (game data,
+    /// a bundled library) proves nothing, so the winner needs at least three
+    /// occurrences, at least three quarters of all candidates, and compatibility
+    /// with the metadata major when known. Anything else declines to unknown.
+    /// </summary>
+    public static string? ReadVersionFromBinaryBytes(ReadOnlySpan<byte> data, int? metadataMajor = null)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        CountVersionCandidates(data, counts);
+        return MajorityVersion(counts, metadataMajor);
+    }
+
+    public static string? ReadVersionFromBinaryFile(string path, int? metadataMajor = null)
+    {
+        try
+        {
+            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var buffer = new byte[4 * 1024 * 1024 + 64];
+            var carry = 0;
+            int read;
+            while ((read = fs.Read(buffer, carry, buffer.Length - carry)) > 0)
+            {
+                var total = carry + read;
+                CountVersionCandidates(buffer.AsSpan(0, total), counts);
+                carry = Math.Min(64, total);
+                buffer.AsSpan(total - carry, carry).CopyTo(buffer);
+            }
+            return MajorityVersion(counts, metadataMajor);
+        }
+        catch { return null; }
+    }
+
+    private static void CountVersionCandidates(ReadOnlySpan<byte> data, Dictionary<string, int> counts)
+    {
+        var ascii = new byte[data.Length];
+        for (var i = 0; i < data.Length; i++)
+            ascii[i] = data[i] is >= 0x20 and < 0x7F ? data[i] : (byte)' ';
+        foreach (Match m in UnityVersionRegex().Matches(Encoding.ASCII.GetString(ascii)))
+        {
+            var candidate = m.Groups["v"].Value;
+            counts[candidate] = counts.GetValueOrDefault(candidate) + 1;
+        }
+    }
+
+    private static string? MajorityVersion(Dictionary<string, int> counts, int? metadataMajor)
+    {
+        if (counts.Count == 0) return null;
+        var total = counts.Values.Sum();
+        var (winner, winnerCount) = counts.MaxBy(kv => kv.Value);
+        if (winnerCount < 3 || winnerCount * 4 < total * 3) return null;
+        if (counts.Count(kv => kv.Value == winnerCount) > 1) return null;
+        if (metadataMajor is { } major
+            && int.TryParse(winner.Split('.')[0], out var unityMajor)
+            && ExpectedMetadataMajor(unityMajor) is { } expected && expected != major)
+            return null;
+        return winner;
     }
 
     private static string? TryReadUnityFsRevision(ReadOnlySpan<byte> buf)

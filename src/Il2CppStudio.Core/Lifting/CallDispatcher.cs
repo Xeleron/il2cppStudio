@@ -451,7 +451,8 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
 
     /// <summary>Emits the call. Returns true when the call never returns (throw), terminating the block.</summary>
     public bool Handle(EmitContext ctx, in Instruction ins, Func<Register, long, Expr?> memoryBase, bool resultNullTested = false,
-        bool? returnValueUsed = null, ValueKind? expectedReturnKind = null, ValueKind? tailFloatKind = null)
+        bool? returnValueUsed = null, ValueKind? expectedReturnKind = null, ValueKind? tailFloatKind = null,
+        bool stelemProven = false)
     {
         if (ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32 or OpKind.NearBranch16)
         {
@@ -498,7 +499,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                     receiverType: emitter.ReceiverType(), stubs: emitter.Stubs, module: emitter.Module,
                     context: icfCtx);
                 if (s is null)
-                    return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call);
+                    return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call, stelemProven);
                 if (ArgumentLocations.Abi == NativeAbi.Win64 && candidates.Count > 1
                     && regs.Get(Register.RCX) is StackAddrPlaceholder buffer && regs.Get(Register.RDX) is ConstExpr { Value: 0 }
                     && MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
@@ -514,11 +515,11 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                     }
                     // This address aliases several members and the proposed instance argument is zero.
                     // Keep the call opaque when the static field proof fails.
-                    return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call);
+                    return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call, stelemProven);
                 }
                 if (emitter.Emit(ctx, s.MethodIndex, s.MethodSpecIndex, null)) return false;
             }
-            return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call);
+            return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call, stelemProven);
         }
 
         if (ins.FlowControl == FlowControl.IndirectCall
@@ -564,7 +565,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             }
             else Report(DiagnosticCodes.UnresolvedVTableCall, $"Indirect call through [{ins.MemoryBase}+0x{ins.MemoryDisplacement64:X}] (interface/delegate dispatch).", ins.IP);
         }
-        else if (ins.Op0Kind == OpKind.Register && regs.Get(ins.Op0Register) is MarkerExpr { Marker: MarkerKind.VTableEntry, Base: { } regObj } vt)
+        else if (ins.Op0Kind == OpKind.Register && regs.ProvenanceMarker(regs.Get(ins.Op0Register)) is MarkerExpr { Marker: MarkerKind.VTableEntry, Base: { } regObj } vt)
         {
             if (vt.Usage is { Kind: Registration.MetadataUsageKind.MethodDef } iu)
             {
@@ -585,7 +586,14 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         {
             Report(DiagnosticCodes.UnresolvedCall, $"Call through import/function pointer at RVA 0x{ins.IPRelativeMemoryAddress - sym.Registration.Reader.ImageBase:X}.", ins.IP);
         }
-        else Report(DiagnosticCodes.UnresolvedVTableCall, $"Indirect call through register {ins.Op0Register}.", ins.IP);
+        else
+        {
+            var targetExpr = regs.Get(ins.Op0Register);
+            var prov = targetExpr is LocalExpr tl ? regs.GetLocalProvenance(tl.Local).Kind.ToString() : "-";
+            var origin = targetExpr is LocalExpr lo ? regs.GetSpillOrigin(lo.Local)?.GetType().Name ?? "none" : "-";
+            Diagnostics.ShapeCounters.Hit($"dispatch-decline:register:expr={targetExpr.GetType().Name}/{targetExpr.Kind}:provenance={prov}:origin={origin}");
+            Report(DiagnosticCodes.UnresolvedVTableCall, $"Indirect call through register {ins.Op0Register}.", ins.IP);
+        }
 
         EmitNative(ctx, $"indirect@{ins.IP - sym.Registration.Reader.ImageBase:X}", tailFloatKind);
         return false;
@@ -662,8 +670,100 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         return impl != target && sym.Map.SymbolAt(impl) is not null ? impl : target;
     }
 
-    private bool HandleUnknown(EmitContext ctx, ulong target, ulong ip, bool resultNullTested, ValueKind? tailFloatKind, bool isCall)
+    /// <summary>
+    /// Shape proof for fusing a delegate constructor call whose body is ICF-folded across
+    /// many delegate types: the pending allocation supplies the exact delegate type, so
+    /// candidate ambiguity at the address does not matter when every candidate is a
+    /// delegate constructor. Obligations: unmaterialized delegate allocation in arg0,
+    /// a proven reference receiver (or null for a static target method) in arg1, a
+    /// MethodDef marker identifying the target method in arg2, and the zero fourth
+    /// argument the generated delegate-ctor call always passes. Signature agreement
+    /// between the delegate Invoke and the target method is checked by the caller.
+    /// </summary>
+    internal static bool DelegateCtorShapeProven(Expr? pending, Expr? receiver, Expr? method,
+        Expr? fourth, bool candidatesAllDelegateCtors, bool methodIsStatic) =>
+        candidatesAllDelegateCtors
+        && pending is NewObjExpr { IsMaterialized: false, Definition.BaseType.FullName: "System.MulticastDelegate" }
+        && method is MarkerExpr { Marker: MarkerKind.MethodInfo, Usage.Kind: Registration.MetadataUsageKind.MethodDef }
+        && fourth is ConstExpr { Value: 0 }
+        && (methodIsStatic
+            ? receiver is ConstExpr { Value: 0 }
+            : receiver is (ArgExpr or LocalExpr or FieldExpr or StaticFieldExpr)
+                && receiver.Kind == ValueKind.Ref);
+
+    private bool TryEmitDelegateCtorFusion(EmitContext ctx, ulong target)
     {
+        if (ArgumentLocations.Abi != NativeAbi.Win64) return false;
+        var candidates = sym.Map.CandidatesAt(target);
+        if (candidates.Count == 0
+            || !candidates.All(c => CallEmitter.IsDelegateConstructor(emitter.Stubs.GetMethodDef(c.MethodIndex))))
+            return false;
+        var pending = ArgumentLocations.ReadHelperArg(regs, 0);
+        var receiver = ArgumentLocations.ReadHelperArg(regs, 1);
+        var methodArg = ArgumentLocations.ReadHelperArg(regs, 2);
+        var fourth = ArgumentLocations.ReadHelperArg(regs, 3);
+        if (methodArg is not MarkerExpr { Usage: { Kind: Registration.MetadataUsageKind.MethodDef } usage }
+            || (uint)usage.Index >= (uint)sym.Metadata.Methods.Length)
+            return false;
+        var methodIndex = usage.Index;
+        var methodDef = sym.Metadata.Methods[methodIndex];
+        var isStatic = (methodDef.Flags & 0x10) != 0;
+        if (!DelegateCtorShapeProven(pending, receiver, methodArg, fourth, true, isStatic)
+            || pending is not NewObjExpr allocation
+            || methodDef.GenericContainerIndex >= 0
+            || emitter.Stubs.GetMethodDef(methodIndex) is not { GenericParameters.Count: 0 } targetDef
+            || emitter.Stubs.MethodRefFor(emitter.Module, methodIndex) is not { } methodRef
+            || allocation.Definition?.Methods.FirstOrDefault(CallEmitter.IsDelegateConstructor)
+                is not { Signature: { } ctorSignature })
+            return false;
+        if (!isStatic)
+        {
+            var actual = emitter.Mem.TypeDefOf(receiver.Type);
+            if (actual != methodDef.DeclaringType
+                && !emitter.Mem.IsStrictDerivedFrom(actual, methodDef.DeclaringType))
+                return false;
+        }
+        var invokeMethod = DelegateInvokeMethod(allocation.Type);
+        if (invokeMethod < 0) return false;
+        var invoke = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
+            invokeMethod, -1, classArgsOverride: (allocation.Type as GenericInstanceTypeSignature)?.TypeArguments.ToArray());
+        var targetShape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
+            methodIndex, -1);
+        var comparer = SignatureComparer.Default;
+        if (!comparer.Equals(invoke.ReturnType, targetShape.ReturnType)
+            || !invoke.Parameters.SequenceEqual(targetShape.Parameters, comparer)
+            || ContainsGenericParameter(targetShape.ReturnType)
+            || targetShape.Parameters.Any(ContainsGenericParameter))
+            return false;
+
+        if (isStatic)
+        {
+            ctx.IL.Add(CilOpCodes.Ldnull);
+            ctx.IL.Add(CilOpCodes.Ldftn, methodRef);
+        }
+        else if (targetDef.IsVirtual)
+        {
+            receiver.Emit(ctx);
+            ctx.IL.Add(CilOpCodes.Dup);
+            ctx.IL.Add(CilOpCodes.Ldvirtftn, methodRef);
+        }
+        else
+        {
+            receiver.Emit(ctx);
+            ctx.IL.Add(CilOpCodes.Ldftn, methodRef);
+        }
+        ctx.IL.Add(CilOpCodes.Newobj, new MemberReference(allocation.Type.ToTypeDefOrRef(), ".ctor", ctorSignature));
+        regs.ClobberVolatiles(CallEmitter.Volatile);
+        var local = regs.NewLocal(allocation.Type);
+        ctx.IL.Add(CilOpCodes.Stloc, local);
+        regs.ReplaceAll(allocation, new LocalExpr(local));
+        Elided++;
+        return true;
+    }
+
+    private bool HandleUnknown(EmitContext ctx, ulong target, ulong ip, bool resultNullTested, ValueKind? tailFloatKind, bool isCall, bool stelemProven = false)
+    {
+        if (isCall && TryEmitDelegateCtorFusion(ctx, target)) return false;
         if (helperMap?.InterfaceTailArity(target) is >= 0 and var arity
             && (arity < 2 || isCall && (!IsIteratorMoveNext || arity == 2)) && TryEmitInterfaceTailCall(ctx, arity))
             return false;
@@ -738,7 +838,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                 }
             }
         }
-        switch (helpers?.Emit(ctx, target, resultNullTested))
+        switch (helpers?.Emit(ctx, target, resultNullTested, stelemProven))
         {
             case Runtime.HelperOutcome.Handled: Elided++; BoilerplateCallSites.Add(ip); return false;
             case Runtime.HelperOutcome.Terminated: return true;

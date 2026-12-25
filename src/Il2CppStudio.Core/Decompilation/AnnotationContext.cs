@@ -10,7 +10,7 @@ public sealed class AnnotationContext
     public required Func<MethodModel, (ulong Rva, long FileOffset)> MethodLocation { get; init; }
     /// <summary>(declaring type, field ordinal) → native field offset, or -1.</summary>
     public required Func<TypeModel, int, int> FieldOffset { get; init; }
-    /// <summary>Why a method body is a <c>throw null</c> stub (null when it was lifted).</summary>
+    /// <summary>Why a method body is a typed-gap stub (null when it was lifted).</summary>
     public required Func<MethodModel, string?> FallbackReason { get; init; }
     public bool ShowTokens { get; set; } = true;
     /// <summary>Stable SHA-256 fingerprint of the workspace binary and metadata for on-disk decompilation caching.</summary>

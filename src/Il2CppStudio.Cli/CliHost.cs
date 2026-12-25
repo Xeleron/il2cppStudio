@@ -92,8 +92,17 @@ internal static class CliHost
     }
 
     public static Il2CppWorkspace Load(string path, DiagnosticCollector sink, bool substituteBcl, string? bclDir = null, string? switchKeysetPath = null, string? ps4Passcode = null, bool useBuildBackup = true, string? metadataXorKey = null, bool relaxInlinedAccess = false,
-        bool isMemoryDump = false, ulong? imageBaseOverride = null, CpuArchitecture archOverride = CpuArchitecture.Unknown, ulong? codeRegVa = null, ulong? metaRegVa = null)
+        bool isMemoryDump = false, ulong? imageBaseOverride = null, CpuArchitecture archOverride = CpuArchitecture.Unknown, ulong? codeRegVa = null, ulong? metaRegVa = null,
+        string? signaturesPath = null, bool signaturesClosest = false)
     {
+        Core.Lifting.Runtime.HelperSignatureLibrary? signatures = null;
+        if (signaturesPath is { Length: > 0 })
+        {
+            signatures = Core.Lifting.Runtime.HelperSignatureLibrary.Parse(File.ReadAllText(signaturesPath))
+                ?? throw new InvalidOperationException(
+                    $"'{signaturesPath}' is not an il2cppstudio-helper-signatures v1 library; " +
+                    "generate one with generate-signatures from a binary you own.");
+        }
         var ws = Il2CppWorkspace.Load(path, sink, new WorkspaceOptions
         {
             SubstituteBcl = substituteBcl,
@@ -108,7 +117,11 @@ internal static class CliHost
             ArchitectureOverride = archOverride,
             CodeRegistrationVa = codeRegVa,
             MetadataRegistrationVa = metaRegVa,
+            HelperSignatures = signatures,
+            HelperSignaturesClosestFallback = signaturesClosest,
         });
+        if (ws.SignatureLibraryStatus is { } sigStatus)
+            Console.Error.WriteLine(sigStatus.Describe());
         Console.Error.WriteLine(ws.ModeLabel);
         return ws;
     }

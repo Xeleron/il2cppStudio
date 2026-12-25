@@ -34,9 +34,14 @@ internal static class JoinPhiHelpers
         if (vals.Any(v => v.Kind == ValueKind.Ref)
             && vals.All(v => v.Kind == ValueKind.Ref || v is ConstExpr { Value: 0 }))
         {
-            var specificRef = vals.Select(v => v.Type)
-                .FirstOrDefault(t => t is not null && Expr.KindOf(t) == ValueKind.Ref && t.FullName != "System.Object");
-            return specificRef ?? vals.Select(v => v.Type).FirstOrDefault(t => t is not null && Expr.KindOf(t) == ValueKind.Ref) ?? corlib.Object;
+            var refTypes = vals.Select(v => v.Type)
+                .Where(t => t is not null && Expr.KindOf(t) == ValueKind.Ref)
+                .Cast<TypeSignature>()
+                .Distinct(SignatureComparer.Default)
+                .ToList();
+            // One agreed type (null arms aside) keeps it; differing arm types
+            // unify only at object, never at a sibling arm's type.
+            return refTypes.Count == 1 ? refTypes[0] : corlib.Object;
         }
 
         if (vals.Any(v => v.Kind == ValueKind.R4)

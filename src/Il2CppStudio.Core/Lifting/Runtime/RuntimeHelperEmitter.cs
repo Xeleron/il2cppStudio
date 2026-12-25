@@ -19,7 +19,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
 {
     public int Handled { get; private set; }
 
-    public HelperOutcome Emit(EmitContext ctx, ulong target, bool resultNullTested)
+    public HelperOutcome Emit(EmitContext ctx, ulong target, bool resultNullTested, bool stelemProven = false)
     {
         var kind = map.KindOf(target);
         if (kind == RuntimeHelperKind.Unknown) return HelperOutcome.NotHandled;
@@ -256,6 +256,18 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.ClobberVolatiles(CallEmitter.Volatile);
                 regs.Set(Register.RAX, new AddressExpr(new LocalExpr(unboxedLocal)));
                 return HelperOutcome.Handled;
+            case RuntimeHelperKind.IsInst when stelemProven
+                && rdx is MarkerExpr { Marker: MarkerKind.ElementClass, Base: { Type: SzArrayTypeSignature } }
+                && rcx is { Kind: ValueKind.Ref }:
+                // Proven stelem.ref covariance check (see BlockLifter.IsInstStelemProven):
+                // the result is null-tested, the failure path throws, and the success path
+                // stores this value into this array, where CIL stelem.ref rechecks
+                // covariance exactly. Returning the value unchanged deletes no check
+                // that the reconstructed store does not perform. Without that proof the
+                // element type is unknown and isinst would fabricate covariance.
+                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.Set(Register.RAX, rcx);
+                return HelperOutcome.Handled;
             case RuntimeHelperKind.Cast when rdx is MarkerExpr { Marker: MarkerKind.ElementClass }:
                 // `if (v && !IsInst(v, arr->klass->element_class)) throw ArrayTypeMismatch` - part of stelem.ref in CIL.
                 regs.ClobberVolatiles(CallEmitter.Volatile);
@@ -331,6 +343,8 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                         [corlib.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)])));
                 return Result(ctx, typeRef.ToTypeSignature(false));
             }
+            case RuntimeHelperKind.TypeObject when TryEmitTypeObjectByvalArg(ctx, rcx):
+                return HelperOutcome.Handled;
             case RuntimeHelperKind.ClassFromType
                 when rcx is MarkerExpr { Marker: MarkerKind.Il2CppType, Usage: { Kind: MetadataUsageKind.Il2CppType } classUsage }
                      && stubs.ToSig(module, classUsage.Index) is { } classType
@@ -358,6 +372,56 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
             default:
                 Handled--;
                 return HelperOutcome.NotHandled;   // operand shape not recognised: fall back to a visible native call
+        }
+    }
+
+    /// <summary>
+    /// The byval_arg shape: <c>lea rcx,[klass+4*ptr]</c> passed to the type-object helper.
+    /// Il2CppClass embeds its Il2CppType descriptor (byval_arg) after image/gc_desc/name/
+    /// namespaze, so the argument is the address of that descriptor. Returns the klass
+    /// expression, or null when the shape is not proven.
+    /// </summary>
+    internal static Expr? ByvalArgKlass(Expr? arg, int pointerSize) =>
+        arg is BinaryExpr { Op.Code: AsmResolver.PE.DotNet.Cil.CilCode.Add, Left: var inner, Right: ConstExpr offset }
+            && offset.Value == 4L * pointerSize
+            && inner is not (ConstExpr or NativeExpr)
+            ? inner
+            : null;
+
+    private bool TryEmitTypeObjectByvalArg(EmitContext ctx, Expr rcx)
+    {
+        var inner = ByvalArgKlass(rcx, ArgumentLocations.PointerSize);
+        // A klass pointer spilled through a long-typed local keeps its provenance in
+        // the spill origin; unwrap it (bounded) before deciding.
+        for (var depth = 0; depth < 3 && inner is LocalExpr local; depth++)
+            inner = regs.ProvenanceMarker(local) ?? regs.GetSpillOrigin(local.Local) ?? inner;
+        var corlib = module.CorLibTypeFactory.CorLibScope;
+        var typeRef = corlib.CreateTypeReference("System", "Type");
+        switch (inner)
+        {
+            // obj->klass->byval_arg: the runtime type of a proven reference, i.e. obj.GetType().
+            // Emitting typeof(static type) here would fabricate: a derived instance's
+            // runtime type is not its static type.
+            case MarkerExpr { Marker: MarkerKind.Klass, Base: { Kind: ValueKind.Ref } receiver }
+                when receiver is not MarkerExpr:
+                Expr.EmitAs(ctx, receiver, module.CorLibTypeFactory.Object);
+                ctx.IL.Add(CilOpCodes.Callvirt, new MemberReference(
+                    module.CorLibTypeFactory.Object.ToTypeDefOrRef(), "GetType",
+                    MethodSignature.CreateInstance(typeRef.ToTypeSignature(false))));
+                Result(ctx, typeRef.ToTypeSignature(false));
+                return true;
+            // TypeInfo->byval_arg (or a klass marker carrying its TypeInfo usage): typeof(T)
+            // for the exact type the usage names.
+            case MarkerExpr { Usage: { Kind: MetadataUsageKind.TypeInfo } usage }
+                when stubs.ToSig(module, usage.Index) is { } reflectedType:
+                ctx.IL.Add(CilOpCodes.Ldtoken, Expr.TypeToken(reflectedType));
+                ctx.IL.Add(CilOpCodes.Call, new MemberReference(typeRef, "GetTypeFromHandle",
+                    MethodSignature.CreateStatic(typeRef.ToTypeSignature(false),
+                        [corlib.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)])));
+                Result(ctx, typeRef.ToTypeSignature(false));
+                return true;
+            default:
+                return false;
         }
     }
 

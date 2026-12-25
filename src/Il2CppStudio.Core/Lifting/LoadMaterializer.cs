@@ -143,6 +143,7 @@ public sealed class LoadMaterializer(BlockGraph graph, RegisterTracker regs, Bra
         CompareExpr c => ReadsMemory(c.Left) || ReadsMemory(c.Right),
         ArrayLengthExpr a => ReadsMemory(a.Array),     // length itself is immutable
         StringLengthExpr s => ReadsMemory(s.String),
+        StringCharExpr s => ReadsMemory(s.String) || ReadsMemory(s.Index),
         _ => false,
     };
 

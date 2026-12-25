@@ -16,13 +16,30 @@ public sealed class LiftingBodyProvider(IMethodLifter driver, IDiagnosticSink si
 
     public IReadOnlyDictionary<int, LiftResult> Results => _results;
 
+    /// <summary>Parallel lifting degree cap (0 = processor count). Chunked
+    /// whole-game census caps this to bound peak memory per worker.</summary>
+    public int MaxDegreeOfParallelism { get; set; }
+
+    /// <summary>
+    /// Drops cached lift results for the given methods (stub bodies remain in
+    /// their modules). Chunked whole-game census uses this to bound peak
+    /// memory to one chunk; a later request for an evicted method re-lifts it.
+    /// </summary>
+    public int EvictResults(IEnumerable<int> methodIndices)
+    {
+        var evicted = 0;
+        foreach (var index in methodIndices)
+            if (_results.TryRemove(index, out _)) evicted++;
+        return evicted;
+    }
+
     /// <summary>Receives conversion notes and lift failures (per assembly, outside the C# output).</summary>
     public DecompilationErrorLog? ErrorLog { get; set; }
 
     /// <summary>method index → (assembly, member, RVA) for log entries.</summary>
     public Func<int, (string Assembly, string Member, ulong Rva)>? Describe { get; set; }
 
-    /// <summary>Human-readable reason a method body is a <c>throw null</c> stub, or null when it was lifted.</summary>
+    /// <summary>Human-readable reason a method body is a typed-gap stub, or null when it was lifted.</summary>
     public string? FallbackReason(int methodIndex)
     {
         if (!_results.TryGetValue(methodIndex, out var r))
@@ -43,7 +60,7 @@ public sealed class LiftingBodyProvider(IMethodLifter driver, IDiagnosticSink si
         var (asm, member, rva) = Describe(m);
         var rvaText = rva == 0 ? null : $"0x{rva:X8}";
         if (!r.Success && r.Error is not ("no native code" or "no image"))
-            ErrorLog.Add(asm, "LiftFailure", member, rvaText, r.Error ?? "unknown error", "Body replaced by `throw null;` with an explanatory comment.");
+            ErrorLog.Add(asm, "LiftFailure", member, rvaText, r.Error ?? "unknown error", "Body replaced by a typed gap marker with an explanatory comment.");
         foreach (var note in r.Notes)
             ErrorLog.Add(asm,
                 note.StartsWith("unsupported") ? "UnsupportedInstruction"
@@ -66,9 +83,9 @@ public sealed class LiftingBodyProvider(IMethodLifter driver, IDiagnosticSink si
         var todo = methodIndices.Distinct().Where(m => !_results.ContainsKey(m)).Order().ToArray();
         if (todo.Length == 0) return 0;
         var lifted = 0;
-        if (driver.SupportsParallelLifting && todo.Length > 1)
+        if (driver.SupportsParallelLifting && todo.Length > 1 && MaxDegreeOfParallelism != 1)
         {
-            var options = new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount, CancellationToken = ct };
+            var options = new ParallelOptions { MaxDegreeOfParallelism = MaxDegreeOfParallelism > 0 ? MaxDegreeOfParallelism : Environment.ProcessorCount, CancellationToken = ct };
             Parallel.ForEach(todo, options, m =>
             {
                 ct.ThrowIfCancellationRequested();
@@ -87,6 +104,8 @@ public sealed class LiftingBodyProvider(IMethodLifter driver, IDiagnosticSink si
                 {
                     ct.ThrowIfCancellationRequested();
                     if (_results.ContainsKey(m)) continue;
+                    if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_LIFT_TRACE") == "1")
+                        Console.Error.WriteLine($"lift {m} {Describe?.Invoke(m).Member}");
                     var r = driver.Lift(m);
                     _results[m] = r;
                     Log(m, r);

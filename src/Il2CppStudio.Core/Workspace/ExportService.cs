@@ -24,6 +24,25 @@ public sealed record ExportSummary(
     public int CensusMarkerOnly { get; init; }
     public int CensusLegitEmpty { get; init; }
     public int CensusIntrinsics { get; init; }
+    /// <summary>Assemblies skipped on a resumed export because their checkpoint verified.</summary>
+    public int ResumedAssemblies { get; init; }
+}
+
+/// <summary>Optional export behaviours. Defaults reproduce the classic export exactly,
+/// plus the always-written name-map.json and evidence-cards.json.</summary>
+public sealed record ExportOptions
+{
+    /// <summary>Write a per-assembly checkpoint manifest + census fragments.</summary>
+    public bool Checkpoint { get; init; }
+
+    /// <summary>Skip assemblies whose checkpoint fingerprint and tree hash verify.</summary>
+    public bool Resume { get; init; }
+
+    /// <summary>Also write the diff-friendly per-type split under diff/.</summary>
+    public bool DiffSplit { get; init; }
+
+    /// <summary>Also write script.json, static-fields.json and headers/.</summary>
+    public bool Interop { get; init; }
 }
 
 /// <summary>
@@ -61,8 +80,12 @@ public static class ExportService
         !ws.Model.Types.Any(t => t.FullName == "System.Diagnostics.CodeAnalysis.UnscopedRefAttribute");
 
     public static ExportSummary ExportAll(Il2CppWorkspace ws, string outDir, bool includeIl = true, Func<AssemblyModel, bool>? filter = null,
-        IProgress<string>? progress = null, CancellationToken ct = default, bool includeScripts = false)
+        IProgress<string>? progress = null, CancellationToken ct = default, bool includeScripts = false,
+        ExportOptions? options = null)
     {
+        options ??= new ExportOptions();
+        if (options.Checkpoint || options.Resume)
+            return ExportCheckpointed(ws, outDir, includeIl, filter, progress, ct, includeScripts, options);
         ExportProfiler.Reset();
         var sw = Stopwatch.StartNew();
         Directory.CreateDirectory(outDir);
@@ -192,6 +215,8 @@ public static class ExportService
 
         var failedInTry = false;
         var cleanliness = new ExportCleanlinessAccumulator();
+        Task<CensusReport>? censusTask = null;
+        Task<SerializationSummary>? artifactsTask = null;
         try
         {
             var parallelOpts = new ParallelOptions { CancellationToken = ct };
@@ -232,6 +257,21 @@ public static class ExportService
             ProjectReferences.WarmAll(ws, plans.Where(p => p.Image >= 0 && !p.Substituted).Select(p => p.Asm), refsDir, sharedBcl, materializedRefs);
             ws.Decompiler.ReferenceDirectory = refsDir;
             ExportProfiler.RecordProjectRefs(tRefsEarly);
+
+            // Census and artifacts only read the pre-lifted stub modules and the
+            // model, so they run concurrently with decompilation instead of
+            // serially after it; outputs are unchanged (same inputs, same order
+            // of writes to their own files).
+            var exportedNamesEarly = new HashSet<string>(assemblies.Select(a => a.Name), StringComparer.Ordinal);
+            censusTask = Task.Run(
+                () => WorkspaceCensus.Build(ws, a => exportedNamesEarly.Contains(a.Name), ct: ct), ct);
+            artifactsTask = Task.Run(() =>
+            {
+                var tArt = ExportProfiler.Start();
+                var result = ws.ExportArtifacts(Path.Combine(outDir, "_artifacts"), includeRawSections: true);
+                ExportProfiler.RecordArtifacts(tArt);
+                return result;
+            }, ct);
 
             var batchPlans = new List<AssemblyPlan>(plans.Length);
             var requests = new List<DecompilerService.BatchImageRequest>(plans.Length);
@@ -302,9 +342,9 @@ public static class ExportService
         foreach (var p in plans)
             results.Add(new ExportedAssembly(p.Asm.Name, p.Substituted, p.Asm.TypeCount, p.Lifted, p.StubPath, p.CsDir, p.CppPath));
 
-        var tArt = ExportProfiler.Start();
-        var artifacts = ws.ExportArtifacts(Path.Combine(outDir, "_artifacts"), includeRawSections: true);
-        ExportProfiler.RecordArtifacts(tArt);
+        var artifacts = artifactsTask is not null
+            ? artifactsTask.GetAwaiter().GetResult()
+            : ws.ExportArtifacts(Path.Combine(outDir, "_artifacts"), includeRawSections: true);
         if (includeScripts)
         {
             progress?.Report("Exporting IDA Pro & Ghidra annotation scripts…");
@@ -320,9 +360,12 @@ public static class ExportService
         // Census bundle: per-method category, reason codes, intrinsic counts and provenance
         // ledger for exactly the exported assemblies. Residue stays visible in the summary.
         var exportedNames = new HashSet<string>(assemblies.Select(a => a.Name), StringComparer.Ordinal);
-        var census = WorkspaceCensus.Build(ws, a => exportedNames.Contains(a.Name), ct: ct);
+        var census = censusTask is not null
+            ? censusTask.GetAwaiter().GetResult()
+            : WorkspaceCensus.Build(ws, a => exportedNames.Contains(a.Name), ct: ct);
         WorkspaceSerializer.WriteJson(Path.Combine(outDir, "census.json"), census, WorkspaceSerializer.JsonContext.CensusReport);
         File.WriteAllText(Path.Combine(outDir, "census-summary.txt"), census.SummaryText());
+        WriteExportExtras(ws, outDir, assemblies, census, options, ct);
 
         var summary = new ExportSummary(outDir, ws.ModeLabel, ws.SubstituteBcl, results, artifacts,
             collector?.CountOf(DiagnosticSeverity.Warning) ?? 0, (collector?.CountOf(DiagnosticSeverity.Error) ?? 0) + (collector?.CountOf(DiagnosticSeverity.Fatal) ?? 0),
@@ -341,6 +384,148 @@ public static class ExportService
             $"Exported {results.Count} assemblies to '{outDir}' in {sw.Elapsed.TotalSeconds:F1}s.", new() { File = outDir });
         ExportProfiler.Report(sw.Elapsed);
         return summary;
+    }
+
+
+    /// <summary>
+    /// Checkpointed export: assemblies are exported one at a time (per-type parallelism
+    /// inside each), and after each assembly its census fragment and manifest entry are
+    /// persisted. A later run with <see cref="ExportOptions.Resume"/> skips assemblies
+    /// whose fingerprint and tree hash verify, and merges the census bundle from the
+    /// per-assembly fragments — so a killed whole-game export resumes where it stopped
+    /// instead of starting over, and the merged census is identical either way.
+    /// </summary>
+    private static ExportSummary ExportCheckpointed(
+        Il2CppWorkspace ws, string outDir, bool includeIl, Func<AssemblyModel, bool>? filter,
+        IProgress<string>? progress, CancellationToken ct, bool includeScripts, ExportOptions options)
+    {
+        ExportProfiler.Reset();
+        var sw = Stopwatch.StartNew();
+        Directory.CreateDirectory(outDir);
+        _ = ws.Stubs;
+        _ = ws.Decompiler;
+        _ = ws.Cpp;
+        var sharedBcl = ws.Decompiler.Bcl;
+        var materializedRefs = new ConcurrentDictionary<string, Lazy<string?>>(StringComparer.OrdinalIgnoreCase);
+        var refsDir = Path.GetFullPath(Path.Combine(outDir, "_references"));
+
+        var assemblies = ws.Model.Assemblies
+            .OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
+            .Where(a => filter is null || filter(a))
+            .ToList();
+
+        // Reference copies first, exactly as the batch path: cross-assembly symbols must
+        // bind from the same files whether an assembly is exported now or resumed later.
+        ProjectReferences.WarmAll(ws, assemblies, refsDir, sharedBcl, materializedRefs);
+        ws.Decompiler.ReferenceDirectory = refsDir;
+
+        var checkpoint = ExportCheckpoint.Load(outDir);
+        Directory.CreateDirectory(checkpoint.CheckpointDir);
+        var usedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var results = new List<ExportedAssembly>(assemblies.Count);
+        var censusFragments = new List<CensusReport>(assemblies.Count);
+        var resumed = 0;
+
+        foreach (var asm in assemblies)
+        {
+            ct.ThrowIfCancellationRequested();
+            var segment = SafePath.UniqueSegment(asm.Name, usedDirs);
+            var dir = Path.Combine(outDir, segment);
+            var fingerprint = ExportCheckpoint.InputFingerprint(ws, asm.Name, includeIl);
+            if (options.Resume && checkpoint.TryGetComplete(asm.Name, fingerprint, out var entry))
+            {
+                resumed++;
+                progress?.Report($"Resume: {asm.Name} checkpoint verified, skipped.");
+                results.Add(new ExportedAssembly(asm.Name, entry.Substituted, entry.Types,
+                    entry.MethodsLifted,
+                    entry.StubFile is null ? null : Path.Combine(dir, entry.StubFile),
+                    Path.Combine(dir, "csharp"),
+                    entry.CppFile is null ? null : Path.Combine(dir, entry.CppFile)));
+                censusFragments.Add(ReadCensusFragment(
+                    Path.Combine(checkpoint.CheckpointDir, entry.CensusFile)));
+                continue;
+            }
+
+            progress?.Report($"Exporting {asm.Name}…");
+            var exported = ExportAssemblyCore(ws, asm, dir, refsDir, sharedBcl, materializedRefs,
+                includeIl, preLifted: false, maxDecompileDegree: null, ct);
+            results.Add(exported);
+
+            var fragment = WorkspaceCensus.Build(ws, a => a.Name == asm.Name, ct: ct);
+            censusFragments.Add(fragment);
+            var censusFile = SafePath.SanitizeSegment(asm.Name) + ".census.json";
+            WorkspaceSerializer.WriteJson(Path.Combine(checkpoint.CheckpointDir, censusFile),
+                fragment, WorkspaceSerializer.JsonContext.CensusReport);
+            checkpoint.Record(asm.Name, segment, fingerprint, censusFile,
+                exported.Types, exported.MethodsLifted, exported.Substituted,
+                exported.StubPath is null ? null : Path.GetFileName(exported.StubPath),
+                exported.CppHeader is null ? null : Path.GetFileName(exported.CppHeader));
+        }
+
+        var census = CensusClassifier.BuildReport(
+            censusFragments.SelectMany(f => f.Assemblies.SelectMany(
+                a => a.Methods.Select(m => (a.Name, m)))));
+        WorkspaceSerializer.WriteJson(Path.Combine(outDir, "census.json"), census,
+            WorkspaceSerializer.JsonContext.CensusReport);
+        File.WriteAllText(Path.Combine(outDir, "census-summary.txt"), census.SummaryText());
+
+        var tArt = ExportProfiler.Start();
+        var artifacts = ws.ExportArtifacts(Path.Combine(outDir, "_artifacts"), includeRawSections: true);
+        ExportProfiler.RecordArtifacts(tArt);
+        if (includeScripts)
+            AnnotationScriptExporter.Export(ws, outDir);
+        foreach (var log in ws.Decompiler.ErrorLog.WriteAll(outDir))
+            ws.Sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExportCompleted,
+                $"Error log written: {log}", new() { File = log });
+        var collector = ws.Sink as DiagnosticCollector;
+        if (collector is not null)
+            WorkspaceSerializer.WriteJson(Path.Combine(outDir, "diagnostics.json"),
+                collector.Snapshot(), WorkspaceSerializer.JsonContext.IReadOnlyListDiagnostic);
+        WriteExportExtras(ws, outDir, assemblies, census, options, ct);
+
+        var summary = new ExportSummary(outDir, ws.ModeLabel, ws.SubstituteBcl, results, artifacts,
+            collector?.CountOf(DiagnosticSeverity.Warning) ?? 0,
+            (collector?.CountOf(DiagnosticSeverity.Error) ?? 0)
+                + (collector?.CountOf(DiagnosticSeverity.Fatal) ?? 0),
+            sw.Elapsed)
+        {
+            CensusEmptySilent = census.EmptySilent,
+            CensusRestored = census.CategoryCounts.GetValueOrDefault("restored"),
+            CensusPartial = census.CategoryCounts.GetValueOrDefault("partial"),
+            CensusStub = census.CategoryCounts.GetValueOrDefault("stub"),
+            CensusMarkerOnly = census.CategoryCounts.GetValueOrDefault("marker-only"),
+            CensusLegitEmpty = census.CategoryCounts.GetValueOrDefault("legit-empty"),
+            CensusIntrinsics = census.IntrinsicCounts.Values.Sum(),
+            ResumedAssemblies = resumed,
+        };
+        WorkspaceSerializer.WriteJson(Path.Combine(outDir, "export-summary.json"), summary,
+            WorkspaceSerializer.JsonContext.ExportSummary);
+        ws.Sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExportCompleted,
+            $"Exported {results.Count} assemblies ({resumed} resumed) to '{outDir}' in {sw.Elapsed.TotalSeconds:F1}s.",
+            new() { File = outDir });
+        ExportProfiler.Report(sw.Elapsed);
+        return summary;
+    }
+
+    private static CensusReport ReadCensusFragment(string path) =>
+        System.Text.Json.JsonSerializer.Deserialize(
+            File.ReadAllText(path), WorkspaceSerializer.JsonContext.CensusReport)
+        ?? throw new InvalidOperationException($"Corrupt census fragment: {path}");
+
+    /// <summary>Always-written name map + bounded evidence cards, plus opt-in diff/interop.</summary>
+    private static void WriteExportExtras(
+        Il2CppWorkspace ws, string outDir, List<AssemblyModel> assemblies,
+        CensusReport census, ExportOptions options, CancellationToken ct)
+    {
+        var exportedNames = new HashSet<string>(assemblies.Select(a => a.Name), StringComparer.Ordinal);
+        InteropExport.WriteNameMapFor(ws, outDir, a => exportedNames.Contains(a.Name));
+        var cards = EvidenceCards.FromCensus(census, EvidenceCards.MaxCards);
+        WorkspaceSerializer.WriteJson(Path.Combine(outDir, "evidence-cards.json"),
+            cards.ToList(), WorkspaceSerializer.JsonContext.ListEvidenceCard);
+        if (options.DiffSplit)
+            InteropExport.ExportDiffSplit(outDir, Path.Combine(outDir, "diff"), ct);
+        if (options.Interop)
+            InteropExport.ExportInterop(ws, outDir, a => exportedNames.Contains(a.Name), ct: ct);
     }
 
     private static void WriteUtf8Fast(string path, string content)

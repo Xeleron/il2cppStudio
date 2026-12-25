@@ -2,6 +2,7 @@ using AsmResolver.DotNet;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Il2CppStudio.Core.Analysis;
+using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Registration;
 using ElementType = AsmResolver.PE.DotNet.Metadata.Tables.ElementType;
@@ -48,7 +49,11 @@ public sealed class StructChunkExpr(Expr source, int offset, int size) : Expr
     public int Offset => offset;
     public int Size => size;
     public override ValueKind Kind => ValueKind.I8;
-    public override void Emit(EmitContext ctx) => ctx.Native($"struct_chunk({source.Describe()}+0x{offset:X}, {size})");
+    public override void Emit(EmitContext ctx)
+    {
+        ShapeCounters.Hit($"struct-chunk-emit:source={source.GetType().Name}/{source.Kind}:offset{offset}:size{size}");
+        ctx.Native($"struct_chunk({source.Describe()}+0x{offset:X}, {size})");
+    }
 }
 
 /// <summary>A field matched by native offset, with its declaring type definition index.</summary>
@@ -102,6 +107,8 @@ public sealed partial class MemoryResolver
     public int ArrayLengthOffset => _ptr == 8 ? ArrayLengthOffset64 : 0x0C;
     public int ArrayDataOffset => _ptr == 8 ? ArrayDataOffset64 : 0x10;
     public int StringLengthOffset => _ptr == 8 ? StringLengthOffset64 : 0x08;
+    /// <summary>Il2CppString chars follow klass/monitor/length: 0x14 on 64-bit, 0x0C on 32-bit.</summary>
+    public int StringCharsOffset => StringLengthOffset + 4;
     public int ObjectHeaderSize => _ptr * 2;
 
     private readonly GlobalMetadata _md;
@@ -1174,8 +1181,22 @@ public sealed partial class MemoryResolver
         if (type.FullName == "System.Array" && index is null && disp == ArrayLengthOffset && size == 4)
             return new SystemArrayLengthExpr(baseExpr, type);
 
-        if (type.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.String && index is null && disp == StringLengthOffset)
-            return new StringLengthExpr(baseExpr);
+        if (type.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.String)
+        {
+            if (index is null && disp == StringLengthOffset)
+                return new StringLengthExpr(baseExpr);
+            // String indexer: 16-bit char load at chars + index*2. The CIL indexer
+            // (get_Chars) carries the same null/bounds semantics as the native load
+            // sequence's explicit checks, which the branch lifter already recovered.
+            if (size == 2 && index is not null && scale == 2 && disp == StringCharsOffset
+                && index.Kind is ValueKind.I4 or ValueKind.I8)
+                return new StringCharExpr(baseExpr, index);
+            if (size == 2 && index is null && disp >= StringCharsOffset && (disp - StringCharsOffset) % 2 == 0)
+                return new StringCharExpr(baseExpr, new ConstExpr((disp - StringCharsOffset) / 2, ValueKind.I4));
+            if (size == 2 && index is BinaryExpr { Op.Code: CilCode.Add, Left: var charIdx, Right: ConstExpr { Value: var charOff } }
+                && scale == 2 && disp == StringCharsOffset && charIdx.Kind is ValueKind.I4 or ValueKind.I8)
+                return new StringCharExpr(baseExpr, OffsetIndex(charIdx, charOff));
+        }
 
         var td = TypeDefOf(type);
         if (td >= 0 && index is not null && scale > 0 && IsBoolSelectIndex(index))
@@ -2410,6 +2431,22 @@ public sealed partial class MemoryResolver
             cur = ptd;
         }
         return false;
+    }
+}
+
+/// <summary>string[index] via String::get_Chars.</summary>
+public sealed class StringCharExpr(Expr str, Expr index) : Expr
+{
+    public Expr String => str;
+    public Expr Index => index;
+    public override ValueKind Kind => ValueKind.I4;
+    public override void Emit(EmitContext ctx)
+    {
+        str.Emit(ctx);
+        EmitAs(ctx, index, ctx.Module.CorLibTypeFactory.Int32);
+        var f = ctx.Module.CorLibTypeFactory;
+        ctx.IL.Add(CilOpCodes.Callvirt, new MemberReference((IMemberRefParent)f.String.Type, "get_Chars",
+            MethodSignature.CreateInstance(f.Char, [f.Int32])));
     }
 }
 

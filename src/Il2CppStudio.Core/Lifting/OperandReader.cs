@@ -3,6 +3,7 @@ using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
+using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Core.Lifting;
@@ -126,7 +127,9 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         var index = ins.MemoryIndex == Register.None ? null : regs.Get(ins.MemoryIndex);
         if (index is null && disp == 0 && _gotValues.Contains(baseExpr)) return baseExpr;   // [GOT value] = the metadata item
         if (index is null && disp == 0 && _slotUsage.TryGetValue(baseExpr, out var slotUsage)) return UsageValue(slotUsage);   // lea r,[usage]; mov x,[r]
-        var receiver = mem.SingleReferenceField(baseExpr) ?? baseExpr;
+        var receiver = mem.SingleReferenceField(baseExpr)
+            ?? regs.ProvenanceMarker(baseExpr) as Expr
+            ?? regs.ProvenanceRefView(baseExpr) ?? baseExpr;
         if (size == 8 && index is null
             && (ins.Mnemonic is Mnemonic.Movsd or Mnemonic.Movq or Mnemonic.Movlps or Mnemonic.Movlpd or Mnemonic.Movddup
                 || (ins.Op0Kind == OpKind.Register && ins.Op0Register.IsXMM()))
@@ -136,12 +139,70 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             && mem.TryUnboxLoad(receiver, boxTd, disp, size) is { } unboxed)
             return unboxed;
         var fallbackKind = floatMemKind ?? (size == 4 || ArgumentLocations.PointerSize == 4 && size != 8 ? ValueKind.I4 : ValueKind.I8);
-        return mem.Load(receiver, index, ins.MemoryIndexScale, disp, size, floatMemKind)
+        var loaded = mem.Load(receiver, index, ins.MemoryIndexScale, disp, size, floatMemKind);
+        if (loaded is null)
+            ShapeCounters.Hit($"deref-decline:base={baseExpr.GetType().Name}/{baseExpr.Kind}:receiver={receiver.GetType().Name}"
+                + $":disp{(disp == 0 ? "0" : disp == 8 ? "8" : disp == 16 ? "16" : disp < 0 ? "neg" : "other")}:size{size}:idx{(index is null ? "no" : "yes")}");
+        return loaded
+               ?? TryPointerLoad(baseExpr, index, ins.MemoryIndexScale, disp, size, floatMemKind)
                ?? new NativeExpr($"*({baseExpr.Describe()} + 0x{disp:X})", fallbackKind)
                {
                    AsmText = $"*({baseExpr.DescribeAddress()} + 0x{disp:X})",
                };
     }
+
+    /// <summary>
+    /// Pointer-form load: address arithmetic over clean numeric expressions that
+    /// did not resolve to a typed field/element still has exact managed semantics
+    /// as <c>*(T*)(base + index*scale + disp)</c> with T from the access size.
+    /// Native/marker bases (descriptor offsets, globals) decline: their identity
+    /// is the missing proof, and a pointer cast would hide it.
+    /// </summary>
+    private Expr? TryPointerLoad(Expr baseExpr, Expr? index, int scale, long disp, int size, ValueKind? floatKind)
+    {
+        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_POINTER_LOAD") == "1") return null;
+        if (ArgumentLocations.PointerSize != 8) return null;
+        if (baseExpr.Kind is not (ValueKind.I8 or ValueKind.Native)) return null;
+        if (!IsCleanAddress(baseExpr) || index is not null && !IsCleanAddress(index)) return null;
+        if (index is not null && index.Kind is not (ValueKind.I4 or ValueKind.I8 or ValueKind.Native)) return null;
+        var type = floatKind switch
+        {
+            ValueKind.R4 => corlib.Single,
+            ValueKind.R8 => corlib.Double,
+            _ => size switch
+            {
+                1 => corlib.Byte,
+                2 => corlib.UInt16,
+                4 => corlib.Int32,
+                8 => corlib.Int64,
+                _ => null,
+            },
+        };
+        if (type is null) return null;
+        Expr address = baseExpr;
+        if (index is not null)
+        {
+            Expr scaled = scale == 1 ? index
+                : new BinaryExpr(CilOpCodes.Mul, index, new ConstExpr(scale, ValueKind.I8), ValueKind.I8);
+            address = new BinaryExpr(CilOpCodes.Add, address, scaled, ValueKind.I8);
+        }
+        if (disp != 0)
+            address = new BinaryExpr(CilOpCodes.Add, address, new ConstExpr(disp, ValueKind.I8), ValueKind.I8);
+        ShapeCounters.Hit($"pointer-load:size{size}");
+        return new IndirectExpr(new ConvExpr(address, corlib.IntPtr), type);
+    }
+
+    internal static bool IsCleanAddress(Expr expr) => expr switch
+    {
+        NativeExpr or MarkerExpr => false,
+        BinaryExpr b => IsCleanAddress(b.Left) && IsCleanAddress(b.Right),
+        UnaryExpr u => IsCleanAddress(u.Operand),
+        ConvExpr c => IsCleanAddress(c.Operand),
+        AddressExpr a => IsCleanAddress(a.Target),
+        FieldExpr f => IsCleanAddress(f.Instance),
+        ArrayElementExpr ae => IsCleanAddress(ae.Array) && IsCleanAddress(ae.Index),
+        _ => true,
+    };
 
     internal static ValueKind? FloatMemoryKind(in Instruction ins)
     {
@@ -213,6 +274,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 return new StructChunkExpr(sv, d, Math.Min(size, mem.ValueSize(sv.Type) - d));
             }
         }
+        ShapeCounters.Hit($"stack-read-decline:size{size}");
         return new NativeExpr($"stack[0x{key:X}]", floatFallbackKind ?? (size == 4 ? ValueKind.I4 : ValueKind.I8));
     }
 
@@ -239,6 +301,12 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         }
         if (ins.MemoryIndex == Register.None && disp != 0 && mem.ResolveFieldAddress(sum, disp) is { } fieldAddr)
             return fieldAddr;
+        // A descriptor marker spilled through a long local (static-fields/klass
+        // base) still proves the field address at this displacement.
+        if (ins.MemoryIndex == Register.None && disp != 0
+            && regs.ProvenanceMarker(sum) is { } markerBase
+            && mem.ResolveFieldAddress(markerBase, disp) is { } markerFieldAddr)
+            return markerFieldAddr;
         var indexExpr = ins.MemoryIndex == Register.None ? null : regs.Get(ins.MemoryIndex);
         if (indexExpr is not null)
         {
@@ -405,6 +473,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             // s_Il2CppMethodInitialized-style guard bytes (set to 1 after the metadata-init helper ran): runtime state.
             return new MarkerExpr(MarkerKind.InitFlag, -1, $"init_flag_{va - reader.ImageBase:X}");
         }
+        ShapeCounters.Hit($"global-read-decline:size{size.GetSize()}:writable{(reader.IsWritableData(va) ? "yes" : "no")}");
         return new NativeExpr($"global_{va - reader.ImageBase:X}", size.GetSize() == 4 ? ValueKind.I4 : ValueKind.I8);
     }
 

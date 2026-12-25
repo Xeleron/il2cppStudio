@@ -18,6 +18,20 @@ public sealed class EmitContext(CilInstructionCollection il, ModuleDefinition mo
     /// <summary>Receives informational lifter notes (ICF resolution, inlined ctors) routed to debug diagnostics instead of error logs.</summary>
     public Action<string>? InfoLog { get; init; }
 
+    /// <summary>Allocated bytes at method-lift start; budget checks measure from here.</summary>
+    public long AllocatedAtStart { get; set; }
+
+    /// <summary>Per-method allocated-bytes budget; 0 disables. See LifterDriver.LiftBudgetBytes.</summary>
+    public long BudgetBytes { get; set; }
+
+    /// <summary>Decline visibly when expression blowup exceeds the per-method budget.</summary>
+    public void CheckBudget()
+    {
+        if (BudgetBytes <= 0) return;
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - AllocatedAtStart;
+        if (allocated > BudgetBytes) throw new LiftBudgetException(allocated, BudgetBytes);
+    }
+
     public CilInstructionCollection IL => il;
     public ModuleDefinition Module => module;
     public NativeIntrinsics Intrinsics => intrinsics;
@@ -27,6 +41,15 @@ public sealed class EmitContext(CilInstructionCollection il, ModuleDefinition mo
         il.Add(CilOpCodes.Ldstr, text);
         il.Add(CilOpCodes.Call, intrinsics.Asm);
     }
+}
+
+/// <summary>Per-method lift budget exceeded; the body declines as visible residue.</summary>
+internal sealed class LiftBudgetException(long allocated, long budget)
+    : Exception($"lift budget exceeded: {allocated / (1024 * 1024):N0} MiB allocated lifting one method " +
+                $"(budget {budget / (1024 * 1024):N0} MiB); body left as visible residue " +
+                "(raise IL2CPPSTUDIO_LIFT_BUDGET_BYTES to lift it)")
+{
+    public long Allocated { get; } = allocated;
 }
 
 /// <summary>A symbolic value produced while lifting a basic block (expression tree over registers/memory).</summary>
@@ -41,6 +64,59 @@ public abstract class Expr
 
     /// <summary>Formats the base of an unresolved native memory read.</summary>
     internal virtual string DescribeAddress() => Describe();
+
+    /// <summary>
+    /// Expanded tree size (shared subtrees counted per use, as emission would),
+    /// saturated at <paramref name="cap"/>. Unrolled crypto-style bodies build
+    /// expression DAGs whose expansion is exponential; the lift budget declines
+    /// those visibly instead of exhausting memory emitting them.
+    /// </summary>
+    internal long ExpandedSizeCapped(long cap)
+    {
+        var memo = new Dictionary<Expr, long>(ReferenceEqualityComparer.Instance);
+        var stack = new Stack<(Expr, bool)>();
+        stack.Push((this, false));
+        while (stack.Count > 0)
+        {
+            var (expr, expanded) = stack.Pop();
+            if (memo.ContainsKey(expr)) continue;
+            if (!expanded)
+            {
+                stack.Push((expr, true));
+                foreach (var child in ChildrenOf(expr))
+                    if (!memo.ContainsKey(child)) stack.Push((child, false));
+                continue;
+            }
+            long size = 1;
+            foreach (var child in ChildrenOf(expr))
+            {
+                size += memo.GetValueOrDefault(child, 1);
+                if (size >= cap) { size = cap; break; }
+            }
+            memo[expr] = size;
+        }
+        return memo.GetValueOrDefault(this, 1);
+    }
+
+    private static IEnumerable<Expr> ChildrenOf(Expr expr) => expr switch
+    {
+        BinaryExpr b => [b.Left, b.Right],
+        CompareExpr c => [c.Left, c.Right],
+        UnaryExpr u => [u.Operand],
+        ConvExpr c => [c.Operand],
+        IsInstExpr i => [i.Operand],
+        UnboxExpr u => [u.Value],
+        FieldExpr f => [f.Instance],
+        ArrayLengthExpr a => [a.Array],
+        ArrayElementExpr a => [a.Array, a.Index],
+        IndirectExpr i => [i.Pointer],
+        IndirectStructExpr i => [i.Address],
+        CondSelectExpr c => [c.Cond, c.TrueVal, c.FalseVal],
+        AddressExpr a => [a.Target],
+        StructChunkExpr s => [s.Source],
+        MarkerExpr m when m.Base is not null => [m.Base],
+        _ => [],
+    };
 
     public static ITypeDefOrRef TypeToken(TypeSignature sig) =>
         sig is TypeDefOrRefSignature tdr ? tdr.Type
@@ -137,10 +213,12 @@ public abstract class Expr
                 case FloatExpr f when tk == ValueKind.I8: ctx.IL.Add(CilOpCodes.Ldc_I8, BitConverter.DoubleToInt64Bits(f.Value)); return;
             }
             e.Emit(ctx);
-            ctx.IL.Add(CilOpCodes.Box, e.Type is { IsValueType: true } stType ? stType.ToTypeDefOrRef() : BoxType(ctx.Module, sk));
-            var reinterpTarget = target is ByReferenceTypeSignature brt ? brt.BaseType : target;
-            ctx.IL.Add(CilOpCodes.Call, new MethodSpecification(ctx.Intrinsics.Reinterpret, new GenericInstanceMethodSignature([reinterpTarget])));
-            ConversionLog.Record(ctx, $"bit reinterpretation {sk} -> {tk} of {e.Describe()} (non-constant raw-bit move)");
+            // A raw-bit move between integer and floating-point kinds is exactly
+            // BitConverter's bit reinterpretation (netstandard2.1 BCL surface):
+            // emit the real managed operation instead of a native intrinsic.
+            // Width changes follow x64 register semantics: narrowing takes the
+            // low bits, widening a 32-bit value zero-extends.
+            EmitBitReinterpret(ctx, sk, tk);
             return;
         }
         e.Emit(ctx);
@@ -150,6 +228,45 @@ public abstract class Expr
     /// <summary>Integer ↔ floating-point flows that are register/memory bit moves rather than numeric conversions.</summary>
     public static bool IsBitMove(ValueKind from, ValueKind to) =>
         (from is ValueKind.I4 or ValueKind.I8 && to is ValueKind.R4 or ValueKind.R8) || (from is ValueKind.R4 or ValueKind.R8 && to is ValueKind.I4 or ValueKind.I8);
+
+    /// <summary>
+    /// Emits a raw-bit reinterpretation of the value on the stack via
+    /// <c>System.BitConverter</c> bit methods — the exact managed semantics of
+    /// an x64 register/memory bit move, with no native intrinsic residue.
+    /// </summary>
+    internal static void EmitBitReinterpret(EmitContext ctx, ValueKind from, ValueKind to)
+    {
+        var f = ctx.Module.CorLibTypeFactory;
+        var bitConverter = new TypeReference(ctx.Module, f.CorLibScope, "System", "BitConverter");
+        void Call(string name, TypeSignature ret, TypeSignature arg) =>
+            ctx.IL.Add(CilOpCodes.Call,
+                new MemberReference(bitConverter, name, MethodSignature.CreateStatic(ret, [arg])));
+        switch ((from, to))
+        {
+            case (ValueKind.I4, ValueKind.R4):
+                Call("Int32BitsToSingle", f.Single, f.Int32); break;
+            case (ValueKind.I8, ValueKind.R4):
+                ctx.IL.Add(CilOpCodes.Conv_I4);
+                Call("Int32BitsToSingle", f.Single, f.Int32); break;
+            case (ValueKind.I8, ValueKind.R8):
+                Call("Int64BitsToDouble", f.Double, f.Int64); break;
+            case (ValueKind.I4, ValueKind.R8):
+                ctx.IL.Add(CilOpCodes.Conv_U8);
+                Call("Int64BitsToDouble", f.Double, f.Int64); break;
+            case (ValueKind.R4, ValueKind.I4):
+                Call("SingleToInt32Bits", f.Int32, f.Single); break;
+            case (ValueKind.R4, ValueKind.I8):
+                Call("SingleToInt32Bits", f.Int32, f.Single);
+                ctx.IL.Add(CilOpCodes.Conv_U8); break;
+            case (ValueKind.R8, ValueKind.I8):
+                Call("DoubleToInt64Bits", f.Int64, f.Double); break;
+            case (ValueKind.R8, ValueKind.I4):
+                Call("DoubleToInt64Bits", f.Int64, f.Double);
+                ctx.IL.Add(CilOpCodes.Conv_I4); break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(from), $"{from} -> {to} is not a bit move");
+        }
+    }
 
     public static void Convert(EmitContext ctx, ValueKind from, ValueKind to, TypeSignature target, TypeSignature? sourceType = null)
     {

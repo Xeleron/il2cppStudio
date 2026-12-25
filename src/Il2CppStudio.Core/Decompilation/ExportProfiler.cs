@@ -20,6 +20,17 @@ internal static class ExportProfiler
     private static long _finishHygieneTicks;
     private static long _hygCoreTicks;
     private static long _hygGetterTicks;
+    private static long _getterRestorerTicks;
+    private static long _templateFetchTicks;
+    private static long _reconstructTicks;
+    private static long _exprNodes;
+    private static long _exprCandidates;
+    private static long _stmtAttempts;
+    private static long _chainAttempts;
+    private static long _entitySetupTicks;
+    private static long _stmtOutlineTicks;
+    private static long _exprOutlineTicks;
+    private static long _applySetupTicks;
     private static long _hygInheritedStaticTicks;
     private static long _hygExplicitImplTicks;
     private static long _hygAccessRelaxTicks;
@@ -35,6 +46,14 @@ internal static class ExportProfiler
     private static long _artifactsTicks;
     private static long _bclTypes;
     private static long _nativeTypes;
+    private static long _tmplHits;
+    private static long _tmplExtractions;
+    private static long _tmplProduced;
+    private static long _tmplGateWaitTicks;
+    private static long _tmplDecompileTicks;
+    private static long _tmplCoreTicks;
+    private static long _tmplExtractTicks;
+    private static long _tmplLocalReconstructTicks;
 
     public static void Reset()
     {
@@ -50,6 +69,17 @@ internal static class ExportProfiler
         Interlocked.Exchange(ref _finishHygieneTicks, 0);
         Interlocked.Exchange(ref _hygCoreTicks, 0);
         Interlocked.Exchange(ref _hygGetterTicks, 0);
+        Interlocked.Exchange(ref _getterRestorerTicks, 0);
+        Interlocked.Exchange(ref _templateFetchTicks, 0);
+        Interlocked.Exchange(ref _reconstructTicks, 0);
+        Interlocked.Exchange(ref _exprNodes, 0);
+        Interlocked.Exchange(ref _exprCandidates, 0);
+        Interlocked.Exchange(ref _stmtAttempts, 0);
+        Interlocked.Exchange(ref _chainAttempts, 0);
+        Interlocked.Exchange(ref _entitySetupTicks, 0);
+        Interlocked.Exchange(ref _stmtOutlineTicks, 0);
+        Interlocked.Exchange(ref _exprOutlineTicks, 0);
+        Interlocked.Exchange(ref _applySetupTicks, 0);
         Interlocked.Exchange(ref _hygInheritedStaticTicks, 0);
         Interlocked.Exchange(ref _hygExplicitImplTicks, 0);
         Interlocked.Exchange(ref _hygAccessRelaxTicks, 0);
@@ -65,6 +95,14 @@ internal static class ExportProfiler
         Interlocked.Exchange(ref _artifactsTicks, 0);
         Interlocked.Exchange(ref _bclTypes, 0);
         Interlocked.Exchange(ref _nativeTypes, 0);
+        Interlocked.Exchange(ref _tmplHits, 0);
+        Interlocked.Exchange(ref _tmplExtractions, 0);
+        Interlocked.Exchange(ref _tmplProduced, 0);
+        Interlocked.Exchange(ref _tmplGateWaitTicks, 0);
+        Interlocked.Exchange(ref _tmplDecompileTicks, 0);
+        Interlocked.Exchange(ref _tmplCoreTicks, 0);
+        Interlocked.Exchange(ref _tmplExtractTicks, 0);
+        Interlocked.Exchange(ref _tmplLocalReconstructTicks, 0);
     }
 
     public static long Start() => Enabled ? Stopwatch.GetTimestamp() : 0;
@@ -79,6 +117,16 @@ internal static class ExportProfiler
     public static void RecordFinishHygiene(long start) { if (start != 0) Interlocked.Add(ref _finishHygieneTicks, Stopwatch.GetTimestamp() - start); }
     public static void RecordHygCore(long start) { if (start != 0) Interlocked.Add(ref _hygCoreTicks, Stopwatch.GetTimestamp() - start); }
     public static void RecordHygGetter(long start) { if (start != 0) Interlocked.Add(ref _hygGetterTicks, Stopwatch.GetTimestamp() - start); }
+    public static void RecordGetterRestorer(long start) { if (start != 0) Interlocked.Add(ref _getterRestorerTicks, Stopwatch.GetTimestamp() - start); }
+    public static void RecordTemplateFetch(long start) { if (start != 0) Interlocked.Add(ref _templateFetchTicks, Stopwatch.GetTimestamp() - start); }
+    public static void RecordReconstruct(long start) { if (start != 0) Interlocked.Add(ref _reconstructTicks, Stopwatch.GetTimestamp() - start); }
+    public static void CountExprNode(int candidates) { if (Enabled) { Interlocked.Increment(ref _exprNodes); Interlocked.Add(ref _exprCandidates, candidates); } }
+    public static void CountStmtAttempt() { if (Enabled) Interlocked.Increment(ref _stmtAttempts); }
+    public static void CountChainAttempt() { if (Enabled) Interlocked.Increment(ref _chainAttempts); }
+    public static void RecordEntitySetup(long start) { if (start != 0) Interlocked.Add(ref _entitySetupTicks, Stopwatch.GetTimestamp() - start); }
+    public static void RecordStmtOutline(long start) { if (start != 0) Interlocked.Add(ref _stmtOutlineTicks, Stopwatch.GetTimestamp() - start); }
+    public static void RecordExprOutline(long start) { if (start != 0) Interlocked.Add(ref _exprOutlineTicks, Stopwatch.GetTimestamp() - start); }
+    public static void RecordApplySetup(long start) { if (start != 0) Interlocked.Add(ref _applySetupTicks, Stopwatch.GetTimestamp() - start); }
     public static void RecordHygInheritedStatic(long start) { if (start != 0) Interlocked.Add(ref _hygInheritedStaticTicks, Stopwatch.GetTimestamp() - start); }
     public static void RecordHygExplicitImpl(long start) { if (start != 0) Interlocked.Add(ref _hygExplicitImplTicks, Stopwatch.GetTimestamp() - start); }
     public static void RecordHygAccessRelax(long start) { if (start != 0) Interlocked.Add(ref _hygAccessRelaxTicks, Stopwatch.GetTimestamp() - start); }
@@ -92,6 +140,13 @@ internal static class ExportProfiler
     public static void RecordCppHeader(long start) { if (start != 0) Interlocked.Add(ref _cppHeaderTicks, Stopwatch.GetTimestamp() - start); }
     public static void RecordProjectRefs(long start) { if (start != 0) Interlocked.Add(ref _projectRefsTicks, Stopwatch.GetTimestamp() - start); }
     public static void RecordArtifacts(long start) { if (start != 0) Interlocked.Add(ref _artifactsTicks, Stopwatch.GetTimestamp() - start); }
+    public static void CountTemplateHit() { if (Enabled) Interlocked.Increment(ref _tmplHits); }
+    public static void CountTemplateExtraction(int produced) { if (Enabled) { Interlocked.Increment(ref _tmplExtractions); Interlocked.Add(ref _tmplProduced, produced); } }
+    public static void RecordTemplateGateWait(long start) { if (start != 0) Interlocked.Add(ref _tmplGateWaitTicks, Stopwatch.GetTimestamp() - start); }
+    public static void RecordTemplateDecompile(long start) { if (start != 0) Interlocked.Add(ref _tmplDecompileTicks, Stopwatch.GetTimestamp() - start); }
+    public static void RecordTemplateCore(long start) { if (start != 0) Interlocked.Add(ref _tmplCoreTicks, Stopwatch.GetTimestamp() - start); }
+    public static void RecordTemplateExtract(long start) { if (start != 0) Interlocked.Add(ref _tmplExtractTicks, Stopwatch.GetTimestamp() - start); }
+    public static void RecordTemplateLocalReconstruct(long start) { if (start != 0) Interlocked.Add(ref _tmplLocalReconstructTicks, Stopwatch.GetTimestamp() - start); }
 
     public static void Report(TimeSpan wallElapsed)
     {
@@ -136,11 +191,15 @@ internal static class ExportProfiler
         Console.Error.WriteLine($"    - TempInline+Loops   : {loop,8:F3} s CPU (TempInliner..TailSink)");
         Console.Error.WriteLine($"    - CompileHygiene     : {hyg,8:F3} s CPU (Static..Escaper)");
         Console.Error.WriteLine($"      · Core={hygCore:F2}s Get={hygGet:F2}s Inh={hygInh:F2}s Exp={hygExp:F2}s Acc={hygAcc:F2}s Fix={hygFix:F2}s Def={hygDef:F2}s San={hygSan:F2}s Esc={hygEsc:F2}s");
+        Console.Error.WriteLine($"      · Get split: GetterRestorer={Sec(Volatile.Read(ref _getterRestorerTicks)):F2}s TemplateFetch={Sec(Volatile.Read(ref _templateFetchTicks)):F2}s Reconstruct={Sec(Volatile.Read(ref _reconstructTicks)):F2}s");
+        Console.Error.WriteLine($"      · Apply split: Setup={Sec(Volatile.Read(ref _applySetupTicks)):F2}s EntitySetup={Sec(Volatile.Read(ref _entitySetupTicks)):F2}s Expr={Sec(Volatile.Read(ref _exprOutlineTicks)):F2}s Stmt={Sec(Volatile.Read(ref _stmtOutlineTicks)):F2}s");
+        Console.Error.WriteLine($"      · Match counts: exprNodes={Volatile.Read(ref _exprNodes)} exprCandidates={Volatile.Read(ref _exprCandidates)} stmtAttempts={Volatile.Read(ref _stmtAttempts)} chainAttempts={Volatile.Read(ref _chainAttempts)}");
         Console.Error.WriteLine($"    - Print+Scrub        : {print,8:F3} s CPU (Parens+Visitor+Scrub)");
         Console.Error.WriteLine($"  IL Disassembler        : {il,8:F3} s CPU");
         Console.Error.WriteLine($"  File.WriteAll* (.cs/il): {io,8:F3} s CPU");
         Console.Error.WriteLine($"  C++ Headers            : {cpp,8:F3} s");
         Console.Error.WriteLine($"  ProjectRefs + .csproj  : {refs,8:F3} s");
         Console.Error.WriteLine($"  ExportArtifacts        : {art,8:F3} s");
+        Console.Error.WriteLine($"  Template cache         : hits={Volatile.Read(ref _tmplHits)} extractions={Volatile.Read(ref _tmplExtractions)} produced={Volatile.Read(ref _tmplProduced)} gateWait={Sec(Volatile.Read(ref _tmplGateWaitTicks)):F2}s decompile={Sec(Volatile.Read(ref _tmplDecompileTicks)):F2}s coreLoop={Sec(Volatile.Read(ref _tmplCoreTicks)):F2}s extract={Sec(Volatile.Read(ref _tmplExtractTicks)):F2}s localReconstruct={Sec(Volatile.Read(ref _tmplLocalReconstructTicks)):F2}s");
     }
 }

@@ -41,6 +41,32 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
 
     public bool SupportsParallelLifting => true;
 
+    /// <summary>
+    /// Per-method lift budget in native instructions. A body past the budget is
+    /// declined as visible residue (stub + <c>LiftBudgetExceeded</c> ledger entry
+    /// accounting every instruction) instead of letting expression blowup in one
+    /// huge method exhaust memory for the whole run. Override with
+    /// <c>IL2CPPSTUDIO_LIFT_BUDGET</c> (0 disables the guard). The default sits
+    /// far above ordinary managed methods; only unrolled/generated mega-bodies
+    /// decline, and they decline visibly, never silently.
+    /// </summary>
+    public static int LiftBudgetInstructions { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("IL2CPPSTUDIO_LIFT_BUDGET"), out var budget)
+            ? budget
+            : 8192;
+
+    /// <summary>
+    /// Per-method allocated-bytes budget, checked between blocks: expression
+    /// blowup in a body under the instruction budget still declines visibly
+    /// instead of exhausting memory. <c>IL2CPPSTUDIO_LIFT_BUDGET_BYTES</c>
+    /// overrides; 0 disables.
+    /// </summary>
+    public static long LiftBudgetBytes { get; set; } =
+        long.TryParse(Environment.GetEnvironmentVariable("IL2CPPSTUDIO_LIFT_BUDGET_BYTES"), out var byteBudget)
+            ? byteBudget
+            : 512L * 1024 * 1024;
+
+
     // A jmp-only thunk (adjustor/ICF stub) hides the real callee: the thunk VA itself has no
     // metadata method, its implementation does. Resolve the chain before deciding a call is
     // native plumbing — otherwise cold-guard elision mistakes managed calls (e.g. a base
@@ -138,6 +164,20 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         {
             var fn = disasm.Disassemble(va);
             nativeTotal = fn.Instructions.Count;
+            if (LiftBudgetInstructions > 0 && nativeTotal > LiftBudgetInstructions)
+            {
+                ShapeCounters.Hit("lift-budget-decline");
+                return new(methodIndex, false, nativeTotal, 0, 0, 0, 0,
+                    $"lift budget exceeded: {nativeTotal:N0} native instructions (budget {LiftBudgetInstructions:N0}); " +
+                    "body left as visible residue (raise IL2CPPSTUDIO_LIFT_BUDGET to lift it)")
+                {
+                    Ledger = LedgerBuilder.Build(null, nativeTotal,
+                        [new LedgerEntry(LedgerDisposition.Unresolved, nativeTotal,
+                            ReasonCode: LedgerReasonCodes.LiftBudgetExceeded,
+                            Evidence: new LedgerEvidence(MissingProof:
+                                $"native body of {nativeTotal} instructions exceeds the per-method lift budget of {LiftBudgetInstructions}"))]),
+                };
+            }
             var icallScan = helpers is null ? null : InternalCallScan.Scan(fn.Instructions, sym, helpers, _internalCallSignatures.Value);
             var body = new CilMethodBody { InitializeLocals = true };
             var notes = new List<string>();
@@ -151,6 +191,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             {
                 Log = notes.Add,
                 InfoLog = msg => sink.Debug(DiagnosticCategory.Lifting, DiagnosticCodes.LiftCompleted, msg, loc(va)),
+                AllocatedAtStart = GC.GetAllocatedBytesForCurrentThread(),
+                BudgetBytes = LiftBudgetBytes,
             };
             var f = stub.Module.CorLibTypeFactory;
 
@@ -322,6 +364,9 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
 
             for (var n = 0; n < graph.Blocks.Count; n++)
             {
+                if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_BLOCK_TRACE") == "1")
+                    Console.Error.WriteLine($"block {n}/{graph.Blocks.Count} alloc {(GC.GetAllocatedBytesForCurrentThread() - ctx.AllocatedAtStart) / (1024 * 1024)} MiB");
+                ctx.CheckBudget();
                 var b = graph.Blocks[n];
                 if (b.IsPadding || inlineJoinBlocks.Contains(b)) continue;   // unreachable padding or inlined into every predecessor
                 b.Label.Instruction = body.Instructions.Add(CilOpCodes.Nop);
@@ -408,6 +453,17 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 if (inferredTypes.Count == 0) inferredTypes = null;
             }
             return result;
+        }
+        catch (LiftBudgetException ex)
+        {
+            StubAssemblyBuilder.SetPlaceholderBody(method);
+            ShapeCounters.Hit("lift-budget-bytes-decline");
+            sink.Warn(DiagnosticCategory.Lifting, DiagnosticCodes.LiftFailed, ex.Message, loc(va));
+            return new(methodIndex, false, nativeTotal, 0, 0, 0, 0, ex.Message)
+            {
+                Ledger = LedgerBuilder.Unlifted(null, nativeTotal, LedgerReasonCodes.LiftBudgetExceeded,
+                    $"allocated-bytes budget exceeded after {ex.Allocated / (1024 * 1024)} MiB in one method"),
+            };
         }
         catch (Exception ex)
         {

@@ -15,7 +15,22 @@ public static class ProjectFileWriter
 {
     public static string Write(string assemblyDir, string assemblyName, IEnumerable<string> referencePaths, bool defineUnscopedRef = false)
     {
-        var refList = referencePaths.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        // One corlib identity per project: mscorlib and System.Private.CoreLib both
+        // define the predefined types, so referencing both is CS0433 on every use.
+        // First corlib in caller order wins; duplicate simple names collapse too.
+        var refList = new List<string>();
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var corlibKept = false;
+        foreach (var reference in referencePaths)
+        {
+            var name = Path.GetFileName(reference);
+            if (!seenNames.Add(name)) continue;
+            var isCorlib = name.Equals("mscorlib.dll", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("System.Private.CoreLib.dll", StringComparison.OrdinalIgnoreCase);
+            if (isCorlib && corlibKept) continue;
+            corlibKept |= isCorlib;
+            refList.Add(reference);
+        }
         // The project is built as an XML tree so every metadata-derived string is escaped by
         // construction: a hostile assembly name or reference path cannot inject MSBuild
         // elements/targets (code execution when the exported project is built). Values are
@@ -49,7 +64,15 @@ public static class ProjectFileWriter
         var path = SafePath.ContainedPath(assemblyDir, SafePath.SanitizeSegment(assemblyName) + ".csproj");
         File.WriteAllText(path, doc.ToString());
         var shim = SupportsByRefLikeGenerics(refList) ? NativeShimByRefLike : NativeShim;
-        File.WriteAllText(Path.Combine(assemblyDir, "Il2CppStudio.Native.cs"), defineUnscopedRef ? shim + Environment.NewLine + UnscopedRefDefinition : shim);
+        if (defineUnscopedRef) shim += Environment.NewLine + UnscopedRefDefinition;
+        // IL2CPP metadata strips compiler-only attribute types (MethodImplAttribute
+        // & friends) that reconstructed sources still name; when no reference
+        // defines them, the shim supplies the exact BCL shape so binding is clean.
+        // When a pristine BCL reference does define them, no shim is emitted
+        // (a duplicate would be CS0433).
+        if (!ReferenceDefinesType(refList, "System.Runtime.CompilerServices", "MethodImplAttribute"))
+            shim += Environment.NewLine + MethodImplDefinition;
+        File.WriteAllText(Path.Combine(assemblyDir, "Il2CppStudio.Native.cs"), shim);
         return path;
     }
 
@@ -121,7 +144,77 @@ public static class ProjectFileWriter
         return false;
     }
 
+    /// <summary>True when any BCL-named reference defines the given top-level type.</summary>
+    internal static bool ReferenceDefinesType(
+        IEnumerable<string> referencePaths, string ns, string name)
+    {
+        foreach (var path in referencePaths)
+        {
+            var fileName = Path.GetFileNameWithoutExtension(path);
+            if (!fileName.Equals("mscorlib", StringComparison.OrdinalIgnoreCase)
+                && !fileName.Equals("System.Private.CoreLib", StringComparison.OrdinalIgnoreCase)
+                && !fileName.Equals("netstandard", StringComparison.OrdinalIgnoreCase)
+                && !fileName.StartsWith("System", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!File.Exists(path)) continue;
+            try
+            {
+                using var stream = File.OpenRead(path);
+                using var pe = new PEReader(stream);
+                if (!pe.HasMetadata) continue;
+                var reader = pe.GetMetadataReader();
+                foreach (var tdHandle in reader.TypeDefinitions)
+                {
+                    var td = reader.GetTypeDefinition(tdHandle);
+                    if (td.GetDeclaringType().IsNil
+                        && reader.StringComparer.Equals(td.Namespace, ns)
+                        && reader.StringComparer.Equals(td.Name, name))
+                        return true;
+                }
+                foreach (var etHandle in reader.ExportedTypes)
+                {
+                    var et = reader.GetExportedType(etHandle);
+                    if (reader.StringComparer.Equals(et.Namespace, ns)
+                        && reader.StringComparer.Equals(et.Name, name))
+                        return true;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                or BadImageFormatException or InvalidOperationException)
+            {
+            }
+        }
+        return false;
+    }
+
     internal const string UnscopedRefUsage = "global::System.Diagnostics.CodeAnalysis.UnscopedRef";
+
+    private const string MethodImplDefinition = """
+        namespace System.Runtime.CompilerServices
+        {
+            [global::System.Flags]
+            internal enum MethodImplOptions
+            {
+                Unmanaged = 4,
+                NoInlining = 8,
+                ForwardRef = 16,
+                Synchronized = 32,
+                NoOptimization = 64,
+                PreserveSig = 128,
+                AggressiveInlining = 256,
+                AggressiveOptimization = 512,
+                InternalCall = 4096,
+            }
+            [global::System.AttributeUsage(
+                global::System.AttributeTargets.Method | global::System.AttributeTargets.Constructor,
+                Inherited = false)]
+            internal sealed class MethodImplAttribute : global::System.Attribute
+            {
+                public MethodImplAttribute(MethodImplOptions methodImplOptions) { }
+                public MethodImplOptions Value => default;
+            }
+        }
+        """;
 
     private const string UnscopedRefDefinition = """
         namespace System.Diagnostics.CodeAnalysis

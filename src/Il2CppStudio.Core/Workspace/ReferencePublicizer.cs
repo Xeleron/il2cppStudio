@@ -4,6 +4,7 @@ using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using AsmResolver.PE.DotNet.Metadata.Tables;
 using Il2CppStudio.Core.Decompilation.Transforms;
+using Il2CppStudio.Core.Lifting;
 
 namespace Il2CppStudio.Core.Workspace;
 
@@ -22,6 +23,10 @@ public static class ReferencePublicizer
         bool isIl2CppStub = false)
     {
         var module = ModuleDefinition.FromBytes(image);
+        // A publicized corlib must be a usable corlib: self-scoped factory, no
+        // self assembly reference (see CorLibSelfScope). Pristine BCL corlibs
+        // already have that shape and are left unchanged.
+        CorLibSelfScope.Apply(module);
         // The compiler must see the same identity as the AssemblyRefs in other libraries. The
         // key carries that identity in a compile-only reference without a strong-name signature.
         if (publicKey is not null && module.Assembly is { } assembly)

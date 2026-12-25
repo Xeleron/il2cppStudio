@@ -31,6 +31,8 @@ public static class LedgerReasonCodes
     public const string UnsupportedInstruction = "UnsupportedInstruction";
     public const string ProbeNotElided = "ProbeNotElided";
     public const string LiftFailed = "LiftFailed";
+    /// <summary>Native body exceeded the per-method lift budget; declined as visible residue instead of exhausting memory.</summary>
+    public const string LiftBudgetExceeded = "LiftBudgetExceeded";
     public const string NoNativeCode = "NoNativeCode";
     public const string NotLifted = "NotLifted";
     public const string UnaccountedInstructions = "UnaccountedInstructions";

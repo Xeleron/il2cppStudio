@@ -45,6 +45,19 @@ public sealed class RuntimeHelperMap
 
     public HelperDiscovery? DiscoveryOf(ulong va) => _discovery.GetValueOrDefault(va);
 
+    /// <summary>Targets identified by an exact user-generated signature pattern (docs/helper-signatures.md).</summary>
+    public int SignatureIdentified { get; private set; }
+
+    /// <summary>Signature-identified targets by role (which roles the library actually added).</summary>
+    public IReadOnlyDictionary<RuntimeHelperKind, int> SignatureIdentifiedByRole => _signatureIdentifiedByRole;
+    private readonly Dictionary<RuntimeHelperKind, int> _signatureIdentifiedByRole = [];
+
+    /// <summary>Unknown targets whose body matched signatures of two or more roles; identity declined.</summary>
+    public int SignatureAmbiguous { get; private set; }
+
+    /// <summary>Unknown targets checked against the signature library with no match.</summary>
+    public int SignatureNoMatch { get; private set; }
+
     internal int InterfaceTailArity(ulong va) => _interfaceTailArities.GetValueOrDefault(va, -1);
 
     /// <summary>Baked-in vtable slot for a fixed-slot <see cref="RuntimeHelperKind.VirtSlotTailCall"/>, or -1.</summary>
@@ -198,7 +211,8 @@ public sealed class RuntimeHelperMap
     /// <summary>Win32 CRT math entry-point calling convention (stack cdecl, XMM0/XMM1 SSE2, or x87 ST0/ST1).</summary>
     public Dictionary<ulong, Win32MathAbi> Win32MathAbis { get; } = [];
 
-    public static RuntimeHelperMap Build(NativeSymbolizer sym, X64Disassembler disasm, IEnumerable<(string Name, ulong Va)> exports, IDiagnosticSink sink, NativeAbi abi = NativeAbi.Win64)
+    public static RuntimeHelperMap Build(NativeSymbolizer sym, X64Disassembler disasm, IEnumerable<(string Name, ulong Va)> exports, IDiagnosticSink sink, NativeAbi abi = NativeAbi.Win64,
+        HelperSignatureLibrary? signatures = null, string? signatureUnityVersion = null, string? signatureArchitecture = null)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var reader = sym.Registration.Reader;
@@ -433,6 +447,60 @@ public sealed class RuntimeHelperMap
             {
                 map._discovery[va] = scored;
             }
+        }
+
+        // Signature pass (docs/helper-signatures.md): a user-generated library is an
+        // accelerator over discovery, never a substitute for it. Only targets role
+        // discovery left unknown are checked; an exact normalized-pattern match for
+        // exactly one role identifies, two or more roles decline as ambiguous, and
+        // call-site semantics still go through the emitter's proof obligations.
+        // Version/architecture keying is exact here: closest-version fallback is a
+        // caller decision (the caller passes that version explicitly), never silent.
+        if (signatures is { Entries.Count: > 0 })
+        {
+            var fingerprints = HelperSignatureLibrary.FingerprintResolver(disasm);
+            foreach (var (va, s) in stats.OrderBy(kv => kv.Key))
+            {
+                if (map.KindOf(va) != RuntimeHelperKind.Unknown) continue;
+                var fn = disasm.Disassemble(va, 0x4000);
+                if (fn.StartVa != va || fn.Truncated || fn.Instructions.Count == 0)
+                {
+                    map.SignatureNoMatch++;
+                    continue;
+                }
+                var match = signatures.Match(
+                    fn.Instructions, signatureUnityVersion, signatureArchitecture, map.KindOf, fingerprints);
+                switch (match.Status)
+                {
+                    case HelperSignatureMatchStatus.Matched:
+                        map.SignatureIdentified++;
+                        map._signatureIdentifiedByRole[match.Role] =
+                            map._signatureIdentifiedByRole.GetValueOrDefault(match.Role) + 1;
+                        var evidence =
+                            $"signature: exact normalized body pattern for {match.Role} " +
+                            $"(Unity {signatureUnityVersion ?? "any"} / {signatureArchitecture ?? "any"}, user-generated library)";
+                        map.Add(va, match.Role, evidence, s.Sites);
+                        map._discovery[va] = new HelperDiscovery(
+                            va, HelperDiscoveryStatus.Identified, match.Role,
+                            HelperDiscoveryScorer.IdentifyThreshold, HelperDiscoveryScorer.AmbiguityMargin,
+                            s.Sites, [evidence], []);
+                        break;
+                    case HelperSignatureMatchStatus.Ambiguous:
+                        map.SignatureAmbiguous++;
+                        break;
+                    default:
+                        map.SignatureNoMatch++;
+                        break;
+                }
+            }
+            sink.Info(DiagnosticCategory.Registration, DiagnosticCodes.RuntimeHelperIdentified,
+                $"Helper signatures: {map.SignatureIdentified} identified" +
+                (map._signatureIdentifiedByRole.Count > 0
+                    ? $" ({string.Join(", ", map._signatureIdentifiedByRole.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}x{kv.Value}"))})"
+                    : "") +
+                $", {map.SignatureAmbiguous} ambiguous (declined), " +
+                $"{map.SignatureNoMatch} no match, from {signatures.Entries.Count} entries " +
+                $"(Unity {signatureUnityVersion ?? "any"} / {signatureArchitecture ?? "any"})");
         }
 
         foreach (var h in map._byVa.Values.OrderByDescending(h => h.CallSites))

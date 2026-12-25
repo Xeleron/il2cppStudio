@@ -245,6 +245,19 @@ public sealed class McpServer : IDisposable
                     ("assembly", "string", "Optional assembly name or image filename filter (recommended for large workspaces)."),
                     ("limit", "integer", "Maximum unresolved evidence entries to return (default: 20, max: 100)."),
                     ("ensure_lifted", "boolean", "Lift selected assemblies before census (default: true)."))),
+            ToolSchema("evidence_cards", "Bounded per-method residue evidence cards from the census ledger (identity, category, reasons, unresolved evidence).",
+                Props(
+                    ("assembly", "string", "Optional assembly name or image filename filter (recommended for large workspaces)."),
+                    ("limit", "integer", "Maximum cards to return (default: 20, max: 100)."),
+                    ("ensure_lifted", "boolean", "Lift selected assemblies before census (default: true)."))),
+            ToolSchema("apply_write", "Controlled write into an export tree under an allowed root: confined, size-capped, refuse-overwrite unless allow_overwrite (snapshots previous content), dry-run by default.",
+                Props(
+                    ("root", "string", "Export tree root (must be under an allowed root)."),
+                    ("relative_path", "string", "Path inside the root to write (.cs/.md/.json/.txt/.py/.h/.il)."),
+                    ("content", "string", "Text content to write (max 262144 characters)."),
+                    ("dry_run", "boolean", "Report hashes without writing (default: true)."),
+                    ("allow_overwrite", "boolean", "Allow replacing an existing file, snapshotting it first (default: false).")),
+                "root", "relative_path", "content"),
                 Props(
                     ("output_dir", "string", "Destination output directory for generated scripts, header, and JSON sidecars."),
                     ("ida", "boolean", "Generate ida_il2cpp.py (default: true)."),
@@ -289,6 +302,8 @@ public sealed class McpServer : IDisposable
                 "find_field_refs" => ToolFindFieldRefs(args),
                 "find_string_refs" => ToolFindStringRefs(args),
                 "census" => ToolCensus(args),
+                "evidence_cards" => ToolEvidenceCards(args),
+                "apply_write" => ToolApplyWrite(args),
                 "export_scripts" => ToolExportScripts(args),
                 _ => throw new McpToolException($"Unknown tool '{name}'."),
             };
@@ -744,6 +759,43 @@ public sealed class McpServer : IDisposable
             census.Ledger,
             unresolved);
         return JsonSerializer.Serialize(result, McpJsonContext.Default.McpCensusOutput);
+    }
+
+
+    private string ToolEvidenceCards(JsonObject args)
+    {
+        var ws = RequireWorkspace();
+        var assembly = OptionalString(args, "assembly");
+        var limit = Math.Clamp(OptionalInt(args, "limit", 20), 1, 100);
+        var ensureLifted = OptionalBool(args, "ensure_lifted", defaultValue: true);
+        var census = WorkspaceCensus.Build(ws,
+            assembly is null ? null : a => MatchesAssembly(a.ImageName, assembly)
+                || a.Name.Equals(assembly, StringComparison.OrdinalIgnoreCase),
+            ensureLifted: ensureLifted);
+        var cards = EvidenceCards.FromCensus(census, limit);
+        return JsonSerializer.Serialize(cards.ToList(),
+            WorkspaceSerializer.JsonContext.ListEvidenceCard);
+    }
+
+    private string ToolApplyWrite(JsonObject args)
+    {
+        var root = RequireAllowedPath(RequireString(args, "root"));
+        var relativePath = RequireString(args, "relative_path");
+        var content = RequireString(args, "content");
+        if (content.Length > 262_144)
+            throw new McpToolException(
+                $"Content is {content.Length} characters; the apply_write cap is 262144. Split the write.");
+        var dryRun = OptionalBool(args, "dry_run", defaultValue: true);
+        var allowOverwrite = OptionalBool(args, "allow_overwrite", defaultValue: false);
+        try
+        {
+            var result = ControlledWrite.Apply(root, relativePath, content, dryRun, allowOverwrite);
+            return JsonSerializer.Serialize(result, WorkspaceSerializer.JsonContext.ControlledWriteResult);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new McpToolException(ex.Message);
+        }
     }
 
     private string ToolExportScripts(JsonObject args)

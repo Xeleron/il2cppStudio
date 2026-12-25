@@ -267,4 +267,50 @@ public class HelperDiscoveryTests
         Assert.Equal(1.0, precision);
         Assert.Equal(1.0, recall);
     }
+
+    [Fact]
+    public void SignatureLibrary_GeneratesMatchesAndDeclinesAmbiguity()
+    {
+        static Instruction[] Decode(string hex, ulong ip)
+        {
+            var code = Convert.FromHexString(hex);
+            var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), ip);
+            var list = new List<Instruction>();
+            while (decoder.IP < ip + (ulong)code.Length)
+            {
+                decoder.Decode(out var ins);
+                list.Add(ins);
+            }
+            return [.. list];
+        }
+
+        // test rcx,rcx; je +1; ret; int3  -- same body at two addresses, different je target byte.
+        var own = Decode("4885C97401C3CC", 0x1000);
+        var otherBuild = Decode("4885C97401C3CC", 0x9000);
+        var entry = HelperSignatureLibrary.Generate(
+            RuntimeHelperKind.NullCheck, own, "6000.0.58f2", "x64", "synthetic own build");
+        var library = new HelperSignatureLibrary([entry]);
+
+        var match = library.Match(otherBuild, "6000.0.58f2", "x64");
+        Assert.Equal(HelperSignatureMatchStatus.Matched, match.Status);
+        Assert.Equal(RuntimeHelperKind.NullCheck, match.Role);
+        // Version filter excludes the entry.
+        Assert.Equal(HelperSignatureMatchStatus.NoMatch,
+            library.Match(otherBuild, "2022.3.62f3", "x64").Status);
+        // A different body does not match.
+        Assert.Equal(HelperSignatureMatchStatus.NoMatch,
+            library.Match(Decode("4885D27401C3CC", 0x9000)).Status);
+        // Two roles with the same pattern decline as ambiguous, never guess.
+        var ambiguous = new HelperSignatureLibrary(
+            [entry, entry with { Role = RuntimeHelperKind.WriteBarrier }]);
+        var declined = ambiguous.Match(otherBuild);
+        Assert.Equal(HelperSignatureMatchStatus.Ambiguous, declined.Status);
+        Assert.Equal(2, declined.Candidates.Count);
+        // Round-trip serialization; foreign format rejected.
+        var parsed = HelperSignatureLibrary.Parse(library.Serialize());
+        Assert.NotNull(parsed);
+        Assert.Equal(entry, Assert.Single(parsed!.Entries));
+        Assert.Null(HelperSignatureLibrary.Parse("{\"format\":\"other\",\"version\":1,\"entries\":[]}"));
+        Assert.Null(HelperSignatureLibrary.Parse("not json"));
+    }
 }

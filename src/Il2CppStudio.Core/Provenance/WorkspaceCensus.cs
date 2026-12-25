@@ -21,7 +21,8 @@ public static class WorkspaceCensus
     /// lifted first, mirroring export; otherwise the current lift state is reported as-is.
     /// </summary>
     public static CensusReport Build(Il2CppWorkspace ws, Func<AssemblyModel, bool>? filter = null,
-        bool ensureLifted = false, CancellationToken ct = default)
+        bool ensureLifted = false, CancellationToken ct = default,
+        IReadOnlySet<int>? methodIndices = null)
     {
         var assemblies = ws.Model.Assemblies
             .Where(a => filter is null || filter(a))
@@ -35,7 +36,8 @@ public static class WorkspaceCensus
             {
                 if (IsSubstituted(ws, asm)) continue;
                 foreach (var type in AllTypes(asm))
-                    todo.AddRange(type.Methods.Select(m => m.Index));
+                    todo.AddRange(type.Methods.Select(m => m.Index)
+                        .Where(i => methodIndices is null || methodIndices.Contains(i)));
             }
             if (todo.Count > 0) provider.EnsureLifted(todo, ct);
         }
@@ -47,6 +49,7 @@ public static class WorkspaceCensus
             var substituted = IsSubstituted(ws, asm);
             foreach (var type in AllTypes(asm))
                 foreach (var method in type.Methods)
+                    if (methodIndices is null || methodIndices.Contains(method.Index))
                     methods.Add((asm.Name, Classify(ws, asm, type, method, substituted,
                         results is not null && results.TryGetValue(method.Index, out var r) ? r : null)));
         }
@@ -91,9 +94,10 @@ public static class WorkspaceCensus
         var body = def?.CilMethodBody;
         var significant = body is null ? [] : CilFeatures.Significant(body);
         var intrinsicCounts = CilFeatures.IntrinsicCounts(significant);
-        var isPlaceholder = significant.Count == 2
-            && significant[0].OpCode.Code == CilCode.Ldnull
-            && significant[1].OpCode.Code == CilCode.Throw;
+        var isPlaceholder = CilFeatures.IsGapBody(significant)
+            || (significant.Count == 2
+                && significant[0].OpCode.Code == CilCode.Ldnull
+                && significant[1].OpCode.Code == CilCode.Throw);
         var isTrivial = body is null || CilFeatures.IsPlaceholderBody(significant);
         var nonMarker = significant.Count(ins => !CilFeatures.IsIntrinsicCall(ins) && !IsPlumbing(ins.OpCode.Code));
         var declarationOnly = method.IsAbstract

@@ -670,15 +670,60 @@ public sealed class SharedIrPassesTests
     [InlineData("live-result", false)]
     [InlineData("live-flags", false)]
     [InlineData("non-runtime-data", false)]
+    // Tail flag reload into the update register, consumed only by the next guard test.
+    [InlineData("tail-reload-guard", true)]
+    // Same reload from a different cell than the guard flag: not proven plumbing.
+    [InlineData("tail-reload-wrong-flag", false)]
+    // Reload destination consumed as a real value at the join.
+    [InlineData("tail-reload-real-use", false)]
+    // Bit register live into the join but read only by a guard test there.
+    [InlineData("live-bit-guard-only", true)]
+    // Bit register live into the join and consumed as a real value.
+    [InlineData("live-bit-real-use", false)]
+    // Guard store farther before the compare, interleaved address recomputes.
+    [InlineData("guard-store-far", true)]
+    // Same distance but the store base is overwritten before the guard.
+    [InlineData("guard-store-far-clobbered", false)]
+    // A call between guard store and flag compare may rewrite the field
+    // through an alias: the store is no longer proven barriered, declines.
+    [InlineData("guard-store-call", false)]
+    [InlineData("guard-store-call-volatile", false)]
+    // Guard store in the predecessor block, guard block holds only cmp/je.
+    [InlineData("guard-store-predecessor", true)]
     public void BlockGraph_ElidesOnlyOwnedInlineCardMarking(string variant, bool elides)
     {
         const ulong imageBase = 0x1000;
+        var tailReload = variant.StartsWith("tail-reload", StringComparison.Ordinal);
         var code = Convert.FromHexString(
             (variant == "non-image-base" ? "488D3DFAFFFFFF" : "488D3DF9FFFFFF")
-            + "48894310833DEE00000000743E4C8D431049C1E80C4181E0FFFF1F00418BD048C1EA064183E0"
+            // Guard je skips the setup (and the tail reload, when present) to the join.
+            + (variant == "guard-store-call-volatile" ? "48894110" : "48894310") + (variant switch
+            {
+                "guard-store-far" => "488D4B10488D4B10488D4B10" + "833DE200000000",
+                "guard-store-far-clobbered" => "488BD90F1F4400000F1F4400006690" + "833DDF00000000",
+                "guard-store-call" or "guard-store-call-volatile" => "E800000000" + "833DE900000000",
+                "guard-store-predecessor" => "EB00" + "833DEC00000000",
+                _ => "833DEE00000000",
+            }) + (tailReload ? "7444" : "743E")
+            + (variant == "guard-store-call-volatile" ? "4C8D4110" : "4C8D4310")
+            + "49C1E80C4181E0FFFF1F00418BD048C1EA064183E0"
             + (variant == "wrong-bit-mask" ? "1F" : "3F")
             + "0F0D8CD70002000090488B84D700020000488BC84C0FABC1F0480FB18CD70002000075E5"
-            + (variant switch { "live-result" => "488BC2C3", "live-flags" => "0F94C033C0C3", _ => "33C0C3" }));
+            + (variant switch
+            {
+                "live-result" => "488BC2C3",
+                "live-flags" => "0F94C033C0C3",
+                // mov ecx,[flag]; test ecx,ecx; je done; done: xor eax,eax; ret
+                "tail-reload-guard" => "8B0DA800000085C9740033C0C3",
+                "tail-reload-wrong-flag" => "8B0DA900000085C9740033C0C3",
+                // mov ecx,[flag]; mov eax,ecx; ret
+                "tail-reload-real-use" => "8B0DA800000089C8C3",
+                // test r8d,r8d; je done; done: xor eax,eax; ret
+                "live-bit-guard-only" => "4585C0740033C0C3",
+                // mov eax,r8d; ret
+                "live-bit-real-use" => "448BC0C3",
+                _ => "33C0C3",
+            }));
         var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
         var instructions = new List<Instruction>();
         while (decoder.IP < imageBase + (ulong)code.Length)
@@ -697,7 +742,82 @@ public sealed class SharedIrPassesTests
             Assert.Equal(elides ? 1 : 0, graph.ElidedGuards);
             Assert.DoesNotContain(1, graph.Elided);
             Assert.Equal(elides, graph.Elided.Contains(instructions.FindIndex(ins => ins.Mnemonic == Mnemonic.Cmpxchg)));
-            if (elides) Assert.Single(graph.Blocks);
+            if (variant == "exact") Assert.Single(graph.Blocks);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData(true, true)]   // void return: flag reload in RAX is dead at ret
+    [InlineData(false, false)] // RAX return: the reload value is observable, declines
+    public void BlockGraph_TailFlagReloadIntoRax_RequiresVoidReturn(bool voidReturn, bool elides)
+    {
+        const ulong imageBase = 0x1000;
+        // lea rdi,[imageBase]; mov [rbx+10h],rax; cmp [flag],0; je join; setup;
+        // retry loop; mov eax,[flag]; join: test eax,eax; je done; done: ret
+        var code = Convert.FromHexString(
+            "488D3DF9FFFFFF" + "48894310" + "833DEE00000000" + "7444"
+            + "4C8D431049C1E80C4181E0FFFF1F00418BD048C1EA064183E03F"
+            + "0F0D8CD70002000090488B84D700020000488BC84C0FABC1F0480FB18CD70002000075E5"
+            + "8B05A8000000" + "85C07400" + "C3");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < imageBase + (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            instructions.Add(ins);
+        }
+        using var img = new TestCodeBinaryImage(imageBase, code, withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg,
+                returnReg: voidReturn ? Register.None : Register.RAX);
+            Assert.Equal(elides ? 1 : 0, graph.ElidedGuards);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData(true, true)]   // off = (idx + 4) * 8 proven by its definition chain
+    [InlineData(false, false)] // off = (idx + 5) * 8: not the element address, declines
+    public void BlockGraph_ArrayElementBarrier_ByteOffsetGuardStore(bool exactOffset, bool elides)
+    {
+        const ulong imageBase = 0x1000;
+        // lea rdi,[imageBase]; movsxd r15,ebp; add r15,4 (or 5); shl r15,3;
+        // mov [r15+rbx],r14; cmp [flag],0; je join;
+        // movsxd r8,ebp; add r8,4; lea r8,[rbx+r8*8]; shr/and/mov/shr/and;
+        // prefetchw; retry loop; join: xor eax,eax; ret
+        var code = Convert.FromHexString(
+            "488D3DF9FFFFFF" + "4C63FD" + (exactOffset ? "4983C704" : "4983C705") + "49C1E703"
+            + "4D89341F" + "833DE300000000" + "7445"
+            + "4C63C5" + "4983C004" + "4E8D04C3" + "49C1E80C4181E0FFFF1F00418BD048C1EA064183E03F"
+            + "0F0D8CD70002000090488B84D700020000488BC84C0FABC1F0480FB18CD70002000075E5"
+            + "33C0C3");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < imageBase + (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            instructions.Add(ins);
+        }
+        using var img = new TestCodeBinaryImage(imageBase, code, withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg);
+            Assert.Equal(elides ? 1 : 0, graph.ElidedGuards);
+            Assert.DoesNotContain(instructions.FindIndex(ins => ins.Mnemonic == Mnemonic.Movsxd), graph.Elided);
         }
         finally
         {

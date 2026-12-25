@@ -73,10 +73,290 @@ public sealed class BlockLifter(
         return false;
     }
 
+    /// <summary>
+    /// Proven <c>stelem.ref</c> covariance check: an IsInst helper call against
+    /// <c>arr-&gt;klass-&gt;element_class</c> where (a) a null value skips the check
+    /// straight to the store, or the value is proven non-null before the call
+    /// (dereferenced, or null-tested to a throwing path, with no redefinition
+    /// since), (b) a null result branches to a throwing path, and
+    /// (c) the success path stores the same value into the same array (direct
+    /// element store or the identified array-element-store helper). Only then may
+    /// the check be elided: the reconstructed <c>stelem.ref</c> rechecks covariance
+    /// against the array's runtime element type exactly. Any missing obligation
+    /// declines, because the element type itself is not statically known.
+    /// </summary>
+    internal bool IsInstStelemProven(NativeBlock block, int i, in Instruction ins)
+    {
+        if (ArgumentLocations.Abi != NativeAbi.Win64 || helperKind is null
+            || ins.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)
+            || helperKind(ins.NearBranchTarget) != Runtime.RuntimeHelperKind.IsInst)
+            return false;
+        var value = ArgumentLocations.ReadHelperArg(regs, 0);
+        if (value is not { Kind: ValueKind.Ref } || value is MarkerExpr) return false;
+        if (ArgumentLocations.ReadHelperArg(regs, 1) is not MarkerExpr
+            { Marker: MarkerKind.ElementClass, Base: { Type: SzArrayTypeSignature arrType } array }
+            || Expr.KindOf(arrType.BaseType) != ValueKind.Ref)
+            return false;
+
+        bool Same(Expr? a, Expr? b) => a is not null && b is not null
+            && (ReferenceEquals(a, b) || RegisterTracker.AreStructurallyEqual(a, b));
+
+        // (b) test rax,rax; je <throwing path> immediately after the call.
+        var testIndex = i + 1;
+        while (testIndex < block.End && graph.Elided.Contains(testIndex)) testIndex++;
+        if (testIndex + 1 >= block.End) return false;
+        var test = graph.Instructions[testIndex];
+        var branch = graph.Instructions[testIndex + 1];
+        if (test is not { Mnemonic: Mnemonic.Test, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+            || test.Op0Register.GetFullRegister() != Register.RAX
+            || test.Op1Register.GetFullRegister() != Register.RAX
+            || branch.Mnemonic != Mnemonic.Je)
+            return false;
+        var fail = graph.BlockAt(branch.NearBranchTarget);
+        if (fail is null || !IsThrowingBlock(fail)) return false;
+        var successIndex = testIndex + 2;
+        if (successIndex >= graph.Instructions.Count) return false;
+        var successVa = graph.Instructions[successIndex].IP;
+        var successBlock = successIndex < block.End ? block : graph.BlockAt(successVa);
+        if (successBlock is null) return false;
+
+        // Setup register identity: mov rcx,<valueReg> and mov rdx,[<arrayReg>] before
+        // mov rdx,[rdx+element_class]. Expression identity alone is not enough here:
+        // the value may have been copied through a spill local between the null test
+        // and the call, while the register chain is exact.
+        var valueReg = Register.None;
+        var arrayReg = Register.None;
+        for (var k = i - 1; k >= Math.Max(0, i - 8); k--)
+        {
+            var x = graph.Instructions[k];
+            if (valueReg == Register.None && x is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                && x.Op0Register.GetFullRegister() == Register.RCX)
+                valueReg = x.Op1Register.GetFullRegister();
+            if (arrayReg == Register.None && x is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+                && x.Op0Register.GetFullRegister() == Register.RDX
+                && x.MemoryIndex == Register.None && x.MemoryDisplacement64 == 0
+                && x.MemoryBase.GetFullRegister() != Register.RDX)
+                arrayReg = x.MemoryBase.GetFullRegister();
+        }
+        if (valueReg == Register.None) return false;
+
+        // Registers holding the same value before the call, through plain copies.
+        // The null test usually sits in the predecessor block (its je ends that
+        // block), so this scan crosses the block boundary in instruction order.
+        var valueSourceRegs = new HashSet<Register> { valueReg };
+        for (var k = i - 1; k >= Math.Max(0, i - 16); k--)
+        {
+            var x = graph.Instructions[k];
+            if (x is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                && valueSourceRegs.Contains(x.Op0Register.GetFullRegister()))
+                valueSourceRegs.Add(x.Op1Register.GetFullRegister());
+        }
+
+        // (a) null value skips the check to the store: test v,v; je success before setup.
+        var nullSkip = false;
+        for (var k = Math.Max(0, i - 16); k + 1 < i && !nullSkip; k++)
+        {
+            var t = graph.Instructions[k];
+            var j = graph.Instructions[k + 1];
+            if (j.Mnemonic != Mnemonic.Je || j.NearBranchTarget != successVa) continue;
+            if (t is { Mnemonic: Mnemonic.Test, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                && valueSourceRegs.Contains(t.Op0Register.GetFullRegister())
+                && t.Op1Register.GetFullRegister() == t.Op0Register.GetFullRegister())
+                nullSkip = true;
+            else if (t is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Register }
+                && valueSourceRegs.Contains(t.Op0Register.GetFullRegister())
+                && t.Op1Kind is OpKind.Immediate8to32 or OpKind.Immediate32 && t.GetImmediate(1) == 0)
+                nullSkip = true;
+        }
+        if (!nullSkip && !ValueProvenNonNull(i, valueReg)) return false;
+
+        // (c) success path stores the same value into the same array. Track register
+        // expressions from the call: rax is the checked value, nonvolatiles keep
+        // their expressions, other volatiles are clobbered by the call.
+        var regExpr = new Dictionary<Register, Expr?> { [Register.RAX] = value };
+        var valueRegs = new HashSet<Register>(valueSourceRegs) { Register.RAX };
+        var arrayRegs = new HashSet<Register>();
+        if (arrayReg != Register.None) arrayRegs.Add(arrayReg);
+        Expr? ExprOf(Register reg)
+        {
+            reg = reg.GetFullRegister();
+            if (regExpr.TryGetValue(reg, out var known)) return known;
+            var seeded = reg is Register.RBX or Register.RBP or Register.RSI or Register.RDI
+                or >= Register.R12 and <= Register.R15 ? regs.Get(reg) : null;
+            regExpr[reg] = seeded;
+            return seeded;
+        }
+
+        var scanBlock = successBlock;
+        var scanIndex = successIndex;
+        var boundsIndexReg = Register.None;
+        for (var hops = 0; hops <= 2; hops++)
+        {
+            var scanned = 0;
+            for (var k = scanIndex; k < scanBlock.End && scanned < 40; k++, scanned++)
+            {
+                if (graph.Elided.Contains(k)) continue;
+                var x = graph.Instructions[k];
+                if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+                        && helperKind(x.NearBranchTarget) == Runtime.RuntimeHelperKind.ArrayElementStore
+                        && (Same(ExprOf(Register.RCX), array) || arrayRegs.Contains(Register.RCX))
+                        && (Same(ExprOf(Register.R8), value) || valueRegs.Contains(Register.R8));
+                if (x is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Memory, Op1Kind: OpKind.Register, MemorySize: MemorySize.UInt64 }
+                    && x.SegmentPrefix == Register.None
+                    && (x.MemoryIndex == Register.None || x.MemoryIndexScale == 8)
+                    && x.MemoryDisplacement64 >= 0x20 && (x.MemoryDisplacement64 - 0x20) % 8 == 0
+                    && (Same(ExprOf(x.MemoryBase), array) || arrayRegs.Contains(x.MemoryBase.GetFullRegister()))
+                    && (Same(ExprOf(x.Op1Register), value) || valueRegs.Contains(x.Op1Register.GetFullRegister())))
+                    return true;
+                // Precomputed byte-offset store: mov [off + arr], value (or swapped)
+                // where off is proven (idx + 4) * 8 by its definition chain and the
+                // bounds guard on idx against arr was seen on the success path. The
+                // store lifter normalizes this to a stelem.ref on the same array,
+                // which rechecks covariance.
+                if (x is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Memory, Op1Kind: OpKind.Register, MemorySize: MemorySize.UInt64 }
+                    && x.SegmentPrefix == Register.None && x.MemoryIndexScale == 1 && x.MemoryDisplacement64 == 0
+                    && (Same(ExprOf(x.Op1Register), value) || valueRegs.Contains(x.Op1Register.GetFullRegister()))
+                    && ((arrayRegs.Contains(x.MemoryBase.GetFullRegister()) && x.MemoryIndex.IsGPR64())
+                        || (arrayRegs.Contains(x.MemoryIndex.GetFullRegister()) && x.MemoryBase.IsGPR64())))
+                {
+                    var arrayIsBase = arrayRegs.Contains(x.MemoryBase.GetFullRegister());
+                    var off = arrayIsBase ? x.MemoryIndex : x.MemoryBase;
+                    var arrReg = arrayIsBase ? x.MemoryBase : x.MemoryIndex;
+                    if (boundsIndexReg != Register.None
+                        && InlineWriteBarrier.HasByteOffsetDefinition(graph.Instructions, k, off, boundsIndexReg, arrReg.GetFullRegister()))
+                        return true;
+                }
+                if (x is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register })
+                {
+                    var dst = x.Op0Register.GetFullRegister();
+                    var src = x.Op1Register.GetFullRegister();
+                    regExpr[dst] = ExprOf(src);
+                    if (valueRegs.Contains(src)) valueRegs.Add(dst); else valueRegs.Remove(dst);
+                    if (arrayRegs.Contains(src)) arrayRegs.Add(dst); else arrayRegs.Remove(dst);
+                    continue;
+                }
+                if (x is { Mnemonic: Mnemonic.Xor, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                    && x.Op0Register.GetFullRegister() == x.Op1Register.GetFullRegister())
+                {
+                    regExpr[x.Op0Register.GetFullRegister()] = new ConstExpr(0, ValueKind.I8);
+                    valueRegs.Remove(x.Op0Register.GetFullRegister());
+                    arrayRegs.Remove(x.Op0Register.GetFullRegister());
+                    continue;
+                }
+                if (x.FlowControl == FlowControl.UnconditionalBranch
+                    && x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+                    && graph.BlockAt(x.NearBranchTarget) is { } target && target != scanBlock)
+                {
+                    scanBlock = target;
+                    scanIndex = target.Start;
+                    goto NextBlock;
+                }
+                // Bounds/null guards on the way to the store branch to a throwing
+                // path; the fallthrough is the store path being proven.
+                if (x is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+                    && x.MemoryIndex == Register.None && x.MemoryDisplacement64 == 0x18
+                    && arrayRegs.Contains(x.MemoryBase.GetFullRegister())
+                    && k + 1 < scanBlock.End && graph.Instructions[k + 1].Mnemonic == Mnemonic.Jae
+                    && graph.BlockAt(graph.Instructions[k + 1].NearBranchTarget) is { } boundsTarget
+                    && IsThrowingBlock(boundsTarget))
+                    boundsIndexReg = x.Op0Register.GetFullRegister();
+                if (x.FlowControl == FlowControl.ConditionalBranch
+                    && graph.BlockAt(x.NearBranchTarget) is { } guardTarget && IsThrowingBlock(guardTarget))
+                    continue;
+                if (x.FlowControl != FlowControl.Next) return false;
+                if (x.Op0Kind == OpKind.Register && x.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test))
+                {
+                    regExpr[x.Op0Register.GetFullRegister()] = null;
+                    valueRegs.Remove(x.Op0Register.GetFullRegister());
+                    arrayRegs.Remove(x.Op0Register.GetFullRegister());
+                }
+            }
+            return false;
+            NextBlock: ;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// True when the value register is proven non-null on the path to the IsInst
+    /// call at <paramref name="callIndex"/>: scanning backwards through plain
+    /// copies, either a dereference through a register holding the value (field
+    /// load/store at any displacement) or a null test branching to a throwing
+    /// block is reached with no redefinition of the value since. Calls crossed
+    /// backwards drop volatile copies (only nonvolatile holders survive); any
+    /// other write to a holder drops that holder. Without this proof the null
+    /// case is unaccounted for and the check must stay visible.
+    /// </summary>
+    private bool ValueProvenNonNull(int callIndex, Register valueReg)
+    {
+        var holders = new HashSet<Register> { valueReg };
+        var factory = new InstructionInfoFactory();
+        for (var k = callIndex - 1; k >= Math.Max(0, callIndex - 32) && holders.Count > 0; k--)
+        {
+            var x = graph.Instructions[k];
+            // Null test to a throwing path: test v,v / cmp v,0; je <throw>.
+            if (k + 1 < callIndex && graph.Instructions[k + 1].Mnemonic == Mnemonic.Je
+                && graph.BlockAt(graph.Instructions[k + 1].NearBranchTarget) is { } nullTarget
+                && IsThrowingBlock(nullTarget)
+                && ((x is { Mnemonic: Mnemonic.Test, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                        && holders.Contains(x.Op0Register.GetFullRegister())
+                        && x.Op1Register.GetFullRegister() == x.Op0Register.GetFullRegister())
+                    || (x is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Register }
+                        && holders.Contains(x.Op0Register.GetFullRegister())
+                        && x.Op1Kind is OpKind.Immediate8to32 or OpKind.Immediate32 && x.GetImmediate(1) == 0)))
+                return true;
+            // Dereference through a holder proves it non-null on this path.
+            if (x.Op0Kind == OpKind.Memory && x.SegmentPrefix == Register.None
+                && holders.Contains(x.MemoryBase.GetFullRegister()))
+                return true;
+            if (x.Op1Kind == OpKind.Memory && x.SegmentPrefix == Register.None
+                && holders.Contains(x.MemoryBase.GetFullRegister())
+                && x.Mnemonic != Mnemonic.Lea)
+                return true;
+            if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                holders.RemoveWhere(r => r is Register.RAX or Register.RCX or Register.RDX
+                    or >= Register.R8 and <= Register.R11);
+                continue;
+            }
+            if (x.FlowControl != FlowControl.Next && x.FlowControl != FlowControl.ConditionalBranch)
+                return false;
+            if (x is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                && holders.Contains(x.Op0Register.GetFullRegister()))
+            {
+                holders.Add(x.Op1Register.GetFullRegister());
+                continue;
+            }
+            foreach (var use in factory.GetInfo(x).GetUsedRegisters())
+            {
+                if (use.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)
+                    holders.Remove(use.Register.GetFullRegister());
+            }
+        }
+        return false;
+    }
+
+    private bool IsThrowingBlock(NativeBlock block)
+    {
+        if (block.IsTrap) return true;
+        for (var k = block.Start; k < Math.Min(block.End, block.Start + 6); k++)
+        {
+            var x = graph.Instructions[k];
+            if (x.Mnemonic == Mnemonic.Int3) return true;
+            if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                return helperKind is not null && x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+                    && helperKind(x.NearBranchTarget) is Runtime.RuntimeHelperKind.ThrowHelper
+                        or Runtime.RuntimeHelperKind.Raise;
+        }
+        return false;
+    }
+
     public bool Lift(EmitContext ctx, NativeBlock block, NativeBlock? next, int depth = 0)
     {
         for (var i = block.Start; i < block.End; i++)
         {
+            ctx.CheckBudget();
             VisitedIndices.Add(i);
             if (graph.Elided.Contains(i)) continue;
             var ins = graph.Instructions[i];
@@ -109,7 +389,8 @@ public sealed class BlockLifter(
                         continue;
                     }
                     var (retUsed, expRet) = InspectReturnUsage(block, i);
-                    if (calls.Handle(ctx, ins, (r, _) => regs.Get(r), NextTestsRax(block, i), retUsed, expRet)) return true;   // no-return helper emitted a throw
+                    if (calls.Handle(ctx, ins, (r, _) => regs.Get(r), NextTestsRax(block, i), retUsed, expRet,
+                        stelemProven: IsInstStelemProven(block, i, ins))) return true;   // no-return helper emitted a throw
                     continue;
                 }
                 case FlowControl.Return:

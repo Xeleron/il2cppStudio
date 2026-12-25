@@ -30,6 +30,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         Dictionary<long, int> slotWidths,
         Dictionary<long, CilLocalVariable> slotLocals,
         Dictionary<long, ArgExpr> slotArgs,
+        Dictionary<long, ValueProvenance> slotProvenance,
         EmitContext ctx,
         CilInstruction? anchor)
     {
@@ -37,11 +38,62 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         public Dictionary<long, int> SlotWidths { get; } = slotWidths;
         public Dictionary<long, CilLocalVariable> SlotLocals { get; } = slotLocals;
         public Dictionary<long, ArgExpr> SlotArgs { get; } = slotArgs;
+        public Dictionary<long, ValueProvenance> SlotProvenance { get; } = slotProvenance;
         public EmitContext Ctx { get; } = ctx;
         public CilInstruction? Anchor { get; set; } = anchor;
     }
     private readonly Dictionary<NativeBlock, Dictionary<Register, List<SpillRecord>>> _exitSpills = [];
     private readonly Dictionary<CilLocalVariable, Expr?> _spillOrigins = [];
+    private readonly Dictionary<CilLocalVariable, ValueProvenance> _localProvenance = [];
+    private readonly Dictionary<long, ValueProvenance> _slotProvenance = [];
+    private readonly Dictionary<long, ValueProvenance> _homeSlotProvenance = [];
+    private bool _inEntryBlock;
+
+    /// <summary>Provenance recorded for a local, merged over every spill/phi store into it.</summary>
+    internal ValueProvenance GetLocalProvenance(CilLocalVariable local) =>
+        _localProvenance.GetValueOrDefault(local, ValueProvenance.Unknown);
+
+    /// <summary>Marker identity proven for an expression through spill/phi/home-slot provenance, if any.</summary>
+    internal MarkerExpr? ProvenanceMarker(Expr? expr) => expr switch
+    {
+        MarkerExpr marker => marker,
+        LocalExpr local => GetLocalProvenance(local.Local).Marker,
+        _ => null,
+    };
+
+    /// <summary>
+    /// Typed reference view of a long-typed spill local whose per-arm provenance
+    /// proves every arm is a reference or null: the common reference type when
+    /// arms agree, otherwise object. Emitted as an indirect load through the
+    /// local's address — exact bits, no intrinsic, no guessed cast. Null when
+    /// any arm is scalar/marker/unknown.
+    /// </summary>
+    internal Expr? ProvenanceRefView(Expr? expr)
+    {
+        if (expr is not LocalExpr { Kind: ValueKind.I8 } local) return null;
+        var provenance = GetLocalProvenance(local.Local);
+        if (!provenance.IsRefLike) return null;
+        var type = provenance.CommonRefType ?? corlib.Object;
+        return new IndirectExpr(new AddressExpr(local), type);
+    }
+
+    private void RecordLocalProvenance(CilLocalVariable local, Expr value)
+    {
+        var provenance = ValueProvenance.Of(value, this);
+        _localProvenance[local] = _localProvenance.TryGetValue(local, out var existing)
+            ? ValueProvenance.Merge(existing, provenance)
+            : provenance;
+    }
+
+    internal void RecordPhiProvenance(CilLocalVariable local, IEnumerable<Expr> values)
+    {
+        var merged = values.Select(v => ValueProvenance.Of(v, this))
+            .Aggregate((ValueProvenance?)null, (acc, next) => acc is null ? next : ValueProvenance.Merge(acc, next));
+        if (merged is not null)
+            _localProvenance[local] = _localProvenance.TryGetValue(local, out var existing)
+                ? ValueProvenance.Merge(existing, merged)
+                : merged;
+    }
     private readonly Dictionary<NativeBlock, SlotExitRecord> _exitSlotRecords = [];
     private readonly Dictionary<NativeBlock, List<(Expr Object, int TypeDefIndex)>> _pendingProvenBoxTypes = [];
     private readonly List<(Expr Object, int TypeDefIndex)> _provenBoxTypes = [];
@@ -81,11 +133,14 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
 
     private void RecordSpillOrigin(CilLocalVariable local, Expr value)
     {
+        RecordLocalProvenance(local, value);
         if (value is LocalExpr { Local: var other } && other == local) return;
         if (!_spillOrigins.TryGetValue(local, out var existing))
             _spillOrigins[local] = value;
         else if (existing is not null && !AreStructurallyEqual(existing, value))
+        {
             _spillOrigins[local] = null;
+        }
     }
     private readonly Dictionary<NativeBlock, Dictionary<long, CilLocalVariable>> _entrySlotLocals = [];
     private readonly HashSet<(long Key, Register Reg)> _calleeSaves = [];
@@ -181,7 +236,20 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
 
     public bool TryGet(Register r, out Expr e) => _regs.TryGetValue(BlockGraph.Normalize(r), out e!);
 
-    public void Set(Register r, Expr value) => _regs[BlockGraph.Normalize(r)] = value;
+    /// <summary>Expanded-expression cap: beyond this a body declines as budget residue.</summary>
+    internal const long MaxExpandedExprNodes = 100_000;
+
+    internal static void GuardExprSize(Expr value)
+    {
+        if (value.ExpandedSizeCapped(MaxExpandedExprNodes + 1) > MaxExpandedExprNodes)
+            throw new LiftBudgetException(MaxExpandedExprNodes * 1024, MaxExpandedExprNodes * 1024);
+    }
+
+    public void Set(Register r, Expr value)
+    {
+        GuardExprSize(value);
+        _regs[BlockGraph.Normalize(r)] = value;
+    }
 
     public void Clobber(Register r) => _regs.Remove(BlockGraph.Normalize(r));
 
@@ -213,7 +281,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
 
     internal static bool IsCompoundOrMemory(Expr e) =>
         e is BinaryExpr or UnaryExpr or ConvExpr or CompareExpr
-            or FieldExpr or StaticFieldExpr or ArrayElementExpr or ArrayLengthExpr or StringLengthExpr
+            or FieldExpr or StaticFieldExpr or ArrayElementExpr or ArrayLengthExpr or StringLengthExpr or StringCharExpr
             or ThisStructExpr or StructChunkExpr or PackedFloatsExpr or PackedFloat4Expr or PackedIntsExpr or PackedLanesExpr
             or IndirectExpr or IndirectStructExpr or AddressExpr or CondSelectExpr;
 
@@ -267,7 +335,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     }
 
     /// <summary>Forgets the value tracked at a stack slot (it was overwritten by a wider store).</summary>
-    public void ClearSlot(long key) { _slots.Remove(key); _slotWidths.Remove(key); _slotLocals.Remove(key); _slotArgs.Remove(key); }
+    public void ClearSlot(long key) { _slots.Remove(key); _slotWidths.Remove(key); _slotLocals.Remove(key); _slotArgs.Remove(key); _slotProvenance.Remove(key); }
 
     /// <summary>Remembers a prologue `mov [frame+disp], reg` that only saves a callee-saved register.</summary>
     internal void NoteCalleeSave(long key, Register reg) => _calleeSaves.Add((key, reg.GetFullRegister()));
@@ -277,7 +345,15 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
 
     public void SetSlot(long key, Expr value, int width = 0)
     {
+        GuardExprSize(value);
         _slots[key] = value;
+        _slotProvenance[key] = ValueProvenance.Of(value, this);
+        // Home-slot provenance is only established by an entry-block (prologue)
+        // write, which every path executes; later writes can only poison it.
+        if (key >= 0 && (_inEntryBlock || _homeSlotProvenance.ContainsKey(key)))
+            _homeSlotProvenance[key] = _homeSlotProvenance.TryGetValue(key, out var homeExisting)
+                ? ValueProvenance.Merge(homeExisting, _slotProvenance[key])
+                : _slotProvenance[key];
         if (width > 0) _slotWidths[key] = width;
         else _slotWidths.Remove(key);
         if (value is LocalExpr le) { _slotLocals[key] = le.Local; _slotArgs.Remove(key); }
@@ -298,6 +374,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     public void EnterBlock(NativeBlock block, bool isEntry)
     {
         _currentEntryReachable = isEntry || block.IsEntryReachable;
+        _inEntryBlock = isEntry;
         _provenBoxTypes.Clear();
         if (!isEntry)
         {
@@ -452,7 +529,11 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 else if (distinctLocals.Count == 1)
                     _regs[r] = new LocalExpr(distinctLocals[0]);
                 else if (distinctLocals.Count > 1 && TryReconcileSpills(block, r, predSpills, out var unifiedLocal))
+                {
+                    RecordPhiProvenance(unifiedLocal,
+                        predSpills.SelectMany(x => x.Records!).Select(rec => rec.Value));
                     _regs[r] = new LocalExpr(unifiedLocal);
+                }
                 else if (values.OfType<LocalExpr>().Select(l => l.Local).Distinct().ToList() is [var singleLocal])
                     _regs[r] = new LocalExpr(singleLocal);
                 else if (values.FirstOrDefault(v => IsStorable(v!)) is { } storable)
@@ -509,6 +590,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             (IsInstExpr x, IsInstExpr y) => SignatureComparer.Default.Equals(x.Type, y.Type) && AreStructurallyEqual(x.Operand, y.Operand),
             (ArrayLengthExpr x, ArrayLengthExpr y) => AreStructurallyEqual(x.Array, y.Array),
             (StringLengthExpr x, StringLengthExpr y) => AreStructurallyEqual(x.String, y.String),
+            (StringCharExpr x, StringCharExpr y) => AreStructurallyEqual(x.String, y.String) && AreStructurallyEqual(x.Index, y.Index),
             (UnaryExpr x, UnaryExpr y) => x.Op.Code == y.Op.Code && AreStructurallyEqual(x.Operand, y.Operand),
             (ConvExpr x, ConvExpr y) => SignatureComparer.Default.Equals(x.Type, y.Type) && AreStructurallyEqual(x.Operand, y.Operand),
             (BinaryExpr x, BinaryExpr y) => x.Op.Code == y.Op.Code && x.Kind == y.Kind
@@ -716,7 +798,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 exit[r] = _regs[r] = new PackedLanesExpr(spilledParts, pl.TotalSize);
                 continue;
             }
-            if (!IsStorable(e)) continue;
+            if (!IsStorable(e)) { continue; }
             if (e is NewObjExpr { IsMaterialized: false } pendingAlloc
                 && !block.Successors.Any(s => _entryLocals.GetValueOrDefault(s)?.ContainsKey(r) == true))
             {
@@ -782,8 +864,10 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 if (ChooseSlotPhiType([new LocalExpr(phiLocal), val]) is null) continue;
                 EmitSlotPhiValue(ctx, val, phiLocal.VariableType);
                 ctx.IL.Add(CilOpCodes.Stloc, phiLocal);
+                RecordLocalProvenance(phiLocal, val);
                 _slots[k] = new LocalExpr(phiLocal);
                 _slotLocals[k] = phiLocal;
+                _slotProvenance[k] = GetLocalProvenance(phiLocal);
                 _slotArgs.Remove(k);
             }
         }
@@ -793,7 +877,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         var snapWidths = _slotWidths.Where(kv => kv.Key >= minKey).ToDictionary(kv => kv.Key, kv => kv.Value);
         var snapLocals = _slotLocals.Where(kv => kv.Key >= minKey).ToDictionary(kv => kv.Key, kv => kv.Value);
         var snapArgs = _slotArgs.Where(kv => kv.Key >= minKey).ToDictionary(kv => kv.Key, kv => kv.Value);
-        _exitSlotRecords[block] = new SlotExitRecord(snapSlots, snapWidths, snapLocals, snapArgs, ctx, ctx.IL.Count > 0 ? ctx.IL[^1] : null);
+        var snapProvenance = _slotProvenance.Where(kv => kv.Key >= minKey).ToDictionary(kv => kv.Key, kv => kv.Value);
+        _exitSlotRecords[block] = new SlotExitRecord(snapSlots, snapWidths, snapLocals, snapArgs, snapProvenance, ctx, ctx.IL.Count > 0 ? ctx.IL[^1] : null);
     }
 
     private void MaterializePendingJoinPredecessors(List<NativeBlock> preds, Register r)
@@ -857,11 +942,21 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         _slotWidths.Clear();
         _slotLocals.Clear();
         _slotArgs.Clear();
+        _slotProvenance.Clear();
         void KeepHomeSlots()
         {
             if (!KeepHomeSlotsEnabled) return;
             foreach (var (k, v) in homeSlots) _slots.TryAdd(k, v);
             foreach (var (k, v) in homeArgs) _slotArgs.TryAdd(k, v);
+            // Home-slot provenance: a descriptor marker written to a home slot on
+            // every recorded path (agreeing identity, never poisoned by a
+            // disagreeing write) is restored even when this block has no
+            // predecessor record for the slot. Disagreement declined at merge
+            // time and restores nothing.
+            foreach (var (k, provenance) in _homeSlotProvenance)
+                if (ExcludedDeferredJoins?.Contains(new(block.Va, Register.None, k)) != true
+                    && provenance.Marker is { } marker && _slots.TryAdd(k, marker))
+                    _slotProvenance[k] = provenance;
         }
 
         var records = preds
@@ -884,6 +979,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                     _slotWidths[k] = w;
             foreach (var (k, l) in rec.SlotLocals) _slotLocals[k] = l;
             foreach (var (k, a) in rec.SlotArgs) _slotArgs[k] = a;
+            foreach (var (k, provenance) in rec.SlotProvenance)
+                if (_slots.ContainsKey(k)) _slotProvenance[k] = provenance;
 
             if (!allDone)
             {
@@ -923,16 +1020,36 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                     _slotArgs[k] = commonArg;
                 if (!allDone && first is LocalExpr le)
                     (_entrySlotLocals.TryGetValue(block, out var em) ? em : _entrySlotLocals[block] = [])[k] = le.Local;
+                _slotProvenance[k] = records
+                    .Select(r => r.SlotProvenance.GetValueOrDefault(k, ValueProvenance.Of(r.Slots[k], this)))
+                    .Aggregate(ValueProvenance.Merge);
+                continue;
+            }
+
+            // Differing expressions with agreeing marker provenance (same descriptor
+            // identity on every predecessor) restore the marker; disagreeing
+            // provenance declines below to residue.
+            var mergedProvenance = records
+                .Select(r => r.SlotProvenance.GetValueOrDefault(k, ValueProvenance.Of(r.Slots[k], this)))
+                .Aggregate(ValueProvenance.Merge);
+            if (allDone && mergedProvenance.Marker is { } slotMarker)
+            {
+                _slots[k] = slotMarker;
+                _slotProvenance[k] = mergedProvenance;
                 continue;
             }
 
             // On x64, restrict differing stack values to scalar slots (and, outside iterator
             // bodies, reference slots of one type, possibly mixed with a null constant on
             // some predecessor) with all incoming states present.
-            var scalarUniform = first.Kind is ValueKind.I4 or ValueKind.R4 or ValueKind.R8
+            var scalarUniform = first.Kind is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8
                 && vals.All(v => v.Kind == first.Kind);
             var refNonNull = vals.Where(v => v is not ConstExpr).Select(v => v.Type).OfType<TypeSignature>().Distinct(SignatureComparer.Default).Count();
             var hasNullRefType = vals.Any(v => v is not ConstExpr && v.Type is null);
+            // Differing reference types do not join into an object phi local:
+            // downstream typed uses then decline
+            // and residue grows. Their per-arm types stay in provenance union
+            // for consumers that can answer for every arm.
             var refUniform = KeepHomeSlotsEnabled
                 && vals.Any(v => v.Kind == ValueKind.Ref)
                 && vals.All(v => v.Kind == ValueKind.Ref || v is ConstExpr { Value: 0 })
@@ -1005,6 +1122,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 }
                 _slots[k] = new LocalExpr(phiLocal);
                 _slotLocals[k] = phiLocal;
+                RecordPhiProvenance(phiLocal, vals);
+                _slotProvenance[k] = GetLocalProvenance(phiLocal);
                 if (records.All(r => r.SlotWidths.TryGetValue(k, out var w) && w > 0)
                     && records.Select(r => r.SlotWidths[k]).Distinct().ToList() is [var phiWidth])
                     _slotWidths[k] = phiWidth;

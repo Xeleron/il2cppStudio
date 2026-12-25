@@ -1,4 +1,5 @@
 using System.CommandLine;
+using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Provenance;
 using Il2CppStudio.Core.Workspace;
 
@@ -26,8 +27,14 @@ internal static class CodeCommands
         var noBackup = new Option<bool>("--no-backup") { Description = "Ignore any detected build backup folder (force pure native lifting)." };
         var xorKey = new Option<string?>("--metadata-xor-key") { Description = "Hex XOR key to decrypt obfuscated global-metadata.dat (e.g. 5A or DEADBEEF)." };
         var binOv = BinaryOverrideOptions.Create();
+        var checkpoint = new Option<bool>("--checkpoint") { Description = "With --export-all: write a per-assembly checkpoint manifest + census fragments." };
+        var resume = new Option<bool>("--resume") { Description = "With --export-all: skip assemblies whose checkpoint fingerprint and tree hash verify." };
+        var diffSplit = new Option<bool>("--diff-split") { Description = "With --export-all: also write the diff-friendly split under diff/." };
+        var interop = new Option<bool>("--interop") { Description = "With --export-all: also write script.json, static-fields.json and headers/." };
+        var signatures = new Option<string?>("--signatures") { Description = "User-generated helper signature library (generate-signatures output)." };
+        var signaturesClosest = new Option<bool>("--signatures-closest") { Description = "Explicit closest-Unity-version signature fallback (stated, never silent)." };
 
-        var cmd = new Command("load", "Load a game folder, report the workspace and optionally export everything.") { path, exportAll, bcl, bclDir, noIl, exportScripts, exportHeader, only, withRefs, keyset, passcode, noBackup, xorKey };
+        var cmd = new Command("load", "Load a game folder, report the workspace and optionally export everything.") { path, exportAll, bcl, bclDir, noIl, exportScripts, exportHeader, only, withRefs, keyset, passcode, noBackup, xorKey, checkpoint, resume, diffSplit, interop, signatures, signaturesClosest };
         binOv.AddTo(cmd);
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
@@ -36,13 +43,14 @@ internal static class CodeCommands
             // An export is a compile-only reconstruction: IL inlines private/protected accesses that no faithful
             // C# declaration can express, so widen exactly those members when a project is generated.
             using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl), pr.GetValue(bclDir), pr.GetValue(keyset), pr.GetValue(passcode), !pr.GetValue(noBackup), pr.GetValue(xorKey), relaxInlinedAccess: pr.GetValue(exportAll) is not null,
-                isMemoryDump: isDump, imageBaseOverride: imgBase, archOverride: arch, codeRegVa: codeReg, metaRegVa: metaReg);
+                isMemoryDump: isDump, imageBaseOverride: imgBase, archOverride: arch, codeRegVa: codeReg, metaRegVa: metaReg,
+                signaturesPath: pr.GetValue(signatures), signaturesClosest: pr.GetValue(signaturesClosest));
             WorkspaceSetup.Attach(ws);
             var s = ws.Model.Statistics;
             if (!pr.GetValue(json))
             {
                 Console.WriteLine($"{ws.ModeLabel}");
-                Console.WriteLine($"Unity {ws.Environment.UnityVersion ?? "?"}  metadata v{s.Version}  {s.Assemblies} assemblies, {s.Types:N0} types, {s.Methods:N0} methods");
+                Console.WriteLine($"Unity {ws.Environment.UnityVersion ?? "?"}  metadata v{ws.Environment.MetadataVersion ?? s.Version}  {s.Assemblies} assemblies, {s.Types:N0} types, {s.Methods:N0} methods");
                 Console.WriteLine($"Native code: {(ws.HasNativeCode ? $"{ws.AddressMap!.ResolvedMethodCount:N0} methods + {ws.AddressMap.GenericInstanceCount:N0} generic instances" : "unavailable")}");
                 Console.WriteLine($"Toolchain: {ws.Toolchain.Display}");
                 Console.WriteLine($"View: {(ws.SubstituteBcl ? "Substitute BCL (Clean/Fast)" : "Pure Native View")}");
@@ -66,11 +74,19 @@ internal static class CodeCommands
                 if (filter is not null && pr.GetValue(withRefs))
                     filter = AssemblyClosure.Filter(ws.Model.Assemblies.Where(filter).SelectMany(a => AssemblyClosure.Of(ws.Model, a)).ToList());
                 var summary = ExportService.ExportAll(ws, outDir, !pr.GetValue(noIl), filter,
-                    new Progress<string>(m => Console.Error.WriteLine(m)), includeScripts: pr.GetValue(exportScripts));
+                    new Progress<string>(m => Console.Error.WriteLine(m)), includeScripts: pr.GetValue(exportScripts),
+                    options: new ExportOptions
+                    {
+                        Checkpoint = pr.GetValue(checkpoint),
+                        Resume = pr.GetValue(resume),
+                        DiffSplit = pr.GetValue(diffSplit),
+                        Interop = pr.GetValue(interop),
+                    });
                 if (pr.GetValue(json)) CliHost.WriteJson(summary, CliHost.JsonContext.ExportSummary);
                 else
                 {
-                    Console.WriteLine($"Exported {summary.Assemblies.Count} assemblies to {outDir} in {summary.Elapsed.TotalSeconds:F1}s.");
+                    Console.WriteLine($"Exported {summary.Assemblies.Count} assemblies to {outDir} in {summary.Elapsed.TotalSeconds:F1}s." +
+                        (summary.ResumedAssemblies > 0 ? $" ({summary.ResumedAssemblies} resumed from checkpoint)" : ""));
                     if (summary.Cleanliness is { TotalFiles: > 0 } cleanliness)
                     {
                         foreach (var line in cleanliness.FormatSummaryLines())
@@ -150,20 +166,45 @@ internal static class CodeCommands
         var bcl = new Option<bool>("--substitute-bcl") { Description = "Substitute BCL (Clean/Fast): substituted assemblies census as legit-empty." };
         var noBackup = new Option<bool>("--no-backup") { Description = "Ignore any detected build backup folder (force pure native lifting)." };
         var xorKey = new Option<string?>("--metadata-xor-key") { Description = "Hex XOR key to decrypt obfuscated global-metadata.dat (e.g. 5A or DEADBEEF)." };
+        var signatures = new Option<string?>("--signatures") { Description = "User-generated helper signature library (generate-signatures output)." };
+        var signaturesClosest = new Option<bool>("--signatures-closest") { Description = "Explicit closest-Unity-version signature fallback (stated, never silent)." };
+        var checkpoint = new Option<bool>("--checkpoint") { Description = "With --out: census in bounded per-chunk fragments under _census-checkpoint/ (resumable whole-game census)." };
+        var resume = new Option<bool>("--resume") { Description = "With --checkpoint: skip chunks whose fingerprint and fragment hash verify." };
+        var chunkMethods = new Option<int>("--chunk-methods") { Description = "Checkpoint chunk method budget (default 5000).", DefaultValueFactory = _ => CensusCheckpoint.DefaultChunkMethodBudget };
 
         var cmd = new Command("census", "Lift and census reconstruction residue: empty-silent headline, categories, intrinsics, provenance ledger.")
-            { path, outDir, only, bcl, noBackup, xorKey };
+            { path, outDir, only, bcl, noBackup, xorKey, signatures, signaturesClosest, checkpoint, resume, chunkMethods };
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
             using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl),
-                useBuildBackup: !pr.GetValue(noBackup), metadataXorKey: pr.GetValue(xorKey));
+                useBuildBackup: !pr.GetValue(noBackup), metadataXorKey: pr.GetValue(xorKey),
+                signaturesPath: pr.GetValue(signatures), signaturesClosest: pr.GetValue(signaturesClosest));
             WorkspaceSetup.Attach(ws);
             var filter = pr.GetValue(only) is { Length: > 0 } names
                 ? (Func<Core.Metadata.AssemblyModel, bool>)(a => names.Any(n =>
                     a.Name.Equals(n, StringComparison.OrdinalIgnoreCase)
                     || a.ImageName.Equals(n, StringComparison.OrdinalIgnoreCase)))
                 : null;
-            var census = WorkspaceCensus.Build(ws, filter, ensureLifted: true);
+            CensusReport census;
+            if (pr.GetValue(checkpoint) || pr.GetValue(resume))
+            {
+                if (pr.GetValue(outDir) is not { } checkpointDir)
+                {
+                    Console.Error.WriteLine("census --checkpoint requires --out <dir> for the chunk fragments.");
+                    return 2;
+                }
+                var result = CensusCheckpoint.Build(ws, checkpointDir, filter,
+                    resume: pr.GetValue(resume),
+                    chunkMethodBudget: pr.GetValue(chunkMethods),
+                    progress: new Progress<string>(m => Console.Error.WriteLine(m)));
+                census = result.Report;
+                Console.Error.WriteLine(
+                    $"Census checkpoint: {result.Chunks} chunks, {result.ResumedChunks} resumed, {result.Methods:N0} methods.");
+            }
+            else
+            {
+                census = WorkspaceCensus.Build(ws, filter, ensureLifted: true);
+            }
             if (pr.GetValue(outDir) is { } dir)
             {
                 Directory.CreateDirectory(dir);
@@ -173,6 +214,7 @@ internal static class CodeCommands
             }
             if (pr.GetValue(json)) CliHost.WriteJson(census, CliHost.JsonContext.CensusReport);
             else Console.Write(census.SummaryText());
+            ShapeCounters.DumpToStderr();
             return sink.HasErrors ? 1 : 0;
         }));
         return cmd;
@@ -216,6 +258,25 @@ internal static class CodeCommands
             if (pr.GetValue(json)) CliHost.WriteJson(result.Report, CliHost.JsonContext.CensusReport);
             else Console.Write(result.SummaryText());
             return result.Passed ? 0 : 1;
+        });
+        return cmd;
+    }
+
+    /// <summary>
+    /// <c>dll-census &lt;path&gt;</c>: census rebuilt/stub assemblies (one DLL or a
+    /// directory of them) — real vs empty vs throw-only placeholder bodies and
+    /// remaining native-intrinsic calls. Metadata parse only; see
+    /// RebuiltAssemblyCensus for the honest limits.
+    /// </summary>
+    public static Command DllCensus(Option<bool> verbose, Option<bool> json)
+    {
+        var path = new Argument<string>("path") { Description = "A .dll file or a directory containing rebuilt assemblies." };
+        var cmd = new Command("dll-census", "Census rebuilt/stub DLL bodies: real, empty, gap, throw-only, trivial, intrinsic calls.") { path };
+        cmd.SetAction(pr =>
+        {
+            var census = RebuiltAssemblyCensus.Build(pr.GetValue(path)!);
+            Console.Write(census.SummaryText());
+            return census.ParseFailed > 0 ? 1 : 0;
         });
         return cmd;
     }

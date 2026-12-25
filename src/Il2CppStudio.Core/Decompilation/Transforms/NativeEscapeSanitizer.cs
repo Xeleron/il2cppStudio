@@ -28,9 +28,12 @@ internal static class NativeEscapeSanitizer
     }
 
     /// <summary>
-    /// Drops identity reinterpretations: <c>Reinterpret&lt;long&gt;(x)</c> / <c>Reinterpret&lt;nint&gt;(x)</c> where
-    /// <paramref name="tree"/> already proved <c>x</c> is a long/native-int value. The wrapper changes
-    /// neither bits nor (for long/native-int interchange) the consumers' conversions.
+    /// Drops identity reinterpretations: <c>Reinterpret&lt;T&gt;(x)</c> where the tree already proved
+    /// <c>x</c> is a <c>T</c> value — a local/parameter declared with the same primitive keyword, a
+    /// resolved type with the same known type code, a cast to <c>T</c>, or a nested
+    /// <c>Reinterpret&lt;T&gt;</c>. The wrapper changes neither bits nor the consumers' conversions.
+    /// Long/native-int interchange stays identity as before. Anything unproven keeps the marker:
+    /// a genuine bit reinterpretation (int bits read as float, say) is residue, not identity.
     /// </summary>
     internal static void DropIdentityReinterprets(SyntaxTree tree)
     {
@@ -43,18 +46,56 @@ internal static class NativeEscapeSanitizer
             if (target.TypeArguments.First() is not PrimitiveType { Keyword: var kw }) continue;
             if (IsMemberTarget(inv)) continue;
             var arg = inv.Arguments.Single();
-            var matches = kw switch
-            {
-                "long" or "nint" => DeclaredIntegralKeyword(arg, scopes) is "long" or "nint"
-                    || arg.Annotation<ResolveResult>()?.Type.IsKnownType(KnownTypeCode.Int64) == true
-                    || arg.Annotation<ResolveResult>()?.Type.IsKnownType(KnownTypeCode.IntPtr) == true,
-                "ulong" => DeclaredIntegralKeyword(arg, scopes) == "ulong"
-                    || arg.Annotation<ResolveResult>()?.Type.IsKnownType(KnownTypeCode.UInt64) == true,
-                _ => false,
-            };
-            if (!matches) continue;
+            if (!IsIdentityReinterpret(kw, arg, scopes)) continue;
             inv.ReplaceWith(arg.Detach());
         }
+    }
+
+    private static bool IsIdentityReinterpret(
+        string kw, Expression arg, Dictionary<AstNode, Dictionary<string, string>> scopes)
+    {
+        // (T)x and Reinterpret<T>(...) already produce a T, whatever x was.
+        var unwrapped = arg;
+        while (unwrapped is ParenthesizedExpression paren) unwrapped = paren.Expression;
+        if (unwrapped is CastExpression { Type: PrimitiveType { Keyword: var castKw } }
+            && (castKw == kw || (kw is "long" or "nint" && castKw is "long" or "nint")))
+            return true;
+        if (unwrapped is InvocationExpression nested
+            && nested.Target is MemberReferenceExpression { MemberName: "Reinterpret" } nestedTarget
+            && nestedTarget.TypeArguments.Count == 1
+            && nestedTarget.TypeArguments.First() is PrimitiveType { Keyword: var nestedKw }
+            && (nestedKw == kw || (kw is "long" or "nint" && nestedKw is "long" or "nint")))
+            return true;
+
+        var declared = DeclaredIntegralKeyword(arg, scopes);
+        if (declared == kw) return true;
+        if (kw is "long" or "nint" && declared is "long" or "nint") return true;
+
+        var known = kw switch
+        {
+            "bool" => KnownTypeCode.Boolean,
+            "char" => KnownTypeCode.Char,
+            "sbyte" => KnownTypeCode.SByte,
+            "byte" => KnownTypeCode.Byte,
+            "short" => KnownTypeCode.Int16,
+            "ushort" => KnownTypeCode.UInt16,
+            "int" => KnownTypeCode.Int32,
+            "uint" => KnownTypeCode.UInt32,
+            "long" => KnownTypeCode.Int64,
+            "ulong" => KnownTypeCode.UInt64,
+            "float" => KnownTypeCode.Single,
+            "double" => KnownTypeCode.Double,
+            "nint" => KnownTypeCode.IntPtr,
+            "nuint" => KnownTypeCode.UIntPtr,
+            _ => (KnownTypeCode?)null,
+        };
+        if (known is null) return false;
+        var resolved = arg.Annotation<ResolveResult>()?.Type;
+        if (resolved?.IsKnownType(known.Value) == true) return true;
+        // long/native-int interchange: same bits, same consumers' conversions.
+        return kw is "long" or "nint"
+            && (resolved?.IsKnownType(KnownTypeCode.Int64) == true
+                || resolved?.IsKnownType(KnownTypeCode.IntPtr) == true);
     }
 
     /// <summary>The declared primitive keyword of an identifier's local/parameter in its innermost

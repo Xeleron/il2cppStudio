@@ -56,6 +56,23 @@ public static class ConditionMapper
 
     private static CompareExpr? ResultCondition(ConditionCode cc, Expr result, int resultSignBit, Expr zero32)
     {
+        // A compare-exchange records its ZF outcome as a comparison expression:
+        // ZF is set exactly when the original value equalled the comparand.
+        if (result is CompareExpr exchange)
+            return exchange.Condition == Condition.Gt
+                // bt: CF is the selected bit, recorded as (bit > 0).
+                ? cc switch
+                {
+                    ConditionCode.b => exchange,
+                    ConditionCode.ae => new CompareExpr(Condition.Le, exchange.Left, exchange.Right),
+                    _ => null,
+                }
+                : cc switch
+                {
+                    ConditionCode.e => new CompareExpr(Condition.Eq, exchange.Left, exchange.Right),
+                    ConditionCode.ne => new CompareExpr(Condition.Ne, exchange.Left, exchange.Right),
+                    _ => null,
+                };
         // Word arithmetic sets SF from bit 15, even when the tracked result lives in an int.
         if (resultSignBit != 0)
         {
