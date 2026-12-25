@@ -87,7 +87,7 @@ jobs:
             os: ubuntu-latest
             archive: tar.gz
           - rid: osx-arm64
-            os: macos-latest
+            os: macos-15
             archive: tar.gz
 
     steps:
