@@ -274,31 +274,47 @@ public sealed partial class RuntimeHelperMap
     private static bool IsIfaceTailDispatch(X64Disassembler disasm, ulong va, int ifaceCountOffset) =>
         IsIfaceTailDispatchInstructions(disasm.Disassemble(va, 0x180).Instructions, ifaceCountOffset);
 
+    /// <summary>The 64-bit klass layout places <c>interfaces_count</c> at 0x12E in current
+    /// builds and four bytes earlier in older ones (a 4-byte field before it is absent);
+    /// the interface-offset table pointer and vtable offsets are the same in both. The
+    /// alternate offset is accepted only alongside the table load that proves the walk.</summary>
+    internal static bool IsIfaceCountLoad(in Instruction ins, int ifaceCountOffset) =>
+        ins.Mnemonic == Mnemonic.Movzx && ins.Op1Kind == OpKind.Memory
+        && ins.MemoryIndex == Register.None
+        && ((long)ins.MemoryDisplacement64 == ifaceCountOffset
+            || ifaceCountOffset == 0x12E && (long)ins.MemoryDisplacement64 == 0x12A);
+
     internal static bool IsIfaceTailDispatchInstructions(IReadOnlyList<Instruction> fn, int ifaceCountOffset)
     {
         if (fn.Count is < 10 or > 60) return false;
         var hasIfaceCount = false;
+        var hasIfaceTable = false;
         var hasTailBranch = false;
         var hasCall = false;
         foreach (var ins in fn)
         {
             if (ins.Mnemonic == Iced.Intel.Mnemonic.Int3) break;
             if (ins.Mnemonic is Iced.Intel.Mnemonic.Ret or Iced.Intel.Mnemonic.Retf) return false;
-            if (ins.Mnemonic == Iced.Intel.Mnemonic.Movzx && ins.Op1Kind == Iced.Intel.OpKind.Memory
-                && ins.MemoryIndex == Iced.Intel.Register.None && (long)ins.MemoryDisplacement64 == ifaceCountOffset)
+            if (IsIfaceCountLoad(ins, ifaceCountOffset))
                 hasIfaceCount = true;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Mov && ins.Op1Kind == Iced.Intel.OpKind.Memory
+                && !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Iced.Intel.Register.None
+                && ins.MemoryDisplacement64 == 0xB0)
+                hasIfaceTable = true;
             if (ins.FlowControl == Iced.Intel.FlowControl.IndirectBranch) hasTailBranch = true;
             if (ins.Mnemonic == Iced.Intel.Mnemonic.Call) hasCall = true;
         }
-        return hasIfaceCount && hasTailBranch && hasCall;
+        // The 64-bit shape must also load the interface-offset table it walks; the
+        // 32-bit shape keeps its established obligations.
+        return hasIfaceCount && hasTailBranch && hasCall
+            && (ifaceCountOffset != 0x12E || hasIfaceTable);
     }
 
     internal static int ProveInterfaceTailArity(IReadOnlyList<Instruction> instructions, int countOffset, int vtableOffset)
     {
         var body = instructions.TakeWhile(ins => ins.Mnemonic != Mnemonic.Int3).ToArray();
         if (body.Length is < 10 or > 60 || body.Any(ins => ins.FlowControl == FlowControl.Return)
-            || !body.Any(ins => ins.Mnemonic == Mnemonic.Movzx && ins.Op1Kind == OpKind.Memory
-                && ins.MemoryIndex == Register.None && (long)ins.MemoryDisplacement64 == countOffset)
+            || !body.Any(ins => IsIfaceCountLoad(ins, countOffset))
             || !body.Any(ins => ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory
                 && !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == 0xB0)
             || !body.Any(ins => ins.Mnemonic == Mnemonic.Add && ins.Op1Kind is OpKind.Immediate32 or OpKind.Immediate32to64

@@ -775,7 +775,18 @@ public sealed class BlockGraph
         for (var i = 0; i < Instructions.Count; i++)
         {
             var ins = Instructions[i];
-            if (ins.Mnemonic != Mnemonic.Movzx || ins.Op1Kind != OpKind.Memory || (long)ins.MemoryDisplacement64 != ifaceCountOff) continue;
+            // Older 64-bit klass layouts place interfaces_count four bytes earlier;
+            // that offset is accepted only when the loop also loads the
+            // interface-offset table ([klass+0xB0]) from the same klass register.
+            var countDisp = (long)ins.MemoryDisplacement64;
+            if (ins.Mnemonic != Mnemonic.Movzx || ins.Op1Kind != OpKind.Memory
+                || countDisp != ifaceCountOff && !(reg.Ptr == 8 && countDisp == 0x12A)) continue;
+            if (reg.Ptr == 8 && countDisp == 0x12A
+                && !Instructions.Skip(i).Take(20).Any(x => x.Mnemonic == Mnemonic.Mov
+                    && x.Op1Kind == OpKind.Memory && !x.IsIPRelativeMemoryOperand
+                    && x.MemoryIndex == Register.None && (long)x.MemoryDisplacement64 == 0xB0
+                    && Normalize(x.MemoryBase) == Normalize(ins.MemoryBase)))
+                continue;
             for (var j = i + 1; j < Math.Min(Instructions.Count, i + 20); j++)
             {
                 if (Instructions[j].Mnemonic != Mnemonic.Jb) continue;

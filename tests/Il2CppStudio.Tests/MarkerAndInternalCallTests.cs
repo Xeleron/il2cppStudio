@@ -536,4 +536,38 @@ public sealed class F1F2SyntheticTests
         Assert.False(RuntimeHelperMap.IsIfaceTailDispatchInstructions(returning, 0xB6));
     }
 
+    [Fact]
+    public void InterfaceTailDispatchShape_AcceptsOlderKlassCountOffsetOnlyWithTableLoad()
+    {
+        static List<Instruction> Decode(string hex)
+        {
+            var code = Convert.FromHexString(hex);
+            var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), 0x1000);
+            var instructions = new List<Instruction>();
+            while (decoder.IP < 0x1000 + (ulong)code.Length)
+            {
+                decoder.Decode(out var ins);
+                instructions.Add(ins);
+            }
+            return instructions;
+        }
+
+        // Older 64-bit layout: movzx r10d, word ptr [r8+12Ah]; mov r9, [r8+0B0h];
+        // padded body; call slow lookup; jmp [rax].
+        var older = Decode(
+            "450FB7902A010000" + "4D8B88B0000000" + "9090909090909090" + "E800000000" + "9090" + "FF20");
+        Assert.True(RuntimeHelperMap.IsIfaceTailDispatchInstructions(older, 0x12E));
+
+        // The same count offset without the interface-offset table load declines:
+        // the alternate offset alone does not prove the walk.
+        var noTable = Decode(
+            "450FB7902A010000" + "909090909090909090909090" + "E800000000" + "9090" + "FF20");
+        Assert.False(RuntimeHelperMap.IsIfaceTailDispatchInstructions(noTable, 0x12E));
+
+        // The current offset without the table load declines too.
+        var currentNoTable = Decode(
+            "450FB7902E010000" + "909090909090909090909090" + "E800000000" + "9090" + "FF20");
+        Assert.False(RuntimeHelperMap.IsIfaceTailDispatchInstructions(currentNoTable, 0x12E));
+    }
+
 }
