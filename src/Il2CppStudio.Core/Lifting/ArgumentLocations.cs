@@ -155,6 +155,13 @@ public static class ArgumentLocations
         Diagnostics.ShapeCounters.Hit(
             $"stack-arg-neighbours:pos{Math.Min(position, 12)}:{neighbours}"
             + $":above-kind{(regs.GetSlot(key + 8) is { } above ? above.GetType().Name + "/" + above.Kind : "none")}");
+        // Wide-store proof obligation: a 16-byte store spanning the
+        // argument slot leaves a wide slot below it; a merge-dropped slot
+        // leaves ordinary widths around a hole. Widths only.
+        var widths = string.Join(",", new[] { -16, -8, 8, 16 }
+            .Select(d => regs.GetSlotWidth(key + d).ToString()));
+        Diagnostics.ShapeCounters.Hit(
+            $"stack-arg-widths:pos{Math.Min(position, 12)}:{widths}");
         return new NativeExpr($"stack_arg{position}") { Producer = "stack-arg" };
     }
 

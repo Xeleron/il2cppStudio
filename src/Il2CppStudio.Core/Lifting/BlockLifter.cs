@@ -14,6 +14,13 @@ public sealed class BlockLifter(
     Dictionary<NativeBlock, Register>? knownZeroOnEntry = null,
     Func<MetadataUsage, TypeSignature?>? resolveTypeSig = null)
 {
+    /// <summary>
+    /// When a proven catch region will be emitted, block duplication is
+    /// disabled: an inlined copy anchored inside the try region would make
+    /// branches to the original block branch into the region.
+    /// </summary>
+    public bool DisableInlineDuplication { get; set; }
+
     private const RflagsBits IntegerFlags = RflagsBits.OF | RflagsBits.SF | RflagsBits.ZF | RflagsBits.AF | RflagsBits.CF | RflagsBits.PF;
     private NativeRegisterZeroProof? _zeroProof;
     private readonly Dictionary<int, Expr> _capturedTypeTestObjects = [];
@@ -444,7 +451,7 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
                         returns.Emit(ctx);
                         return true;
                     }
-                    if (graph.BlockAt(ins.NearBranchTarget) is { } dup && !dup.IsTrap && depth < 2
+                    if (!DisableInlineDuplication && graph.BlockAt(ins.NearBranchTarget) is { } dup && !dup.IsTrap && depth < 2
                         && ((inlineJoinBlocks is not null && inlineJoinBlocks.Contains(dup))
                             || (dup.Predecessors.Count > 1 && dup.End - dup.Start <= 25
                                 && !graph.HasIncomingStoresToSameScalarSlot(dup)
@@ -523,7 +530,7 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
             ConversionLog.Record(ctx, $"unsupported instruction at 0x{ins.IP:X}: {ins}");
             if (ins.Op0Kind == OpKind.Register && ins.OpCount > 0) regs.Set(ins.Op0Register, new NativeExpr(ins.ToString()) { Producer = "unhandled-instruction" });
         }
-        if (next is not null && !next.IsTrap && depth < 2 && inlineJoinBlocks is not null && inlineJoinBlocks.Contains(next))
+        if (!DisableInlineDuplication && next is not null && !next.IsTrap && depth < 2 && inlineJoinBlocks is not null && inlineJoinBlocks.Contains(next))
         {
             var afterNext = graph.BlockAt(graph.Instructions[next.End - 1].NextIP);
             var nextFirst = ctx.IL.Count;

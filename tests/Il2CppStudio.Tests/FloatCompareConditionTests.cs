@@ -425,6 +425,44 @@ public sealed class FloatCompareConditionTests
         Assert.Contains(h.Body.Instructions, i => i.OpCode.Code == CilCode.Ldstr);
     }
 
+    // An unsigned ordered comparison of a reference against zero/one is
+    // exactly a null test; it must emit a reference comparison, never a
+    // reinterpretation of the pointer bits. Other constants and the
+    // constant-first zero forms decline to the primitive path.
+    [Theory]
+    [InlineData(Condition.GtUn, 0, false)]
+    [InlineData(Condition.LeUn, 0, true)]
+    [InlineData(Condition.GeUn, 1, false)]
+    [InlineData(Condition.LtUn, 1, true)]
+    public void ReferenceUnsignedCompareAgainstThresholdIsNullTest(
+        Condition cond, long threshold, bool isNullTest)
+    {
+        var (module, body, ctx) = SyntheticIl.NewContext();
+        var local = new CilLocalVariable(module.CorLibTypeFactory.Object);
+        body.LocalVariables.Add(local);
+        new CompareExpr(cond, new LocalExpr(local),
+            new ConstExpr(threshold, ValueKind.I8)).Emit(ctx);
+        var codes = body.Instructions.Select(i => i.OpCode.Code).ToList();
+        Assert.Equal(
+            isNullTest
+                ? [CilCode.Ldloc, CilCode.Ldnull, CilCode.Ceq]
+                : [CilCode.Ldloc, CilCode.Ldnull, CilCode.Ceq,
+                    CilCode.Ldc_I4_0, CilCode.Ceq],
+            codes);
+    }
+
+    [Fact]
+    public void ReferenceUnsignedCompareAgainstOtherConstantDeclines()
+    {
+        var (module, body, ctx) = SyntheticIl.NewContext();
+        var local = new CilLocalVariable(module.CorLibTypeFactory.Object);
+        body.LocalVariables.Add(local);
+        new CompareExpr(Condition.GtUn, new LocalExpr(local),
+            new ConstExpr(0x1000, ValueKind.I8)).Emit(ctx);
+        Assert.DoesNotContain(body.Instructions,
+            i => i.OpCode.Code == CilCode.Ldnull);
+    }
+
     [Fact]
     public void SetParity_AfterFloatCompare_CapturesUnordered()
     {

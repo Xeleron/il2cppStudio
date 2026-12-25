@@ -571,13 +571,30 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
     /// </summary>
     private Expr? LaneField(Expr e, int lane)
     {
-        if (e is not FieldExpr fe || mem.FindFieldOffset(fe) is not (>= 0 and var fieldOffset))
+        if (e is not FieldExpr fe) return null;
+        var fieldOffset = mem.FindFieldOffset(fe);
+        if (fieldOffset < 0)
+        {
+            Diagnostics.ShapeCounters.Hit(
+                $"lane-field-decline:lane{lane}:reason=field-offset"
+                + $":instance={fe.Instance.GetType().Name}/{fe.Instance.Kind}");
             return null;
+        }
         var instance = fe.Instance is AddressExpr address ? address.Target : fe.Instance;
         var resolved = instance is { Kind: ValueKind.Struct, Type: not null }
             ? ResolveFieldAt(instance, fieldOffset + lane * 4, 4)
             : mem.Load(fe.Instance, null, 1, fieldOffset + lane * 4, 4);
-        if (resolved is not { Kind: ValueKind.R4 }) return null;
+        if (resolved is not { Kind: ValueKind.R4 })
+        {
+            // Generic decline shape only; keep this cheap and allocation
+            // light so instrumentation cannot perturb lift budgets.
+            Diagnostics.ShapeCounters.Hit(
+                $"lane-field-decline:lane{lane}:reason=resolved-form"
+                + $":instance={fe.Instance.GetType().Name}/{fe.Instance.Kind}"
+                + $":resolved={resolved?.GetType().Name ?? "null"}/{resolved?.Kind}"
+                + $":offsetmod{fieldOffset % 16}");
+            return null;
+        }
         Diagnostics.ShapeCounters.Hit($"lane-field-recovered:lane{lane}");
         return resolved;
     }

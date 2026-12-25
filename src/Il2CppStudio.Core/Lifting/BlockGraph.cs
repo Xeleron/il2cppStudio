@@ -54,6 +54,7 @@ public sealed class BlockGraph
     private readonly bool _elideColdGuards;
     private readonly Register[] _returnRegs;
     private readonly Func<Instruction, Register[]> _callReads;
+    private readonly IReadOnlyCollection<ulong>? _extraLeaderVas;
 
     public BlockGraph(IReadOnlyList<Instruction> instructions, Il2CppRegistration reg, Func<ulong, Runtime.RuntimeHelperKind>? helperKind = null,
         Register returnReg = Register.RAX, Func<Instruction, Register[]>? callReads = null, Register[]? returnRegs = null,
@@ -61,7 +62,8 @@ public sealed class BlockGraph
         IReadOnlySet<int>? preElided = null, int preElidedGuards = 0,
         Func<ulong, MetadataUsage?>? tryGetUsage = null,
         ulong typeHierarchyOffset = InlinedTypeTestRecovery.DefaultTypeHierarchyOffset,
-        ulong typeHierarchyDepthOffset = InlinedTypeTestRecovery.DefaultTypeHierarchyDepthOffset)
+        ulong typeHierarchyDepthOffset = InlinedTypeTestRecovery.DefaultTypeHierarchyDepthOffset,
+        IReadOnlyCollection<ulong>? extraLeaderVas = null)
     {
         Instructions = instructions;
         _helperKind = helperKind ?? (_ => Runtime.RuntimeHelperKind.Unknown);
@@ -69,6 +71,7 @@ public sealed class BlockGraph
         _elideColdGuards = elideColdGuards;
         _returnRegs = returnRegs ?? (returnReg == Register.None ? [] : [returnReg]);
         _callReads = callReads ?? (_ => CallArgs);
+        _extraLeaderVas = extraLeaderVas;
         for (var i = 0; i < instructions.Count; i++) _indexOfVa[instructions[i].IP] = i;
         if (preElided is { Count: > 0 })
         {
@@ -402,6 +405,17 @@ public sealed class BlockGraph
             Diagnostics.ShapeCounters.Hit(
                 $"global-consumer:{ins.Mnemonic}:size{size}:other={other}:next={next}"
                 + $":call={windowCall}:branch={windowBranch}");
+            // Whole-program pairing aggregation: a store writes the cell
+            // (memory destination), anything else reads it. Method identity
+            // is the entry address, internal to the aggregation only.
+            var isStore = ins.Op0Kind == OpKind.Memory
+                && ins.Mnemonic is Mnemonic.Mov or Mnemonic.Movups or Mnemonic.Movaps
+                    or Mnemonic.Xchg or Mnemonic.Inc or Mnemonic.Dec or Mnemonic.Add
+                    or Mnemonic.Sub or Mnemonic.And or Mnemonic.Or or Mnemonic.Xor;
+            if (Instructions.Count > 0)
+                GlobalCellPairing.Record(va, Instructions[0].IP, isStore, size, other,
+                    isStore ? StoredValueShape(reg, i, ins, other) : "",
+                    isStore ? "" : $"next{next}:call{windowCall}:branch{windowBranch}");
         }
         if (cells.Count > 0)
         {
@@ -409,6 +423,74 @@ public sealed class BlockGraph
             Diagnostics.ShapeCounters.Hit(
                 $"global-method:cells{Math.Min(cells.Count, 4)}:sizes{sizeSet}");
         }
+    }
+
+    /// <summary>
+    /// Generic shape of the value a declined-global store writes, traced
+    /// back through register moves within a short window: a constant, a
+    /// metadata-usage address or load, a field/slot load, a call result, an
+    /// entry argument register, or an unnamed definition. Pairing this with
+    /// each reader's use is the stored-value typing step; the shape alone
+    /// proves no cell identity.
+    /// </summary>
+    private string StoredValueShape(Il2CppRegistration reg, int storeIndex, in Instruction store, string other)
+    {
+        if (other is "imm0" or "imm") return other == "imm0" ? "const-zero" : "const";
+        if (store.OpCount < 2 || store.GetOpKind(1) != OpKind.Register)
+            return $"store-{store.Mnemonic}";
+        var wanted = store.Op1Register.GetFullRegister();
+        for (var depth = 0; depth < 4; depth++)
+        {
+            var found = false;
+            for (var j = storeIndex - 1; j >= 0 && j >= storeIndex - 32; j--)
+            {
+                if (Elided.Contains(j)) continue;
+                var x = Instructions[j];
+                if (x.FlowControl == FlowControl.Call)
+                {
+                    if (wanted == Register.RAX)
+                        return _isManagedCall(x.NearBranchTarget)
+                            ? "call-result:managed" : $"call-result:{CallKind(x)}";
+                    continue;
+                }
+                if (x.Op0Kind != OpKind.Register
+                    || x.Op0Register.GetFullRegister() != wanted) continue;
+                found = true;
+                switch (x.Mnemonic)
+                {
+                    case Mnemonic.Xor when x.Op1Kind == OpKind.Register
+                        && x.Op1Register.GetFullRegister() == wanted:
+                        return "const-zero";
+                    case Mnemonic.Mov when x.GetOpKind(1) is OpKind.Immediate8
+                        or OpKind.Immediate8to32 or OpKind.Immediate32
+                        or OpKind.Immediate32to64 or OpKind.Immediate64:
+                        return x.GetImmediate(1) == 0 ? "const-zero" : "const";
+                    case Mnemonic.Lea when x.IsIPRelativeMemoryOperand:
+                        return reg.MetadataUsages.TryGetValue(x.IPRelativeMemoryAddress, out var leaUsage)
+                            ? $"lea-usage:{leaUsage.Kind}" : "lea-global";
+                    case Mnemonic.Lea:
+                        return x.MemoryBase is Register.RSP or Register.RBP
+                            ? "lea-slot" : "lea-field";
+                    case Mnemonic.Mov when x.Op1Kind == OpKind.Register:
+                        wanted = x.Op1Register.GetFullRegister();
+                        storeIndex = j;
+                        break;
+                    case Mnemonic.Mov when x.Op1Kind == OpKind.Memory && x.IsIPRelativeMemoryOperand:
+                        return reg.MetadataUsages.TryGetValue(x.IPRelativeMemoryAddress, out var loadUsage)
+                            ? $"load-usage:{loadUsage.Kind}" : "load-global";
+                    case Mnemonic.Mov when x.Op1Kind == OpKind.Memory:
+                        return x.MemoryBase is Register.RSP or Register.RBP
+                            ? "load-slot" : "load-field";
+                    default:
+                        return $"def:{x.Mnemonic}";
+                }
+                break;
+            }
+            if (!found)
+                return wanted is Register.RCX or Register.RDX or Register.R8 or Register.R9
+                    ? "entry-arg-reg" : "entry-other-reg";
+        }
+        return "reg-chain";
     }
 
     private bool TryElideColdMetadataGuard(int guardIndex, int brIndex, int coldStart, ulong flag)
@@ -910,6 +992,13 @@ public sealed class BlockGraph
         }
 
         var leaders = new SortedSet<int> { 0 };
+        // Protected-range boundaries of a proven catch region split blocks
+        // so the try region aligns with whole blocks; the split is a plain
+        // fallthrough edge and changes no semantics by itself.
+        if (_extraLeaderVas is not null)
+            foreach (var leaderVa in _extraLeaderVas)
+                if (_indexOfVa.TryGetValue(leaderVa, out var leaderIndex))
+                    leaders.Add(leaderIndex);
         for (var i = 0; i < Instructions.Count; i++)
         {
             if (Elided.Contains(i)) continue;

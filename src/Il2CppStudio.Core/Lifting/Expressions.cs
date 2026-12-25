@@ -295,8 +295,54 @@ public abstract class Expr
             Diagnostics.ShapeCounters.Hit(
                 $"emit-as-ref:expr={e.GetType().Name}/{sk}:typed={(e.Type is null ? "no" : "yes")}"
                 + $":target={target.ElementType}");
+        if (sk == ValueKind.Ref && tk is ValueKind.I4 or ValueKind.I8
+                or ValueKind.R4 or ValueKind.R8 or ValueKind.Native)
+            CountRefPrimitiveConsumer("emit-as", e, null);
+        if (e is NativeExpr native)
+            Diagnostics.ShapeCounters.Hit(
+                $"native-consumer:emit-as:producer={native.Producer ?? "untagged"}"
+                + $":from={sk}:to={tk}");
         e.Emit(ctx);
-        Convert(ctx, sk, tk, target, e.Type);
+        Convert(ctx, sk, tk, target, e.Type, producer: e.GetType().Name);
+    }
+
+    /// <summary>
+    /// Constraint-style consumer provenance for a reference value flowing
+    /// into a primitive slot (the Reinterpret&lt;primitive&gt; residue
+    /// family): which producer form carries the reference (field load,
+    /// local, argument, ...), which consumer demands primitive bits
+    /// (binary operator, ordered comparison, typed slot), and what the
+    /// other operand looks like generically. A field load whose declared
+    /// type is a reference has no honest primitive form unless the
+    /// consumer itself is a reference operation in disguise (equality,
+    /// null test); this counter names whether that is the case instead
+    /// of guessing. Generic categories only, no names.
+    /// </summary>
+    internal static void CountRefPrimitiveConsumer(string consumer, Expr e, Expr? other)
+    {
+        if (!Diagnostics.ShapeCounters.Enabled) return;
+        static string TypeCategory(TypeSignature? t) => t switch
+        {
+            null => "untyped",
+            GenericParameterSignature => "typeparam",
+            SzArrayTypeSignature => "array",
+            _ => t.ElementType.ToString(),
+        };
+        static string OtherForm(Expr? o) => o switch
+        {
+            null => "none",
+            ConstExpr { Value: 0 } => "const-zero",
+            ConstExpr { Value: 1 } => "const-one",
+            ConstExpr { Value: -1 } => "const-neg-one",
+            ConstExpr c when c.Value > 0 && (c.Value & (c.Value + 1)) == 0 => "const-mask",
+            ConstExpr c when c.Value > 0 && (c.Value & (c.Value - 1)) == 0 => "const-pow2",
+            ConstExpr c when c.Value is > -0x10000 and < 0x10000 => "const-small",
+            ConstExpr => "const-other",
+            _ => $"{o.GetType().Name}/{o.Kind}",
+        };
+        Diagnostics.ShapeCounters.Hit(
+            $"ref-primitive-consumer:{consumer}:producer={e.GetType().Name}"
+            + $":srctype={TypeCategory(e.Type)}:other={OtherForm(other)}");
     }
 
     /// <summary>Integer ↔ floating-point flows that are register/memory bit moves rather than numeric conversions.</summary>
@@ -343,7 +389,7 @@ public abstract class Expr
     }
 
     public static void Convert(EmitContext ctx, ValueKind from, ValueKind to, TypeSignature target,
-        TypeSignature? sourceType = null, bool exactBox = true)
+        TypeSignature? sourceType = null, bool exactBox = true, string producer = "unknown")
     {
         var il = ctx.IL;
         var src = sourceType is ByReferenceTypeSignature sbr ? sbr.BaseType : sourceType;
@@ -425,7 +471,7 @@ public abstract class Expr
                 // native pointer compared against a small integer is not a
                 // boxing conversion.
                 if (exactBox && to == ValueKind.Ref && from != ValueKind.Ref
-                    && TryEmitExactBox(ctx, from, src, reinterpTarget))
+                    && TryEmitExactBox(ctx, from, src, reinterpTarget, producer))
                     return;
                 if (from == ValueKind.Struct)
                     il.Add(CilOpCodes.Box, src is { IsValueType: true } ? src.ToTypeDefOrRef() : ctx.Module.CorLibTypeFactory.Object.Type);
@@ -441,7 +487,7 @@ public abstract class Expr
         }
     }
 
-    private static bool TryEmitExactBox(EmitContext ctx, ValueKind from, TypeSignature? src, TypeSignature target)
+    private static bool TryEmitExactBox(EmitContext ctx, ValueKind from, TypeSignature? src, TypeSignature target, string producer = "unknown")
     {
         string? decline = null;
         if (src is null) decline = "untyped";
@@ -452,6 +498,7 @@ public abstract class Expr
         if (decline is not null)
         {
             Diagnostics.ShapeCounters.Hit($"exact-box-decline:{decline}:from={from}");
+            CountBoxSourceShape(producer, src, target, decline);
             return false;
         }
         var isEnum = EnumRegistry.TryGetUnderlying(src!, out _);
@@ -463,6 +510,7 @@ public abstract class Expr
         {
             Diagnostics.ShapeCounters.Hit(
                 $"exact-box-decline:target:from={from}:target={target.ElementType}");
+            CountBoxSourceShape(producer, src, target, "target");
             return false;
         }
         if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_EXACT_BOX") == "1") return false;
@@ -471,6 +519,37 @@ public abstract class Expr
         ctx.IL.Add(CilOpCodes.Box, TypeToken(src!));
         if (interfaceBox) ctx.IL.Add(CilOpCodes.Castclass, TypeToken(target));
         return true;
+    }
+
+    /// <summary>
+    /// Upstream source-value shape for an exact-box decline: which producer
+    /// expression carried the value and what form its assigned type took.
+    /// The remaining declines are proven absent from the source type's
+    /// interface closure, so the missing evidence is where that type was
+    /// assigned upstream (a field load, a call result, a slot phi), not
+    /// interface provenance. Generic forms only; no type name leaves here.
+    /// </summary>
+    private static void CountBoxSourceShape(string producer, TypeSignature? src,
+        TypeSignature target, string decline)
+    {
+        if (!Diagnostics.ShapeCounters.Enabled) return;
+        static string Form(TypeSignature? t) => t switch
+        {
+            null => "untyped",
+            GenericParameterSignature => "typeparam",
+            GenericInstanceTypeSignature => "generic-instance",
+            SzArrayTypeSignature => "array",
+            _ when EnumRegistry.TryGetUnderlying(t, out _) => "enum",
+            _ when t.ElementType is E.Boolean or E.Char or E.I1 or E.U1 or E.I2 or E.U2
+                or E.I4 or E.U4 or E.I8 or E.U8 or E.R4 or E.R8 => "primitive",
+            _ when t.IsValueType => "struct",
+            _ => "class",
+        };
+        Diagnostics.ShapeCounters.Hit(
+            $"exact-box-src:producer={producer}:srcform={Form(src)}"
+            + $":srcnested={(src?.FullName.Contains('+') == true ? "yes" : "no")}"
+            + $":srcsystem={(src?.FullName.StartsWith("System.", StringComparison.Ordinal) == true ? "yes" : "no")}"
+            + $":targetform={Form(target)}:decline={decline}");
     }
 
     /// <summary>
@@ -838,6 +917,15 @@ public sealed class BinaryExpr(CilOpCode op, Expr left, Expr right, ValueKind ki
     internal override string DescribeAddress() => $"({op.Mnemonic} {left.DescribeAddress()}, {right.DescribeAddress()})";
     public override void Emit(EmitContext ctx)
     {
+        if (left.Kind == ValueKind.Ref && kind != ValueKind.Ref)
+            CountRefPrimitiveConsumer($"binary:{op.Code}", left, right);
+        if (right.Kind == ValueKind.Ref && kind != ValueKind.Ref)
+            CountRefPrimitiveConsumer($"binary:{op.Code}", right, left);
+        foreach (var operand in new[] { left, right })
+            if (operand is NativeExpr nativeOperand)
+                Diagnostics.ShapeCounters.Hit(
+                    $"native-consumer:binary:{op.Code}"
+                    + $":producer={nativeOperand.Producer ?? "untagged"}:kind={kind}");
         EmitOperand(ctx, left);
         EmitOperand(ctx, right);
         ctx.IL.Add(op);
@@ -922,7 +1010,69 @@ public sealed class CompareExpr(Condition cond, Expr left, Expr right) : Expr
             }
             return;
         }
+        // A managed reference is null or a valid object address, so an
+        // unsigned ordered comparison of a reference against zero (or
+        // one) is exactly a null test: GtUn/GeUn against 0/1 is
+        // non-null, LeUn/LtUn against 0/1 is null. The field-load form
+        // (ldfld feeding Reinterpret<primitive> before an ldc.i8 zero)
+        // is this shape; emitting the reference comparison restores the
+        // source operation instead of reinterpreting the pointer bits.
+        // Signed comparisons and other constants decline: they would
+        // need an address-range proof this slice does not claim.
+        if (cond is Condition.GtUn or Condition.LeUn
+                or Condition.GeUn or Condition.LtUn
+            && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_REF_NULL_COMPARE") != "1")
+        {
+            var (refSide, constSide, refFirst) =
+                left.Kind == ValueKind.Ref && right is ConstExpr
+                    ? (left, (ConstExpr)right, true)
+                    : right.Kind == ValueKind.Ref && left is ConstExpr
+                        ? (right, (ConstExpr)left, false)
+                        : (null, null, false);
+            var threshold = cond is Condition.GtUn or Condition.LeUn ? 0 : 1;
+            // The constant-first zero forms (0 >u ref, 0 <=u ref) are
+            // constants, not null tests, and decline here so the
+            // reference producer's own effects stay exactly as lifted.
+            // An unconstrained type parameter declines: the reference
+            // comparison has no clean source form for it (the exported
+            // form does not compile), so it stays visible residue.
+            if (refSide is not null && constSide!.Value == threshold
+                && refSide.Type is not GenericParameterSignature
+                && (refFirst || cond is Condition.GeUn or Condition.LtUn))
+            {
+                // refFirst: GtUn/GeUn = non-null, LeUn/LtUn = null.
+                // constFirst one-forms swap: 1 >=u ref is null,
+                // 1 <u ref is non-null.
+                var isNullTest = refFirst
+                    ? cond is Condition.LeUn or Condition.LtUn
+                    : cond is Condition.GeUn;
+                Diagnostics.ShapeCounters.Hit(
+                    $"ref-null-compare:{cond}:producer={refSide.GetType().Name}"
+                    + $":side={(refFirst ? "left" : "right")}");
+                refSide.Emit(ctx);
+                il.Add(CilOpCodes.Ldnull);
+                il.Add(CilOpCodes.Ceq);
+                if (!isNullTest)
+                {
+                    il.Add(CilOpCodes.Ldc_I4_0);
+                    il.Add(CilOpCodes.Ceq);
+                }
+                return;
+            }
+        }
         var k = OperandKind(left, right, cond);
+        if (k != ValueKind.Ref)
+        {
+            if (left.Kind == ValueKind.Ref)
+                CountRefPrimitiveConsumer($"compare:{cond}", left, right);
+            if (right.Kind == ValueKind.Ref)
+                CountRefPrimitiveConsumer($"compare:{cond}", right, left);
+        }
+        foreach (var operand in new[] { left, right })
+            if (operand is NativeExpr nativeOperand)
+                Diagnostics.ShapeCounters.Hit(
+                    $"native-consumer:compare:{cond}"
+                    + $":producer={nativeOperand.Producer ?? "untagged"}:kind={k}");
         EmitOperand(ctx, left, k);
         EmitOperand(ctx, right, k);
         switch (cond)

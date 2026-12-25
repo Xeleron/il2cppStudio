@@ -53,6 +53,7 @@ public static class WorkspaceCensus
                     methods.Add((asm.Name, Classify(ws, asm, type, method, substituted,
                         results is not null && results.TryGetValue(method.Index, out var r) ? r : null)));
         }
+        GlobalCellPairing.DumpCounters();
         return CensusClassifier.BuildReport(methods);
     }
 
@@ -216,12 +217,70 @@ public static class WorkspaceCensus
                         {
                             var funclet = disassembler.Disassemble(
                                 pe.ImageBase + clause.HandlerRva, maxBytes: 0x2000);
-                            ExceptionDispatchRecovery.Analyze(
-                                funclet.Instructions, clause,
+                            // Handler-emission plan shape: whether the proven
+                            // single-catch slice also has a liftable handler
+                            // body, one continuation and closed protected
+                            // ranges, plus where the ranges and continuation
+                            // sit inside the method and how its frame is set
+                            // up. Generic buckets only.
+                            var main = disassembler.Disassemble(pe.ImageBase + rva);
+                            var plan = HandlerEmission.Analyze(
+                                eh, eh.TryBlocks.First(t => t.Catches.Contains(clause)), clause,
+                                funclet.Instructions,
                                 va => symbolizer.TryGetUsage(va, out var usage) ? usage : null,
                                 va => ws.RuntimeHelpers?.KindOf(va)
                                     ?? Lifting.Runtime.RuntimeHelperKind.Unknown,
-                                pe.ImageBase);
+                                pe.ImageBase, (uint)rva,
+                                (uint)(main.EndVa - pe.ImageBase));
+                            var tryRanges = eh.ProtectedRanges(
+                                eh.TryBlocks.First(t => t.Catches.Contains(clause)));
+                            var contRva = clause.ContinuationRvas is { Count: 1 } cs ? cs[0] : 0;
+                            var contPos = contRva == 0 || tryRanges.Count == 0 ? "none"
+                                : contRva < tryRanges[0].StartRva ? "before-try"
+                                : contRva >= tryRanges[^1].EndRva ? "after-try" : "between-ranges";
+                            var mainIps = main.Instructions.Select(x => x.IP).ToHashSet();
+                            var aligned = tryRanges.All(x =>
+                                    mainIps.Contains(pe.ImageBase + x.StartRva)
+                                    && (mainIps.Contains(pe.ImageBase + x.EndRva)
+                                        || pe.ImageBase + x.EndRva == main.EndVa))
+                                && (contRva == 0 || mainIps.Contains(pe.ImageBase + contRva));
+                            var prologue = "none";
+                            var frameSub = "none";
+                            foreach (var ins in main.Instructions.Take(16))
+                            {
+                                if (ins.Mnemonic == Iced.Intel.Mnemonic.Sub
+                                    && ins.Op0Register == Iced.Intel.Register.RSP)
+                                    frameSub = ins.GetImmediate(1) switch
+                                    {
+                                        <= 0x40 => "small", <= 0x100 => "mid", _ => "large",
+                                    };
+                                if (ins.Op0Register == Iced.Intel.Register.RBP
+                                    && ins.Mnemonic is Iced.Intel.Mnemonic.Mov or Iced.Intel.Mnemonic.Lea)
+                                    prologue = ins.Mnemonic == Iced.Intel.Mnemonic.Mov
+                                        ? $"mov-rbp-{ins.Op1Register}" : $"lea-rbp-{ins.MemoryBase}";
+                            }
+                            Diagnostics.ShapeCounters.Hit(
+                                $"eh-range-layout:plan{(plan.IsProven ? "proven" : "declined")}"
+                                + $":ranges{Math.Min(tryRanges.Count, 4)}:continuation={contPos}"
+                                + $":aligned{(aligned ? "yes" : "no")}:prologue={prologue}"
+                                + $":framesub={frameSub}:{classified.Category}");
+                            if (tryRanges.Count > 0)
+                            {
+                                static string Bucket(long n) => n <= 0x20 ? "tiny"
+                                    : n <= 0x100 ? "small" : n <= 0x400 ? "mid" : "large";
+                                var lens = string.Join("+", tryRanges.Select(
+                                    x => Bucket((long)x.EndRva - x.StartRva)));
+                                var gap = tryRanges.Count > 1
+                                    ? Bucket((long)tryRanges[1].StartRva - tryRanges[0].EndRva)
+                                    : "none";
+                                var contInGap = contRva == 0 || tryRanges.Count < 2 ? "none"
+                                    : contRva == tryRanges[0].EndRva ? "gap-start"
+                                    : contRva > tryRanges[0].EndRva && contRva < tryRanges[1].StartRva
+                                        ? "gap-mid" : "outside-gap";
+                                Diagnostics.ShapeCounters.Hit(
+                                    $"eh-range-detail:lens={lens}:gap={gap}"
+                                    + $":continuation={contInGap}:plan{(plan.IsProven ? "proven" : "declined")}");
+                            }
                         }
                         catch (Exception)
                         {

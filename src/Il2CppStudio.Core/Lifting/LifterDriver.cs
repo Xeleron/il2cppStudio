@@ -33,7 +33,8 @@ public sealed record LiftResult(int MethodIndex, bool Success, int NativeInstruc
 /// components (registers, operands, translators, calls, entry/return) and emits one CIL block per native block.
 /// </summary>
 public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs, X64Disassembler disasm, IDiagnosticSink sink,
-    Runtime.RuntimeHelperMap? helpers = null, NativeAbi abi = NativeAbi.Win64) : IMethodLifter
+    Runtime.RuntimeHelperMap? helpers = null, NativeAbi abi = NativeAbi.Win64,
+    Func<uint, Binary.X64ExceptionInfo?>? exceptionInfo = null) : IMethodLifter
 {
     private readonly Dictionary<string, int> _typeIndex = MemoryResolver.BuildTypeIndex(sym.Model);
     private readonly Runtime.PInvokeStubIndex _pinvokeIndex = new(sym);
@@ -348,12 +349,92 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 if (icallScan?.PreElided is { } icallElided) preElided.UnionWith(icallElided);
                 if (probeElided is not null) preElided.UnionWith(probeElided);
             }
-            var graph = new BlockGraph(fn.Instructions, sym.Registration, helpers is null ? null : helpers.KindOf, returnReg, ins => CallRegisters(ins, stub.Module, mem, icallScan), returnRegs, IsManagedCallTarget,
+            // Proven catch region candidates (Windows x64): every clause
+            // that plans is offered for sequential emission; a clause that
+            // declines on a later obligation does not block its siblings,
+            // and any failure leaves the lifted body untouched.
+            var handlerInputs = new List<HandlerRegionInput>();
+            if (abi == NativeAbi.Win64 && donorSpec < 0 && exceptionInfo is not null
+                && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_HANDLER_EMISSION") != "1")
+            {
+                var imageBase = sym.Registration.Reader.ImageBase;
+                var eh = exceptionInfo((uint)(va - imageBase));
+                if (eh is { TryBlocks.Count: > 0 })
+                {
+                    var proven = new List<(HandlerEmissionPlan Plan, Binary.X64CatchClause Clause)>();
+                    foreach (var tryBlock in eh.TryBlocks)
+                        foreach (var clause in tryBlock.Catches)
+                        {
+                            if (clause.HandlerRva == 0) continue;
+                            var funclet = disasm.Disassemble(imageBase + clause.HandlerRva, maxBytes: 0x2000);
+                            var plan = HandlerEmission.Analyze(
+                                eh, tryBlock, clause, funclet.Instructions,
+                                uva => sym.TryGetUsage(uva, out var usage) ? usage : null,
+                                helpers is null ? (_ => Runtime.RuntimeHelperKind.Unknown) : helpers.KindOf,
+                                imageBase, (uint)(va - imageBase),
+                                (uint)(fn.EndVa - imageBase));
+                            if (plan.IsProven) proven.Add((plan, clause));
+                        }
+                    proven.Sort((a, b) => a.Plan.ProtectedRanges[0].StartRva
+                        .CompareTo(b.Plan.ProtectedRanges[0].StartRva));
+                    foreach (var (plan, clause) in proven.Take(4))
+                        if (plan.CatchTypeUsage is { } catchUsage)
+                            handlerInputs.Add(new HandlerRegionInput(
+                                plan, clause, stubs.ToSig(stub.Module, catchUsage.Index)));
+                    if (proven.Count > 4)
+                        ShapeCounters.Hit("eh-emit-decline:multi-proven-clause-overflow");
+                }
+            }
+            // Extra leaders split blocks at clause boundaries. For a
+            // single clause they are always added. For several clauses,
+            // splitting at every boundary changed lifting residue in
+            // methods whose clauses then declined on their own
+            // obligations, so the natural graph is built first and a
+            // pre-lift viability check decides which clauses can
+            // plausibly emit; leaders (and the inline-join disabling
+            // that goes with them) apply only when a viable clause
+            // actually needs splitting, otherwise lifting is exactly
+            // the natural baseline and the emitter declines honestly.
+            var splitForHandlers = handlerInputs.Count == 1;
+            ulong[] LeaderVas(IEnumerable<HandlerRegionInput> inputs) => inputs
+                .SelectMany(input => input.Plan.ProtectedRanges
+                        .SelectMany(r => new[] { r.StartRva, r.EndRva })
+                        .Append(input.Plan.ContinuationRva))
+                .Select(rva => sym.Registration.Reader.ImageBase + rva)
+                .ToArray();
+            BlockGraph MakeGraph(ulong[]? leaderVas) => new(
+                fn.Instructions, sym.Registration,
+                helpers is null ? null : helpers.KindOf, returnReg,
+                ins => CallRegisters(ins, stub.Module, mem, icallScan),
+                returnRegs, IsManagedCallTarget,
                 elideColdGuards: method.Name != ".ctor",
-                preElided: preElided, preElidedGuards: (icallScan?.ElidedGuards ?? 0) + probeSitesElided,
+                preElided: preElided,
+                preElidedGuards: (icallScan?.ElidedGuards ?? 0) + probeSitesElided,
                 tryGetUsage: va => sym.TryGetUsage(va, out var usage) ? usage : null,
                 typeHierarchyOffset: mem.TypeHierarchyOffset64,
-                typeHierarchyDepthOffset: mem.TypeHierarchyDepthOffset64);
+                typeHierarchyDepthOffset: mem.TypeHierarchyDepthOffset64,
+                extraLeaderVas: leaderVas);
+            BlockGraph graph;
+            if (handlerInputs.Count > 1
+                && Environment.GetEnvironmentVariable(
+                    "IL2CPPSTUDIO_NO_MULTI_CLAUSE_VIABILITY") != "1")
+            {
+                graph = MakeGraph(null);
+                var viability = HandlerRegionEmitter.AssessViability(
+                    graph, handlerInputs, sym.Registration.Reader.ImageBase);
+                var viable = handlerInputs
+                    .Where((_, index) => viability[index].Viable).ToList();
+                if (viability.Any(v => v.Viable && v.NeedsLeaders))
+                {
+                    graph = MakeGraph(LeaderVas(viable));
+                    splitForHandlers = true;
+                }
+            }
+            else
+            {
+                graph = MakeGraph(handlerInputs.Count == 1
+                    ? LeaderVas(handlerInputs) : null);
+            }
             if (abi is NativeAbi.Win64 or NativeAbi.SysV)
             {
                 writer.ArrayCursors = new(graph, regs, mem);
@@ -382,7 +463,20 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 usage.Kind == Registration.MetadataUsageKind.TypeInfo
                     ? stubs.ToSig(stub.Module, usage.Index)
                     : null;
-            var blocks = new BlockLifter(graph, regs, arith, branch, calls, returns, b => IsInitPath(graph, b), loads, helperKind, inlineJoinBlocks, knownZeroOnEntry, resolveTypeSig);
+            // Inline joins are disabled only when blocks were split for
+            // handler emission (single clause, or a viable multi-clause
+            // set): disabling them otherwise changed lifting residue in
+            // methods whose clauses then declined, while the emitter
+            // declines honestly when a join block sits inside a range.
+            if (splitForHandlers) inlineJoinBlocks = [];
+            var blocks = new BlockLifter(graph, regs, arith, branch, calls, returns, b => IsInitPath(graph, b), loads, helperKind, inlineJoinBlocks, knownZeroOnEntry, resolveTypeSig)
+            {
+                DisableInlineDuplication = splitForHandlers,
+            };
+
+            var emittedOrder = new List<NativeBlock>();
+            var cilRanges = new Dictionary<NativeBlock, (int Start, int End)>();
+            var entrySnapshots = new Dictionary<NativeBlock, BlockEntrySnapshot>();
 
             for (var n = 0; n < graph.Blocks.Count; n++)
             {
@@ -391,6 +485,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 ctx.CheckBudget();
                 var b = graph.Blocks[n];
                 if (b.IsPadding || inlineJoinBlocks.Contains(b)) continue;   // unreachable padding or inlined into every predecessor
+                var cilStart = body.Instructions.Count;
+                emittedOrder.Add(b);
                 b.Label.Instruction = body.Instructions.Add(CilOpCodes.Nop);
                 regs.EnterBlock(b, isEntry: n == 0);
                 if (knownZeroOnEntry.TryGetValue(b, out var zr) && regs.TryGet(zr, out var cur))
@@ -406,11 +502,32 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                         regs.Set(zr, new ConstExpr(0, ValueKind.I8));
                 }
                 if (n == 0) entry.Initialize();
-                if (b.IsTrap) { body.Instructions.Add(CilOpCodes.Ldnull); body.Instructions.Add(CilOpCodes.Throw); continue; }
+                if (handlerInputs.Count > 0)
+                    entrySnapshots[b] = new BlockEntrySnapshot(
+                        regs.RspDelta,
+                        new Dictionary<long, Expr>(regs.SlotsRaw),
+                        b.LiveIn.ToDictionary(
+                            r => r, r => regs.TryGet(r, out var e) ? e : null));
+                if (b.IsTrap)
+                {
+                    body.Instructions.Add(CilOpCodes.Ldnull);
+                    body.Instructions.Add(CilOpCodes.Throw);
+                    cilRanges[b] = (cilStart, body.Instructions.Count);
+                    continue;
+                }
                 blocks.Lift(ctx, b, n + 1 < graph.Blocks.Count ? graph.Blocks[n + 1] : null);
+                cilRanges[b] = (cilStart, body.Instructions.Count);
+            }
+            if (handlerInputs.Count > 0)
+            {
+                HandlerRegionEmitter.TryEmitRegions(
+                    ctx, body, graph, handlerInputs,
+                    sym.Registration.Reader.ImageBase,
+                    emittedOrder, cilRanges, entrySnapshots, inlineJoinBlocks,
+                    regs.NewLocal, shape.ReturnType);
             }
             var last = body.Instructions[^1].OpCode.Code;
-            if (last is not (CilCode.Ret or CilCode.Throw or CilCode.Br))
+            if (last is not (CilCode.Ret or CilCode.Throw or CilCode.Br or CilCode.Leave))
             {
                 sink.Debug(DiagnosticCategory.Lifting, DiagnosticCodes.UnliftedReturn,
                     "Control reaches the end of the lifted body. A default return was emitted.", loc(va));

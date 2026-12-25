@@ -138,7 +138,8 @@ public static class LifterWorkspaceExtensions
             _ when ws.Binary?.Architecture == Binary.CpuArchitecture.Arm64 => new Arm64.Arm64Lifter(ws.Symbolizer, ws.Stubs, ws.Sink, ws.RuntimeHelpers, BuildSymbolNames(ws)),
             _ when ws.Binary?.Architecture == Binary.CpuArchitecture.Arm && ws.TextDisassembler is Disassembly.Arm32Disassembler arm32
                 => new Arm32.Arm32Lifter(ws.Symbolizer, ws.Stubs, arm32, ws.Sink, ws.RuntimeHelpers),
-            _ when ws.Disassembler is not null => new LifterDriver(ws.Symbolizer, ws.Stubs, ws.Disassembler, ws.Sink, ws.RuntimeHelpers, ws.Abi),
+            _ when ws.Disassembler is not null => new LifterDriver(ws.Symbolizer, ws.Stubs, ws.Disassembler, ws.Sink, ws.RuntimeHelpers, ws.Abi,
+                ws.Binary is Binary.PeBinaryImage pe ? pe.GetExceptionInfo : null),
             _ => null,
         };
         if (lifter is null) return null;
