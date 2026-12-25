@@ -91,16 +91,8 @@ public readonly record struct FileCleanliness(
 /// <summary>Thread-safe accumulator populated while exported C# text is already in memory.</summary>
 public sealed class ExportCleanlinessAccumulator
 {
-    private int _cleanMethods;
-    private int _pureMethods;
-    private int _totalMethods;
-    private int _cleanFiles;
-    private int _pureFiles;
-    private int _totalFiles;
-    private int _cleanUnityScripts;
-    private int _pureUnityScripts;
-    private int _totalUnityScripts;
-    private readonly ConcurrentBag<DirtyFileEntry> _dirtyFiles = [];
+    private readonly ConcurrentDictionary<string, (FileCleanliness Result, bool IsUnityScript)> _entries =
+        new(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
 
     public void Record(string relativePath, string csharpSource, bool isUnityScript)
     {
@@ -109,43 +101,60 @@ public sealed class ExportCleanlinessAccumulator
             || fileName.Equals("AssemblyInfo.cs", StringComparison.OrdinalIgnoreCase))
             return;
 
+        var normalized = relativePath.Replace('\\', '/');
         var result = ExportCleanlinessAnalyzer.AnalyzeSource(csharpSource);
-        Interlocked.Add(ref _cleanMethods, result.CleanMethods);
-        Interlocked.Add(ref _pureMethods, result.PureMethods);
-        Interlocked.Add(ref _totalMethods, result.TotalMethods);
-        Interlocked.Increment(ref _totalFiles);
-        if (result.IsClean) Interlocked.Increment(ref _cleanFiles);
-        if (result.IsPure) Interlocked.Increment(ref _pureFiles);
-        if (isUnityScript)
-        {
-            Interlocked.Increment(ref _totalUnityScripts);
-            if (result.IsClean) Interlocked.Increment(ref _cleanUnityScripts);
-            if (result.IsPure) Interlocked.Increment(ref _pureUnityScripts);
-        }
-        if (!result.IsClean)
-        {
-            _dirtyFiles.Add(new DirtyFileEntry(
-                relativePath.Replace('\\', '/'),
-                result.BlockingEscapes,
-                result.TotalMethods - result.CleanMethods,
-                result.TotalMethods,
-                isUnityScript));
-        }
+        _entries[normalized] = (result, isUnityScript);
     }
 
     public ExportCleanlinessReport Build(int topCount = 5)
     {
-        var dirtyList = _totalFiles > _cleanFiles && topCount > 0
-            ? _dirtyFiles
+        var cleanMethods = 0;
+        var pureMethods = 0;
+        var totalMethods = 0;
+        var cleanFiles = 0;
+        var pureFiles = 0;
+        var totalFiles = 0;
+        var cleanUnityScripts = 0;
+        var pureUnityScripts = 0;
+        var totalUnityScripts = 0;
+        List<DirtyFileEntry>? dirty = null;
+
+        foreach (var (relativePath, (result, isUnityScript)) in _entries)
+        {
+            cleanMethods += result.CleanMethods;
+            pureMethods += result.PureMethods;
+            totalMethods += result.TotalMethods;
+            totalFiles++;
+            if (result.IsClean) cleanFiles++;
+            if (result.IsPure) pureFiles++;
+            if (isUnityScript)
+            {
+                totalUnityScripts++;
+                if (result.IsClean) cleanUnityScripts++;
+                if (result.IsPure) pureUnityScripts++;
+            }
+            if (!result.IsClean && topCount > 0)
+            {
+                (dirty ??= []).Add(new DirtyFileEntry(
+                    relativePath,
+                    result.BlockingEscapes,
+                    result.TotalMethods - result.CleanMethods,
+                    result.TotalMethods,
+                    isUnityScript));
+            }
+        }
+
+        IReadOnlyList<DirtyFileEntry> dirtyList = dirty is { Count: > 0 }
+            ? dirty
                 .OrderByDescending(f => f.BlockingEscapes)
                 .ThenBy(f => f.RelativePath, StringComparer.Ordinal)
                 .Take(topCount)
                 .ToList()
             : [];
         return new ExportCleanlinessReport(
-            _cleanMethods, _pureMethods, _totalMethods,
-            _cleanFiles, _pureFiles, _totalFiles,
-            _cleanUnityScripts, _pureUnityScripts, _totalUnityScripts,
+            cleanMethods, pureMethods, totalMethods,
+            cleanFiles, pureFiles, totalFiles,
+            cleanUnityScripts, pureUnityScripts, totalUnityScripts,
             dirtyList);
     }
 }

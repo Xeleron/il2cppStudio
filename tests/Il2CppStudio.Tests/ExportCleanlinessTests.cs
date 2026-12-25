@@ -199,4 +199,48 @@ public sealed class ExportCleanlinessTests
         Assert.Empty(cleanReport.TopDirtyFiles);
         Assert.Single(cleanReport.FormatSummaryLines());
     }
+
+    [Fact]
+    public void Accumulator_OverwritesRetriedFilesWithoutDuplicateCountingOrOrderDrift()
+    {
+        var acc1 = new ExportCleanlinessAccumulator();
+        acc1.Record("Assembly-CSharp/-/Retried.cs", "public class Retried { public void A() { NativeIntrinsics.Asm(\"x\"); } }", isUnityScript: true);
+        acc1.Record("Assembly-CSharp/-/Other.cs", "public class Other { public void B() { NativeIntrinsics.Asm(\"y\"); } }", isUnityScript: false);
+        // Simulate RetryStaleAccessDecls re-emitting Retried.cs with updated content (still dirty, 2 methods)
+        acc1.Record("Assembly-CSharp\\-\\Retried.cs", "public class Retried { public void A() { NativeIntrinsics.Asm(\"x\"); } public void C() {} }", isUnityScript: true);
+
+        var r1 = acc1.Build(topCount: 5);
+        Assert.Equal(2, r1.TotalFiles);
+        Assert.Equal(1, r1.TotalUnityScripts);
+        Assert.Equal(3, r1.TotalMethods);
+        Assert.Equal(1, r1.CleanMethods);
+        Assert.Equal(2, r1.TopDirtyFiles.Count);
+        Assert.Single(r1.TopDirtyFiles, f => f.RelativePath == "Assembly-CSharp/-/Retried.cs");
+
+        // Dirty -> clean on retry
+        acc1.Record("Assembly-CSharp/-/Retried.cs", "public class Retried { public void A() {} public void C() {} }", isUnityScript: true);
+        var r2 = acc1.Build(topCount: 5);
+        Assert.Equal(2, r2.TotalFiles);
+        Assert.Equal(1, r2.CleanFiles);
+        Assert.Equal(1, r2.CleanUnityScripts);
+        Assert.Equal(3, r2.TotalMethods);
+        Assert.Equal(2, r2.CleanMethods);
+        Assert.Single(r2.TopDirtyFiles);
+        Assert.Equal("Assembly-CSharp/-/Other.cs", r2.TopDirtyFiles[0].RelativePath);
+
+        // Order independence
+        var accA = new ExportCleanlinessAccumulator();
+        accA.Record("A/-/One.cs", "public class One { public void M() { NativeIntrinsics.Asm(\"1\"); } }", false);
+        accA.Record("A/-/Two.cs", "public class Two { public void M() { NativeIntrinsics.Asm(\"2\"); } }", true);
+        var accB = new ExportCleanlinessAccumulator();
+        accB.Record("A/-/Two.cs", "public class Two { public void M() { NativeIntrinsics.Asm(\"2\"); } }", true);
+        accB.Record("A/-/One.cs", "public class One { public void M() { NativeIntrinsics.Asm(\"1\"); } }", false);
+
+        var ra = accA.Build();
+        var rb = accB.Build();
+        Assert.Equal(ra.TotalFiles, rb.TotalFiles);
+        Assert.Equal(ra.TotalMethods, rb.TotalMethods);
+        Assert.Equal(ra.TotalUnityScripts, rb.TotalUnityScripts);
+        Assert.Equal(ra.TopDirtyFiles.Select(f => f.RelativePath), rb.TopDirtyFiles.Select(f => f.RelativePath));
+    }
 }
