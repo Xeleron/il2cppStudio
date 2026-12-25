@@ -368,7 +368,11 @@ public sealed class MetadataStressTests
         }
         finally
         {
-            if (File.Exists(path)) File.Delete(path);
+            // The returned metadata keeps the file memory-mapped; on Windows a
+            // mapped file cannot be deleted until it is disposed, so cleanup
+            // is best-effort and the temp file is left for the OS to reclaim.
+            try { if (File.Exists(path)) File.Delete(path); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
     }
 
