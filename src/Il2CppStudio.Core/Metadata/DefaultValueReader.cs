@@ -56,7 +56,7 @@ public sealed class DefaultValueReader
         if (size <= 0 || !_fieldDefaults.TryGetValue(fieldIndex, out var d) || d.DataIndex < 0)
             return false;
         var blob = _md.GetSectionBytes("fieldAndParameterDefaultValueData").Span;
-        if (d.DataIndex + size > blob.Length)
+        if ((long)d.DataIndex + size > blob.Length)
             return false;
         bytes = blob.Slice(d.DataIndex, size).ToArray();
         return true;
@@ -71,11 +71,13 @@ public sealed class DefaultValueReader
         if (kind == Il2CppTypeEnum.ValueType && (uint)typeDefIndex < (uint)_md.TypeDefinitions.Length)
         {
             var td = _md.TypeDefinitions[typeDefIndex];
-            if (td.IsEnum && td.FieldCount > 0)
+            if (td.IsEnum && td.FieldCount > 0 && td.FieldStart >= 0)
             {
                 for (var f = 0; f < td.FieldCount; f++)
                 {
-                    var fd = _md.Fields[td.FieldStart + f];
+                    var fi = (long)td.FieldStart + f;
+                    if (fi >= _md.Fields.Length) break;
+                    var fd = _md.Fields[(int)fi];
                     if (_md.GetString(fd.NameIndex) == "value__" && _reg.TryGetType(fd.TypeIndex, out var ut))
                     {
                         kind = ut.Type;
@@ -152,20 +154,37 @@ public sealed class DefaultValueReader
         return Encoding.UTF8.GetString(s.Slice(header, length));
     }
 
+    public static bool TryReadCompressedUInt32(ReadOnlySpan<byte> s, out uint value, out int size)
+    {
+        value = 0;
+        size = 0;
+        if (s.IsEmpty) return false;
+        var b = s[0];
+        if ((b & 0x80) == 0) { value = b; size = 1; return true; }
+        if ((b & 0xC0) == 0x80) { if (s.Length < 2) return false; value = (uint)(b & 0x3F) << 8 | s[1]; size = 2; return true; }
+        if ((b & 0xE0) == 0xC0) { if (s.Length < 4) return false; value = (uint)(b & 0x1F) << 24 | (uint)s[1] << 16 | (uint)s[2] << 8 | s[3]; size = 4; return true; }
+        if (b == 0xF0) { if (s.Length < 5) return false; value = BinaryPrimitives.ReadUInt32LittleEndian(s[1..]); size = 5; return true; }
+        if (b == 0xFE) { value = uint.MaxValue - 1; size = 1; return true; }
+        if (b == 0xFF) { value = uint.MaxValue; size = 1; return true; }
+        return false;
+    }
+
+    public static bool TryReadCompressedInt32(ReadOnlySpan<byte> s, out int value, out int size)
+    {
+        value = 0;
+        if (!TryReadCompressedUInt32(s, out var encoded, out size)) return false;
+        if (encoded == uint.MaxValue) { value = int.MinValue; return true; }
+        var negative = (encoded & 1) != 0;
+        encoded >>= 1;
+        value = negative ? -(int)(encoded + 1) : (int)encoded;
+        return true;
+    }
+
     public static uint ReadCompressedUInt32(ReadOnlySpan<byte> s, out int size)
     {
-        var b = s[0];
-        if ((b & 0x80) == 0) { size = 1; return b; }
-        if ((b & 0xC0) == 0x80) { size = 2; return (uint)(b & 0x3F) << 8 | s[1]; }
-        if ((b & 0xE0) == 0xC0) { size = 4; return (uint)(b & 0x1F) << 24 | (uint)s[1] << 16 | (uint)s[2] << 8 | s[3]; }
-        size = b == 0xF0 ? 5 : 1;
-        return b switch
-        {
-            0xF0 => BinaryPrimitives.ReadUInt32LittleEndian(s[1..]),
-            0xFE => uint.MaxValue - 1,
-            0xFF => uint.MaxValue,
-            _ => throw new InvalidDataException($"Invalid compressed integer prefix 0x{b:X2}."),
-        };
+        if (TryReadCompressedUInt32(s, out var value, out size))
+            return value;
+        throw new InvalidDataException(s.IsEmpty ? "Truncated compressed integer." : $"Invalid or truncated compressed integer prefix 0x{s[0]:X2}.");
     }
 
     public static int ReadCompressedInt32(ReadOnlySpan<byte> s) => ReadCompressedInt32(s, out _);

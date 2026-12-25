@@ -450,6 +450,12 @@ public sealed partial class Il2CppRegistration
     private void LocateMetadataRegistration()
     {
         var typeDefCount = (ulong)_md.TypeDefinitions.Length;
+        if (typeDefCount == 0)
+        {
+            _sink.Error(DiagnosticCategory.Registration, DiagnosticCodes.RegistrationNotFound,
+                "Metadata contains no type definitions; skipping MetadataRegistration scan.", new() { File = Reader.Image.Path });
+            return;
+        }
         var candidates = new List<ulong>();
         foreach (var (start, end, _) in Reader.DataRanges())
         {
@@ -537,12 +543,15 @@ public sealed partial class Il2CppRegistration
         }
         else
         {
-            // Il2CppGenericMethodIndices: {methodIndex, invokerIndex} in pre-v27 (v16-v24.4), + adjustorThunkIndex from 24.5/27.1.
-            var gmStride = _md.Version.IsPreV27 ? 12 : 16;
-            GenericMethodTable = ReadArray(F(5), (int)Math.Min(F(4), 2_000_000), gmStride,
+            // Il2CppGenericMethodIndices: {gmIdx, methodIdx, invokerIdx} in pre-v27 (v16-v24.4), + adjustorThunkIndex from 24.5/27.1.
+            var gmCount = (int)Math.Min(F(4), 2_000_000);
+            var gmVa = F(5);
+            var mspecCount = (int)Math.Min(F(8), 2_000_000);
+            var gmStride = DetermineGenericMethodStride(gmVa, gmCount, mspecCount);
+            GenericMethodTable = ReadArray(gmVa, gmCount, gmStride,
                 s => new Il2CppGenericMethodFunction(BitConverter.ToInt32(s), BitConverter.ToInt32(s[4..]), BitConverter.ToInt32(s[8..]), s.Length >= 16 ? BitConverter.ToInt32(s[12..]) : -1));
             TypeVas = ReadPointerArray(F(7), (int)Math.Min(F(6), 2_000_000));
-            MethodSpecs = ReadArray(F(9), (int)Math.Min(F(8), 2_000_000), 12,
+            MethodSpecs = ReadArray(F(9), mspecCount, 12,
                 s => new Il2CppMethodSpecRecord(BitConverter.ToInt32(s), BitConverter.ToInt32(s[4..]), BitConverter.ToInt32(s[8..])));
             MethodReferences = _md.Version.HasMethodReferencesInMetadataReg
                 ? ReadInt32Array(F(11), (int)Math.Min(F(10), 2_000_000))
@@ -629,6 +638,34 @@ public sealed partial class Il2CppRegistration
         return span.Length < count * 4 ? [] : MemoryMarshal.Cast<byte, int>(span).ToArray();
     }
 
+    private int DetermineGenericMethodStride(ulong gmVa, int gmCount, int methodSpecCount)
+    {
+        var defaultStride = _md.Version.IsPreV27 ? 12 : 16;
+        if (gmCount <= 0 || methodSpecCount <= 0 || !Reader.IsMapped(gmVa)) return defaultStride;
+        if (_md.Version.Major is not (24 or 27)) return defaultStride;
+
+        bool MatchesStride(int stride)
+        {
+            var sample = Math.Min(gmCount, 16);
+            var span = Reader.Slice(gmVa, sample * stride);
+            if (span.Length < sample * stride) return false;
+            for (var i = 0; i < sample; i++)
+            {
+                var s = span.Slice(i * stride, stride);
+                var gmIdx = BitConverter.ToInt32(s);
+                var methodIdx = BitConverter.ToInt32(s[4..]);
+                var invIdx = BitConverter.ToInt32(s[8..]);
+                if ((uint)gmIdx >= (uint)methodSpecCount || methodIdx < -1 || methodIdx >= 2_000_000 || invIdx < -1 || invIdx >= 2_000_000)
+                    return false;
+            }
+            return true;
+        }
+
+        if (MatchesStride(defaultStride)) return defaultStride;
+        var alt = defaultStride == 12 ? 16 : 12;
+        return MatchesStride(alt) ? alt : defaultStride;
+    }
+
     private void LocateCodeRegistration()
     {
         if (_md.Version.HasCodegenIndices)
@@ -639,20 +676,22 @@ public sealed partial class Il2CppRegistration
             return;
         }
         var imageCount = (ulong)_md.Images.Length;
+        if (imageCount == 0)
+        {
+            _sink.Error(DiagnosticCategory.Registration, DiagnosticCodes.RegistrationNotFound,
+                "Metadata contains no images; skipping CodeRegistration scan.", new() { File = Reader.Image.Path });
+            return;
+        }
         var imageNames = _md.Images.Select(i => _md.GetString(i.NameIndex)).ToHashSet(StringComparer.Ordinal);
         foreach (var (start, end, _) in Reader.DataRanges())
         {
             var aligned = AlignUp(start);
             if (aligned >= end) continue;
             var found = Ptr == 8
-                ? TryFindCodeRegistration(Words64(aligned, end), aligned, imageCount, imageNames, out var fieldVa, out var arrayVa)
-                : TryFindCodeRegistration(Words32(aligned, end), aligned, (uint)imageCount, imageNames, out fieldVa, out arrayVa);
+                ? TryFindCodeRegistration(Words64(aligned, end), aligned, imageCount, imageNames, out var fieldVa, out var arrayVa, out var fieldIndex)
+                : TryFindCodeRegistration(Words32(aligned, end), aligned, (uint)imageCount, imageNames, out fieldVa, out arrayVa, out fieldIndex);
             if (!found) continue;
 
-            // codeGenModulesCount index: v31+ = 15, v27-v29 = 13, v24.3-24.4 (genericAdjustorThunks) = 15, v24.2 = 14.
-            var fieldIndex = _md.Version.Major >= 31 ? 15
-                : _md.Version.IsV24 ? PickV24CodeRegFieldIndex(fieldVa)
-                : 13;
             CodeRegistrationVa = fieldVa - (ulong)(fieldIndex * Ptr);
             _codeGenModulesArrayVa = arrayVa;
             ParseCodeRegistration(arrayVa, (int)imageCount);
@@ -665,7 +704,7 @@ public sealed partial class Il2CppRegistration
     }
 
     private bool TryFindCodeRegistration<TWord>(
-        ReadOnlySpan<TWord> words, ulong start, TWord target, HashSet<string> imageNames, out ulong fieldVa, out ulong arrayVa)
+        ReadOnlySpan<TWord> words, ulong start, TWord target, HashSet<string> imageNames, out ulong fieldVa, out ulong arrayVa, out int fieldIndex)
         where TWord : unmanaged, IEquatable<TWord>
     {
         var pos = 0;
@@ -684,19 +723,25 @@ public sealed partial class Il2CppRegistration
             if (name is null || !imageNames.Contains(name)) continue;
 
             var candFieldVa = start + (ulong)(i * Ptr);
-            var expectedIdx = _md.Version.Major >= 31 ? 15
-                : _md.Version.IsV24 ? PickV24CodeRegFieldIndex(candFieldVa)
-                : 13;
-            if (i < expectedIdx) continue;
-            var candCr = candFieldVa - (ulong)(expectedIdx * Ptr);
-            if (!MatchesStandardCodeRegLayout(candCr)) continue;
-
-            fieldVa = candFieldVa;
-            arrayVa = arr;
-            return true;
+            int[] slotOrder = _md.Version.Major >= 31
+                ? [15, 13]
+                : _md.Version.IsV24
+                    ? [PickV24CodeRegFieldIndex(candFieldVa)]
+                    : [13, 15];
+            foreach (var candidateIdx in slotOrder)
+            {
+                if (i < candidateIdx) continue;
+                var candCr = candFieldVa - (ulong)(candidateIdx * Ptr);
+                if (!MatchesStandardCodeRegLayout(candCr)) continue;
+                fieldVa = candFieldVa;
+                arrayVa = arr;
+                fieldIndex = candidateIdx;
+                return true;
+            }
         }
         fieldVa = 0;
         arrayVa = 0;
+        fieldIndex = 0;
         return false;
     }
 

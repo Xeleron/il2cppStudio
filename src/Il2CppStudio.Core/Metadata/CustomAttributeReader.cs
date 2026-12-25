@@ -51,8 +51,9 @@ public sealed class CustomAttributeReader
             {
                 var img = md.Images[imgIdx];
                 var start = img.CustomAttributeStart;
-                var count = (int)img.CustomAttributeCount;
-                for (var i = 0; i < count && start + i < md.AttributeDataRanges.Length; i++)
+                if (start < 0 || start >= md.AttributeDataRanges.Length) continue;
+                var count = (int)Math.Min((long)img.CustomAttributeCount, md.AttributeDataRanges.Length - start);
+                for (var i = 0; i < count; i++)
                 {
                     var r = md.AttributeDataRanges[start + i];
                     var nextOff = start + i + 1 < md.AttributeDataRanges.Length
@@ -70,11 +71,12 @@ public sealed class CustomAttributeReader
             {
                 var img = md.Images[imgIdx];
                 var start = img.CustomAttributeStart;
-                var count = (int)img.CustomAttributeCount;
-                for (var i = 0; i < count && start + i < md.AttributeTypeRanges.Length; i++)
+                if (start < 0 || start >= md.AttributeTypeRanges.Length) continue;
+                var count = (int)Math.Min((long)img.CustomAttributeCount, md.AttributeTypeRanges.Length - start);
+                for (var i = 0; i < count; i++)
                 {
                     var r = md.AttributeTypeRanges[start + i];
-                    if (r.Token != 0 && r.Count > 0)
+                    if (r.Token != 0 && r.Count > 0 && r.Start >= 0)
                         _typeRanges[(imgIdx, r.Token)] = (r.Start, r.Count);
                 }
             }
@@ -89,20 +91,24 @@ public sealed class CustomAttributeReader
 
         if (_typeRanges.TryGetValue((imageIndex, token), out var tr))
         {
-            var list = new List<DecodedCustomAttribute>(tr.Count);
-            for (var i = 0; i < tr.Count && tr.Start + i < _md.AttributeTypes.Length; i++)
+            if (tr.Start < 0 || tr.Start >= _md.AttributeTypes.Length || tr.Count <= 0) return [];
+            var maxCount = Math.Min(tr.Count, _md.AttributeTypes.Length - tr.Start);
+            var list = new List<DecodedCustomAttribute>(maxCount);
+            for (var i = 0; i < maxCount; i++)
             {
                 var typeIdx = _md.AttributeTypes[tr.Start + i];
                 var td = ResolveTypeDef(typeIdx);
                 if ((uint)td >= (uint)_md.TypeDefinitions.Length) continue;
                 var def = _md.TypeDefinitions[td];
+                if (def.MethodStart < 0) continue;
                 for (var m = 0; m < def.MethodCount; m++)
                 {
-                    var mi = def.MethodStart + m;
-                    var meth = _md.Methods[mi];
+                    var mi = (long)def.MethodStart + m;
+                    if (mi >= _md.Methods.Length) break;
+                    var meth = _md.Methods[(int)mi];
                     if (meth.ParameterCount == 0 && _md.GetString(meth.NameIndex) == ".ctor")
                     {
-                        list.Add(new DecodedCustomAttribute(mi, [], []));
+                        list.Add(new DecodedCustomAttribute((int)mi, [], []));
                         break;
                     }
                 }
@@ -119,8 +125,9 @@ public sealed class CustomAttributeReader
         if (endOff > (uint)all.Length || startOff >= endOff) return [];
         var span = all[(int)startOff..(int)endOff];
         var pos = 0;
-        var count = (int)ReadCompressedUInt32(span, ref pos);
-        if (count <= 0 || count > 256 || pos + count * 4 > span.Length) return [];
+        if (!TryReadCompressedUInt32(span, ref pos, out var rawCount)) return [];
+        var count = (int)rawCount;
+        if (count <= 0 || count > 256 || pos + (long)count * 4 > span.Length) return [];
 
         var ctorIndices = new int[count];
         for (var i = 0; i < count; i++)
@@ -136,27 +143,35 @@ public sealed class CustomAttributeReader
             if ((uint)ctorIdx >= (uint)_md.Methods.Length) return result;
             var ctorDeclTd = _md.Methods[ctorIdx].DeclaringType;
 
-            var argCount = (int)ReadCompressedUInt32(span, ref pos);
-            var fieldCount = (int)ReadCompressedUInt32(span, ref pos);
-            var propCount = (int)ReadCompressedUInt32(span, ref pos);
+            if (!TryReadCompressedUInt32(span, ref pos, out var argCountRaw)
+                || !TryReadCompressedUInt32(span, ref pos, out var fieldCountRaw)
+                || !TryReadCompressedUInt32(span, ref pos, out var propCountRaw))
+                return result;
+
+            var argCount = (int)argCountRaw;
+            var fieldCount = (int)fieldCountRaw;
+            var propCount = (int)propCountRaw;
             if (argCount < 0 || fieldCount < 0 || propCount < 0 || argCount > 64 || fieldCount > 64 || propCount > 64)
                 return result;
 
             var fixedArgs = new List<DecodedAttrValue>(argCount);
             for (var a = 0; a < argCount; a++)
-                fixedArgs.Add(ReadAttrValue(span, ref pos));
+            {
+                if (!TryReadAttrValue(span, ref pos, out var av)) return result;
+                fixedArgs.Add(av);
+            }
 
             var namedArgs = new List<DecodedAttrNamedArg>(fieldCount + propCount);
             for (var f = 0; f < fieldCount; f++)
             {
-                var val = ReadAttrValue(span, ref pos);
-                var (declTd, memberOff) = ReadNamedMember(span, ref pos, ctorDeclTd);
+                if (!TryReadAttrValue(span, ref pos, out var val) || !TryReadNamedMember(span, ref pos, ctorDeclTd, out var declTd, out var memberOff))
+                    return result;
                 namedArgs.Add(new DecodedAttrNamedArg(true, declTd, memberOff, val));
             }
             for (var p = 0; p < propCount; p++)
             {
-                var val = ReadAttrValue(span, ref pos);
-                var (declTd, memberOff) = ReadNamedMember(span, ref pos, ctorDeclTd);
+                if (!TryReadAttrValue(span, ref pos, out var val) || !TryReadNamedMember(span, ref pos, ctorDeclTd, out var declTd, out var memberOff))
+                    return result;
                 namedArgs.Add(new DecodedAttrNamedArg(false, declTd, memberOff, val));
             }
 
@@ -165,24 +180,35 @@ public sealed class CustomAttributeReader
         return result;
     }
 
-    private (int DeclTd, int MemberOff) ReadNamedMember(ReadOnlySpan<byte> s, ref int pos, int attrDeclTd)
+    private static bool TryReadNamedMember(ReadOnlySpan<byte> s, ref int pos, int attrDeclTd, out int declTd, out int memberOff)
     {
-        var idx = ReadCompressedInt32(s, ref pos);
-        if (idx >= 0) return (attrDeclTd, idx);
-        var actualIdx = -(idx + 1);
-        var declTd = (int)ReadCompressedUInt32(s, ref pos);
-        return (declTd, actualIdx);
+        declTd = attrDeclTd;
+        memberOff = 0;
+        if (!TryReadCompressedInt32(s, ref pos, out var idx)) return false;
+        if (idx >= 0) { memberOff = idx; return true; }
+        memberOff = -(idx + 1);
+        if (!TryReadCompressedUInt32(s, ref pos, out var rawDecl)) return false;
+        declTd = (int)rawDecl;
+        return true;
     }
 
-    private DecodedAttrValue ReadAttrValue(ReadOnlySpan<byte> s, ref int pos)
+    private bool TryReadAttrValue(ReadOnlySpan<byte> s, ref int pos, out DecodedAttrValue value)
     {
-        var (encodedType, typeIndex, underlyingType) = ReadEncodedTypeEnum(s, ref pos);
+        value = default;
+        if (!TryReadEncodedTypeEnum(s, ref pos, out var encodedType, out var typeIndex, out var underlyingType))
+            return false;
         if (encodedType == Il2CppTypeEnum.SzArray)
         {
-            var len = ReadCompressedInt32(s, ref pos);
+            if (!TryReadCompressedInt32(s, ref pos, out var len)) return false;
             if (len < 0)
-                return new DecodedAttrValue(Il2CppTypeEnum.SzArray, -1, Il2CppTypeEnum.Object, -1, null);
-            var (elemType, elemTypeIdx, elemUnderlying) = ReadEncodedTypeEnum(s, ref pos);
+            {
+                value = new DecodedAttrValue(Il2CppTypeEnum.SzArray, -1, Il2CppTypeEnum.Object, -1, null);
+                return true;
+            }
+            if (len > 1024 || len > s.Length - pos) return false;
+            if (!TryReadEncodedTypeEnum(s, ref pos, out var elemType, out var elemTypeIdx, out var elemUnderlying))
+                return false;
+            if (pos >= s.Length) return false;
             var diffElements = s[pos++];
             var items = new DecodedAttrValue[len];
             for (var i = 0; i < len; i++)
@@ -190,97 +216,99 @@ public sealed class CustomAttributeReader
                 var curType = elemType;
                 var curIdx = elemTypeIdx;
                 var curUnderlying = elemUnderlying;
-                if (diffElements != 0)
-                    (curType, curIdx, curUnderlying) = ReadEncodedTypeEnum(s, ref pos);
-                var itemVal = ReadConstantScalar(curType, curUnderlying, s, ref pos);
+                if (diffElements != 0 && !TryReadEncodedTypeEnum(s, ref pos, out curType, out curIdx, out curUnderlying))
+                    return false;
+                if (!TryReadConstantScalar(curType, curUnderlying, s, ref pos, out var itemVal))
+                    return false;
                 items[i] = new DecodedAttrValue(curType, curIdx, Il2CppTypeEnum.End, -1, itemVal);
             }
-            return new DecodedAttrValue(Il2CppTypeEnum.SzArray, -1, elemType, elemTypeIdx, items);
+            value = new DecodedAttrValue(Il2CppTypeEnum.SzArray, -1, elemType, elemTypeIdx, items);
+            return true;
         }
 
-        var scalar = ReadConstantScalar(encodedType, underlyingType, s, ref pos);
+        if (!TryReadConstantScalar(encodedType, underlyingType, s, ref pos, out var scalar))
+            return false;
         if (encodedType == Il2CppTypeEnum.Il2CppTypeIndex && scalar is int resolvedTypeIdx)
-            return new DecodedAttrValue(Il2CppTypeEnum.Il2CppTypeIndex, resolvedTypeIdx, Il2CppTypeEnum.End, -1, null);
-        return new DecodedAttrValue(encodedType, typeIndex, Il2CppTypeEnum.End, -1, scalar);
+            value = new DecodedAttrValue(Il2CppTypeEnum.Il2CppTypeIndex, resolvedTypeIdx, Il2CppTypeEnum.End, -1, null);
+        else
+            value = new DecodedAttrValue(encodedType, typeIndex, Il2CppTypeEnum.End, -1, scalar);
+        return true;
     }
 
-    private (Il2CppTypeEnum RawType, int TypeIndex, Il2CppTypeEnum Underlying) ReadEncodedTypeEnum(ReadOnlySpan<byte> s, ref int pos)
+    private bool TryReadEncodedTypeEnum(ReadOnlySpan<byte> s, ref int pos, out Il2CppTypeEnum rawType, out int typeIndex, out Il2CppTypeEnum underlying)
     {
+        rawType = Il2CppTypeEnum.End;
+        typeIndex = -1;
+        underlying = Il2CppTypeEnum.End;
+        if (pos >= s.Length) return false;
         var raw = (Il2CppTypeEnum)s[pos++];
         if (raw == Il2CppTypeEnum.Enum)
         {
-            var enumTypeIdx = ReadCompressedInt32(s, ref pos);
-            return (Il2CppTypeEnum.Enum, enumTypeIdx, EnumUnderlyingType(enumTypeIdx));
+            if (!TryReadCompressedInt32(s, ref pos, out var enumTypeIdx)) return false;
+            rawType = Il2CppTypeEnum.Enum;
+            typeIndex = enumTypeIdx;
+            underlying = EnumUnderlyingType(enumTypeIdx);
+            return true;
         }
-        return (raw, -1, raw);
+        rawType = raw;
+        underlying = raw;
+        return true;
     }
 
-    private object? ReadConstantScalar(Il2CppTypeEnum rawType, Il2CppTypeEnum underlying, ReadOnlySpan<byte> s, ref int pos)
+    private static bool TryReadConstantScalar(Il2CppTypeEnum rawType, Il2CppTypeEnum underlying, ReadOnlySpan<byte> s, ref int pos, out object? value)
     {
+        value = null;
         switch (underlying)
         {
-            case Il2CppTypeEnum.Boolean: return s[pos++] != 0;
-            case Il2CppTypeEnum.U1: return s[pos++];
-            case Il2CppTypeEnum.I1: return unchecked((sbyte)s[pos++]);
+            case Il2CppTypeEnum.Boolean:
+                if (pos >= s.Length) return false;
+                value = s[pos++] != 0; return true;
+            case Il2CppTypeEnum.U1:
+                if (pos >= s.Length) return false;
+                value = s[pos++]; return true;
+            case Il2CppTypeEnum.I1:
+                if (pos >= s.Length) return false;
+                value = unchecked((sbyte)s[pos++]); return true;
             case Il2CppTypeEnum.Char:
-            {
-                var v = (char)BinaryPrimitives.ReadUInt16LittleEndian(s.Slice(pos, 2));
-                pos += 2;
-                return v;
-            }
+                if (pos + 2 > s.Length) return false;
+                value = (char)BinaryPrimitives.ReadUInt16LittleEndian(s.Slice(pos, 2)); pos += 2; return true;
             case Il2CppTypeEnum.U2:
-            {
-                var v = BinaryPrimitives.ReadUInt16LittleEndian(s.Slice(pos, 2));
-                pos += 2;
-                return v;
-            }
+                if (pos + 2 > s.Length) return false;
+                value = BinaryPrimitives.ReadUInt16LittleEndian(s.Slice(pos, 2)); pos += 2; return true;
             case Il2CppTypeEnum.I2:
-            {
-                var v = BinaryPrimitives.ReadInt16LittleEndian(s.Slice(pos, 2));
-                pos += 2;
-                return v;
-            }
-            case Il2CppTypeEnum.U4: return ReadCompressedUInt32(s, ref pos);
-            case Il2CppTypeEnum.I4: return ReadCompressedInt32(s, ref pos);
+                if (pos + 2 > s.Length) return false;
+                value = BinaryPrimitives.ReadInt16LittleEndian(s.Slice(pos, 2)); pos += 2; return true;
+            case Il2CppTypeEnum.U4:
+                if (!TryReadCompressedUInt32(s, ref pos, out var u4)) return false;
+                value = u4; return true;
+            case Il2CppTypeEnum.I4:
+                if (!TryReadCompressedInt32(s, ref pos, out var i4)) return false;
+                value = i4; return true;
             case Il2CppTypeEnum.U8:
-            {
-                var v = BinaryPrimitives.ReadUInt64LittleEndian(s.Slice(pos, 8));
-                pos += 8;
-                return v;
-            }
+                if (pos + 8 > s.Length) return false;
+                value = BinaryPrimitives.ReadUInt64LittleEndian(s.Slice(pos, 8)); pos += 8; return true;
             case Il2CppTypeEnum.I8:
-            {
-                var v = BinaryPrimitives.ReadInt64LittleEndian(s.Slice(pos, 8));
-                pos += 8;
-                return v;
-            }
+                if (pos + 8 > s.Length) return false;
+                value = BinaryPrimitives.ReadInt64LittleEndian(s.Slice(pos, 8)); pos += 8; return true;
             case Il2CppTypeEnum.R4:
-            {
-                var v = BinaryPrimitives.ReadSingleLittleEndian(s.Slice(pos, 4));
-                pos += 4;
-                return v;
-            }
+                if (pos + 4 > s.Length) return false;
+                value = BinaryPrimitives.ReadSingleLittleEndian(s.Slice(pos, 4)); pos += 4; return true;
             case Il2CppTypeEnum.R8:
-            {
-                var v = BinaryPrimitives.ReadDoubleLittleEndian(s.Slice(pos, 8));
-                pos += 8;
-                return v;
-            }
+                if (pos + 8 > s.Length) return false;
+                value = BinaryPrimitives.ReadDoubleLittleEndian(s.Slice(pos, 8)); pos += 8; return true;
             case Il2CppTypeEnum.String:
-            {
-                var len = ReadCompressedInt32(s, ref pos);
-                if (len < 0) return null;
-                var str = Encoding.UTF8.GetString(s.Slice(pos, len));
-                pos += len;
-                return str;
-            }
+                if (!TryReadCompressedInt32(s, ref pos, out var len)) return false;
+                if (len < 0) return true;
+                if (len > s.Length - pos) return false;
+                value = Encoding.UTF8.GetString(s.Slice(pos, len)); pos += len; return true;
             case Il2CppTypeEnum.Il2CppTypeIndex:
-                return ReadCompressedInt32(s, ref pos);
+                if (!TryReadCompressedInt32(s, ref pos, out var ti)) return false;
+                value = ti; return true;
             case Il2CppTypeEnum.Class or Il2CppTypeEnum.Object or Il2CppTypeEnum.GenericInst:
-                return null;
+                return true;
             default:
                 _ = rawType;
-                return null;
+                return true;
         }
     }
 
@@ -290,11 +318,16 @@ public sealed class CustomAttributeReader
         if ((uint)td < (uint)_md.TypeDefinitions.Length)
         {
             var def = _md.TypeDefinitions[td];
-            for (var f = 0; f < def.FieldCount; f++)
+            if (def.FieldStart >= 0)
             {
-                var fd = _md.Fields[def.FieldStart + f];
-                if (_md.GetString(fd.NameIndex) == "value__" && _reg is not null && _reg.TryGetType(fd.TypeIndex, out var ut))
-                    return ut.Type;
+                for (var f = 0; f < def.FieldCount; f++)
+                {
+                    var fi = (long)def.FieldStart + f;
+                    if (fi >= _md.Fields.Length) break;
+                    var fd = _md.Fields[(int)fi];
+                    if (_md.GetString(fd.NameIndex) == "value__" && _reg is not null && _reg.TryGetType(fd.TypeIndex, out var ut))
+                        return ut.Type;
+                }
             }
         }
         return Il2CppTypeEnum.I4;
@@ -307,17 +340,21 @@ public sealed class CustomAttributeReader
         return _byvalToTypeDef.GetValueOrDefault(typeIndex, -1);
     }
 
-    private static uint ReadCompressedUInt32(ReadOnlySpan<byte> s, ref int pos)
+    private static bool TryReadCompressedUInt32(ReadOnlySpan<byte> s, ref int pos, out uint value)
     {
-        var v = DefaultValueReader.ReadCompressedUInt32(s[pos..], out var sz);
+        value = 0;
+        if (pos >= s.Length) return false;
+        if (!DefaultValueReader.TryReadCompressedUInt32(s[pos..], out value, out var sz)) return false;
         pos += sz;
-        return v;
+        return true;
     }
 
-    private static int ReadCompressedInt32(ReadOnlySpan<byte> s, ref int pos)
+    private static bool TryReadCompressedInt32(ReadOnlySpan<byte> s, ref int pos, out int value)
     {
-        var v = DefaultValueReader.ReadCompressedInt32(s[pos..], out var sz);
+        value = 0;
+        if (pos >= s.Length) return false;
+        if (!DefaultValueReader.TryReadCompressedInt32(s[pos..], out value, out var sz)) return false;
         pos += sz;
-        return v;
+        return true;
     }
 }

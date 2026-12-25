@@ -86,12 +86,16 @@ public sealed class TypeNameService(GlobalMetadata md, MetadataModel model, Il2C
         }
     }
 
-    public string TypeDefName(int typeDefIndex, bool includeNamespace)
+    public string TypeDefName(int typeDefIndex, bool includeNamespace) =>
+        TypeDefNameCore(typeDefIndex, includeNamespace, 0);
+
+    private string TypeDefNameCore(int typeDefIndex, bool includeNamespace, int depth)
     {
+        if (depth > 32) return $"/*cycle#{typeDefIndex}*/object";
         if ((uint)typeDefIndex >= (uint)model.Types.Count) return $"/*typedef#{typeDefIndex}*/object";
         var type = model.Types[typeDefIndex];
         var simple = StripArity(type.Name);
-        if (type.DeclaringType is not null) return TypeDefName(type.DeclaringType.Index, includeNamespace) + "." + simple;
+        if (type.DeclaringType is not null) return TypeDefNameCore(type.DeclaringType.Index, includeNamespace, depth + 1) + "." + simple;
         return includeNamespace && type.Namespace.Length > 0 ? $"{type.Namespace}.{simple}" : simple;
     }
 

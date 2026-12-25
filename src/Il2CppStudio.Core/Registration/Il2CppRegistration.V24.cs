@@ -148,15 +148,19 @@ public sealed partial class Il2CppRegistration
         foreach (var img in _md.Images)
         {
             var slots = new List<ulong>();
-            for (var t = img.TypeStart; t < img.TypeStart + img.TypeCount && t < _md.TypeDefinitions.Length; t++)
+            if (img.TypeStart >= 0)
             {
-                var td = _md.TypeDefinitions[t];
-                for (var m = td.MethodStart; m < td.MethodStart + td.MethodCount && m < _md.Methods.Length; m++)
+                for (var t = (long)img.TypeStart; t < (long)img.TypeStart + img.TypeCount && t < _md.TypeDefinitions.Length; t++)
                 {
-                    var md = _md.Methods[m];
-                    var rid = (int)(md.Token & 0x00FFFFFF);
-                    while (slots.Count < rid) slots.Add(0);
-                    if (rid > 0 && (uint)md.MethodIndex < (uint)pointers.Length) slots[rid - 1] = pointers[md.MethodIndex];
+                    var td = _md.TypeDefinitions[(int)t];
+                    if (td.MethodStart < 0) continue;
+                    for (var m = (long)td.MethodStart; m < (long)td.MethodStart + td.MethodCount && m < _md.Methods.Length; m++)
+                    {
+                        var md = _md.Methods[(int)m];
+                        var rid = (int)(md.Token & 0x00FFFFFF);
+                        while (slots.Count < rid && slots.Count < 500_000) slots.Add(0);
+                        if (rid > 0 && rid <= slots.Count && (uint)md.MethodIndex < (uint)pointers.Length) slots[rid - 1] = pointers[md.MethodIndex];
+                    }
                 }
             }
             modules.Add(new CodeGenModuleRecord(0, _md.GetString(img.NameIndex), slots));

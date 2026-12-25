@@ -23,7 +23,7 @@ public static class MetadataDecryptor
 
     private static readonly MetadataVersion[] CandidateVersions =
     [
-        new(39), new(31), new(29), new(27),
+        new(39), new(38), new(31), new(29), new(27),
         new(24, 2), new(24, 0), new(24, 1),
         new(23), new(22), new(21), new(20), new(19), new(16),
         new(112), new(108), new(107), new(106), new(105), new(104),

@@ -81,12 +81,14 @@ public readonly record struct MetadataVersion(int Major, int Minor = 0) : ICompa
     /// <summary>Pre-v24 IL2CPP emits an unused dummy __this pointer argument for static methods.</summary>
     public bool StaticMethodsTakeDummyThis => Major < 24;
 
-    /// <summary>v39+ stores (offset, size, count) triples in the metadata header and variable-width serialized indices.</summary>
-    public bool HasSectionCounts => Major >= 39;
-    public bool HasCompactIndices => Major >= 39;
-    public bool HasV39StringLiterals => Major >= 39;
-    public bool HasElementTypeIndex => Major < 39;
-    public bool HasAssemblyModuleToken => Major >= 39;
+    /// <summary>v35+ dropped ElementTypeIndex from Il2CppTypeDefinition.</summary>
+    public bool HasElementTypeIndex => Major < 35;
+    /// <summary>v38+ stores (offset, size, count) triples in the metadata header and variable-width serialized indices.</summary>
+    public bool HasSectionCounts => Major >= 38;
+    public bool HasCompactIndices => Major >= 38;
+    public bool HasV39StringLiterals => Major >= 38;
+    public bool HasCompactParameterIndex => Major >= 39;
+    public bool HasAssemblyModuleToken => Major >= 38;
 
     /// <summary>v104+: adds typeInlineArrays header section and compact interface/event/property/nested-type indices.</summary>
     public bool HasTypeInlineArrays => Major >= 104;
@@ -117,7 +119,7 @@ public readonly record struct MetadataVersion(int Major, int Minor = 0) : ICompa
         27 => "Unity 2020.2 - 2021.1",
         29 => "Unity 2021.2 - 2022.1",
         31 => "Unity 2022.2 - 6000.2",
-        39 => "Unity 6000.3 - 6000.4",
+        38 or 39 => "Unity 6000.3 - 6000.4",
         104 or 105 or 106 or 107 => "Unity 6000.5",
         108 => "Unity 6000.6",
         112 => "Unity 6000.7+",

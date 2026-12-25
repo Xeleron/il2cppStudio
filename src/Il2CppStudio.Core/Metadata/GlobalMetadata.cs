@@ -145,12 +145,16 @@ public sealed class GlobalMetadata : IDisposable
             if (version.HasV112CompactMetadata)
             {
                 ReportBlob("methodSigs");
-                var sigOffsets = new int[Math.Max(0, Header["methods"].Count)];
+                var methSec = Header["methods"];
+                var safeSigCount = methSec.Offset >= 0 && methSec.Size >= 0 && methSec.End <= _file.Length
+                    ? Math.Clamp(methSec.Count, 0, methSec.Size)
+                    : 0;
+                var sigOffsets = new int[safeSigCount];
                 var mIdx = 0;
                 Methods = ReadCompact("methods", (ref r) =>
                 {
                     var m = Il2CppMethodDefinition.ReadCompactV112(ref r, sz, out var sigOff);
-                    sigOffsets[mIdx++] = sigOff;
+                    if (mIdx < sigOffsets.Length) sigOffsets[mIdx++] = sigOff;
                     return m;
                 });
                 methodSigOffsets = sigOffsets;
@@ -366,7 +370,7 @@ public sealed class GlobalMetadata : IDisposable
     {
         if (_stringCache.TryGetValue(index, out var cached)) return cached;
         var section = Header["string"];
-        if (index < 0 || index >= section.Size)
+        if (section.Offset < 0 || section.Size <= 0 || section.End > _file.Length || index < 0 || index >= section.Size)
         {
             _sink.Warn(DiagnosticCategory.MetadataIntegrity, DiagnosticCodes.MetadataStringOutOfRange,
                 $"String index {index} outside string table (size {section.Size}).", Loc("string", index));
@@ -403,7 +407,8 @@ public sealed class GlobalMetadata : IDisposable
         if ((uint)index >= (uint)StringLiterals.Length) return $"<bad-literal-{index}>";
         var lit = StringLiterals[index];
         var data = Header["stringLiteralData"];
-        if (lit.DataIndex < 0 || (long)lit.DataIndex + lit.Length > data.Size)
+        if (data.Offset < 0 || data.Size < 0 || data.End > _file.Length
+            || lit.DataIndex < 0 || lit.DataIndex > data.Size || lit.Length > (uint)(data.Size - lit.DataIndex))
         {
             _sink.Warn(DiagnosticCategory.MetadataIntegrity, DiagnosticCodes.MetadataStringOutOfRange,
                 $"String literal {index} (data {lit.DataIndex}, length {lit.Length}) exceeds literal data.", Loc("stringLiteral", index));
@@ -427,7 +432,7 @@ public sealed class GlobalMetadata : IDisposable
     {
         switch (raw)
         {
-            case 16 or 19 or 20 or 21 or 22 or 23 or 27 or 29 or 31 or 39 or 104 or 105 or 106 or 107 or 108 or 112:
+            case 16 or 19 or 20 or 21 or 22 or 23 or 27 or 29 or 31 or 38 or 39 or 104 or 105 or 106 or 107 or 108 or 112:
                 return new MetadataVersion(raw);
             case 24:
                 return ResolveV24Minor();
@@ -465,14 +470,17 @@ public sealed class GlobalMetadata : IDisposable
 
         for (var mi = 0; mi < Methods.Length; mi++)
         {
+            if (mi >= methodSigOffsets.Length) break;
             var m = Methods[mi];
             var sigOff = methodSigOffsets[mi];
             if ((uint)sigOff >= (uint)sigSpan.Length) continue;
 
             var r = new SpanReader(sigSpan[sigOff..]);
+            if (r.Remaining < sz.TypeIndex) continue;
             var retType = SerializedIndexSizes.ReadIndex(ref r, sz.TypeIndex);
-            var paramCountRaw = ReadCompressedUInt32(ref r);
+            if (!TryReadCompressedUInt32(ref r, out var paramCountRaw)) continue;
             var paramCount = (ushort)Math.Min(paramCountRaw, ushort.MaxValue);
+            if (sz.TypeIndex > 0 && paramCount > r.Remaining / sz.TypeIndex) continue;
             var finalParamStart = m.ParameterStart;
 
             if (paramCount > 0)
@@ -613,36 +621,58 @@ public sealed class GlobalMetadata : IDisposable
         return parameters;
     }
 
-    private static uint ReadCompressedUInt32(ref SpanReader r)
+    private static bool TryReadCompressedUInt32(ref SpanReader r, out uint value)
     {
+        value = 0;
+        if (r.Remaining < 1) return false;
         var b = r.ReadByte();
-        if ((b & 0x80) == 0) return b;
-        if ((b & 0xC0) == 0x80) return ((uint)(b & ~0x80) << 8) | r.ReadByte();
-        if ((b & 0xE0) == 0xC0)
-            return ((uint)(b & ~0xC0) << 24) | ((uint)r.ReadByte() << 16) | ((uint)r.ReadByte() << 8) | r.ReadByte();
-        return b switch
+        if ((b & 0x80) == 0) { value = b; return true; }
+        if ((b & 0xC0) == 0x80)
         {
-            0xF0 => r.ReadUInt32(),
-            0xFE => uint.MaxValue - 1,
-            0xFF => uint.MaxValue,
-            _ => b,
-        };
+            if (r.Remaining < 1) return false;
+            value = ((uint)(b & ~0x80) << 8) | r.ReadByte();
+            return true;
+        }
+        if ((b & 0xE0) == 0xC0)
+        {
+            if (r.Remaining < 3) return false;
+            value = ((uint)(b & ~0xC0) << 24) | ((uint)r.ReadByte() << 16) | ((uint)r.ReadByte() << 8) | r.ReadByte();
+            return true;
+        }
+        if (b == 0xF0)
+        {
+            if (r.Remaining < 4) return false;
+            value = r.ReadUInt32();
+            return true;
+        }
+        value = b switch { 0xFE => uint.MaxValue - 1, 0xFF => uint.MaxValue, _ => b };
+        return true;
     }
 
     private MetadataVersion ResolveV24Minor()
     {
         var data = _file.Span;
-        var firstTable = BitConverter.ToInt32(data[8..]);
-        if (firstTable == MetadataHeader.SizeFor(new MetadataVersion(24, 2)))
+        var size242 = MetadataHeader.SizeFor(new MetadataVersion(24, 2));
+        var size241 = MetadataHeader.SizeFor(new MetadataVersion(24, 1));
+        if (data.Length < size242)
+            throw Fail(DiagnosticCodes.MetadataSectionOutOfBounds, "File is shorter than the v24 metadata header.");
+
+        var h242 = MetadataHeader.Read(data, new MetadataVersion(24, 2));
+        var firstNonZero242 = h242.Sections.Where(s => s.Size > 0 && s.Offset > 0).Select(s => s.Offset).DefaultIfEmpty(0).Min();
+        if (firstNonZero242 == size242 || BitConverter.ToInt32(data[8..]) == size242)
         {
-            var h = MetadataHeader.Read(data, new MetadataVersion(24, 2));
-            var images = h["images"].Size / 40;
-            return new MetadataVersion(24, images > 0 && h["assemblies"].Size / 68 < images ? 4 : 2);
+            var images = h242["images"].Size / 40;
+            return new MetadataVersion(24, images > 0 && h242["assemblies"].Size / 68 < images ? 4 : 2);
         }
+        if (data.Length < size241)
+            throw Fail(DiagnosticCodes.MetadataSectionOutOfBounds, "File is shorter than the v24.0/24.1 metadata header.");
         var h1 = MetadataHeader.Read(data, new MetadataVersion(24, 1));
         var img = h1["images"];
-        for (var off = img.Offset; off + 32 <= img.End && off + 32 <= data.Length; off += 32)
-            if (BitConverter.ToUInt32(data[(off + 28)..]) != 1) return new MetadataVersion(24, 1);
+        if (img.Offset >= 0 && img.Size >= 0 && img.End <= data.Length)
+        {
+            for (var off = img.Offset; off + 32 <= img.End && off + 32 <= data.Length; off += 32)
+                if (BitConverter.ToUInt32(data[(off + 28)..]) != 1) return new MetadataVersion(24, 1);
+        }
         return new MetadataVersion(24, 0);
     }
 
@@ -697,13 +727,15 @@ public sealed class GlobalMetadata : IDisposable
         static int Sane(int width) => width is >= 1 and <= 8 ? width : 4;
 
         var typeIdx = header["interfaces"].Count > 0 ? Stride("interfaces", 4)
+            : header["interfaceOffsets"].Count > 0 ? Stride("interfaceOffsets", 8) - 4
             : header["fields"].Count > 0 ? Stride("fields", version.HasV112CompactMetadata ? 8 : 12) - (version.HasV112CompactMetadata ? 4 : 8)
             : (!version.HasV112CompactMetadata && header["parameters"].Count > 0) ? Stride("parameters", 12) - 8
             : header["genericParameterConstraints"].Count > 0 ? Stride("genericParameterConstraints", 4)
             : 4;
+        typeIdx = Sane(typeIdx);
         var tdIdx = SerializedIndexSizes.GetIndexSize(header["typeDefinitions"].Count);
         var gcIdx = SerializedIndexSizes.GetIndexSize(header["genericContainers"].Count);
-        var paramIdx = SerializedIndexSizes.GetIndexSize(header["parameters"].Count);
+        var paramIdx = version.HasCompactParameterIndex ? SerializedIndexSizes.GetIndexSize(header["parameters"].Count) : 4;
 
         var ifacesIdx = version.HasCompactV104Indices ? SerializedIndexSizes.GetIndexSize(header["interfaceOffsets"].Count) : 4;
         var eventIdx = version.HasCompactV104Indices ? SerializedIndexSizes.GetIndexSize(header["events"].Count) : 4;
@@ -770,13 +802,17 @@ public sealed class GlobalMetadata : IDisposable
     private Il2CppStringLiteral[] ReadV39StringLiterals()
     {
         var s = Header["stringLiteral"];
-        var count = Math.Max(0, s.Count);
         var inBounds = s.Offset >= 0 && s.Size >= 0 && s.End <= _file.Length;
-        var aligned = count == 0 ? s.Size == 0 : s.Size == count * 4;
+        var maxEntries = inBounds ? s.Size / 4 : 0;
+        if (s.Count < 0 || s.Count > maxEntries)
+            _sink.Warn(DiagnosticCategory.MetadataIntegrity, DiagnosticCodes.MetadataSectionMisaligned,
+                $"Section 'stringLiteral' count {s.Count} exceeds available {maxEntries} entries in {s.Size} bytes; clamping.", Loc("stringLiteral"));
+        var count = Math.Clamp(s.Count, 0, maxEntries);
+        var aligned = count == 0 ? s.Size == 0 : s.Size == s.Count * 4;
         _sectionReports.Add(new MetadataSectionReport(s.Name, s.Offset, s.Size, 4, count, inBounds, aligned, s.Description));
         if (!inBounds || count <= 1) return [];
 
-        var r = new SpanReader(_file.Span.Slice(s.Offset, Math.Min(s.Size, count * 4)));
+        var r = new SpanReader(_file.Span.Slice(s.Offset, count * 4));
         var literalCount = count - 1;
         var result = new Il2CppStringLiteral[literalCount];
         var prev = r.ReadInt32();
@@ -793,8 +829,15 @@ public sealed class GlobalMetadata : IDisposable
     private T[] ReadCompact<T>(string sectionName, CompactRowReader<T> read)
     {
         var s = Header[sectionName];
-        var count = Math.Max(0, s.Count);
         var inBounds = s.Offset >= 0 && s.Size >= 0 && s.End <= _file.Length;
+        if (s.Count < 0 || s.Count > s.Size || s.Count > 10_000_000)
+        {
+            _sink.Warn(DiagnosticCategory.MetadataIntegrity, DiagnosticCodes.MetadataSectionMisaligned,
+                $"Compact section '{s.Name}' has implausible count {s.Count} for {s.Size} bytes; skipping to prevent invalid allocation.", Loc(s.Name));
+            _sectionReports.Add(new MetadataSectionReport(s.Name, s.Offset, s.Size, 0, 0, inBounds, false, s.Description));
+            return [];
+        }
+        var count = s.Count;
         var elementSize = count > 0 ? s.Size / count : 0;
         var aligned = count == 0 ? s.Size == 0 : s.Size % count == 0;
         _sectionReports.Add(new MetadataSectionReport(s.Name, s.Offset, s.Size, elementSize, count, inBounds, aligned, s.Description));
@@ -802,8 +845,18 @@ public sealed class GlobalMetadata : IDisposable
 
         var result = new T[count];
         var reader = new SpanReader(_file.Span.Slice(s.Offset, s.Size));
-        for (var i = 0; i < count; i++)
-            result[i] = read(ref reader);
+        var readCount = 0;
+        try
+        {
+            for (; readCount < count; readCount++)
+                result[readCount] = read(ref reader);
+        }
+        catch (DataBoundsException)
+        {
+            _sink.Warn(DiagnosticCategory.MetadataIntegrity, DiagnosticCodes.MetadataSectionMisaligned,
+                $"Compact section '{s.Name}' truncated after {readCount} of {count} rows.", Loc(s.Name));
+            return readCount == 0 ? [] : result[..readCount];
+        }
 
         if (reader.Position != s.Size)
             _sink.Warn(DiagnosticCategory.MetadataIntegrity, DiagnosticCodes.MetadataSectionMisaligned,
