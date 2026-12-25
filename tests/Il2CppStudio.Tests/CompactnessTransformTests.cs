@@ -1,12 +1,16 @@
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using Il2CppStudio.Core.Decompilation;
 using Il2CppStudio.Core.Decompilation.Coroutines;
+using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Tests;
 
 /// <summary>
 /// Adjacent single-use temp inlining: an effectful initializer may move into the
 /// immediately following statement only when nothing observable is evaluated
-/// before the use, and the declared type is preserved with a cast.
+/// before the use, and the declared type is preserved with a cast. Also the
+/// printed-output compaction: token annotations trail their declaration line,
+/// blank lines collapse, and residue comments keep their own lines.
 /// </summary>
 public sealed class CompactnessTransformTests
 {
@@ -178,5 +182,85 @@ public sealed class CompactnessTransformTests
 
         Assert.True(TempInliner.Run(body));
         Assert.Contains("((Widget)Create ()).Run ();", body.ToString());
+    }
+
+    [Fact]
+    public void TokenAnnotations_TrailDeclarationLine_ResidueStaysOwnLine()
+    {
+        const string code =
+            "// Token: 0x02000004 RID: 4\n" +
+            "public class Widget\n" +
+            "{\n" +
+            "\t// Token: 0x04000002 RID: 2 Offset: 0x20\n" +
+            "\tpublic int Count;\n" +
+            "\n" +
+            "\t// Token: 0x0600000B RID: 11 RVA: 0x00001000 File Offset: 0x00000400\n" +
+            "\t[Marker]\n" +
+            "\tpublic void Run()\n" +
+            "\t{\n" +
+            "\t\t// Il2CppStudio: unrecovered native return value.\n" +
+            "\t\treturn;\n" +
+            "\t}\n" +
+            "}\n";
+        var compacted = OutputScrubber.Scrub(code, "Synthetic.dll", null);
+        Assert.Contains("public class Widget // Token: 0x02000004 RID: 4\n", compacted);
+        Assert.Contains("\tpublic int Count; // Token: 0x04000002 RID: 2 Offset: 0x20\n", compacted);
+        Assert.Contains("\tpublic void Run() // Token: 0x0600000B RID: 11 RVA: 0x00001000 File Offset: 0x00000400\n", compacted);
+        Assert.Contains("\t\t// Il2CppStudio: unrecovered native return value.\n", compacted);
+        Assert.DoesNotContain("\n// Token:", compacted);
+        Assert.DoesNotContain("\n\t// Token:", compacted);
+    }
+
+    [Fact]
+    public void TokenAnnotation_WithoutDeclarationTarget_IsKept()
+    {
+        const string code = "class Widget\n{\n\t// Token: 0x0600000B RID: 11\n}\n";
+        var compacted = OutputScrubber.Scrub(code, "Synthetic.dll", null);
+        Assert.Contains("// Token: 0x0600000B RID: 11", compacted);
+    }
+
+    [Fact]
+    public void BlankLines_CollapseToOne_NoneAfterOpenOrBeforeCloseBrace()
+    {
+        const string code =
+            "class Widget\n{\n\n\n\tint Count;\n\n\n\n\tint Size;\n\n}\n\n\n";
+        var compacted = OutputScrubber.Scrub(code, "Synthetic.dll", null);
+        Assert.Equal("class Widget\n{\n\tint Count;\n\n\tint Size;\n}\n", compacted);
+    }
+
+    [Fact]
+    public void MultilineLiteralContent_IsNeverCompacted()
+    {
+        const string code =
+            "class Widget\n{\n\tstring Text = @\"first\n\n\n// Token: 0x0600000B RID: 11\nlast\";\n}\n";
+        var compacted = OutputScrubber.Scrub(code, "Synthetic.dll", null);
+        Assert.Equal(code, compacted);
+    }
+
+    [Fact]
+    public void TokenAnnotation_SkipsAttributeWithBracketInString_JoinsExistingComment()
+    {
+        const string code =
+            "class Widget\n{\n" +
+            "\t// Token: 0x0600000B RID: 11 RVA: 0x00001000 File Offset: 0x00000400\n" +
+            "\t[Marker(\"[\")]\n" +
+            "\tpublic void Run() // entry point\n" +
+            "\t{\n\t}\n}\n";
+        var compacted = OutputScrubber.Scrub(code, "Synthetic.dll", null);
+        Assert.Contains(
+            "\tpublic void Run() // entry point | Token: 0x0600000B RID: 11 RVA: 0x00001000 File Offset: 0x00000400\n",
+            compacted);
+        Assert.DoesNotContain("\n\t// Token:", compacted);
+    }
+
+    [Fact]
+    public void DiffNormalize_StripsTrailingTokenAnnotation()
+    {
+        const string source =
+            "public class Widget // Token: 0x02000004 RID: 4\n{\n\tpublic int Count; // note | Token: 0x04000002 RID: 2 Offset: 0x20\n}\n";
+        var normalized = InteropExport.DiffNormalize(source);
+        Assert.DoesNotContain("Token:", normalized);
+        Assert.Contains("public class Widget\n", normalized);
+        Assert.Contains("public int Count; // note\n", normalized);
     }
 }

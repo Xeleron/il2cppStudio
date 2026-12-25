@@ -5,11 +5,13 @@ using ICSharpCode.Decompiler.TypeSystem;
 namespace Il2CppStudio.Core.Decompilation;
 
 /// <summary>
-/// Adds dnSpy-style annotations to a decompiled syntax tree, using the ORIGINAL IL2CPP metadata tokens:
+/// Adds dnSpy-style annotations to a decompiled syntax tree, using the ORIGINAL IL2CPP metadata tokens.
+/// They print as leading comments here and are relocated by the output scrubber to trailing
+/// comments on the declaration line they annotate, e.g.
 /// <code>
-/// // Token: 0x02000004 RID: 4
-/// // Token: 0x0600000B RID: 11 RVA: 0x0023FA00 File Offset: 0x0023E000
-/// // Token: 0x04000002 RID: 2 Offset: 0x20
+/// public class Widget // Token: 0x02000004 RID: 4
+/// public void Run() // Token: 0x0600000B RID: 11 RVA: 0x0023FA00 File Offset: 0x0023E000
+/// public int Count; // Token: 0x04000002 RID: 2 Offset: 0x20
 /// </code>
 /// and an explanation inside every typed-gap / <c>throw null;</c> fallback body.
 /// </summary>

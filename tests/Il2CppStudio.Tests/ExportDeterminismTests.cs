@@ -47,8 +47,8 @@ public sealed class ExportDeterminismTests
     [Theory]
     [InlineData("class A { }\n", "class A { }\n")]
     [InlineData("// Token: 0x06000001 RID: 1 RVA: 0x1000\nvoid M() {\n//IL_0001: Expected I, but got I8\n}\n",
-        "// Token: 0x06000001 RID: 1 RVA: 0x1000\nvoid M() {\n}\n\n")]
-    [InlineData("void M() { /*Error near IL_0002*/ }\n", "void M() {  }\n\n")]
+        "void M() { // Token: 0x06000001 RID: 1 RVA: 0x1000\n}\n")]
+    [InlineData("void M() { /*Error near IL_0002*/ }\n", "void M() {  }\n")]
     [InlineData("void M() {\r\n}\r\n", "void M() {\r\n}\r\n")]
     public void ScrubPreservesUntouchedLinesAndRemovesDiagnostics(string code, string expected)
     {

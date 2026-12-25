@@ -241,6 +241,16 @@ public static class InteropExport
             var line = rawLine.TrimEnd();
             var trimmed = line.TrimStart();
             if (trimmed.StartsWith("// Token:", StringComparison.Ordinal)) continue;
+            // Annotations trail the declaration line in exported C#; strip that
+            // tail (or the joined form after an existing line comment) as well.
+            var trailing = line.IndexOf(" // Token:", StringComparison.Ordinal);
+            if (trailing < 0)
+            {
+                var joined = line.IndexOf(" | Token:", StringComparison.Ordinal);
+                if (joined >= 0 && line.IndexOf("//", StringComparison.Ordinal) is var comment && comment >= 0 && comment < joined)
+                    trailing = joined;
+            }
+            if (trailing >= 0) line = line[..trailing].TrimEnd();
             sb.Append(line).Append('\n');
         }
         var text = sb.ToString();
