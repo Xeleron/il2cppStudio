@@ -1,21 +1,19 @@
-name: Nightly
+name: Pre-release
 
-# Nightly build: runs on every push to main/master, on a daily schedule,
-# and on demand. Build and tests must pass on all three desktop OSes;
-# Portable self-contained CLI archives (no installer) are uploaded unsigned with checksums.
+# Pre-release build: runs on every push to main/master only.
+# Build and tests must pass on all three desktop OSes before the single
+# rolling pre-release is overwritten with portable self-contained CLI
+# archives (no installer), unsigned with checksums.
 
 on:
   push:
     branches: [main, master]
-  schedule:
-    - cron: "17 3 * * *"
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: nightly-${{ github.ref }}
+  group: pre-release-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -23,7 +21,7 @@ env:
   DOTNET_NOLOGO: "1"
 
 jobs:
-  nightly:
+  pre-release:
     name: ${{ matrix.rid }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -74,29 +72,67 @@ jobs:
           dotnet src/Il2CppStudio.Cli/bin/Debug/net11.0/il2cppstudio.dll census-gate > census-gate-2.log
           diff census-gate-1.log census-gate-2.log
 
-      - name: Publish CLI nightly (${{ matrix.rid }}, portable, self-contained, unsigned)
+      - name: Publish CLI (${{ matrix.rid }}, portable, self-contained, unsigned)
         shell: bash
         run: |
           set -euo pipefail
           dotnet publish src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj \
             -c Release -r ${{ matrix.rid }} --self-contained \
-            -o "dist/il2cppstudio-nightly-${{ matrix.rid }}-portable-unsigned"
+            -o "dist/il2cppstudio-pre-release-${{ matrix.rid }}-portable-unsigned"
           cd dist
           if [ "${{ matrix.rid }}" = "win-x64" ]; then
-            7z a "il2cppstudio-nightly-${{ matrix.rid }}-portable-unsigned.zip" "il2cppstudio-nightly-${{ matrix.rid }}-portable-unsigned" >/dev/null
+            7z a "il2cppstudio-pre-release-${{ matrix.rid }}-portable-unsigned.zip" "il2cppstudio-pre-release-${{ matrix.rid }}-portable-unsigned" >/dev/null
           else
-            tar -czf "il2cppstudio-nightly-${{ matrix.rid }}-portable-unsigned.tar.gz" "il2cppstudio-nightly-${{ matrix.rid }}-portable-unsigned"
+            tar -czf "il2cppstudio-pre-release-${{ matrix.rid }}-portable-unsigned.tar.gz" "il2cppstudio-pre-release-${{ matrix.rid }}-portable-unsigned"
           fi
-          ls il2cppstudio-nightly-*.* | while read -r f; do
+          ls il2cppstudio-pre-release-*.* | while read -r f; do
             if command -v sha256sum >/dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi
-          done > "SHA256SUMS-nightly-${{ matrix.rid }}.txt"
-          cat "SHA256SUMS-nightly-${{ matrix.rid }}.txt"
+          done > "SHA256SUMS-pre-release-${{ matrix.rid }}.txt"
+          cat "SHA256SUMS-pre-release-${{ matrix.rid }}.txt"
 
-      - name: Upload nightly artifact
+      - name: Upload pre-release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nightly-${{ matrix.rid }}
+          name: pre-release-${{ matrix.rid }}
           path: |
-            dist/il2cppstudio-nightly-${{ matrix.rid }}-portable-unsigned.*
-            dist/SHA256SUMS-nightly-${{ matrix.rid }}.txt
+            dist/il2cppstudio-pre-release-${{ matrix.rid }}-portable-unsigned.*
+            dist/SHA256SUMS-pre-release-${{ matrix.rid }}.txt
           if-no-files-found: error
+
+  publish:
+    name: publish pre-release
+    needs: pre-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pre-release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Overwrite rolling pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          cat SHA256SUMS-pre-release-*.txt > SHA256SUMS.txt
+          ls -l
+          notes="Rolling pre-release from commit ${{ github.sha }} built $(date -u +%Y-%m-%dT%H:%M:%SZ). Portable self-contained CLI archives, unsigned. Verify downloads against SHA256SUMS.txt."
+          if gh release view pre-release --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload pre-release --repo "${{ github.repository }}" --clobber \
+              il2cppstudio-pre-release-*-portable-unsigned.* SHA256SUMS.txt
+            gh release edit pre-release --repo "${{ github.repository }}" \
+              --title "Pre-release" --notes "$notes" --prerelease
+            gh api --method PATCH "repos/${{ github.repository }}/git/refs/tags/pre-release" \
+              -f sha="${{ github.sha }}" -F force=true >/dev/null
+          else
+            gh release create pre-release --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" --title "Pre-release" --notes "$notes" --prerelease \
+              il2cppstudio-pre-release-*-portable-unsigned.* SHA256SUMS.txt
+          fi
