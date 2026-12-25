@@ -48,7 +48,11 @@ internal static class InlinedTypeTestRecovery
                 // even when the surrounding core shape differs.
                 if (instructions[i0] is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, MemorySize: MemorySize.UInt8,
                         MemoryDisplacement64: var depthDisp } && depthDisp == typeHierarchyDepthOffset)
+                {
                     ShapeCounters.Hit("type-test-decline:core-shape");
+                    if (ShapeCounters.Enabled)
+                        ShapeCounters.Hit(CoreShapeDetail(instructions, i0, typeHierarchyOffset, typeHierarchyDepthOffset));
+                }
                 continue;
             }
             ShapeCounters.Hit("type-test-core-matched");
@@ -158,6 +162,47 @@ internal static class InlinedTypeTestRecovery
         return recovered;
     }
 
+    /// <summary>
+    /// Generic shape of a depth-compare candidate whose core did not match:
+    /// which neighbouring core elements are present, so a variant matcher
+    /// targets a measured form. Mnemonics and presence flags only.
+    /// </summary>
+    private static string CoreShapeDetail(IReadOnlyList<Instruction> instructions, int cmpIdx,
+        ulong typeHierarchyOffset, ulong typeHierarchyDepthOffset)
+    {
+        var prev = cmpIdx > 0 ? instructions[cmpIdx - 1] : default;
+        var prevDepthLoad = prev is { Mnemonic: Mnemonic.Movzx, Op1Kind: OpKind.Memory,
+            MemorySize: MemorySize.UInt8, MemoryDisplacement64: var prevDisp }
+            && prevDisp == typeHierarchyDepthOffset;
+        var next = cmpIdx + 1 < instructions.Count ? instructions[cmpIdx + 1].Mnemonic.ToString() : "end";
+        var hierLoad = false;
+        var hierCmp = false;
+        var idxExt = false;
+        for (var k = cmpIdx + 1; k < Math.Min(instructions.Count, cmpIdx + 9); k++)
+        {
+            var x = instructions[k];
+            if (x is { Mnemonic: Mnemonic.Mov, Op1Kind: OpKind.Memory, MemoryDisplacement64: var hierDisp }
+                && hierDisp == typeHierarchyOffset)
+                hierLoad = true;
+            if (x is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, MemoryIndexScale: 8 }
+                && unchecked((long)x.MemoryDisplacement64) == -8)
+                hierCmp = true;
+            if (x is { Mnemonic: Mnemonic.Movzx, Op1Kind: OpKind.Register })
+                idxExt = true;
+        }
+        var cmpReg = instructions[cmpIdx].Op1Kind == OpKind.Register
+            ? instructions[cmpIdx].Op1Register.IsGPR8() ? "reg8" : "regwide"
+            : instructions[cmpIdx].Op1Kind.ToString();
+        var seq = string.Join(",", Enumerable.Range(cmpIdx + 1, 7)
+            .Select(k => k < instructions.Count ? instructions[k].Mnemonic.ToString() : "end"));
+        var depthRegMatch = prevDepthLoad && instructions[cmpIdx].Op1Kind == OpKind.Register
+            && prev.Op0Register.GetFullRegister() == instructions[cmpIdx].Op1Register.GetFullRegister();
+        return $"type-test-core-shape:prev{(prevDepthLoad ? "depth-load" : prev.Mnemonic.ToString())}"
+            + $":next{next}:cmpop{cmpReg}:hierload{(hierLoad ? "yes" : "no")}"
+            + $":hiercmp{(hierCmp ? "yes" : "no")}:idxext{(idxExt ? "yes" : "no")}"
+            + $":depthreg{(depthRegMatch ? "match" : "other")}:seq{seq}";
+    }
+
     private static bool TryMatchCore(
         IReadOnlyList<Instruction> instructions, HashSet<int> elided, Dictionary<int, List<int>> incoming, int i0,
         ulong typeHierarchyOffset, ulong typeHierarchyDepthOffset,
@@ -199,14 +244,21 @@ internal static class InlinedTypeTestRecovery
         if (jb.Mnemonic != Mnemonic.Jb) return false;
         failTarget = jb.NearBranchTarget;
 
-        var idxExt = instructions[i0 + 3];
+        // The index widening and hierarchy load are independent; the
+        // compiler emits them in either order. In the swapped order the
+        // hierarchy load must not clobber the depth register the widening
+        // still has to read.
+        var first = instructions[i0 + 3];
+        var second = instructions[i0 + 4];
+        var swapped = first.Mnemonic == Mnemonic.Mov && second.Mnemonic == Mnemonic.Movzx;
+        var idxExt = swapped ? second : first;
+        var hLoad = swapped ? first : second;
         if (idxExt is not { Mnemonic: Mnemonic.Movzx, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
             || idxExt.Op1Register != depth8
             || !(idxExt.Op0Register.IsGPR32() || idxExt.Op0Register.IsGPR64()))
             return false;
         idxReg = idxExt.Op0Register.GetFullRegister();
 
-        var hLoad = instructions[i0 + 4];
         if (hLoad is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
             || !hLoad.Op0Register.IsGPR64()
             || hLoad.MemorySize != MemorySize.UInt64
@@ -216,6 +268,7 @@ internal static class InlinedTypeTestRecovery
             return false;
         hierReg = hLoad.Op0Register.GetFullRegister();
         if (hierReg == targetReg || hierReg == idxReg) return false;
+        if (swapped && hierReg == depthReg) return false;
 
         var hCmp = instructions[i0 + 5];
         if (hCmp is not { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, Op1Kind: OpKind.Register }
@@ -227,6 +280,7 @@ internal static class InlinedTypeTestRecovery
             || hCmp.Op1Register != targetReg)
             return false;
 
+        if (swapped) ShapeCounters.Hit("type-test-core-swapped");
         return true;
     }
 

@@ -139,16 +139,11 @@ public sealed partial class MemoryResolver
                 case MarkerKind.TypeInfo when disp == 0 && index is null && size == _ptr:
                     // The TypeInfo runtime-metadata global holds Il2CppClass* itself; [TypeInfo] is the klass pointer.
                     return new MarkerExpr(MarkerKind.Klass, m.Index, $"{_names.TypeDefName(m.Index, true)}->klass", m, m.Usage);
-                case MarkerKind.TypeInfo when disp == StaticFieldsOffset && index is null:
-                    return new MarkerExpr(MarkerKind.StaticFields, m.Index, $"{_names.TypeDefName(m.Index, true)}.static_fields", usage: m.Usage)
-                        { ResolvedType = m.ResolvedType, Origin = m.Origin };
-                case MarkerKind.TypeInfo when index is null && disp == ElementClassOffset && size == _ptr:
-                    return new MarkerExpr(MarkerKind.ElementClass, m.Index, $"{_names.TypeDefName(m.Index, true)}.element_class", m, m.Usage);
-                case MarkerKind.TypeInfo when disp == RgctxDataOffset && index is null && size == _ptr:
-                    return new MarkerExpr(MarkerKind.RgctxData, m.Index, $"{_names.TypeDefName(m.Index, true)}.rgctx_data", usage: m.Usage)
-                        { Origin = m.Origin ?? (m.Marker == MarkerKind.MethodInfo ? m : null) };
-                case MarkerKind.TypeInfo when index is null && ((size == 1 && disp >= 0x70 && disp <= 0x180) || (size == 4 && disp is 0x70 or 0x74 or 0xE4 or 0xE8 or 0xEC)):
-                    return new MarkerExpr(MarkerKind.InitFlag, m.Index, $"{_names.TypeDefName(m.Index, true)}.initialized", m, m.Usage);
+                case MarkerKind.TypeInfo or MarkerKind.Klass:
+                    // Class-descriptor places resolve in one table for both
+                    // marker spellings (see MemoryResolver.KlassPlace.cs).
+                    if (TryLoadKlassPlace(m, index, disp, size) is { } place) return place;
+                    break;
                 case MarkerKind.RgctxData when index is null && disp >= 0 && disp % _ptr == 0:
                     return size == _ptr ? ResolveRgctxLoad(m, (int)(disp / _ptr)) : null;
                 case MarkerKind.StaticFields when index is null:
@@ -171,18 +166,6 @@ public sealed partial class MemoryResolver
                     }
                     return null;
                 }
-                case MarkerKind.Klass when _md.Version.Major < 21 && disp == StaticFieldsOffset && index is null:
-                    return new MarkerExpr(MarkerKind.StaticFields, m.Index, $"{_names.TypeDefName(m.Index, true)}.static_fields", usage: m.Usage);
-                case MarkerKind.Klass when _md.Version.Major < 21 && disp == RgctxDataOffset && index is null && size == _ptr:
-                    return new MarkerExpr(MarkerKind.RgctxData, m.Index, $"{_names.TypeDefName(m.Index, true)}.rgctx_data", usage: m.Usage)
-                        { Origin = m.Origin ?? (m.Marker == MarkerKind.MethodInfo ? m : null) };
-                case MarkerKind.Klass when index is null && disp == ElementClassOffset && size == _ptr:
-                    // Il2CppClass::element_class - read by the array-store covariance check before stelem.ref.
-                    return new MarkerExpr(MarkerKind.ElementClass, m.Index, $"{m.Describe()}.element_class", m.Base);
-                case MarkerKind.Klass when index is null && size == _ptr && disp >= VTableOffset && (disp - VTableOffset) % VTableEntrySize == 0:
-                    return new MarkerExpr(MarkerKind.VTableEntry, (int)((disp - VTableOffset) / VTableEntrySize), $"vtable[{(disp - VTableOffset) / VTableEntrySize}]", m.Base, new(0, MetadataUsageKind.TypeInfo, m.Index));
-                case MarkerKind.Klass when index is null && size == _ptr && disp >= VTableOffset && (disp - VTableOffset) % VTableEntrySize == _ptr:
-                    return new MarkerExpr(MarkerKind.MethodInfo, (int)((disp - VTableOffset) / VTableEntrySize), $"vtable[{(disp - VTableOffset) / VTableEntrySize}].method", m.Base);
                 case MarkerKind.VTableEntry when index is null && disp == 0 && size == _ptr:
                     return m;
                 case MarkerKind.VTableEntry when index is null && disp == _ptr && size == _ptr:
