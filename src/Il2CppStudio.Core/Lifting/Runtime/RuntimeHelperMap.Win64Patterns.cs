@@ -95,6 +95,84 @@ public sealed partial class RuntimeHelperMap
         return trapNeverReturns(fn[i].NearBranchTarget);
     }
 
+    /// <summary>Full memory barrier body: <c>lock or dword [rsp],0; ret</c> and nothing else.</summary>
+    internal static bool IsMemoryBarrierInstructions(IReadOnlyList<Instruction> fn)
+    {
+        if (fn.Count < 2) return false;
+        var or = fn[0];
+        return or.Mnemonic == Mnemonic.Or && or.HasLockPrefix
+            && or.Op0Kind == OpKind.Memory && or.MemoryBase == Register.RSP
+            && or.MemoryIndex == Register.None && or.MemoryDisplacement64 == 0
+            && or.MemorySize.GetSize() == 4
+            && or.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32
+            && or.GetImmediate(1) == 0
+            && fn[1].Mnemonic is Mnemonic.Ret or Mnemonic.Retf;
+    }
+
+    /// <summary>
+    /// Null-returning wrapper: <c>test rcx,rcx; jne &lt;impl&gt;; xor eax,eax; ret</c> with the
+    /// impl block tail-jumping to a proven target, or the mirrored
+    /// <c>test rcx,rcx; je &lt;null-ret&gt;; jmp &lt;impl&gt;</c>. The body proves null-in/null-out;
+    /// the tail target must itself be proven, so an unrelated conditional wrapper declines.
+    /// </summary>
+    internal static bool IsNullWrapperInstructions(IReadOnlyList<Instruction> fn, Func<ulong, bool> isProvenTarget)
+    {
+        if (fn.Count < 4) return false;
+        if (fn[0] is not { Mnemonic: Mnemonic.Test, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+            || fn[0].Op0Register != Register.RCX || fn[0].Op1Register != Register.RCX) return false;
+        bool IsNullRet(int k) => k + 1 < fn.Count
+            && fn[k].Mnemonic == Mnemonic.Xor && fn[k].Op0Register == Register.EAX
+            && fn[k].Op1Register == Register.EAX
+            && fn[k + 1].Mnemonic is Mnemonic.Ret or Mnemonic.Retf;
+        bool IsTailToProven(int k) => k < fn.Count
+            && fn[k].Mnemonic == Mnemonic.Jmp
+            && fn[k].Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+            && isProvenTarget(fn[k].NearBranchTarget);
+        // test; jne impl; xor eax,eax; ret; impl: jmp proven
+        if (fn[1].Mnemonic == Mnemonic.Jne && fn[1].Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+            && IsNullRet(2))
+        {
+            var implVa = fn[1].NearBranchTarget;
+            var k = fn.ToList().FindIndex(ins => ins.IP == implVa);
+            return k >= 0 && IsTailToProven(k);
+        }
+        // test; je null-ret; jmp proven; null-ret: xor eax,eax; ret
+        if (fn[1].Mnemonic == Mnemonic.Je && fn[1].Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+            && IsTailToProven(2))
+        {
+            var nullVa = fn[1].NearBranchTarget;
+            var k = fn.ToList().FindIndex(ins => ins.IP == nullVa);
+            return k >= 0 && IsNullRet(k);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Byte-broadcast prologue of a memset implementation: the fill byte in DL is
+    /// zero-extended and replicated (movzx + 0x0101… multiply or equivalent) before
+    /// the vector stores. A managed clear-style method with the same call-site shape
+    /// reads an object/array header instead and never broadcasts DL, so this body
+    /// fact vetoes it.
+    /// </summary>
+    internal static bool IsMemsetBroadcastBody(IReadOnlyList<Instruction> fn)
+    {
+        var broadcast = false;
+        foreach (var ins in fn.Take(16))
+        {
+            if (ins.Mnemonic == Mnemonic.Movzx && ins.Op1Kind == OpKind.Register
+                && ins.Op1Register == Register.DL)
+                broadcast = true;
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Immediate64
+                && ins.GetImmediate(1) == 0x0101010101010101UL)
+                broadcast = true;
+            // Reading a klass/array header through the destination contradicts memset.
+            if (ins.Op1Kind == OpKind.Memory && ins.MemoryBase == Register.RCX
+                && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 is 0 or 0x18)
+                return false;
+        }
+        return broadcast;
+    }
+
     internal static bool IsWin64MemZeroThunk(VirtualReader reader, ulong thunkVa, ulong implVa)
     {
         if (!TryGetWin64MemZeroDirectTarget(reader.SliceMemory(thunkVa, 10).Span, thunkVa, out var directTarget))

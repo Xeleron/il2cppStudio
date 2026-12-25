@@ -200,6 +200,50 @@ public class HelperDiscoveryTests
         Assert.False(RuntimeHelperMap.IsClassInitGate(Decode(nullCheck, 0x1000), _ => true));
     }
 
+    [Fact]
+    public void MemoryBarrierBodyRequiresExactLockedOr()
+    {
+        // lock or dword [rsp],0 ; ret
+        Assert.True(RuntimeHelperMap.IsMemoryBarrierInstructions(
+            Decode([0xF0, 0x83, 0x0C, 0x24, 0x00, 0xC3, 0xCC], 0x1000)));
+        // or dword [rsp],0 ; ret — no lock prefix is not a full barrier.
+        Assert.False(RuntimeHelperMap.IsMemoryBarrierInstructions(
+            Decode([0x83, 0x0C, 0x24, 0x00, 0xC3], 0x1000)));
+        // lock or dword [rcx],0 ; ret — barrier on a caller address, not the stack slot.
+        Assert.False(RuntimeHelperMap.IsMemoryBarrierInstructions(
+            Decode([0xF0, 0x83, 0x09, 0x00, 0xC3], 0x1000)));
+    }
+
+    [Fact]
+    public void NullWrapperRequiresProvenTailTarget()
+    {
+        // test rcx,rcx; jne +5; xor eax,eax; ret; jmp proven(0x2000)
+        byte[] wrapper = [0x48, 0x85, 0xC9, 0x75, 0x03, 0x33, 0xC0, 0xC3,
+            0xE9, 0xF3, 0x0F, 0x00, 0x00];
+        var instructions = Decode(wrapper, 0x1000);
+        Assert.True(RuntimeHelperMap.IsNullWrapperInstructions(instructions, va => va == 0x2000));
+        Assert.False(RuntimeHelperMap.IsNullWrapperInstructions(instructions, _ => false));
+        // test rdx,rdx variant: wrong argument register declines.
+        byte[] wrongArg = [0x48, 0x85, 0xD2, 0x75, 0x03, 0x33, 0xC0, 0xC3,
+            0xE9, 0xF3, 0x0F, 0x00, 0x00];
+        Assert.False(RuntimeHelperMap.IsNullWrapperInstructions(
+            Decode(wrongArg, 0x1000), va => va == 0x2000));
+    }
+
+    [Fact]
+    public void MemsetBroadcastBodyVetoesHeaderReadingClear()
+    {
+        // mov r11,rcx; movzx edx,dl; cmp r8,10h; ret
+        Assert.True(RuntimeHelperMap.IsMemsetBroadcastBody(Decode(
+            [0x4C, 0x8B, 0xD9, 0x0F, 0xB6, 0xD2, 0x49, 0x83, 0xF8, 0x10, 0xC3], 0x1000)));
+        // mov rax,[rcx+18h]; movzx edx,dl; ret — header read contradicts memset.
+        Assert.False(RuntimeHelperMap.IsMemsetBroadcastBody(Decode(
+            [0x48, 0x8B, 0x41, 0x18, 0x0F, 0xB6, 0xD2, 0xC3], 0x1000)));
+        // No byte broadcast at all.
+        Assert.False(RuntimeHelperMap.IsMemsetBroadcastBody(Decode(
+            [0x48, 0x8B, 0xC1, 0xC3], 0x1000)));
+    }
+
     private static List<Instruction> Decode(byte[] code, ulong va)
     {
         var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), va);

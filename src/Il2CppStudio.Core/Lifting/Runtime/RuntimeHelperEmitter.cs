@@ -30,6 +30,15 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
         {
             case RuntimeHelperKind.Win64StackProbe:
                 return HelperOutcome.Handled;
+            case RuntimeHelperKind.MemoryBarrier:
+            {
+                var interlocked = new TypeReference(module, module.CorLibTypeFactory.CorLibScope,
+                    "System.Threading", "Interlocked");
+                ctx.IL.Add(CilOpCodes.Call, new MemberReference(interlocked, "MemoryBarrier",
+                    MethodSignature.CreateStatic(module.CorLibTypeFactory.Void)));
+                regs.ClobberVolatiles(CallEmitter.Volatile);
+                return HelperOutcome.Handled;
+            }
             case RuntimeHelperKind.NullCheck:
                 // Proven body: `test rcx,rcx; je trap; ret`, trap = a ThrowHelper-style never-return
                 // chain ending in il2cpp_raise_exception. Registers are preserved on the
@@ -208,6 +217,14 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 {
                     ctx.IL.Add(CilOpCodes.Ldloca, le.Local);
                     ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(le.Local.VariableType));
+                }
+                else
+                {
+                    // Zeroing an unproven destination (heap/field address) has no honest
+                    // CIL form here; eliding it would delete a real store. Decline to
+                    // named residue instead.
+                    Handled--;
+                    return HelperOutcome.NotHandled;
                 }
                 regs.ClobberVolatiles(CallEmitter.Volatile);
                 regs.Set(Register.RAX, rcx);

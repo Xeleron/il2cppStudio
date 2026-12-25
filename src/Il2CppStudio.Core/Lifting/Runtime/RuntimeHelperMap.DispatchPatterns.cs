@@ -48,7 +48,15 @@ public sealed partial class RuntimeHelperMap
     {
         slotArgPosition = -1;
         fn = UpToFirstRet(fn);
-        if (fn.Count is < 6 or > 10 || fn[^1].FlowControl != FlowControl.IndirectBranch) return false;
+        // The tail jump ends the helper; alignment padding and the next function may
+        // follow it inside the disassembly window (function bounds are not exact for
+        // tiny thunks in every build), so truncate at the first indirect branch.
+        var tail = -1;
+        for (var k = 0; k < fn.Count; k++)
+            if (fn[k].FlowControl == FlowControl.IndirectBranch) { tail = k; break; }
+        if (tail < 0) return false;
+        fn = fn.Take(tail + 1).ToArray();
+        if (fn.Count is < 6 or > 10) return false;
         if (fn.Any(i => i.Mnemonic is Mnemonic.Call or Mnemonic.Ret or Mnemonic.Retf)) return false;
         if (abi == NativeAbi.SysV)
         {
@@ -79,8 +87,11 @@ public sealed partial class RuntimeHelperMap
     internal static bool IsFixedSlotTailCallInstructions(IReadOnlyList<Instruction> fn, int vtableOffset, NativeAbi abi, out int fixedSlot)
     {
         fixedSlot = -1;
-        fn = UpToFirstRet(fn);
-        if (fn.Count != 5 || fn[^1].FlowControl != FlowControl.IndirectBranch) return false;
+        // Exact five-instruction prefix; padding/next function after the tail jump
+        // inside the window does not change the helper's identity.
+        if (fn.Count < 5) return false;
+        fn = fn.Take(5).ToArray();
+        if (fn[^1].FlowControl != FlowControl.IndirectBranch) return false;
         if (fn.Any(i => i.Mnemonic is Mnemonic.Call or Mnemonic.Ret or Mnemonic.Retf)) return false;
         var arg0 = abi == NativeAbi.SysV ? Register.RDI : Register.RCX;
         var arg1 = abi == NativeAbi.SysV ? Register.RSI : Register.RDX;

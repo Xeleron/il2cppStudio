@@ -444,6 +444,8 @@ public sealed class SharedIrPassesTests
     [InlineData("4C8BCA" + "0FB7D1" + "4803D2" + "498BC9" + "498B01" + "4C8B84D038010000" + "488B94D040010000" + "49FFE0", 0x130, false, -1)]
     // direct ret instead of the indirect tail jump
     [InlineData("4C8BCA" + "0FB7D1" + "4803D2" + "498BC9" + "498B01" + "4C8B84D038010000" + "488B94D040010000" + "C3", 0x138, false, -1)]
+    // int3 alignment padding and a following function inside the window
+    [InlineData("4C8BCA" + "0FB7D1" + "4803D2" + "498BC9" + "498B01" + "4C8B84D038010000" + "488B94D040010000" + "49FFE0" + "CCCCCC" + "488B02C3", 0x138, true, -1)]
     public void Win64VirtSlotTailCall_RequiresSlotArgThunkShape(string hex, int vtableOffset, bool expected, int expectedSlot)
     {
         var code = Convert.FromHexString(hex);
@@ -466,6 +468,8 @@ public sealed class SharedIrPassesTests
     [InlineData("488BCA" + "488B12" + "488B8218020000" + "488B9224020000" + "48FFE0", 0x138, false, -1)]
     // ret instead of jmp rax
     [InlineData("488BCA" + "488B12" + "488B8218020000" + "488B9220020000" + "C3", 0x138, false, -1)]
+    // int3 padding after the tail jump
+    [InlineData("488BCA" + "488B12" + "488B8218020000" + "488B9220020000" + "48FFE0" + "CCCC", 0x138, true, 14)]
     public void Win64FixedSlotTailCall_RequiresExactThunkAndReportsSlot(string hex, int vtableOffset, bool expected, int expectedSlot)
     {
         var code = Convert.FromHexString(hex);

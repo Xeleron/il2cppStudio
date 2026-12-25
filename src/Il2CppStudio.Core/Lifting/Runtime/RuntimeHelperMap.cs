@@ -399,7 +399,7 @@ public sealed partial class RuntimeHelperMap
                      && IsCheckedAddInstructions(disasm.Disassemble(va, 0x10).Instructions, abi))
                 map.Add(va, RuntimeHelperKind.CheckedAdd,
                     abi == NativeAbi.SysV ? "lea eax,[rdi+rsi]; ret — 32-bit add thunk" : "lea eax,[rcx+rdx]; ret — 32-bit add thunk", s.Sites);
-            else if (s.Sites >= 2 && s.FollowedByInt3 == 0 && Ratio(s.RaxUsedAfter, s) >= 0.5 && IsArrayElementAddress(disasm, va, arrayLenOff))
+            else if (s.Sites >= 2 && s.FollowedByInt3 == 0 && Ratio(s.RaxUsedAfter + s.ResultDerefAfter, s) >= 0.5 && IsArrayElementAddress(disasm, va, arrayLenOff))
                 map.Add(va, RuntimeHelperKind.ArrayElementAddress, $"bounds-checked [reg+0x{arrayLenOff:X}] array element address", s.Sites);
             else if (s.Sites >= 2 && s.FollowedByInt3 == 0 && IsArrayElementCopy(disasm, va, arrayLenOff, arrayDataOff))
                 map.Add(va, RuntimeHelperKind.ArrayElementCopy, $"bounds-checked [reg+0x{arrayLenOff:X}] array element copy", s.Sites);
@@ -477,6 +477,68 @@ public sealed partial class RuntimeHelperMap
             {
                 map._discovery[va] = scored;
             }
+        }
+
+        // Kind-first singleton pass: for kinds still unnamed, ask which single unknown
+        // target is used exactly like that kind. A rule fires only when one candidate
+        // clears the trait conjunction and has at least 4x the sites of the runner-up
+        // satisfying the same conjunction (two independent trait families plus
+        // contradiction vetoes); anything else stays declined. Earlier, more certain
+        // identifications are never revisited.
+        if (abi == NativeAbi.Win64)
+        {
+            void Singleton(RuntimeHelperKind kind, Func<ulong, CallSiteStats, string?> evidence, bool allowNamedKind = false)
+            {
+                if (!allowNamedKind && map._byVa.Values.Any(h => h.Kind == kind)) return;
+                var candidates = stats
+                    .Where(kv => map.KindOf(kv.Key) == RuntimeHelperKind.Unknown)
+                    .Select(kv => (kv.Key, kv.Value, Evidence: evidence(kv.Key, kv.Value)))
+                    .Where(c => c.Evidence is not null)
+                    .OrderByDescending(c => c.Value.Sites)
+                    .ToList();
+                if (candidates.Count == 0) return;
+                var best = candidates[0];
+                if (candidates.Count > 1 && best.Value.Sites < 4L * candidates[1].Value.Sites) return;
+                map.Add(best.Key, kind, best.Evidence!, best.Value.Sites);
+                map._discovery[best.Key] = new HelperDiscovery(
+                    best.Key, HelperDiscoveryStatus.Identified, kind,
+                    HelperDiscoveryScorer.IdentifyThreshold, HelperDiscoveryScorer.AmbiguityMargin,
+                    best.Value.Sites, [best.Evidence!], []);
+            }
+
+            // memset(dst, 0, size): constant-zero byte argument and constant size at
+            // most sites, result essentially unused, no trap-followed sites. A copy
+            // helper (memcpy/memmove) takes a source pointer in the second argument,
+            // never a constant zero, so the conjunction separates the pair.
+            Singleton(RuntimeHelperKind.MemZero, (va, s) =>
+                s.Sites >= 40 && Ratio(s.RdxConstZero, s) >= 0.8
+                    && (Ratio(s.R8Const, s) >= 0.2 || Ratio(s.RcxLeaStackWindow, s) >= 0.5)
+                    && Ratio(s.RaxUsedAfter, s) < 0.1 && s.FollowedByInt3 == 0
+                    && IsMemsetBroadcastBody(
+                        disasm.Disassemble(RuntimeHelperAnchors.ResolveImplementation(reader, va), 0x60).Instructions)
+                    ? $"trait singleton: const-zero byte {s.RdxConstZero}/{s.Sites}, const size {s.R8Const}/{s.Sites}, result unused {s.Sites - s.RaxUsedAfter}/{s.Sites}"
+                    : null);
+
+            // Full memory barrier: exact locked-or-on-stack body (through any thunk
+            // chain) plus result-unused purity at scale.
+            Singleton(RuntimeHelperKind.MemoryBarrier, (va, s) =>
+                s.Sites >= 40 && Ratio(s.RaxUsedAfter, s) < 0.1 && s.FollowedByInt3 == 0
+                    && IsMemoryBarrierInstructions(
+                        disasm.Disassemble(RuntimeHelperAnchors.ResolveImplementation(reader, va), 0x20).Instructions)
+                    ? $"trait singleton: locked-or stack barrier body, result unused {s.Sites - s.RaxUsedAfter}/{s.Sites}"
+                    : null);
+
+            // Null-returning wrapper around the anchored string allocation: the body
+            // itself proves null-in/null-out plus tail jump to the proven impl.
+            Singleton(RuntimeHelperKind.StringNew, (va, s) =>
+                s.Sites >= 10 && Ratio(s.RaxUsedAfter, s) >= 0.8 && s.FollowedByInt3 == 0
+                    && IsNullWrapperInstructions(
+                        disasm.Disassemble(RuntimeHelperAnchors.ResolveImplementation(reader, va), 0x30).Instructions,
+                        target => anchors.TryGetValue(
+                            RuntimeHelperAnchors.ResolveImplementation(reader, target), out var ta)
+                            && ta.Kind == RuntimeHelperKind.StringNew)
+                    ? $"trait singleton: null-check wrapper tail-jumping to the anchored string allocation, result used {s.RaxUsedAfter}/{s.Sites}"
+                    : null, allowNamedKind: true);
         }
 
         // Signature pass: a user-generated library is an

@@ -112,6 +112,8 @@ public enum RuntimeHelperKind
     /// dispatched through a size jump table; returns <c>dst</c>. Emitted as a struct assignment only
     /// when both sides prove the same struct type of exactly that size.</summary>
     StructCopy,
+    /// <summary>Full memory barrier (<c>lock or dword [rsp],0; ret</c> body) → <c>Interlocked.MemoryBarrier()</c>.</summary>
+    MemoryBarrier,
 }
 
 /// <summary>Classification of one helper address with the evidence used (logged for verification).</summary>

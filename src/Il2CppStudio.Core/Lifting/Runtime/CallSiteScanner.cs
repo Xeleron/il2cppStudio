@@ -9,6 +9,11 @@ namespace Il2CppStudio.Core.Lifting.Runtime;
 public sealed class CallSiteStats
 {
     public int Sites, WriteBarrierShape, FollowedByInt3, FollowedByTrap, RcxSetJustBefore, RdxFromTypeInfo, RcxLeaUsage, RaxUsedAfter, FollowedByIndirectCallAtRax, RcxLeaStack, RcxFromTypeInfo, Xmm0SetBefore, Xmm1SetBefore, FollowedByRad2Deg, FollowedByInitFlagWrite, MemZeroShape, RcxFromStringLiteral, RcxFromIl2CppType, RdxFromIl2CppType, RdxConst, ResultKlassUse, ResultByvalUse;
+    // Trait-census additions: result consumed through a memory operand based on RAX
+    // (lea/mov reg,[rax+disp]) which RaxUsedAfter does not see; constant-zero second
+    // argument and constant third argument (memset(dst, 0, size) shape); stack-address
+    // first argument within a small window rather than only immediately before the call.
+    public int ResultDerefAfter, RdxConstZero, R8Const, RcxLeaStackWindow;
     public readonly ConcurrentDictionary<ulong, int> NextCalls = new();
     public void Inc(ref int field) => Interlocked.Increment(ref field);
 }
@@ -43,7 +48,7 @@ public static class CallSiteScanner
                         RecordFoldedCallSite(icfProfile, target, callerSym.MethodIndex, ins, i, sym, abi);
                     continue;
                 }
-                Record(stats.GetOrAdd(target, _ => new CallSiteStats()), ins, i, sym, ArgumentLocations.IntArg(0, abi), ArgumentLocations.IntArg(1, abi), isTailJmp);
+                Record(stats.GetOrAdd(target, _ => new CallSiteStats()), ins, i, sym, ArgumentLocations.IntArg(0, abi), ArgumentLocations.IntArg(1, abi), isTailJmp, ArgumentLocations.IntArg(2, abi));
             }
         });
         return stats;
@@ -142,7 +147,7 @@ public static class CallSiteScanner
         return x.Op1Kind != OpKind.Register || x.Op1Register.GetFullRegister() != Register.ZMM0;
     }
 
-    private static void Record(CallSiteStats s, IReadOnlyList<Instruction> ins, int i, NativeSymbolizer sym, Register a0, Register a1, bool isTailJmp = false)
+    private static void Record(CallSiteStats s, IReadOnlyList<Instruction> ins, int i, NativeSymbolizer sym, Register a0, Register a1, bool isTailJmp = false, Register a2 = Register.None)
     {
         var is32 = sym.Registration.Reader.PointerSize == 4;
         s.Inc(ref s.Sites);
@@ -175,6 +180,16 @@ public static class CallSiteScanner
             if (a0Usage is { Kind: MetadataUsageKind.StringLiteral }) s.Inc(ref s.RcxFromStringLiteral);
             if (a0Usage is { Kind: MetadataUsageKind.Il2CppType }) s.Inc(ref s.RcxFromIl2CppType);
             if (a1 != Register.None && IsConstSetBefore(ins, i, a1)) s.Inc(ref s.RdxConst);
+            if (a1 != Register.None && ConstValueBefore(ins, i, a1) == 0) s.Inc(ref s.RdxConstZero);
+            if (a2 != Register.None && ConstValueBefore(ins, i, a2) is > 0) s.Inc(ref s.R8Const);
+            for (var k = i - 1; k >= Math.Max(0, i - 6); k--)
+            {
+                if (ins[k].FlowControl != FlowControl.Next) break;
+                if (ins[k].Op0Kind != OpKind.Register || ins[k].Op0Register.GetFullRegister() != a0) continue;
+                if (ins[k].Mnemonic == Mnemonic.Lea && ins[k].MemoryBase == Register.RSP && ins[k].MemoryIndex == Register.None)
+                    s.Inc(ref s.RcxLeaStackWindow);
+                break;
+            }
             var klassUse = ResultUsedAsKlass(ins, i);
             if (klassUse > 0) s.Inc(ref s.ResultKlassUse);
             if (klassUse == 2) s.Inc(ref s.ResultByvalUse);
@@ -219,6 +234,8 @@ public static class CallSiteScanner
         }
 
         var raxSeen = false;
+        var derefSeen = false;
+        var resultHolders = new HashSet<Register> { Register.RAX };
         for (var k = i + 1; k < Math.Min(ins.Count, i + 10); k++)
         {
             if (k < i + 5 && ins[k].Mnemonic is Mnemonic.Mulss or Mnemonic.Vmulss)
@@ -233,6 +250,15 @@ public static class CallSiteScanner
             }
             if (!raxSeen && OverwritesRaxWithoutReading(ins[k]))
             { raxSeen = true; }
+            if (!derefSeen && ins[k].Op1Kind == OpKind.Memory && resultHolders.Contains(ins[k].MemoryBase.GetFullRegister())
+                && ins[k].Mnemonic is Mnemonic.Mov or Mnemonic.Lea or Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Cmp)
+            { s.Inc(ref s.ResultDerefAfter); derefSeen = true; }
+            if (ins[k].Mnemonic == Mnemonic.Mov && ins[k].Op0Kind == OpKind.Register
+                && ins[k].Op1Kind == OpKind.Register && resultHolders.Contains(ins[k].Op1Register.GetFullRegister()))
+                resultHolders.Add(ins[k].Op0Register.GetFullRegister());
+            else if (ins[k].Op0Kind == OpKind.Register && resultHolders.Contains(ins[k].Op0Register.GetFullRegister())
+                && ins[k].Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test))
+                resultHolders.Remove(ins[k].Op0Register.GetFullRegister());
             if (!raxSeen && ((ins[k].Op1Kind == OpKind.Register && ins[k].Op1Register.GetFullRegister() == Register.RAX)
                 || (ins[k].Mnemonic == Mnemonic.Push && ins[k].Op0Kind == OpKind.Register && ins[k].Op0Register.GetFullRegister() == Register.RAX)
                 || (ins[k].Mnemonic == Mnemonic.Test && ins[k].Op0Kind == OpKind.Register && ins[k].Op0Register.GetFullRegister() == Register.RAX)
@@ -252,6 +278,26 @@ public static class CallSiteScanner
 
     /// <summary>True when <paramref name="reg"/> is set to a small constant shortly before the call
     /// (<c>mov edx,1</c> / <c>xor edx,edx</c>), with no intervening write.</summary>
+    /// <summary>Constant value <paramref name="reg"/> is set to shortly before the call, or null
+    /// when the last write in the window is not a constant materialisation.</summary>
+    private static long? ConstValueBefore(IReadOnlyList<Instruction> ins, int i, Register reg)
+    {
+        for (var k = i - 1; k >= Math.Max(0, i - 8); k--)
+        {
+            var x = ins[k];
+            if (x.FlowControl != FlowControl.Next) return null;
+            if (x.Op0Kind != OpKind.Register || x.Op0Register.GetFullRegister() != reg) continue;
+            if (x.Mnemonic == Mnemonic.Mov && x.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32
+                or OpKind.Immediate32 or OpKind.Immediate32to64 or OpKind.Immediate64)
+                return (long)x.GetImmediate(1);
+            if (x.Mnemonic == Mnemonic.Xor && x.Op1Kind == OpKind.Register
+                && x.Op1Register.GetFullRegister() == reg)
+                return 0;
+            return null;
+        }
+        return null;
+    }
+
     private static bool IsConstSetBefore(IReadOnlyList<Instruction> ins, int i, Register reg)
     {
         for (var k = i - 1; k >= Math.Max(0, i - 6); k--)
