@@ -417,6 +417,17 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
                                 regs.SpillLiveOut(ctx, block);
                                 branch.AfterSpill();
                             }
+                            // The success edge proves the tested value's runtime
+                            // type; record it so inlined field loads through the
+                            // still-object-typed value resolve against the
+                            // narrowed type's field map. Both the tested
+                            // expression and its spill local (value identity)
+                            // are recorded; the tracker drops the narrowing
+                            // at joins and clears reload forms at calls.
+                            var success = ttb.BranchOnSuccess ? t : graph.BlockAt(ins.NextIP);
+                            regs.RecordNarrowedType(success, objExpr, targetSig);
+                            if (regs.TryGet(ttb.Object, out var spilled) && spilled is LocalExpr)
+                                regs.RecordNarrowedType(success, spilled, targetSig);
                             new IsInstExpr(objExpr, targetSig).Emit(ctx);
                             ctx.IL.Add(ttb.BranchOnSuccess ? CilOpCodes.Brtrue : CilOpCodes.Brfalse, t.Label);
                             continue;

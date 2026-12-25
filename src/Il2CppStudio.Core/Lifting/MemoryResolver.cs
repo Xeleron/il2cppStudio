@@ -160,6 +160,9 @@ public sealed partial class MemoryResolver
     public Action<Expr, Expr>? OnFieldStored { get; set; }
     internal int CurrentMethodIndex { get; init; } = -1;
 
+    /// <summary>Unique spill origin of a local, when the lifter recorded one (affine index expansion).</summary>
+    internal Func<AsmResolver.DotNet.Code.Cil.CilLocalVariable, Expr?>? SpillOriginResolver { get; set; }
+
     private readonly bool _hasTypeObjectField;
 
     public MemoryResolver(GlobalMetadata md, MetadataModel model, Il2CppRegistration reg, TypeNameService names, StubAssemblyBuilder stubs,
@@ -313,6 +316,66 @@ public sealed partial class MemoryResolver
                 or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.String ? "class" : "primitive";
         var def = _md.TypeDefinitions[td];
         return def.IsInterface ? "interface" : def.IsEnum ? "enum" : def.IsValueType ? "struct" : "class";
+    }
+
+    /// <summary>
+    /// Finer generic category for deref-provenance counters: distinguishes the
+    /// runtime-layout types whose length/header offsets are not metadata fields
+    /// (array base, string, object) from ordinary classes/structs. Only a fixed
+    /// framework vocabulary is named; every other type stays a category.
+    /// </summary>
+    internal string SpecialTypeCategory(TypeSignature? sig)
+    {
+        if (sig is null) return "untyped";
+        if (sig is ByReferenceTypeSignature br) return "byref-" + SpecialTypeCategory(br.BaseType);
+        if (sig is SzArrayTypeSignature) return "szarray";
+        if (sig is ArrayTypeSignature) return "mdarray";
+        if (sig is GenericParameterSignature) return "typeparam";
+        if (sig is PointerTypeSignature) return "pointer";
+        if (sig is GenericInstanceTypeSignature) return "generic-inst-" + TypeCategory(sig);
+        return sig.FullName switch
+        {
+            "System.Array" => "sys-array",
+            "System.String" => "sys-string",
+            "System.Object" => "sys-object",
+            "System.ValueType" => "sys-valuetype",
+            "System.Enum" => "sys-enum",
+            "System.Delegate" or "System.MulticastDelegate" => "sys-delegate",
+            "System.Type" => "sys-type",
+            "System.IntPtr" or "System.UIntPtr" => "sys-intptr",
+            _ => TypeCategory(sig),
+        };
+    }
+
+    /// <summary>
+    /// How a displacement sits against the receiver type's known instance-field
+    /// map, for deref-decline counters: exact field, inside a field, in a gap,
+    /// before the first / after the last field, no fields, or no typedef. The
+    /// nearest field's distance/size/category are appended so a header/length
+    /// offset (no field, fixed displacement) separates from a missed field.
+    /// </summary>
+    internal string FieldMapRelation(TypeSignature? receiverType, long disp, int size)
+    {
+        var td = TypeDefOf(receiverType);
+        if (td < 0) return "relation=no-typedef:fields0:nearest=none";
+        var fields = FieldsOf(td, receiverType).Where(f => !f.IsStatic)
+            .OrderBy(f => f.Offset).ToList();
+        if (fields.Count == 0) return "relation=no-fields:fields0:nearest=none";
+        string relation;
+        if (fields.Any(f => f.Offset == disp)) relation = "exact";
+        else if (fields.Any(f => disp > f.Offset
+                     && disp < f.Offset + Math.Max(1, ValueSize(FieldType(f, receiverType)))))
+            relation = "containing";
+        else if (disp < fields[0].Offset) relation = "before-first";
+        else if (disp > fields[^1].Offset) relation = "after-last";
+        else relation = "gap";
+        var nearest = fields.OrderBy(f => Math.Abs(f.Offset - disp)).First();
+        var delta = Math.Abs(nearest.Offset - disp);
+        var nearestType = FieldType(nearest, receiverType);
+        return $"relation={relation}:fields{Math.Min(fields.Count, 16)}"
+            + $":nearestdelta{(delta == 0 ? "0" : delta <= 8 ? "le8" : delta <= 32 ? "le32" : "gt32")}"
+            + $":nearestsize{Math.Min(ValueSize(nearestType), 32)}"
+            + $":nearesttype={TypeCategory(nearestType)}";
     }
 
     public TypeSignature FieldType(ResolvedField f, TypeSignature? ownerSig)
@@ -546,7 +609,7 @@ public sealed partial class MemoryResolver
             return baseFields;
         // These generic types lay out their concrete fields in declaration order. The open
         // definition may instead report offsets for pointer-sized shared payloads.
-        var closedLayout = HasConcreteFieldLayout(generic);
+        var closedLayout = HasConcreteFieldLayout(typeDef, generic);
         var totalInstanceFields = 0;
         var countSeen = new HashSet<int>();
         var countCur = typeDef;
@@ -566,6 +629,8 @@ public sealed partial class MemoryResolver
             return baseFields;
         var cacheKey = (typeDef, ownerSig.FullName);
         if (_genericFieldsCache.TryGetValue(cacheKey, out var cached)) return cached;
+        if (closedLayout)
+            Diagnostics.ShapeCounters.Hit("generic-layout:closed-value");
         var knownOffsets = new Dictionary<int, int>();
         foreach (var f in baseFields)
             if (!f.IsStatic && (!closedLayout || f.DeclaringTypeDef != typeDef))
@@ -648,8 +713,39 @@ public sealed partial class MemoryResolver
         && (type.GenericType.FullName == "System.Collections.Generic.KeyValuePair`2"
             || type.GenericType.Name?.Value.StartsWith("<>f__AnonymousType", StringComparison.Ordinal) == true);
 
+    /// <summary>
+    /// A closed generic value type lays out its substituted fields in
+    /// declaration order at natural alignment. The open definition instead
+    /// reports offsets for pointer-sized shared payloads, so a small
+    /// instantiation (two int32 arguments) reports a trailing field four
+    /// bytes past its native slot and an element size four bytes too large.
+    /// Explicit-layout definitions keep their reported offsets, and any
+    /// field whose substituted struct type cannot be resolved declines the
+    /// synthesized layout rather than guessing its size.
+    /// </summary>
+    private bool IsClosedGenericValueLayout(int typeDef, GenericInstanceTypeSignature type)
+    {
+        if ((uint)typeDef >= (uint)_md.TypeDefinitions.Length) return false;
+        var def = _md.TypeDefinitions[typeDef];
+        if (!def.IsValueType || (def.Flags & 0x18) == 0x10) return false;
+        if (type.TypeArguments.Any(ContainsGenericTypeParam)) return false;
+        for (var k = 0; k < def.FieldCount; k++)
+        {
+            var fd = _md.Fields[def.FieldStart + k];
+            var isStaticOrLiteral = _reg.TryGetType(fd.TypeIndex, out var ft) && (ft.Attrs & 0x50) != 0;
+            if (isStaticOrLiteral) continue;
+            var fieldType = FieldType(new ResolvedField(def.FieldStart + k, typeDef, 0, fd.TypeIndex, false), type);
+            if (Expr.KindOf(fieldType) == ValueKind.Struct && TypeDefOf(fieldType) < 0)
+                return false;
+        }
+        return true;
+    }
+
+    private bool HasConcreteFieldLayout(int typeDef, GenericInstanceTypeSignature type) =>
+        HasConcreteFieldLayout(type) || IsClosedGenericValueLayout(typeDef, type);
+
     private IReadOnlyList<ResolvedField> InstanceFields(int typeDef, TypeSignature? owner) =>
-        owner is GenericInstanceTypeSignature generic && HasConcreteFieldLayout(generic)
+        owner is GenericInstanceTypeSignature generic && HasConcreteFieldLayout(typeDef, generic)
             ? FieldsOf(typeDef, generic)
             : FieldsOf(typeDef);
 
@@ -1241,6 +1337,39 @@ public sealed partial class MemoryResolver
                 var elem = new ArrayElementExpr(baseExpr, elemIdx, arr.BaseType);
                 var fieldOff = (disp - ArrayDataOffset) % elemSize;
                 return fieldOff == 0 && size >= elemSize ? elem : StructFieldOrChunk(elem, arr.BaseType, (int)fieldOff, size);
+            }
+            if (Expr.KindOf(arr.BaseType) == ValueKind.Struct && TypeDefOf(arr.BaseType) >= 0
+                && TryAffineElement(index, scale, disp, elemSize, size, out var affineIdx, out var affineOff)
+                && affineIdx is not null)
+            {
+                var elem = new ArrayElementExpr(baseExpr, affineIdx, arr.BaseType);
+                return affineOff == 0 && size >= elemSize
+                    ? elem
+                    : StructFieldOrChunk(elem, arr.BaseType, affineOff, size);
+            }
+            // Array-element decline ceiling: which side of the element proof
+            // failed (element size vs scale, displacement vs data offset,
+            // element typedef resolution), by generic shape only.
+            Diagnostics.ShapeCounters.Hit(
+                $"array-load-decline:elem={SpecialTypeCategory(arr.BaseType)}:elemsize{elemSize}"
+                + $":scale{scale}:disp{(disp is >= 0 and <= 0x80 ? disp.ToString("X") : "other")}:size{size}"
+                + $":idx{(index is null ? "none" : index.GetType().Name + "/" + index.Kind)}"
+                + $":etd{(TypeDefOf(arr.BaseType) >= 0 ? "yes" : "no")}");
+            if (index is not null)
+                Diagnostics.ShapeCounters.Hit(
+                    $"array-index-shape:elemsize{elemSize}:scale{scale}"
+                    + $":disp{(disp is >= 0 and <= 0x80 ? disp.ToString("X") : "other")}:size{size}"
+                    + $":{IndexShape(index, 0)}");
+            if (Diagnostics.ShapeCounters.Enabled
+                && Expr.KindOf(arr.BaseType) == ValueKind.Struct
+                && TypeDefOf(arr.BaseType) is var elemTd && elemTd >= 0)
+            {
+                var layout = string.Join(",", FieldsOf(elemTd, arr.BaseType)
+                    .Where(f => !f.IsStatic)
+                    .Select(f => $"{f.Offset}:{ValueSize(FieldType(f, arr.BaseType))}"
+                        + $":{SpecialTypeCategory(FieldType(f, arr.BaseType))}"));
+                Diagnostics.ShapeCounters.Hit(
+                    $"array-elem-layout:elemsize{elemSize}:scale{scale}:{layout}");
             }
             return null;
         }
@@ -2459,6 +2588,9 @@ public sealed partial class MemoryResolver
                         : index is null ? new ConstExpr((disp - ArrayDataOffset) / elemSize, ValueKind.I4) : null;
                     if (elemIdx is not null)
                         return Store(ctx, new AddressExpr(new ArrayElementExpr(baseExpr, elemIdx, arr.BaseType)), null, 1, (disp - ArrayDataOffset) % elemSize, size, value);
+                    if (TryAffineElement(index, scale, disp, elemSize, size, out var affineIdx, out var affineOff)
+                        && affineIdx is not null)
+                        return Store(ctx, new AddressExpr(new ArrayElementExpr(baseExpr, affineIdx, arr.BaseType)), null, 1, affineOff, size, value);
                 }
                 return false;
             }
@@ -2687,6 +2819,127 @@ public sealed partial class MemoryResolver
         var size = ValueSize(arr.BaseType);
         if (size <= 1) return null;
         return UnscaleIndex(OffsetIndex(index, disp - ArrayDataOffset), size);
+    }
+
+    /// <summary>Generic arithmetic template of an index expression for shape counters; constants are arithmetic only.</summary>
+    private string IndexShape(Expr expr, int depth) => expr switch
+    {
+        ConstExpr c => $"const{(c.Value is >= -64 and <= 65536 ? c.Value.ToString() : "big")}",
+        LocalExpr local when depth < 3 && SpillOriginResolver?.Invoke(local.Local) is { } origin
+            && !ReferenceEquals(origin, expr) => $"local[{IndexShape(origin, depth + 1)}]",
+        LocalExpr => "local",
+        ArgExpr => "arg",
+        FieldExpr => "field",
+        ConvExpr cv when depth < 3 => $"conv({IndexShape(cv.Operand, depth + 1)})",
+        BinaryExpr b when depth < 3 => $"{b.Op.Code}({IndexShape(b.Left, depth + 1)},{IndexShape(b.Right, depth + 1)})",
+        UnaryExpr u when depth < 3 => $"{u.Op.Code}({IndexShape(u.Operand, depth + 1)})",
+        _ => expr.GetType().Name,
+    };
+
+    /// <summary>
+    /// Affine index constraint meet: the index expression is proven to be
+    /// <c>coeff·atom + const</c> (spill origins expanded, widening conversions
+    /// transparent), and the consumer layout demands element stride
+    /// <paramref name="elemSize"/> at the array data offset. The load/store
+    /// resolves only when <c>scale·coeff</c> is exactly the stride and the
+    /// remaining constant lands inside one element; any other coefficient,
+    /// a second atom, or a narrowing conversion declines. This recovers
+    /// strength-reduced struct-array indexing (entry tables) where the
+    /// compiler folded the stride into the index arithmetic.
+    /// </summary>
+    internal bool TryAffineElement(
+        Expr? index, int scale, long disp, int elemSize, int size,
+        out Expr? elemIndex, out int fieldOffset)
+    {
+        elemIndex = null;
+        fieldOffset = 0;
+        if (index is null || scale <= 0 || elemSize <= 0) return false;
+        if (AffineOf(index, 0) is not { } affine) return false;
+        var totalConst = scale * affine.Const + disp - ArrayDataOffset;
+        if (affine.Coeff == 0)
+        {
+            if (totalConst < 0) return false;
+            elemIndex = new ConstExpr(totalConst / elemSize, ValueKind.I4);
+            fieldOffset = (int)(totalConst % elemSize);
+        }
+        else
+        {
+            if (scale * affine.Coeff != elemSize || affine.Atom is null) return false;
+            if (totalConst < 0 || totalConst >= elemSize) return false;
+            elemIndex = affine.Atom;
+            fieldOffset = (int)totalConst;
+        }
+        if (size > 0 && fieldOffset + size > elemSize && !(fieldOffset == 0 && size >= elemSize))
+            return false;
+        Diagnostics.ShapeCounters.Hit(
+            $"array-affine:elemsize{elemSize}:scale{scale}:coeff{affine.Coeff}:fieldoff{fieldOffset}:size{size}");
+        return true;
+    }
+
+    private readonly record struct Affine(long Coeff, Expr? Atom, long Const);
+
+    private Affine? AffineOf(Expr expr, int depth)
+    {
+        if (depth > 6) return null;
+        switch (expr)
+        {
+            case ConstExpr c:
+                return new Affine(0, null, c.Value);
+            case LocalExpr local when SpillOriginResolver?.Invoke(local.Local) is { } origin
+                && !ReferenceEquals(origin, expr)
+                && AffineOf(origin, depth + 1) is { } expanded
+                && expanded.Coeff != 0:
+                // The local holds a strength-reduced index value; its unique
+                // spill origin is the affine form. A plain atom origin keeps
+                // the local itself as the atom (handled below).
+                return expanded;
+            case ConvExpr cv:
+                // Only widening int conversions preserve the affine value.
+                return cv.Operand.Kind == ValueKind.I4 && cv.Kind == ValueKind.I8
+                    ? AffineOf(cv.Operand, depth + 1)
+                    : null;
+            case UnaryExpr { Op.Code: CilCode.Neg } u:
+                return AffineOf(u.Operand, depth + 1) is { } neg
+                    ? new Affine(-neg.Coeff, neg.Atom, -neg.Const)
+                    : null;
+            case BinaryExpr b:
+            {
+                if (b.Op.Code is CilCode.Add or CilCode.Sub)
+                {
+                    if (AffineOf(b.Left, depth + 1) is not { } l
+                        || AffineOf(b.Right, depth + 1) is not { } r)
+                        return null;
+                    var sign = b.Op.Code == CilCode.Add ? 1 : -1;
+                    if (l.Coeff != 0 && r.Coeff != 0
+                        && (l.Atom is null || r.Atom is null || !SameValue(l.Atom, r.Atom)))
+                        return null;
+                    var coeff = l.Coeff + sign * r.Coeff;
+                    if (Math.Abs(coeff) > 1 << 20) return null;
+                    return new Affine(coeff, l.Atom ?? r.Atom, l.Const + sign * r.Const);
+                }
+                if (b.Op.Code == CilCode.Mul)
+                {
+                    var (inner, factor) = b.Right is ConstExpr rc ? (b.Left, rc.Value)
+                        : b.Left is ConstExpr lc ? (b.Right, lc.Value) : (null, 0L);
+                    if (inner is null || Math.Abs(factor) > 65536
+                        || AffineOf(inner, depth + 1) is not { } m)
+                        return null;
+                    return new Affine(m.Coeff * factor, m.Atom, m.Const * factor);
+                }
+                if (b.Op.Code == CilCode.Shl && b.Right is ConstExpr { Value: >= 0 and <= 20 } sh
+                    && AffineOf(b.Left, depth + 1) is { } s)
+                {
+                    var factor = 1L << (int)sh.Value;
+                    return new Affine(s.Coeff * factor, s.Atom, s.Const * factor);
+                }
+                return null;
+            }
+            default:
+                return expr.Kind is ValueKind.I4 or ValueKind.I8
+                    && expr is not NativeExpr and not MarkerExpr
+                    ? new Affine(1, UnwrapIntConv(expr), 0)
+                    : null;
+        }
     }
 
     private static void PeelScale(ref Expr? index, ref int scale)

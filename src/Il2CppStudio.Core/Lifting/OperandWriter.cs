@@ -205,7 +205,16 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
         if (!ins.IsIPRelativeMemoryOperand)
         {
             var index = ins.MemoryIndex == Register.None ? null : regs.Get(ins.MemoryIndex);
-            if (mem.Store(ctx, regs.Get(ins.MemoryBase), index, ins.MemoryIndexScale, disp, size, value)) return;
+            var baseExpr = regs.Get(ins.MemoryBase);
+            if (mem.Store(ctx, baseExpr, index, ins.MemoryIndexScale, disp, size, value)) return;
+            // Guard-narrowed base: the store must name a field of the proven
+            // runtime type, exactly as the load side requires.
+            if (regs.NarrowedView(baseExpr) is { } narrowed
+                && mem.Store(ctx, narrowed, index, ins.MemoryIndexScale, disp, size, value))
+            {
+                Diagnostics.ShapeCounters.Hit($"store-narrowed:field:disp{(disp is >= 0 and <= 0x80 ? disp.ToString("X") : "other")}:size{size}");
+                return;
+            }
         }
         EmitNativeStore(ctx, ins, value);
     }

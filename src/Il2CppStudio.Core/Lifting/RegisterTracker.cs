@@ -129,6 +129,62 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         return false;
     }
 
+    // Guard-narrowed reference types: an isinst type-test branch proves the
+    // tested value's runtime type on the success edge, but the value itself
+    // keeps its declared (often object) type, so inlined field loads through
+    // it decline. The narrowing is recorded for the success block only and
+    // inherited through single-predecessor chains; a join with any other
+    // predecessor drops it (no dominance proof, no narrowing). Entries keyed
+    // by a field/element reload are cleared at call boundaries (the field may
+    // have been mutated); entries keyed by a local/argument value identity
+    // survive calls and die only when that local is stored a different value.
+    private readonly Dictionary<NativeBlock, List<(Expr Object, TypeSignature Type)>> _pendingNarrowedTypes = [];
+    private readonly Dictionary<NativeBlock, List<(Expr Object, TypeSignature Type)>> _exitNarrowedTypes = [];
+    private readonly List<(Expr Object, TypeSignature Type)> _narrowedTypes = [];
+    private NativeBlock? _currentBlock;
+
+    /// <summary>Records a guard-proven runtime type for entry to <paramref name="target"/> (the success edge).</summary>
+    internal void RecordNarrowedType(NativeBlock? target, Expr obj, TypeSignature type)
+    {
+        if (target is null || obj.Kind != ValueKind.Ref || Expr.KindOf(type) != ValueKind.Ref) return;
+        if (!_pendingNarrowedTypes.TryGetValue(target, out var list))
+            _pendingNarrowedTypes[target] = list = [];
+        if (!list.Any(e => AreStructurallyEqual(e.Object, obj)
+                && SignatureComparer.Default.Equals(e.Type, type)))
+            list.Add((obj, type));
+        ShapeCounters.Hit($"narrowed-type:recorded:{obj.GetType().Name}");
+    }
+
+    private static bool IsValueIdentity(Expr obj) => obj is LocalExpr or ArgExpr;
+
+    /// <summary>
+    /// Typed view of a deref/store base whose runtime type a guard proved:
+    /// an isinst to the narrowed type (exact for a proven value, null stays
+    /// null so the following field access throws as the native load would).
+    /// Null when no narrowing matches the base or its spill origin.
+    /// </summary>
+    internal Expr? NarrowedView(Expr baseExpr)
+    {
+        if (baseExpr.Kind != ValueKind.Ref || _narrowedTypes.Count == 0) return null;
+        var origin = baseExpr is LocalExpr le ? GetSpillOrigin(le.Local) : null;
+        for (var i = _narrowedTypes.Count - 1; i >= 0; i--)
+        {
+            var (candidate, type) = _narrowedTypes[i];
+            var candidateOrigin = candidate is LocalExpr cle ? GetSpillOrigin(cle.Local) : null;
+            var matched = AreStructurallyEqual(candidate, baseExpr)
+                || origin is not null && AreStructurallyEqual(candidate, origin)
+                || candidateOrigin is not null && AreStructurallyEqual(candidateOrigin, baseExpr)
+                || origin is not null && candidateOrigin is not null
+                    && AreStructurallyEqual(candidateOrigin, origin);
+            if (!matched) continue;
+            if (baseExpr.Type is { } baseType && SignatureComparer.Default.Equals(baseType, type))
+                return null;
+            ShapeCounters.Hit($"narrowed-type:view:{baseExpr.GetType().Name}:via{(IsValueIdentity(candidate) ? "value" : "reload")}");
+            return new IsInstExpr(baseExpr, type);
+        }
+        return null;
+    }
+
     /// <summary>Returns the unique expression originally spilled into <paramref name="local"/>, or null if ambiguous/unknown.</summary>
     internal Expr? GetSpillOrigin(CilLocalVariable local) => _spillOrigins.GetValueOrDefault(local);
 
@@ -136,6 +192,28 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     {
         RecordLocalProvenance(local, value);
         if (value is LocalExpr { Local: var other } && other == local) return;
+        // Guard narrowing: storing a narrowed value into a local converts the
+        // entry to that local's value identity (call-proof); storing anything
+        // else into a narrowed local kills its entry.
+        for (var i = _narrowedTypes.Count - 1; i >= 0; i--)
+        {
+            var (candidate, type) = _narrowedTypes[i];
+            if (candidate is LocalExpr cle && cle.Local == local)
+            {
+                if (!AreStructurallyEqual(value, candidate)
+                    && !(GetSpillOrigin(local) is { } prior && AreStructurallyEqual(value, prior)))
+                    _narrowedTypes.RemoveAt(i);
+            }
+            else if (AreStructurallyEqual(candidate, value)
+                     || value is LocalExpr vle && GetSpillOrigin(vle.Local) is { } valueOrigin
+                        && AreStructurallyEqual(candidate, valueOrigin))
+            {
+                var localExpr = new LocalExpr(local);
+                if (!_narrowedTypes.Any(e => e.Object is LocalExpr eLocal && eLocal.Local == local
+                        && SignatureComparer.Default.Equals(e.Type, type)))
+                    _narrowedTypes.Add((localExpr, type));
+            }
+        }
         if (!_spillOrigins.TryGetValue(local, out var existing))
             _spillOrigins[local] = value;
         else if (existing is not null && !AreStructurallyEqual(existing, value))
@@ -293,6 +371,9 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         // A call boundary: stack slots written before it may hold a previous
         // call's outgoing arguments, so freshness proofs must not cross it.
         _callEpoch++;
+        // A field/element reload may observe a mutated value after a call;
+        // only value-identity narrowing survives the boundary.
+        _narrowedTypes.RemoveAll(e => !IsValueIdentity(e.Object));
     }
 
     private int _callEpoch;
@@ -403,6 +484,29 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         if (preds.Count == 0) preds = block.Predecessors;
         if (!isEntry && preds.Count == 1 && _pendingProvenBoxTypes.TryGetValue(block, out var proven))
             _provenBoxTypes.AddRange(proven);
+        // Guard narrowing: snapshot the previous block's exit state, then
+        // inherit only on a single-predecessor edge (pending success-edge
+        // entries, or the sole predecessor's exit snapshot). Any join drops
+        // narrowing: without a dominance proof another path may reach this
+        // block unguarded.
+        if (_currentBlock is not null && !ReferenceEquals(_currentBlock, block))
+            _exitNarrowedTypes[_currentBlock] = [.. _narrowedTypes];
+        _narrowedTypes.Clear();
+        _currentBlock = block;
+        if (!isEntry && preds.Count == 1)
+        {
+            if (_pendingNarrowedTypes.TryGetValue(block, out var pending))
+                _narrowedTypes.AddRange(pending);
+            if (_exitNarrowedTypes.TryGetValue(preds[0], out var inherited))
+                foreach (var entry in inherited)
+                    if (!_narrowedTypes.Any(e => AreStructurallyEqual(e.Object, entry.Object)
+                            && SignatureComparer.Default.Equals(e.Type, entry.Type)))
+                        _narrowedTypes.Add(entry);
+            if (_narrowedTypes.Count > 0)
+                ShapeCounters.Hit($"narrowed-type:inherited:{_narrowedTypes.Count}");
+        }
+        else if (!isEntry && _pendingNarrowedTypes.ContainsKey(block))
+            ShapeCounters.Hit($"narrowed-type:join-decline:preds{Math.Min(preds.Count, 8)}");
         bool HasPredExit(NativeBlock p) => _exit.ContainsKey(p) || _inlineEdgeInputs.ContainsKey((p, block));
         Expr? PredExitValue(NativeBlock p, Register r) =>
             _exit.TryGetValue(p, out var ex) ? ex.GetValueOrDefault(r)

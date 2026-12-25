@@ -454,7 +454,10 @@ public sealed class FloatCompareConditionTests
     [Fact]
     public void ReferenceUnsignedCompareAgainstOtherConstantDeclines()
     {
-        var (module, body, ctx) = SyntheticIl.NewContext();
+        var module = new ModuleDefinition("WidgetTest", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var body = new CilMethodBody();
+        var ctx = new EmitContext(body.Instructions, module,
+            StubAssemblyBuilder.CreateIntrinsics(module));
         var local = new CilLocalVariable(module.CorLibTypeFactory.Object);
         body.LocalVariables.Add(local);
         new CompareExpr(Condition.GtUn, new LocalExpr(local),

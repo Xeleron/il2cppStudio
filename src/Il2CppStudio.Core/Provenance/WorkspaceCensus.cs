@@ -301,6 +301,18 @@ public static class WorkspaceCensus
                 Diagnostics.ShapeCounters.Hit(
                     $"exactly-one:kind={kind}:reasons={reasons}:eh={(eh is { TryBlocks.Count: > 0 } ? "try" : eh is not null ? "handler" : "none")}");
                 Diagnostics.ShapeCounters.Hit($"exactly-one-shape:{ExactlyOneShape(significant)}");
+                // Same shape by declaring root-type size (method count incl.
+                // nested types, exact for large types): separates the
+                // near-flip pool of a large priority class from the assembly
+                // average without naming any type.
+                var root = type;
+                while (root.DeclaringType is { } parent) root = parent;
+                var rootMethods = CountMethods(root);
+                Diagnostics.ShapeCounters.Hit(
+                    $"exactly-one-by-typesize:{(rootMethods >= 40 ? rootMethods.ToString() : "small")}"
+                    + $":{ExactlyOneShape(significant)}");
+                static int CountMethods(TypeModel t) =>
+                    t.Methods.Count + t.NestedTypes.Sum(CountMethods);
             }
             // Two/three-intrinsic partials are the next flip pool: a shape
             // recurring there flips methods when paired with its pool-mates,

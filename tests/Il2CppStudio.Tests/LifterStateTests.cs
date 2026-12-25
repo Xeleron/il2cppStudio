@@ -875,4 +875,128 @@ public sealed class LifterStateTests
             ArgumentLocations.Abi = prevAbi;
         }
     }
+
+    [Fact]
+    public void GuardNarrowing_SuccessEdgeGivesTypedView_JoinDeclines()
+    {
+        var (regs, arg, _) = NewTracker();
+        var module = new ModuleDefinition("Narrowing", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var guard = NewBlock();
+        var success = NewBlock();
+        success.Predecessors.Add(guard);
+        regs.EnterBlock(guard, isEntry: true);
+        regs.RecordNarrowedType(success, arg, module.CorLibTypeFactory.String);
+        // Not yet on the success edge: no view in the guard block itself.
+        Assert.Null(regs.NarrowedView(arg));
+        regs.EnterBlock(success, isEntry: false);
+        var view = Assert.IsType<IsInstExpr>(regs.NarrowedView(arg));
+        Assert.Equal("System.String", view.Type.FullName);
+
+        // A join with an unguarded predecessor drops the narrowing.
+        var (regs2, arg2, _) = NewTracker();
+        var guard2 = NewBlock();
+        var join = NewBlock();
+        join.Predecessors.Add(guard2);
+        join.Predecessors.Add(NewBlock());
+        regs2.EnterBlock(guard2, isEntry: true);
+        regs2.RecordNarrowedType(join, arg2, module.CorLibTypeFactory.String);
+        regs2.EnterBlock(join, isEntry: false);
+        Assert.Null(regs2.NarrowedView(arg2));
+    }
+
+    [Fact]
+    public void GuardNarrowing_FieldReloadClearsAtCall_ValueIdentitySurvives()
+    {
+        var (regs, arg, _) = NewTracker();
+        var module = new ModuleDefinition("Narrowing", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var field = new FieldDefinition("Value", FieldAttributes.Public, new FieldSignature(corlib.Object));
+        var reload = new FieldExpr(arg, field, corlib.Object);
+        var guard = NewBlock();
+        var success = NewBlock();
+        success.Predecessors.Add(guard);
+        regs.EnterBlock(guard, isEntry: true);
+        regs.RecordNarrowedType(success, reload, corlib.String);
+        regs.RecordNarrowedType(success, arg, corlib.String);
+        regs.EnterBlock(success, isEntry: false);
+        Assert.NotNull(regs.NarrowedView(reload));
+        Assert.NotNull(regs.NarrowedView(arg));
+        regs.ClobberVolatiles([]);
+        // The field may have been mutated by the call; the argument value cannot.
+        Assert.Null(regs.NarrowedView(reload));
+        Assert.NotNull(regs.NarrowedView(arg));
+    }
+
+    [Fact]
+    public void GuardNarrowing_InheritsThroughSinglePredecessorChain()
+    {
+        var (regs, arg, _) = NewTracker();
+        var module = new ModuleDefinition("Narrowing", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var guard = NewBlock();
+        var success = NewBlock();
+        success.Predecessors.Add(guard);
+        var next = NewBlock();
+        next.Predecessors.Add(success);
+        regs.EnterBlock(guard, isEntry: true);
+        regs.RecordNarrowedType(success, arg, module.CorLibTypeFactory.String);
+        regs.EnterBlock(success, isEntry: false);
+        Assert.NotNull(regs.NarrowedView(arg));
+        regs.EnterBlock(next, isEntry: false);
+        Assert.NotNull(regs.NarrowedView(arg));
+    }
+
+    private static MemoryResolver NewResolver(ModuleDefinition module)
+        => new(null!, null!, null!, null!, null!, module, [], pointerSize: 8);
+
+    private static BinaryExpr Bin(CilOpCode op, Expr left, Expr right)
+        => new(op, left, right, ValueKind.I8);
+
+    [Fact]
+    public void AffineElement_StrengthReducedEntryIndexResolves()
+    {
+        var (regs, _, _) = NewTracker();
+        var module = new ModuleDefinition("Affine", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var mem = NewResolver(module);
+        var entry = new LocalExpr(regs.NewLocal(module.CorLibTypeFactory.Int32));
+        // (i + 2) + (i + 2) * 2 = 3i + 6; scale 8 -> stride 24, field at 16.
+        var shifted = Bin(CilOpCodes.Add, entry, new ConstExpr(2, ValueKind.I8));
+        var index = Bin(CilOpCodes.Add, shifted,
+            Bin(CilOpCodes.Mul, shifted, new ConstExpr(2, ValueKind.I8)));
+        Assert.True(mem.TryAffineElement(index, scale: 8, disp: 0, elemSize: 24, size: 8,
+            out var elemIndex, out var fieldOffset));
+        Assert.Same(entry.Local, Assert.IsType<LocalExpr>(elemIndex).Local);
+        Assert.Equal(16, fieldOffset);
+    }
+
+    [Fact]
+    public void AffineElement_DeclinesWrongStrideSecondAtomAndNarrowing()
+    {
+        var (regs, _, other) = NewTracker();
+        var module = new ModuleDefinition("Affine", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var mem = NewResolver(module);
+        var entry = new LocalExpr(regs.NewLocal(module.CorLibTypeFactory.Int32));
+        var triple = Bin(CilOpCodes.Mul, entry, new ConstExpr(3, ValueKind.I8));
+        // Stride mismatch: 3 * 8 != 20.
+        Assert.False(mem.TryAffineElement(triple, 8, 0, 20, 4, out _, out _));
+        // Field offset outside the element.
+        Assert.False(mem.TryAffineElement(triple, 8, 64, 24, 4, out _, out _));
+        // Two distinct atoms.
+        var twoAtoms = Bin(CilOpCodes.Add,
+            Bin(CilOpCodes.Mul, entry, new ConstExpr(2, ValueKind.I8)), other);
+        Assert.False(mem.TryAffineElement(twoAtoms, 8, 32, 24, 4, out _, out _));
+        // Narrowing conversion truncates the affine value.
+        var narrowed = new ConvExpr(triple, module.CorLibTypeFactory.Int32);
+        Assert.False(mem.TryAffineElement(narrowed, 8, 32, 24, 4, out _, out _));
+    }
+
+    [Fact]
+    public void AffineElement_ConstantByteOffsetResolvesElement()
+    {
+        var module = new ModuleDefinition("Affine", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var mem = NewResolver(module);
+        Assert.True(mem.TryAffineElement(new ConstExpr(32, ValueKind.I4), scale: 1, disp: 4,
+            elemSize: 8, size: 4, out var elemIndex, out var fieldOffset));
+        Assert.Equal(0, Assert.IsType<ConstExpr>(elemIndex).Value);
+        Assert.Equal(4, fieldOffset);
+    }
 }

@@ -448,6 +448,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var loads = new LoadMaterializer(graph, regs, branch);
             regs.Slots = slots;
             regs.Mem = mem;
+            mem.SpillOriginResolver = regs.GetSpillOrigin;
             mem.OnFieldStored = (val, fieldExpr) => { regs.ReplaceStructurallyEqual(val, fieldExpr); branch.ReplaceStructurallyEqual(val, fieldExpr); arith.ReplaceLastResult(val, fieldExpr); };
             Func<ulong, Runtime.RuntimeHelperKind>? helperKind = helpers is null ? null : helpers.KindOf;
             var inlineJoinBlocks = ComputeInlineJoinBlocks(graph, helperKind, sym.Registration, target =>

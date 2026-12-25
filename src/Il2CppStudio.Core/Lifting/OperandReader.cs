@@ -145,6 +145,15 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             return unboxed;
         var fallbackKind = floatMemKind ?? (size == 4 || ArgumentLocations.PointerSize == 4 && size != 8 ? ValueKind.I4 : ValueKind.I8);
         var loaded = mem.Load(receiver, index, ins.MemoryIndexScale, disp, size, floatMemKind);
+        if (loaded is null && regs.NarrowedView(baseExpr) is { } narrowed)
+        {
+            // Producer+consumer constraint meet: the guard proved the base's
+            // runtime type, the displacement/size must name a field of that
+            // type. No field there means the narrowing does not explain this
+            // load and it stays residue.
+            loaded = mem.Load(narrowed, index, ins.MemoryIndexScale, disp, size, floatMemKind);
+            ShapeCounters.Hit($"deref-narrowed:{(loaded is null ? "no-field" : "field")}:disp{(disp is >= 0 and <= 0x80 ? disp.ToString("X") : "other")}:size{size}");
+        }
         if (loaded is null)
         {
             ShapeCounters.Hit($"deref-decline:base={baseExpr.GetType().Name}/{baseExpr.Kind}:receiver={receiver.GetType().Name}"
@@ -161,6 +170,34 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             var dispDetail = disp is >= -0x80 and <= 0x400 ? disp.ToString("X") : disp < 0 ? "neg-large" : "large";
             ShapeCounters.Hit($"deref-decline-detail:{baseDetail}:disp{dispDetail}:size{size}:idx{(index is null ? "no" : "yes")}"
                 + $":mnemonic={ins.Mnemonic}");
+            // Deref-conversion provenance: every declining base form (not only
+            // locals) crossed with its special type category, the receiver the
+            // resolver actually saw, and the field-map relation of the
+            // displacement. This separates a runtime-layout offset (array/string
+            // length, header) from a missed metadata field and from an untyped
+            // native base, which need different proofs; categories only.
+            if (ShapeCounters.Enabled)
+            {
+                var provDetail = baseExpr is LocalExpr provLocal
+                    ? $":prov={regs.GetLocalProvenance(provLocal.Local).Kind}"
+                      + $"/{mem.SpecialTypeCategory(regs.GetLocalProvenance(provLocal.Local).CommonRefType)}"
+                      + $":origin={regs.GetSpillOrigin(provLocal.Local)?.GetType().Name ?? "none"}"
+                      + $"/{mem.SpecialTypeCategory(regs.GetSpillOrigin(provLocal.Local)?.Type)}"
+                    : "";
+                ShapeCounters.Hit(
+                    $"deref-provenance:base={baseExpr.GetType().Name}/{baseExpr.Kind}"
+                    + $"/{mem.SpecialTypeCategory(baseExpr.Type)}"
+                    + $":recv={receiver.GetType().Name}/{receiver.Kind}"
+                    + $"/{mem.SpecialTypeCategory(receiver.Type)}"
+                    + $":disp{dispDetail}:size{size}"
+                    + $":idx{(index is null ? "none" : index.GetType().Name + "/" + index.Kind)}"
+                    + $":scale{(index is null ? 0 : ins.MemoryIndexScale)}"
+                    + $":mnemonic={ins.Mnemonic}{provDetail}");
+                ShapeCounters.Hit(
+                    $"deref-fieldmap:recv={mem.SpecialTypeCategory(receiver.Type)}"
+                    + $":disp{dispDetail}:size{size}:idx{(index is null ? "no" : "yes")}"
+                    + $":{mem.FieldMapRelation(receiver.Type, disp, size)}");
+            }
             if (baseExpr is LocalExpr derefLocal)
             {
                 var origin = regs.GetSpillOrigin(derefLocal.Local);
