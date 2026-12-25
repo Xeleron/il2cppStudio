@@ -162,6 +162,15 @@ public static class ArgumentLocations
             .Select(d => regs.GetSlotWidth(key + d).ToString()));
         Diagnostics.ShapeCounters.Hit(
             $"stack-arg-widths:pos{Math.Min(position, 12)}:{widths}");
+        Diagnostics.ShapeCounters.Hit(
+            $"stack-arg-history:pos{Math.Min(position, 12)}:{regs.SlotWriteHistory(key)}"
+            + $":{regs.SlotPredPresence(key)}");
+        Diagnostics.ShapeCounters.Hit(
+            $"stack-arg-storeforms:pos{Math.Min(position, 12)}:{regs.StoreFormsNear(key)}");
+        if (regs.CalleeSaveValue(key) is { } saved)
+            Diagnostics.ShapeCounters.Hit(
+                $"stack-arg-calleesave:pos{Math.Min(position, 12)}:value={saved.GetType().Name}/{saved.Kind}"
+                + $":producer={(saved as NativeExpr)?.Producer ?? "-"}");
         return new NativeExpr($"stack_arg{position}") { Producer = "stack-arg" };
     }
 

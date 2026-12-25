@@ -40,6 +40,9 @@ public sealed class EmitContext(CilInstructionCollection il, ModuleDefinition mo
     /// </summary>
     public Func<EmitContext, Expr, TypeSignature, bool>? TryEmitStructFieldValue { get; set; }
 
+    /// <summary>Generic upstream shape of a boxing producer, for exact-box decline counting.</summary>
+    public Func<Expr, TypeSignature, string>? BoxProducerShape { get; set; }
+
     /// <summary>Decline visibly when expression blowup exceeds the per-method budget.</summary>
     public void CheckBudget()
     {
@@ -303,7 +306,7 @@ public abstract class Expr
                 $"native-consumer:emit-as:producer={native.Producer ?? "untagged"}"
                 + $":from={sk}:to={tk}");
         e.Emit(ctx);
-        Convert(ctx, sk, tk, target, e.Type, producer: e.GetType().Name);
+        Convert(ctx, sk, tk, target, e.Type, producer: e.GetType().Name, producerExpr: e);
     }
 
     /// <summary>
@@ -389,7 +392,8 @@ public abstract class Expr
     }
 
     public static void Convert(EmitContext ctx, ValueKind from, ValueKind to, TypeSignature target,
-        TypeSignature? sourceType = null, bool exactBox = true, string producer = "unknown")
+        TypeSignature? sourceType = null, bool exactBox = true, string producer = "unknown",
+        Expr? producerExpr = null)
     {
         var il = ctx.IL;
         var src = sourceType is ByReferenceTypeSignature sbr ? sbr.BaseType : sourceType;
@@ -471,7 +475,7 @@ public abstract class Expr
                 // native pointer compared against a small integer is not a
                 // boxing conversion.
                 if (exactBox && to == ValueKind.Ref && from != ValueKind.Ref
-                    && TryEmitExactBox(ctx, from, src, reinterpTarget, producer))
+                    && TryEmitExactBox(ctx, from, src, reinterpTarget, producer, producerExpr))
                     return;
                 if (from == ValueKind.Struct)
                     il.Add(CilOpCodes.Box, src is { IsValueType: true } ? src.ToTypeDefOrRef() : ctx.Module.CorLibTypeFactory.Object.Type);
@@ -487,7 +491,7 @@ public abstract class Expr
         }
     }
 
-    private static bool TryEmitExactBox(EmitContext ctx, ValueKind from, TypeSignature? src, TypeSignature target, string producer = "unknown")
+    private static bool TryEmitExactBox(EmitContext ctx, ValueKind from, TypeSignature? src, TypeSignature target, string producer = "unknown", Expr? producerExpr = null)
     {
         string? decline = null;
         if (src is null) decline = "untyped";
@@ -499,6 +503,8 @@ public abstract class Expr
         {
             Diagnostics.ShapeCounters.Hit($"exact-box-decline:{decline}:from={from}");
             CountBoxSourceShape(producer, src, target, decline);
+            if (producerExpr is not null && ctx.BoxProducerShape is { } untypedShapeOf)
+                Diagnostics.ShapeCounters.Hit($"exact-box-upstream:{untypedShapeOf(producerExpr, target)}");
             return false;
         }
         var isEnum = EnumRegistry.TryGetUnderlying(src!, out _);
@@ -511,6 +517,8 @@ public abstract class Expr
             Diagnostics.ShapeCounters.Hit(
                 $"exact-box-decline:target:from={from}:target={target.ElementType}");
             CountBoxSourceShape(producer, src, target, "target");
+            if (producerExpr is not null && ctx.BoxProducerShape is { } shapeOf)
+                Diagnostics.ShapeCounters.Hit($"exact-box-upstream:{shapeOf(producerExpr, target)}");
             return false;
         }
         if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_EXACT_BOX") == "1") return false;
@@ -550,6 +558,65 @@ public abstract class Expr
             + $":srcnested={(src?.FullName.Contains('+') == true ? "yes" : "no")}"
             + $":srcsystem={(src?.FullName.StartsWith("System.", StringComparison.Ordinal) == true ? "yes" : "no")}"
             + $":targetform={Form(target)}:decline={decline}");
+        // Relation between source and target generic arguments: a target
+        // whose sole argument is the source type itself is the nullable /
+        // wrapper shape (not a box at all); a shared argument is the
+        // enumerator-to-interface shape; no shared argument means the
+        // assigned source type and the slot type are unrelated, so the
+        // missing evidence is the upstream assignment. Generic only.
+        static string[] ArgsOf(TypeSignature? t) =>
+            t is GenericInstanceTypeSignature g
+                ? g.TypeArguments.Select(a => a.FullName).ToArray() : [];
+        var srcArgs = ArgsOf(src);
+        var targetArgs = ArgsOf(target);
+        var relation = src is not null && targetArgs.Length == 1 && targetArgs[0] == src.FullName
+            ? "target-of-source"
+            : srcArgs.Intersect(targetArgs).Any() ? "shared-arg"
+            : targetArgs.Length == 0 ? "target-non-generic" : "unrelated";
+        // Fixed BCL vocabulary categories: which well-known generic
+        // interface the target definition is, and whether the source is
+        // a nested enumerator struct. System names only; no sample
+        // identifier is counted or emitted.
+        static string TargetCategory(TypeSignature t)
+        {
+            var def = t.FullName.Split('<')[0];
+            return def switch
+            {
+                "System.Collections.Generic.IEnumerator`1" => "generic-enumerator",
+                "System.Collections.Generic.IEnumerable`1" => "generic-enumerable",
+                "System.Collections.Generic.ICollection`1" => "generic-collection",
+                "System.Collections.Generic.IReadOnlyCollection`1" => "readonly-collection",
+                "System.Collections.Generic.IReadOnlyList`1" => "readonly-list",
+                "System.Collections.Generic.IList`1" => "generic-list",
+                "System.IEquatable`1" => "equatable",
+                "System.IComparable`1" => "comparable",
+                "System.IDisposable" => "disposable",
+                "System.Collections.IEnumerator" => "enumerator",
+                "System.Collections.IEnumerable" => "enumerable",
+                _ when def.StartsWith("System.", StringComparison.Ordinal) => "other-system",
+                _ => "other",
+            };
+        }
+        static string SourceCategory(TypeSignature? t)
+        {
+            if (t is null) return "untyped";
+            var def = t is GenericInstanceTypeSignature g ? g.GenericType.FullName : t.FullName;
+            return def.EndsWith("+Enumerator", StringComparison.Ordinal) ? "nested-enumerator"
+                : def.Contains('+') ? "nested-other"
+                : def.StartsWith("System.", StringComparison.Ordinal) ? "system" : "other";
+        }
+        Diagnostics.ShapeCounters.Hit(
+            $"exact-box-category:src={SourceCategory(src)}:target={TargetCategory(target)}:decline={decline}");
+        var targetArgForm = targetArgs.Length == 0 ? "none"
+            : target is GenericInstanceTypeSignature gt
+                ? string.Join("+", gt.TypeArguments.Select(a => Form(a))) : "none";
+        Diagnostics.ShapeCounters.Hit(
+            $"exact-box-targetarg:{targetArgForm}:decline={decline}:relation={relation}");
+        Diagnostics.ShapeCounters.Hit(
+            $"exact-box-relation:{relation}:decline={decline}"
+            + $":targetsystem={(target.FullName.StartsWith("System.", StringComparison.Ordinal) ? "yes" : "no")}"
+            + $":targetnested={(target.FullName.Contains('+') ? "yes" : "no")}"
+            + $":srcargs{Math.Min(srcArgs.Length, 4)}:targetargs{Math.Min(targetArgs.Length, 4)}");
     }
 
     /// <summary>
@@ -1165,6 +1232,10 @@ public sealed class NativeExpr(string text, ValueKind kind = ValueKind.I8) : Exp
     /// cannot be ranked or proven without this tag. Never emitted.
     /// </summary>
     internal string? Producer { get; init; }
+
+    /// <summary>Generic producer detail for counters (e.g. a deref's inner
+    /// base form and displacement class); never emitted.</summary>
+    internal string? ProducerDetail { get; init; }
 
     public override ValueKind Kind => kind == ValueKind.I8 ? ValueKind.I8 : kind;
     public override void Emit(EmitContext ctx)

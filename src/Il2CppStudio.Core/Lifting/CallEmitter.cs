@@ -121,7 +121,7 @@ public sealed class CallEmitter(
             EmitParameter(ctx, shape.Parameters[0], shape.FirstParameterPosition);
             ctx.IL.Add(CilOpCodes.Newobj, target);
             var size = mem.ValueSize(nullable);
-            for (var k = slot.Key; k < slot.Key + size; k++) regs.ClearSlot(k);
+            for (var k = slot.Key; k < slot.Key + size; k++) regs.ClearSlot(k, "nullable-ctor");
             var local = slots.GetOrCreate(slot.Key, nullable, size, isMutableLvalue: true);
             ctx.IL.Add(CilOpCodes.Stloc, local);
             regs.SetSlotLocal(slot.Key, local);
@@ -351,6 +351,11 @@ public sealed class CallEmitter(
             return;
         }
         var v = forwardedArgument ?? ArgumentLocations.Read(regs, position, MethodShape.IsFloat(type));
+        if (v is NativeExpr { Producer: "stack-arg" })
+            ShapeCounters.Hit(
+                $"stack-arg-consumer:pos{Math.Min(position, 12)}:typekind={Expr.KindOf(type)}"
+                + $":typeform={(type is GenericInstanceTypeSignature ? "generic-instance" : type.IsValueType ? "struct" : type.ElementType.ToString())}"
+                + $":typesize{Math.Min(mem.ValueSize(type), 64)}");
         if (v is StructChunkExpr { Offset: 0 } c && Expr.KindOf(type) == ValueKind.Struct) v = c.Source;
         // Type.GetTypeFromHandle(RuntimeTypeHandle): an Il2CppType* marker becomes ldtoken <Type>.
         if (type.FullName == "System.RuntimeTypeHandle" && v is MarkerExpr { Marker: MarkerKind.Il2CppType, Usage: { Kind: MetadataUsageKind.Il2CppType } tu2 }
@@ -661,7 +666,7 @@ public sealed class CallEmitter(
         {
             case StackAddrPlaceholder p:
                 var size = mem.ValueSize(type);
-                for (var k = p.Key; k < p.Key + size; k++) regs.ClearSlot(k);
+                for (var k = p.Key; k < p.Key + size; k++) regs.ClearSlot(k, "return-buffer");
                 local = slots.GetOrCreate(p.Key, type, size);
                 break;
             case AddressExpr { Target: LocalExpr result }:

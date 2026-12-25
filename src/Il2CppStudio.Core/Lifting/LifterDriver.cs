@@ -231,6 +231,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 CurrentMethodIndex = methodIndex,
             };
             ctx.NewLocal = regs.NewLocal;
+            ctx.BoxProducerShape = regs.BoxProducerShape;
             ctx.TryEmitSingleFieldStruct = mem.TryEmitSingleFieldStructValue;
             ctx.TryEmitStructFieldValue = mem.TryEmitStructFieldValue;
             var ops = new OperandReader(regs, slots, mem, sym, f)
@@ -304,6 +305,87 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                         _pinvokeIndex.ResolverVa(), site =>
                         {
                             var declaration = _pinvokeIndex.FindUnique(site.Import.Module, site.Import.EntryPoint);
+                            if (declaration == -2)
+                            {
+                                ShapeCounters.Hit(
+                                    $"pinvoke-ambiguous:{_pinvokeIndex.AmbiguityShape(site.Import.Module, site.Import.EntryPoint, methodIndex)}");
+                                // Probe-site signature shape: argument registers
+                                // and stack slots written in the marshalling
+                                // window before the native call, and whether
+                                // the return register is read after it. This
+                                // is the evidence that could separate two
+                                // declarations sharing one module/entry pair;
+                                // counts only, identity is not guessed here.
+                                var callIndex = -1;
+                                for (var n = 0; n < fn.Instructions.Count; n++)
+                                    if (fn.Instructions[n].IP == site.CallVa) { callIndex = n; break; }
+                                if (callIndex >= 0 && ShapeCounters.Enabled)
+                                {
+                                    var argWrites = new SortedSet<string>();
+                                    var stackWrites = new SortedSet<long>();
+                                    for (var n = Math.Max(0, callIndex - 16); n < callIndex; n++)
+                                    {
+                                        var ins = fn.Instructions[n];
+                                        if (ins.Op0Kind == OpKind.Register
+                                            && ins.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test))
+                                        {
+                                            var reg = BlockGraph.Normalize(ins.Op0Register);
+                                            if (reg is Register.RCX or Register.RDX or Register.R8 or Register.R9
+                                                or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3)
+                                                argWrites.Add(reg.ToString().ToLowerInvariant());
+                                        }
+                                        if (ins.Op0Kind == OpKind.Memory && ins.MemoryBase == Register.RSP
+                                            && ins.MemoryIndex == Register.None
+                                            && unchecked((long)ins.MemoryDisplacement64) is var disp and >= 0x20 and <= 0x60)
+                                            stackWrites.Add(disp);
+                                    }
+                                    var returnUse = "none";
+                                    for (var n = callIndex + 1; n < Math.Min(fn.Instructions.Count, callIndex + 9); n++)
+                                    {
+                                        var ins = fn.Instructions[n];
+                                        var reads = new[] { ins.Op0Kind == OpKind.Register ? BlockGraph.Normalize(ins.Op0Register) : Register.None,
+                                            ins.Op1Kind == OpKind.Register ? BlockGraph.Normalize(ins.Op1Register) : Register.None };
+                                        if (reads.Contains(Register.XMM0)) { returnUse = "xmm0"; break; }
+                                        if (reads.Contains(Register.RAX)) { returnUse = "rax"; break; }
+                                        if (ins.FlowControl != FlowControl.Next) break;
+                                    }
+                                    ShapeCounters.Hit(
+                                        $"pinvoke-ambiguous-site:argwrites{(argWrites.Count == 0 ? "none" : string.Join("+", argWrites))}"
+                                        + $":stackwrites{stackWrites.Count}:returnuse{returnUse}"
+                                        + $":tail{(fn.Instructions[callIndex].Mnemonic == Mnemonic.Jmp ? "yes" : "no")}");
+                                    // Struct-build-excluding window: an argument
+                                    // struct built in the outgoing area writes
+                                    // stack slots and ends in lea argreg,[rsp+X];
+                                    // those writes are the struct, not separate
+                                    // arguments. Excluding the lea register and
+                                    // stack writes inside [X, X+64) leaves the
+                                    // writes that could separate candidate
+                                    // arities. Counts only.
+                                    var leaRegs = new SortedSet<string>();
+                                    var leaDisps = new List<long>();
+                                    for (var n = Math.Max(0, callIndex - 16); n < callIndex; n++)
+                                    {
+                                        var ins = fn.Instructions[n];
+                                        if (ins.Mnemonic == Mnemonic.Lea && ins.Op0Kind == OpKind.Register
+                                            && ins.MemoryBase == Register.RSP && ins.MemoryIndex == Register.None)
+                                        {
+                                            var reg = BlockGraph.Normalize(ins.Op0Register);
+                                            if (reg is Register.RCX or Register.RDX or Register.R8 or Register.R9)
+                                            {
+                                                leaRegs.Add(reg.ToString().ToLowerInvariant());
+                                                leaDisps.Add(unchecked((long)ins.MemoryDisplacement64));
+                                            }
+                                        }
+                                    }
+                                    var exclArgWrites = argWrites.Where(r => !leaRegs.Contains(r)).ToList();
+                                    var exclStackWrites = stackWrites.Count(d =>
+                                        !leaDisps.Any(x => d >= x && d < x + 64));
+                                    ShapeCounters.Hit(
+                                        $"pinvoke-ambiguous-site-excl:lea{(leaRegs.Count == 0 ? "none" : string.Join("+", leaRegs))}"
+                                        + $":argwrites{(exclArgWrites.Count == 0 ? "none" : string.Join("+", exclArgWrites))}"
+                                        + $":stackwrites{exclStackWrites}:returnuse{returnUse}");
+                                }
+                            }
                             if (declaration < 0) return (declaration, Array.Empty<Register>());
                             if (stubs.MethodRefFor(stub.Module, declaration, -1) is null)
                                 return (-3, Array.Empty<Register>());
@@ -534,6 +616,29 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var last = body.Instructions[^1].OpCode.Code;
             if (last is not (CilCode.Ret or CilCode.Throw or CilCode.Br or CilCode.Leave))
             {
+                // Why control reaches the end: the last emitted block's
+                // terminator form and what follows it in layout order
+                // (padding, trap, inlined join, or a reachable block the
+                // fallthrough should have entered). Generic forms only.
+                if (ShapeCounters.Enabled && emittedOrder.Count > 0)
+                {
+                    var lastBlock = emittedOrder[^1];
+                    var lastLive = graph.LastLive(lastBlock);
+                    var terminator = lastLive >= 0
+                        ? graph.Instructions[lastLive].FlowControl.ToString() : "empty";
+                    var layoutIndex = graph.Blocks.IndexOf(lastBlock);
+                    var nextBlock = layoutIndex >= 0 && layoutIndex + 1 < graph.Blocks.Count
+                        ? graph.Blocks[layoutIndex + 1] : null;
+                    var nextForm = nextBlock is null ? "none"
+                        : nextBlock.IsPadding ? "padding"
+                        : nextBlock.IsTrap ? "trap"
+                        : inlineJoinBlocks.Contains(nextBlock) ? "inline-join"
+                        : nextBlock.IsEntryReachable ? "reachable" : "unreachable";
+                    ShapeCounters.Hit(
+                        $"fallthrough-end:term={terminator}:next={nextForm}"
+                        + $":lastcil={last}:ret={Expr.KindOf(shape.ReturnType)}"
+                        + $":succ{Math.Min(lastBlock.Successors.Count, 4)}");
+                }
                 sink.Debug(DiagnosticCategory.Lifting, DiagnosticCodes.UnliftedReturn,
                     "Control reaches the end of the lifted body. A default return was emitted.", loc(va));
                 returns.EmitDefault(ctx);

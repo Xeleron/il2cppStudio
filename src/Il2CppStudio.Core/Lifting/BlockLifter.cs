@@ -55,6 +55,8 @@ public sealed class BlockLifter(
         {
             if (regs.Get(reg) is not NativeExpr) return false;   // a genuine value spill, not a register save
             regs.NoteCalleeSave(k, reg);
+            regs.NoteCalleeSaveValue(k, regs.Get(reg));
+            regs.NoteStoreForm(k, "callee-save");
             return true;
         }
         return regs.IsCalleeSaveRestore(k, reg) && !block.LiveOut.Contains(reg);
@@ -457,7 +459,7 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
                     if (graph.BlockAt(ins.NearBranchTarget) is null && !graph.TryIndexOf(ins.NearBranchTarget, out _))
                     {
                         // Tail call (jmp to another function): call it, then return its result.
-                        // On Win32, the caller's return address still occupies [esp], so stack args sit 4 bytes higher.
+                        // The caller's return address still occupies [rsp], so stack args sit one slot higher.
                         if (EmitTailCall(ctx, ins)) return true;
                         returns.Emit(ctx);
                         return true;
@@ -492,7 +494,7 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
                         ctx.IL.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Br, labels[0]);
                     return true;
                 }
-                case FlowControl.IndirectBranch when calls.TryEmitInternalCallTail(ctx, ins, returns.ReturnType):
+                case FlowControl.IndirectBranch when WithTailFrame(() => calls.TryEmitInternalCallTail(ctx, ins, returns.ReturnType)):
                     returns.Emit(ctx);
                     return true;
                 case FlowControl.IndirectBranch when ins.Op0Kind == OpKind.Memory && ins.MemoryIndex == Register.None
@@ -502,13 +504,25 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
                     returns.Emit(ctx);
                     return true;
                 case FlowControl.IndirectBranch when graph.IsRegisterTailCandidate(i) && regs.RspDelta == 0
-                    && (calls.TryEmitDelegateInvocation(ctx, ins, (r, _) => regs.Get(r), tailReturnType: returns.ReturnType)
+                    && WithTailFrame(() => calls.TryEmitDelegateInvocation(ctx, ins, (r, _) => regs.Get(r), tailReturnType: returns.ReturnType)
                         || calls.TryEmitRgctxTailCall(ctx, ins, returns.ReturnType)
                         || calls.TryEmitInlinedPInvokeTail(ctx, ins, returns.ReturnType)):
                     returns.Emit(ctx);
                     return true;
                 case FlowControl.Interrupt:
-                    continue;   // int3 padding / after noreturn calls
+                    // An interrupt that ends the block's live code is a
+                    // native trap: control never falls through to the next
+                    // block, so the lifted form is a throw, exactly as a
+                    // marked trap block emits. An interrupt with live code
+                    // after it in the same block is padding between a
+                    // noreturn call and its continuation and stays elided.
+                    if (i == graph.LastLive(block))
+                    {
+                        ctx.IL.Add(CilOpCodes.Ldnull);
+                        ctx.IL.Add(CilOpCodes.Throw);
+                        return true;
+                    }
+                    continue;
             }
 
             var conditional = ins.ConditionCode != ConditionCode.None;
@@ -602,15 +616,33 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
         return (null, null);
     }
 
+    /// <summary>
+    /// Runs tail-call dispatch with the frame depth shifted by one pointer
+    /// slot: a tail jump reuses the caller's frame, so the return address
+    /// still occupies [rsp] and the target's stack arguments sit one slot
+    /// higher than at a call instruction (Win64 position 4 at [rsp+0x28],
+    /// not [rsp+0x20]; SysV stack position 0 at [rsp+8], not [rsp]).
+    /// Shifting RspDelta makes every SlotKey-based argument read during
+    /// dispatch resolve to the slot the target will actually read.
+    /// </summary>
+    private bool WithTailFrame(Func<bool> dispatch)
+    {
+        if (ArgumentLocations.Abi == NativeAbi.Wasm32
+            || Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_TAIL_FRAME") == "1") return dispatch();
+        regs.RspDelta -= ArgumentLocations.PointerSize;
+        try { return dispatch(); }
+        finally { regs.RspDelta += ArgumentLocations.PointerSize; }
+    }
+
     private bool EmitTailCall(EmitContext ctx, in Instruction ins)
     {
-        if (ins.FlowControl == FlowControl.IndirectBranch
-            && calls.TryEmitDelegateInvocation(ctx, ins, (r, _) => regs.Get(r), tailReturnType: returns.ReturnType))
-            return false;
-        if (ArgumentLocations.Abi != NativeAbi.Win32)
-            return calls.Handle(ctx, ins, (r, _) => regs.Get(r), tailFloatKind: returns.ScalarFloatKind);
-        regs.RspDelta -= 4;
-        try { return calls.Handle(ctx, ins, (r, _) => regs.Get(r), tailFloatKind: returns.ScalarFloatKind); }
-        finally { regs.RspDelta += 4; }
+        var tail = ins;
+        return WithTailFrame(() =>
+        {
+            if (tail.FlowControl == FlowControl.IndirectBranch
+                && calls.TryEmitDelegateInvocation(ctx, tail, (r, _) => regs.Get(r), tailReturnType: returns.ReturnType))
+                return false;
+            return calls.Handle(ctx, tail, (r, _) => regs.Get(r), tailFloatKind: returns.ScalarFloatKind);
+        });
     }
 }

@@ -120,7 +120,46 @@ public sealed class BlockGraph
                 s.Predecessors.Add(b);
         if (_elideColdGuards)
             PruneUnreachableColdBlocks(skipAlignmentNops: !HasUnresolvedIndirectBranch);
+        if (Diagnostics.ShapeCounters.Enabled) CountOrphanLayoutForms();
         ComputeLiveness();
+    }
+
+    /// <summary>
+    /// Orphan-block predecessor evidence: for a reachable non-trap block
+    /// with no recorded predecessor, what the layout-previous block ends
+    /// with. A fallthrough-capable terminator (conditional branch, call,
+    /// plain instruction) whose successor list omits the orphan means the
+    /// predecessor edge was dropped by construction; a return/jump/trap
+    /// terminator means entry really is from elsewhere (handler, indirect
+    /// target) and no layout predecessor proof exists. Counts only.
+    /// </summary>
+    private void CountOrphanLayoutForms()
+    {
+        for (var i = 1; i < Blocks.Count; i++)
+        {
+            var block = Blocks[i];
+            if (block.Predecessors.Count != 0 || !block.IsEntryReachable || block.IsTrap || block.IsPadding)
+                continue;
+            var prev = Blocks[i - 1];
+            var last = prev.End > prev.Start ? Instructions[prev.End - 1] : default;
+            var form = prev.IsTrap ? "prev-trap"
+                : prev.IsPadding ? "prev-padding"
+                : last.FlowControl switch
+                {
+                    FlowControl.ConditionalBranch => "prev-conditional",
+                    FlowControl.UnconditionalBranch => "prev-jump",
+                    FlowControl.IndirectBranch => "prev-indirect-jump",
+                    FlowControl.Return => "prev-return",
+                    FlowControl.Call or FlowControl.IndirectCall => "prev-call",
+                    FlowControl.Interrupt => "prev-interrupt",
+                    _ => "prev-fallthrough",
+                };
+            var adjacent = prev.End == block.Start;
+            Diagnostics.ShapeCounters.Hit(
+                $"orphan-layout:{form}:adjacent{(adjacent ? "yes" : "no")}"
+                + $":prevsucc{Math.Min(prev.Successors.Count, 4)}"
+                + $":succ{Math.Min(block.Successors.Count, 4)}");
+        }
     }
 
     /// <summary>Registers a call instruction actually reads as arguments (signature-aware).</summary>

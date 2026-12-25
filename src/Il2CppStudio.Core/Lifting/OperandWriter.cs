@@ -71,7 +71,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                     ClearEarlierOverlaps(dstKey);
                     for (var inner = 0; inner < size; inner++)
                     {
-                        regs.ClearSlot(dstKey + inner);
+                        regs.ClearSlot(dstKey + inner, "struct-copy");
                         slots.Forget(dstKey + inner);
                     }
                 }
@@ -113,6 +113,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
         long? key = TryStackSlotKey(ins, extra);
         if (key is { } k)
         {
+            regs.NoteStoreForm(k, extra == 0 ? "slot" : "slot-lane");
             ClearEarlierOverlaps(k, value);
             if (size != ArgumentLocations.PointerSize && RegisterTracker.IsPointerSlotValue(value))
                 value = new NativeExpr($"{size}-byte store of {value.Describe()}", size <= 4 ? ValueKind.I4 : ValueKind.I8) { Producer = "store" };
@@ -127,7 +128,8 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                     MaterializeReferencesTo(ctx, existingLocal, 0, structSize, ref value);
                     ctx.IL.Add(CilOpCodes.Ldloca, existingLocal);
                     ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(existingLocal.VariableType));
-                    for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner);
+                    for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner, "struct-init");
+                    regs.NoteStoreForm(k, "struct-init");
                     return;
                 }
                 if (structSize > 0 && fieldOffset >= 0 && fieldOffset + size <= structSize && size < structSize
@@ -140,7 +142,8 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                     MaterializeReferencesTo(ctx, existingLocal, (int)fieldOffset, size, ref value);
                     if (mem.Store(ctx, new AddressExpr(new LocalExpr(existingLocal)), null, 1, fieldOffset, size, value))
                     {
-                        for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner);
+                        for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner, "struct-field");
+                        regs.NoteStoreForm(k, "struct-field");
                         return;
                     }
                 }
@@ -154,7 +157,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
             for (var inner = k + 1; inner < k + size; inner++)
             {
                 if (IsAlignedSameLocalChunk(value, regs.GetSlot(inner), inner - k)) continue;
-                regs.ClearSlot(inner);
+                regs.ClearSlot(inner, "wide-inner");
                 slots.Forget(inner);
             }
             // Snapshot scalar expressions that reference a register spill local before saving to a stack slot:
@@ -191,7 +194,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                             && existingOff == 0 && existingDst == srcLocal.Local;
                         if (!sameExisting)
                         {
-                            for (var off = 0; off < structSize; off++) regs.ClearSlot(dstBase + off);
+                            for (var off = 0; off < structSize; off++) regs.ClearSlot(dstBase + off, "chunk-bind");
                             var dstLocal = slots.GetOrCreate(dstBase, srcLocal.Local.VariableType, structSize);
                             srcLocal.Emit(ctx);
                             ctx.IL.Add(CilOpCodes.Stloc, dstLocal);
@@ -216,6 +219,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                 return;
             }
         }
+        regs.NoteStoreForm(null, ins.MemoryIndex == Register.None ? "untracked-base" : "untracked-indexed");
         EmitNativeStore(ctx, ins, value);
     }
 
@@ -238,7 +242,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                 || regs.GetSlot(earlier) is LocalExpr { Kind: ValueKind.Struct } local
                     && mem.ValueSize(local.Type!) > delta)
             {
-                regs.ClearSlot(earlier);
+                regs.ClearSlot(earlier, "overlap-earlier");
             }
         }
     }

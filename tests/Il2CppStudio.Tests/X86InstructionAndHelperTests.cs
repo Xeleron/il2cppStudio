@@ -66,6 +66,29 @@ public sealed class X86InstructionAndHelperTests
     }
 
     [Fact]
+    public void PushPop_TracksStackSlotValueOnWin64()
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var h = new MiniX86Harness();
+            var value = new ConstExpr(0x2A, ValueKind.I8);
+            h.Regs.Set(Register.RCX, value);
+            // push rcx; pop rdx
+            Assert.True(h.Translators.Translate(h.Ctx, Decode64One(0x51)));
+            Assert.Same(value, h.Regs.GetSlot(h.Regs.SlotKey(0)));
+            Assert.True(h.Translators.Translate(h.Ctx, Decode64One(0x5A)));
+            Assert.Same(value, h.Regs.Get(Register.RDX));
+            Assert.Equal(0, h.Regs.RspDelta);
+            // push rsp stores the pre-push rsp: untracked, never guessed.
+            Assert.True(h.Translators.Translate(h.Ctx, Decode64One(0x54)));
+            Assert.Null(h.Regs.GetSlot(h.Regs.SlotKey(0)));
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
+
+    [Fact]
     public void CrtMathDiscovery_MatchesWin32Ftol2_And_Win32Shift64()
     {
         // cmp dword ptr [1130F104h], 2; jl +8; sub esp, 4; fisttp dword ptr [esp], st; pop eax; ret

@@ -961,6 +961,252 @@ public sealed class LifterStateTests
     }
 
     [Fact]
+    public void GuardNarrowing_EdgeDominanceSurvivesUnliftedBackEdge()
+    {
+        var module = new ModuleDefinition("Narrowing", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+
+        // Every entry path to the join traverses the guard success edge;
+        // the loop back edge inside the guarded region is unlifted when
+        // the join is entered, so the snapshot meet declines but the
+        // dominance proof carries the argument narrowing.
+        var (regs, arg, _) = NewTracker();
+        var entry = NewBlock();
+        var guard = NewBlock();
+        var arm = NewBlock();
+        var exit = NewBlock();
+        var join = NewBlock();
+        var backedge = NewBlock();
+        entry.Successors.Add(guard);
+        guard.Successors.Add(arm);
+        guard.Successors.Add(exit);
+        arm.Successors.Add(join);
+        join.Successors.Add(backedge);
+        backedge.Successors.Add(join);
+        guard.Predecessors.Add(entry);
+        arm.Predecessors.Add(guard);
+        exit.Predecessors.Add(guard);
+        join.Predecessors.Add(arm);
+        join.Predecessors.Add(backedge);
+        backedge.Predecessors.Add(join);
+        regs.EnterBlock(entry, isEntry: true);
+        regs.EnterBlock(guard, isEntry: false);
+        regs.RecordNarrowedType(arm, arg, corlib.String);
+        regs.EnterBlock(arm, isEntry: false);
+        regs.EnterBlock(join, isEntry: false);
+        Assert.NotNull(regs.NarrowedView(arg));
+
+        // A bypass path from the entry straight to the join breaks edge
+        // dominance: the narrowing declines.
+        var (regs2, arg2, _) = NewTracker();
+        var entry2 = NewBlock();
+        var guard2 = NewBlock();
+        var arm2 = NewBlock();
+        var join2 = NewBlock();
+        entry2.Successors.Add(guard2);
+        entry2.Successors.Add(join2);
+        guard2.Successors.Add(arm2);
+        arm2.Successors.Add(join2);
+        guard2.Predecessors.Add(entry2);
+        arm2.Predecessors.Add(guard2);
+        join2.Predecessors.Add(arm2);
+        join2.Predecessors.Add(entry2);
+        regs2.EnterBlock(entry2, isEntry: true);
+        regs2.EnterBlock(guard2, isEntry: false);
+        regs2.RecordNarrowedType(arm2, arg2, corlib.String);
+        regs2.EnterBlock(arm2, isEntry: false);
+        regs2.EnterBlock(join2, isEntry: false);
+        Assert.Null(regs2.NarrowedView(arg2));
+
+        // A local identity under the same dominating edge declines: the
+        // local may be stored a different value inside the region, and
+        // dominance alone does not prove otherwise.
+        var (regs3, _, _) = NewTracker();
+        var local = new LocalExpr(regs3.NewLocal(corlib.Object));
+        var entry3 = NewBlock();
+        var guard3 = NewBlock();
+        var arm3 = NewBlock();
+        var join3 = NewBlock();
+        var backedge3 = NewBlock();
+        entry3.Successors.Add(guard3);
+        guard3.Successors.Add(arm3);
+        arm3.Successors.Add(join3);
+        join3.Successors.Add(backedge3);
+        backedge3.Successors.Add(join3);
+        guard3.Predecessors.Add(entry3);
+        arm3.Predecessors.Add(guard3);
+        join3.Predecessors.Add(arm3);
+        join3.Predecessors.Add(backedge3);
+        backedge3.Predecessors.Add(join3);
+        regs3.EnterBlock(entry3, isEntry: true);
+        regs3.EnterBlock(guard3, isEntry: false);
+        regs3.RecordNarrowedType(arm3, local, corlib.String);
+        regs3.EnterBlock(arm3, isEntry: false);
+        regs3.EnterBlock(join3, isEntry: false);
+        Assert.Null(regs3.NarrowedView(local));
+    }
+
+    [Fact]
+    public void GuardNarrowing_LocalDominanceTentativeValidatesNoStore()
+    {
+        var module = new ModuleDefinition("Narrowing", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            // Loop join inside the guarded region: the back edge is unlifted
+            // at join entry, so the local narrowing is tentative and only
+            // the post-lift no-store validation proves it.
+            var (regs, _, _) = NewTracker();
+            regs.AllowDeferredJoins = true;
+            var local = new LocalExpr(regs.NewLocal(corlib.Object));
+            var entry = NewBlock(); var guard = NewBlock(); var arm = NewBlock();
+            var exit = NewBlock(); var join = NewBlock(); var backedge = NewBlock();
+            entry.Successors.Add(guard);
+            guard.Successors.Add(arm); guard.Successors.Add(exit);
+            arm.Successors.Add(join);
+            join.Successors.Add(backedge);
+            backedge.Successors.Add(join);
+            guard.Predecessors.Add(entry);
+            arm.Predecessors.Add(guard); exit.Predecessors.Add(guard);
+            join.Predecessors.Add(arm); join.Predecessors.Add(backedge);
+            backedge.Predecessors.Add(join);
+            regs.EnterBlock(entry, isEntry: true);
+            regs.EnterBlock(guard, isEntry: false);
+            regs.RecordNarrowedType(arm, local, corlib.String);
+            regs.EnterBlock(arm, isEntry: false);
+            regs.EnterBlock(join, isEntry: false);
+            Assert.NotNull(regs.NarrowedView(local));
+            // Store analysis over the guarded region proves the narrowing
+            // without predecessor snapshots: the only success-to-join path
+            // not passing the join is the arm, which stores nothing.
+            Assert.True(regs.ValidateDeferredJoins());
+            regs.EnterBlock(backedge, isEntry: false);
+            var after = NewBlock();
+            after.Predecessors.Add(backedge);
+            regs.EnterBlock(after, isEntry: false);
+            Assert.True(regs.ValidateDeferredJoins());
+
+            // A phi store into the local anywhere in the body breaks the
+            // no-store proof: validation rejects and names the site.
+            var (regs2, _, _) = NewTracker();
+            regs2.AllowDeferredJoins = true;
+            var local2 = new LocalExpr(regs2.NewLocal(corlib.Object));
+            var entry2 = NewBlock(); var guard2 = NewBlock(); var arm2 = NewBlock();
+            var join2 = NewBlock(); var backedge2 = NewBlock();
+            entry2.Successors.Add(guard2);
+            guard2.Successors.Add(arm2); guard2.Successors.Add(NewBlock());
+            arm2.Successors.Add(join2);
+            join2.Successors.Add(backedge2);
+            backedge2.Successors.Add(join2);
+            guard2.Predecessors.Add(entry2);
+            arm2.Predecessors.Add(guard2);
+            join2.Predecessors.Add(arm2); join2.Predecessors.Add(backedge2);
+            backedge2.Predecessors.Add(join2);
+            regs2.EnterBlock(entry2, isEntry: true);
+            regs2.EnterBlock(guard2, isEntry: false);
+            regs2.RecordNarrowedType(arm2, local2, corlib.String);
+            regs2.EnterBlock(arm2, isEntry: false);
+            regs2.EnterBlock(join2, isEntry: false);
+            Assert.NotNull(regs2.NarrowedView(local2));
+            regs2.EnterBlock(backedge2, isEntry: false);
+            var after2 = NewBlock();
+            after2.Predecessors.Add(backedge2);
+            regs2.EnterBlock(after2, isEntry: false);
+            regs2.NotePhiStore(local2.Local);
+            var rejected = new HashSet<RegisterTracker.DeferredJoinSite>();
+            Assert.False(regs2.ValidateDeferredJoins(rejected: rejected));
+            Assert.Single(rejected);
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
+
+    [Fact]
+    public void TailFrame_StackArgumentSitsOneSlotHigherThanAtACall()
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var (regs, _, _) = NewTracker();
+            var value = new ConstExpr(7, ValueKind.I4);
+            // Written where a tail jump's target reads position 4: the
+            // return address still occupies [rsp], so [rsp+0x28], one slot
+            // above the [rsp+0x20] a call instruction would use.
+            regs.SetSlot(0x28, value);
+            Assert.IsType<NativeExpr>(ArgumentLocations.Read(regs, 4, isFloat: false));
+            regs.RspDelta = -8;
+            Assert.Same(value, ArgumentLocations.Read(regs, 4, isFloat: false));
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
+
+    [Fact]
+    public void GuardNarrowing_LocalDominanceValidatesByStoreAnalysis()
+    {
+        var module = new ModuleDefinition("Narrowing", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            // The back-edge predecessor is unlifted when the join is
+            // entered, so the snapshot meet declines. Edge dominance plus
+            // a no-killing-store proof over the region still proves it;
+            // predecessor snapshots are not required at validation.
+            (RegisterTracker Regs, LocalExpr Local, NativeBlock Backedge) Setup(bool killInArm = false)
+            {
+                var (regs, otherArg, _) = NewTracker();
+                regs.AllowDeferredJoins = true;
+                var local = new LocalExpr(regs.NewLocal(corlib.Object));
+                var entry = NewBlock(); var guard = NewBlock(); var arm = NewBlock();
+                var exit = NewBlock(); var join = NewBlock(); var backedge = NewBlock();
+                entry.Successors.Add(guard);
+                guard.Successors.Add(arm); guard.Successors.Add(exit);
+                arm.Successors.Add(join);
+                join.Successors.Add(backedge);
+                backedge.Successors.Add(join);
+                guard.Predecessors.Add(entry);
+                arm.Predecessors.Add(guard); exit.Predecessors.Add(guard);
+                join.Predecessors.Add(arm); join.Predecessors.Add(backedge);
+                backedge.Predecessors.Add(join);
+                regs.EnterBlock(entry, isEntry: true);
+                regs.EnterBlock(guard, isEntry: false);
+                regs.RecordNarrowedType(arm, local, corlib.String);
+                regs.EnterBlock(arm, isEntry: false);
+                if (killInArm)
+                {
+                    // Overwriting the local's stack slot inside the region
+                    // reseats it without a spill store.
+                    regs.SetSlot(0x8, local);
+                    regs.SetSlot(0x8, otherArg);
+                }
+                regs.EnterBlock(join, isEntry: false);
+                Assert.NotNull(regs.NarrowedView(local));
+                return (regs, local, backedge);
+            }
+
+            var (regs, _, backedge) = Setup();
+            regs.EnterBlock(backedge, isEntry: false);
+            var after = NewBlock();
+            after.Predecessors.Add(backedge);
+            regs.EnterBlock(after, isEntry: false);
+            Assert.True(regs.ValidateDeferredJoins());
+
+            var (regs2, _, backedge2) = Setup(killInArm: true);
+            regs2.EnterBlock(backedge2, isEntry: false);
+            var after2 = NewBlock();
+            after2.Predecessors.Add(backedge2);
+            regs2.EnterBlock(after2, isEntry: false);
+            var rejected = new HashSet<RegisterTracker.DeferredJoinSite>();
+            Assert.False(regs2.ValidateDeferredJoins(rejected: rejected));
+            Assert.Single(rejected);
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
+
+    [Fact]
     public void GuardNarrowing_FieldReloadClearsAtCall_ValueIdentitySurvives()
     {
         var (regs, arg, _) = NewTracker();

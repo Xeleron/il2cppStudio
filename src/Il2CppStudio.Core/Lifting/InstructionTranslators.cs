@@ -207,20 +207,36 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
         {
             case Mnemonic.Push:
             {
-                var pushed = ArgumentLocations.Abi == NativeAbi.Win32 ? ops.Read(ins, 0) : null;
+                // A push is a stack store like any other: tracking its value
+                // in the canonical slot lets a later stack-argument read or
+                // pop recover it instead of declining as never written.
+                // Pushing rsp itself stores the pre-push rsp, which no
+                // expression here names, so that form stays untracked.
+                var pushed = ins.Op0Kind == OpKind.Register
+                        && ins.Op0Register is Register.RSP or Register.ESP
+                    ? null : ops.Read(ins, 0);
                 regs.RspDelta += ArgumentLocations.PointerSize;
                 if (pushed is not null)
                 {
                     var key = regs.SlotKey(0);
                     writer.ForgetSlot(key);
-                    regs.SetSlot(key, pushed);
+                    regs.SetSlot(key, pushed, ArgumentLocations.PointerSize);
+                    regs.NoteStoreForm(key, "push");
+                }
+                else
+                {
+                    // The untracked push overwrites whatever the slot held.
+                    writer.ForgetSlot(regs.SlotKey(0));
+                    regs.ClearSlot(regs.SlotKey(0), "push-rsp");
+                    regs.NoteStoreForm(null, "push-rsp");
                 }
                 return true;
             }
             case Mnemonic.Pop:
                 if (ins.Op0Kind == OpKind.Register)
                 {
-                    if (ArgumentLocations.Abi == NativeAbi.Win32 && !IsCalleeSaved32(ins.Op0Register)
+                    if (ins.Op0Register is not (Register.RSP or Register.ESP)
+                        && !IsCalleeSaved32(ins.Op0Register)
                         && regs.GetSlot(regs.SlotKey(0)) is { } popped)
                         regs.Set(ins.Op0Register, popped);
                     else

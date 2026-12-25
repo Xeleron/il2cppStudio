@@ -170,6 +170,12 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             var dispDetail = disp is >= -0x80 and <= 0x400 ? disp.ToString("X") : disp < 0 ? "neg-large" : "large";
             ShapeCounters.Hit($"deref-decline-detail:{baseDetail}:disp{dispDetail}:size{size}:idx{(index is null ? "no" : "yes")}"
                 + $":mnemonic={ins.Mnemonic}");
+            // Double-deref shape: the base itself is an unresolved deref, so
+            // the missing proof is the inner load's pointee type, not this
+            // displacement. Producer tag only.
+            if (baseExpr is NativeExpr { Producer: "deref" } derefBase)
+                ShapeCounters.Hit($"deref-double:disp{dispDetail}:size{size}:idx{(index is null ? "no" : "yes")}"
+                    + $":mnemonic={ins.Mnemonic}:inner={derefBase.ProducerDetail ?? "unknown"}");
             // Deref-conversion provenance: every declining base form (not only
             // locals) crossed with its special type category, the receiver the
             // resolver actually saw, and the field-map relation of the
@@ -236,6 +242,9 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                {
                    AsmText = $"*({baseExpr.DescribeAddress()} + 0x{disp:X})",
                    Producer = "deref",
+                   ProducerDetail = $"{baseExpr.GetType().Name}/{baseExpr.Kind}"
+                       + $"/{(baseExpr is NativeExpr innerNative ? innerNative.Producer ?? "untagged" : "-")}"
+                       + $":disp{(disp == 0 ? "0" : disp is > 0 and <= 0x80 ? "small" : disp < 0 ? "neg" : "large")}:size{size}",
                };
     }
 
@@ -375,6 +384,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         }
         ShapeCounters.Hit($"stack-read-decline:size{size}:key{(key < 0 ? "neg" : key < 0x20 ? "low" : key < 0x100 ? "frame" : "high")}:rspdelta{(regs.RspDelta < 0 ? "neg" : "zero")}");
         ShapeCounters.Hit($"stack-read-decline-detail:size{size}:key{(key is >= -0x100 and <= 0x200 ? key.ToString("X") : "far")}");
+        ShapeCounters.Hit($"stack-read-history:size{size}:{regs.SlotWriteHistory(key)}:{regs.SlotPredPresence(key)}");
         return new NativeExpr($"stack[0x{key:X}]", floatFallbackKind ?? (size == 4 ? ValueKind.I4 : ValueKind.I8)) { Producer = "stack-slot" };
     }
 
