@@ -16,20 +16,26 @@ internal static class CodeCommands
         var bcl = new Option<bool>("--substitute-bcl") { Description = "Substitute BCL (Clean/Fast): use pristine reference assemblies for System.*/Microsoft.*/mscorlib." };
         var bclDir = new Option<string?>("--bcl-dir") { Description = "Folder with BCL reference assemblies (overrides auto-detection)." };
         var noIl = new Option<bool>("--no-il") { Description = "Skip per-type IL listings in the export." };
-        var exportScripts = new Option<bool>("--export-scripts") { Description = "Also generate ida_il2cpp.py and ghidra_il2cpp.py annotation scripts." };
+        var exportScripts = new Option<bool>("--export-scripts") { Description = "Also generate ida_il2cpp.py, ghidra_il2cpp.py, il2cpp.h, script.json, and stringliteral.json." };
+        var exportHeader = new Option<string?>("--export-header") { Description = "Write a topologically sorted il2cpp.h C header to this path." };
         var only = new Option<string[]>("--assembly") { Description = "Restrict export to these assemblies (repeatable).", AllowMultipleArgumentsPerToken = true };
         var withRefs = new Option<bool>("--with-references") { Description = "With --assembly: also export every assembly they reference (transitively), like the GUI's 'Export Assembly + References'." };
         var keyset = new Option<string?>("--keyset") { Description = "Path to Switch prod.keys / dev.keys for encrypted .nsp packages." };
         var passcode = new Option<string?>("--passcode") { Description = "64-hex EKPFS key or 32-char passcode for encrypted PS4 .pkg files." };
         var noBackup = new Option<bool>("--no-backup") { Description = "Ignore any detected build backup folder (force pure native lifting)." };
         var xorKey = new Option<string?>("--metadata-xor-key") { Description = "Hex XOR key to decrypt obfuscated global-metadata.dat (e.g. 5A or DEADBEEF)." };
+        var binOv = BinaryOverrideOptions.Create();
 
-        var cmd = new Command("load", "Load a game folder, report the workspace and optionally export everything.") { path, exportAll, bcl, bclDir, noIl, exportScripts, only, withRefs, keyset, passcode, noBackup, xorKey };
+        var cmd = new Command("load", "Load a game folder, report the workspace and optionally export everything.") { path, exportAll, bcl, bclDir, noIl, exportScripts, exportHeader, only, withRefs, keyset, passcode, noBackup, xorKey };
+        binOv.AddTo(cmd);
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
+            if (!binOv.TryParse(pr, out var isDump, out var imgBase, out var arch, out var codeReg, out var metaReg, out var parseErr))
+            { Console.Error.WriteLine(parseErr); return 2; }
             // An export is a compile-only reconstruction: IL inlines private/protected accesses that no faithful
             // C# declaration can express, so widen exactly those members when a project is generated.
-            using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl), pr.GetValue(bclDir), pr.GetValue(keyset), pr.GetValue(passcode), !pr.GetValue(noBackup), pr.GetValue(xorKey), relaxInlinedAccess: pr.GetValue(exportAll) is not null);
+            using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl), pr.GetValue(bclDir), pr.GetValue(keyset), pr.GetValue(passcode), !pr.GetValue(noBackup), pr.GetValue(xorKey), relaxInlinedAccess: pr.GetValue(exportAll) is not null,
+                isMemoryDump: isDump, imageBaseOverride: imgBase, archOverride: arch, codeRegVa: codeReg, metaRegVa: metaReg);
             WorkspaceSetup.Attach(ws);
             var s = ws.Model.Statistics;
             if (!pr.GetValue(json))
@@ -39,6 +45,16 @@ internal static class CodeCommands
                 Console.WriteLine($"Native code: {(ws.HasNativeCode ? $"{ws.AddressMap!.ResolvedMethodCount:N0} methods + {ws.AddressMap.GenericInstanceCount:N0} generic instances" : "unavailable")}");
                 Console.WriteLine($"Toolchain: {ws.Toolchain.Display}");
                 Console.WriteLine($"View: {(ws.SubstituteBcl ? "Substitute BCL (Clean/Fast)" : "Pure Native View")}");
+            }
+
+            if (pr.GetValue(exportHeader) is { Length: > 0 } headerOutPath)
+            {
+                var headerRes = Core.CodeGen.Il2CppHeaderGenerator.Generate(ws);
+                var headerDir = Path.GetDirectoryName(Path.GetFullPath(headerOutPath));
+                if (!string.IsNullOrEmpty(headerDir)) Directory.CreateDirectory(headerDir);
+                File.WriteAllText(headerOutPath, headerRes.Content, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                if (!pr.GetValue(json))
+                    Console.WriteLine($"Exported il2cpp.h ({headerRes.TypeCount:N0} types, {headerRes.StructCount:N0} structs) to {headerOutPath}.");
             }
 
             if (pr.GetValue(exportAll) is { } outDir)
@@ -79,11 +95,16 @@ internal static class CodeCommands
         var passcode = new Option<string?>("--passcode") { Description = "64-hex EKPFS key or 32-char passcode for encrypted PS4 .pkg files." };
         var noBackup = new Option<bool>("--no-backup") { Description = "Ignore any detected build backup folder (force pure native lifting)." };
         var xorKey = new Option<string?>("--metadata-xor-key") { Description = "Hex XOR key to decrypt obfuscated global-metadata.dat (e.g. 5A or DEADBEEF)." };
+        var binOv = BinaryOverrideOptions.Create();
 
         var cmd = new Command("inspect", "Show the C/C++, IL and/or C# view of a class or method.") { path, type, method, view, bcl, keyset, passcode, noBackup, xorKey };
+        binOv.AddTo(cmd);
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
-            using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl), switchKeysetPath: pr.GetValue(keyset), ps4Passcode: pr.GetValue(passcode), useBuildBackup: !pr.GetValue(noBackup), metadataXorKey: pr.GetValue(xorKey));
+            if (!binOv.TryParse(pr, out var isDump, out var imgBase, out var arch, out var codeReg, out var metaReg, out var parseErr))
+            { Console.Error.WriteLine(parseErr); return 2; }
+            using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl), switchKeysetPath: pr.GetValue(keyset), ps4Passcode: pr.GetValue(passcode), useBuildBackup: !pr.GetValue(noBackup), metadataXorKey: pr.GetValue(xorKey),
+                isMemoryDump: isDump, imageBaseOverride: imgBase, archOverride: arch, codeRegVa: codeReg, metaRegVa: metaReg);
             WorkspaceSetup.Attach(ws);
             if (!CliHost.TryResolve(ws, pr.GetValue(type)!, pr.GetValue(method), out var t, out var methods)) return 2;
 

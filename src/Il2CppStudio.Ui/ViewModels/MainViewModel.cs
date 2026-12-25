@@ -479,7 +479,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         IReadOnlyList<string>? additionalApkPaths = null,
         string? nativeLibraryDir = null,
         string? explicitBinaryPath = null,
-        string? explicitMetadataPath = null)
+        string? explicitMetadataPath = null,
+        ulong? codeRegistrationVa = null,
+        ulong? metadataRegistrationVa = null)
     {
         CancelSearch();
         CancelRender();
@@ -515,6 +517,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 MetadataXorKey = string.IsNullOrWhiteSpace(MetadataXorKey) ? null : MetadataXorKey,
                 ExplicitBinaryPath = explicitBinaryPath,
                 ExplicitMetadataPath = explicitMetadataPath,
+                CodeRegistrationVa = codeRegistrationVa,
+                MetadataRegistrationVa = metadataRegistrationVa,
             });
             WorkspaceSetup.Attach(ws);
             _searchIndex = WorkspaceSearchIndex.Build(ws.Model);
@@ -526,6 +530,34 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         InspectionText = BuildInspectionText(_ws);
         PopulateRoots();
         Status = $"{_ws.ModeLabel}  {_ws.Model.Statistics.Types:N0} types, {_ws.Model.Statistics.Methods:N0} methods.";
+
+        // Non-intrusive fallback prompt only when auto-registration failed on an unencrypted binary.
+        if (Ui is not null
+            && codeRegistrationVa is null && metadataRegistrationVa is null
+            && _ws.Binary is not null
+            && _ws.Binary is not Core.Binary.MachOBinaryImage { IsEncrypted: true }
+            && _ws.Registration is { IsComplete: false })
+        {
+            var rawOverrides = await Ui.PromptTextAsync(
+                "Registration Pointers Not Found",
+                "Auto-scan could not locate CodeRegistration / MetadataRegistration. Optionally enter hex VAs as 'CodeRegVA, MetadataRegVA' (or Cancel to continue in metadata-only mode):",
+                "0xCodeRegVA, 0xMetadataRegVA");
+            if (!string.IsNullOrWhiteSpace(rawOverrides))
+            {
+                var parts = rawOverrides.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (parts.Length == 2
+                    && Il2CppWorkspace.TryParseHexAddress(parts[0], out var crVa)
+                    && Il2CppWorkspace.TryParseHexAddress(parts[1], out var mrVa))
+                {
+                    await LoadFolderAsync(folder, switchKeysetPath, ps4Passcode, additionalApkPaths, nativeLibraryDir,
+                        explicitBinaryPath, explicitMetadataPath, crVa, mrVa);
+                }
+                else
+                {
+                    Status = "Invalid manual registration VAs (expected two hex addresses separated by a comma).";
+                }
+            }
+        }
     }
 
     [RelayCommand]
@@ -584,7 +616,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         ScriptExportSummary? summary = null;
         await RunBusy("Generating annotation scripts…", () => summary = AnnotationScriptExporter.Export(_ws, dir), activity: "Exporting");
         if (summary is not null)
-            Status = $"Exported ida_il2cpp.py & ghidra_il2cpp.py ({summary.MethodCount:N0} methods, {summary.StringLiteralCount:N0} strings) to {dir}.";
+            Status = $"Exported scripts, il2cpp.h ({summary.StructCount:N0} structs) & JSON sidecars ({summary.MethodCount:N0} methods, {summary.StringLiteralCount:N0} strings) to {dir}.";
     }
 
     /// <summary>Sidebar right-click on an assembly: export just that project (optionally with its reference closure).</summary>

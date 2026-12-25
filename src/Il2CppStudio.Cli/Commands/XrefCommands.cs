@@ -26,14 +26,18 @@ internal static class XrefCommands
         var passcode = new Option<string?>("--passcode") { Description = "64-hex EKPFS key or 32-char passcode for encrypted PS4 .pkg files." };
         var noBackup = new Option<bool>("--no-backup") { Description = "Ignore any detected build backup folder." };
         var xorKey = new Option<string?>("--metadata-xor-key") { Description = "Hex XOR key to decrypt obfuscated global-metadata.dat (e.g. 5A or DEADBEEF)." };
+        var binOv = BinaryOverrideOptions.Create();
 
         var cmd = new Command("xrefs", "Query lazy cross-references (callers, field accesses, and string literal references).")
         {
             path, callers, field, str, type, method, rva, asm, limit, keyset, passcode, noBackup, xorKey,
         };
+        binOv.AddTo(cmd);
 
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
+            if (!binOv.TryParse(pr, out var isDump, out var imgBase, out var arch, out var codeReg, out var metaReg, out var parseErr))
+            { Console.Error.WriteLine(parseErr); return 2; }
             var callersQuery = pr.GetValue(callers);
             var fieldQuery = pr.GetValue(field);
             var stringQuery = pr.GetValue(str);
@@ -62,7 +66,8 @@ internal static class XrefCommands
             }
 
             using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: true,
-                switchKeysetPath: pr.GetValue(keyset), ps4Passcode: pr.GetValue(passcode), useBuildBackup: !pr.GetValue(noBackup), metadataXorKey: pr.GetValue(xorKey));
+                switchKeysetPath: pr.GetValue(keyset), ps4Passcode: pr.GetValue(passcode), useBuildBackup: !pr.GetValue(noBackup), metadataXorKey: pr.GetValue(xorKey),
+                isMemoryDump: isDump, imageBaseOverride: imgBase, archOverride: arch, codeRegVa: codeReg, metaRegVa: metaReg);
             WorkspaceSetup.Attach(ws);
             var xrefs = ws.CrossReferences;
 
@@ -142,27 +147,39 @@ internal static class XrefCommands
         var outDir = new Option<string>("--out", "-o") { Description = "Destination directory for Python scripts.", Required = true };
         var idaOnly = new Option<bool>("--ida-only") { Description = "Write only ida_il2cpp.py." };
         var ghidraOnly = new Option<bool>("--ghidra-only") { Description = "Write only ghidra_il2cpp.py." };
+        var headerOnly = new Option<bool>("--header-only") { Description = "Write only il2cpp.h." };
+        var noHeader = new Option<bool>("--no-header") { Description = "Skip il2cpp.h generation." };
+        var noJson = new Option<bool>("--no-json") { Description = "Skip script.json and stringliteral.json sidecars." };
         var keyset = new Option<string?>("--keyset") { Description = "Path to Switch prod.keys / dev.keys for encrypted .nsp packages." };
         var passcode = new Option<string?>("--passcode") { Description = "64-hex EKPFS key or 32-char passcode for encrypted PS4 .pkg files." };
         var noBackup = new Option<bool>("--no-backup") { Description = "Ignore any detected build backup folder." };
         var xorKey = new Option<string?>("--metadata-xor-key") { Description = "Hex XOR key to decrypt obfuscated global-metadata.dat (e.g. 5A or DEADBEEF)." };
 
-        var cmd = new Command("export-scripts", "Export IDA Pro (ida_il2cpp.py) and Ghidra (ghidra_il2cpp.py) annotation scripts.")
+        var binOv = BinaryOverrideOptions.Create();
+        var cmd = new Command("export-scripts", "Export IDA Pro (ida_il2cpp.py), Ghidra (ghidra_il2cpp.py), il2cpp.h, script.json, and stringliteral.json.")
         {
-            path, outDir, idaOnly, ghidraOnly, keyset, passcode, noBackup, xorKey,
+            path, outDir, idaOnly, ghidraOnly, headerOnly, noHeader, noJson, keyset, passcode, noBackup, xorKey,
         };
+        binOv.AddTo(cmd);
 
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
+            if (!binOv.TryParse(pr, out var isDump, out var imgBase, out var arch, out var codeReg, out var metaReg, out var parseErr))
+            { Console.Error.WriteLine(parseErr); return 2; }
             using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: true,
-                switchKeysetPath: pr.GetValue(keyset), ps4Passcode: pr.GetValue(passcode), useBuildBackup: !pr.GetValue(noBackup), metadataXorKey: pr.GetValue(xorKey));
+                switchKeysetPath: pr.GetValue(keyset), ps4Passcode: pr.GetValue(passcode), useBuildBackup: !pr.GetValue(noBackup), metadataXorKey: pr.GetValue(xorKey),
+                isMemoryDump: isDump, imageBaseOverride: imgBase, archOverride: arch, codeRegVa: codeReg, metaRegVa: metaReg);
             WorkspaceSetup.Attach(ws);
             var onlyIda = pr.GetValue(idaOnly);
             var onlyGhidra = pr.GetValue(ghidraOnly);
-            var exportIda = !onlyGhidra || onlyIda;
-            var exportGhidra = !onlyIda || onlyGhidra;
+            var onlyHeader = pr.GetValue(headerOnly);
+            var anyOnly = onlyIda || onlyGhidra || onlyHeader;
+            var exportIda = anyOnly ? onlyIda : true;
+            var exportGhidra = anyOnly ? onlyGhidra : true;
+            var exportHeader = anyOnly ? onlyHeader : !pr.GetValue(noHeader);
+            var exportJson = !anyOnly && !pr.GetValue(noJson);
 
-            var summary = AnnotationScriptExporter.Export(ws, pr.GetValue(outDir)!, exportIda, exportGhidra);
+            var summary = AnnotationScriptExporter.Export(ws, pr.GetValue(outDir)!, exportIda, exportGhidra, exportHeader, exportJson);
             if (pr.GetValue(json))
             {
                 CliHost.WriteJson(summary, CliHost.JsonContext.ScriptExportSummary);
@@ -172,6 +189,9 @@ internal static class XrefCommands
                 Console.WriteLine($"Exported annotation scripts to {summary.OutputDirectory}:");
                 if (summary.IdaScriptPath is not null) Console.WriteLine($"  IDA Pro : {summary.IdaScriptPath}");
                 if (summary.GhidraScriptPath is not null) Console.WriteLine($"  Ghidra  : {summary.GhidraScriptPath}");
+                if (summary.HeaderPath is not null) Console.WriteLine($"  Header  : {summary.HeaderPath} ({summary.StructCount:N0} structs)");
+                if (summary.ScriptJsonPath is not null) Console.WriteLine($"  Script  : {summary.ScriptJsonPath}");
+                if (summary.StringLiteralJsonPath is not null) Console.WriteLine($"  Strings : {summary.StringLiteralJsonPath}");
                 Console.WriteLine($"  {summary.MethodCount:N0} methods, {summary.StringLiteralCount:N0} string literals, {summary.MetadataSymbolCount:N0} metadata symbols ({summary.TypeCommentCount:N0} type comments).");
             }
             return 0;

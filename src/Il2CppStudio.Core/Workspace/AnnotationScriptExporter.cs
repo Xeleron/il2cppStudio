@@ -1,10 +1,24 @@
 using System.Text;
+using System.Text.Json;
 using Il2CppStudio.Core.Analysis;
+using Il2CppStudio.Core.CodeGen;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Core.Workspace;
+
+public sealed record ScriptMethodEntry(ulong Address, string Name, string Signature, string TypeSignature = "");
+public sealed record ScriptStringEntry(ulong Address, string Value);
+public sealed record ScriptMetadataEntry(ulong Address, string Name, string Signature = "");
+public sealed record ScriptMetadataMethodEntry(ulong Address, string Name, ulong MethodAddress);
+public sealed record Il2CppScriptJson(
+    IReadOnlyList<ScriptMethodEntry> ScriptMethod,
+    IReadOnlyList<ScriptStringEntry> ScriptString,
+    IReadOnlyList<ScriptMetadataEntry> ScriptMetadata,
+    IReadOnlyList<ScriptMetadataMethodEntry> ScriptMetadataMethod,
+    IReadOnlyList<ulong> Addresses);
+public sealed record StringLiteralJsonEntry(string value, string address);
 
 public sealed record ScriptExportSummary(
     string OutputDirectory,
@@ -13,22 +27,28 @@ public sealed record ScriptExportSummary(
     int MethodCount,
     int StringLiteralCount,
     int MetadataSymbolCount,
-    int TypeCommentCount);
+    int TypeCommentCount,
+    string? HeaderPath = null,
+    string? ScriptJsonPath = null,
+    string? StringLiteralJsonPath = null,
+    int StructCount = 0);
 
 /// <summary>
-/// Clean-room MIT exporter generating IDA Pro (<c>ida_il2cpp.py</c>) and Ghidra (<c>ghidra_il2cpp.py</c>)
-/// Python annotation scripts with method RVAs/names/signatures, string literal comments, and basic type layout comments.
+/// Clean-room MIT exporter generating IDA Pro (<c>ida_il2cpp.py</c>), Ghidra (<c>ghidra_il2cpp.py</c>),
+/// C header (<c>il2cpp.h</c>), and Il2CppDumper-compatible JSON sidecars (<c>script.json</c>, <c>stringliteral.json</c>).
 /// </summary>
 public static class AnnotationScriptExporter
 {
-    private sealed record MethodEntry(ulong Rva, string SymbolName, string Comment);
-    private sealed record LabelEntry(ulong Rva, string SymbolName, string Comment, bool IsTypeComment);
+    private sealed record MethodEntry(ulong Rva, string SymbolName, string Comment, string TypeSignature);
+    private sealed record LabelEntry(ulong Rva, string SymbolName, string Comment, bool IsTypeComment, MetadataUsageKind Kind = MetadataUsageKind.Invalid, int Index = -1);
 
     public static ScriptExportSummary Export(
         Il2CppWorkspace ws,
         string outputDir,
         bool exportIda = true,
-        bool exportGhidra = true)
+        bool exportGhidra = true,
+        bool exportHeader = true,
+        bool exportJsonSidecars = true)
     {
         ArgumentNullException.ThrowIfNull(ws);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputDir);
@@ -38,6 +58,10 @@ public static class AnnotationScriptExporter
 
         string? idaPath = null;
         string? ghidraPath = null;
+        string? headerPath = null;
+        string? scriptJsonPath = null;
+        string? stringLiteralJsonPath = null;
+        var structCount = 0;
 
         if (exportIda)
         {
@@ -57,6 +81,34 @@ public static class AnnotationScriptExporter
                 new() { File = ghidraPath });
         }
 
+        if (exportHeader)
+        {
+            headerPath = Path.Combine(outputDir, "il2cpp.h");
+            var header = Il2CppHeaderGenerator.Generate(ws);
+            structCount = header.StructCount;
+            File.WriteAllText(headerPath, header.Content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            ws.Sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExportCompleted,
+                $"C header written: {headerPath} ({header.TypeCount:N0} types, {header.StructCount:N0} structs).",
+                new() { File = headerPath });
+        }
+
+        if (exportJsonSidecars)
+        {
+            scriptJsonPath = Path.Combine(outputDir, "script.json");
+            var scriptJson = BuildScriptJson(ws, methods, strings, metadataSyms);
+            File.WriteAllText(scriptJsonPath, JsonSerializer.Serialize(scriptJson, WorkspaceSerializer.JsonContext.Il2CppScriptJson),
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+            stringLiteralJsonPath = Path.Combine(outputDir, "stringliteral.json");
+            var litEntries = BuildStringLiteralJson(ws, strings);
+            File.WriteAllText(stringLiteralJsonPath, JsonSerializer.Serialize(litEntries, WorkspaceSerializer.JsonContext.ListStringLiteralJsonEntry),
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+            ws.Sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExportCompleted,
+                $"JSON sidecars written: script.json, stringliteral.json ({litEntries.Count:N0} string literals).",
+                new() { File = outputDir });
+        }
+
         return new ScriptExportSummary(
             outputDir,
             idaPath,
@@ -64,7 +116,70 @@ public static class AnnotationScriptExporter
             methods.Count,
             strings.Count,
             metadataSyms.Count,
-            typeCommentCount);
+            typeCommentCount,
+            headerPath,
+            scriptJsonPath,
+            stringLiteralJsonPath,
+            structCount);
+    }
+
+    private static Il2CppScriptJson BuildScriptJson(
+        Il2CppWorkspace ws,
+        IReadOnlyList<MethodEntry> methods,
+        IReadOnlyList<LabelEntry> strings,
+        IReadOnlyList<LabelEntry> metadataSyms)
+    {
+        var map = ws.AddressMap;
+        var imageBase = ws.Registration?.Reader.ImageBase ?? 0UL;
+        var scriptMethods = new List<ScriptMethodEntry>(methods.Count);
+        var addrs = new SortedSet<ulong>();
+        foreach (var m in methods)
+        {
+            scriptMethods.Add(new ScriptMethodEntry(m.Rva, m.SymbolName, m.Comment, m.TypeSignature));
+            addrs.Add(m.Rva);
+        }
+
+        var scriptStrings = new List<ScriptStringEntry>(strings.Count);
+        foreach (var s in strings)
+        {
+            var fullVal = s.Index >= 0 && s.Index < ws.Metadata.StringLiterals.Length
+                ? ws.Metadata.GetStringLiteral(s.Index)
+                : s.Comment;
+            scriptStrings.Add(new ScriptStringEntry(s.Rva, fullVal));
+        }
+
+        var scriptMeta = new List<ScriptMetadataEntry>(metadataSyms.Count);
+        var scriptMetaMethods = new List<ScriptMetadataMethodEntry>();
+        foreach (var md in metadataSyms)
+        {
+            if (md.Kind is MetadataUsageKind.MethodDef or MetadataUsageKind.MethodRef && map is not null)
+            {
+                var methodVa = md.Kind == MetadataUsageKind.MethodDef
+                    ? map.GetMethodVa(md.Index)
+                    : 0UL;
+                var methodRva = methodVa >= imageBase && methodVa != 0 ? methodVa - imageBase : 0UL;
+                scriptMetaMethods.Add(new ScriptMetadataMethodEntry(md.Rva, md.SymbolName, methodRva));
+            }
+            else
+            {
+                scriptMeta.Add(new ScriptMetadataEntry(md.Rva, md.SymbolName, md.IsTypeComment ? "Il2CppClass*" : ""));
+            }
+        }
+
+        return new Il2CppScriptJson(scriptMethods, scriptStrings, scriptMeta, scriptMetaMethods, [.. addrs]);
+    }
+
+    private static List<StringLiteralJsonEntry> BuildStringLiteralJson(Il2CppWorkspace ws, IReadOnlyList<LabelEntry> strings)
+    {
+        var list = new List<StringLiteralJsonEntry>(strings.Count);
+        foreach (var s in strings)
+        {
+            var fullVal = s.Index >= 0 && s.Index < ws.Metadata.StringLiterals.Length
+                ? ws.Metadata.GetStringLiteral(s.Index)
+                : s.Comment;
+            list.Add(new StringLiteralJsonEntry(fullVal, $"0x{s.Rva:X}"));
+        }
+        return list;
     }
 
     private static (List<MethodEntry> Methods, List<LabelEntry> Strings, List<LabelEntry> MetadataSyms, int TypeCommentCount)
@@ -135,7 +250,7 @@ public static class AnnotationScriptExporter
                 if (list.Count > 5) sb.Append(", ...");
                 sb.Append(')');
             }
-            methodEntries.Add(new MethodEntry(rva, symName, sb.ToString()));
+            methodEntries.Add(new MethodEntry(rva, symName, sb.ToString(), primary.Sig));
         }
 
         // 2. String literals & metadata usages + type layout comments
@@ -155,7 +270,7 @@ public static class AnnotationScriptExporter
                     var val = md.GetStringLiteral(u.Index);
                     var preview = val.Length > 160 ? val[..160] + "..." : val;
                     var symName = UniqueName($"StringLiteral_{u.Index}", rva);
-                    stringEntries.Add(new LabelEntry(rva, symName, $"\"{preview}\"", false));
+                    stringEntries.Add(new LabelEntry(rva, symName, $"\"{preview}\"", false, u.Kind, u.Index));
                     continue;
                 }
 
@@ -167,12 +282,12 @@ public static class AnnotationScriptExporter
                     && (uint)td < (uint)model.Types.Count)
                 {
                     var typeComment = BuildTypeComment(model.Types[td], reg, names);
-                    metaEntries.Add(new LabelEntry(rva, label, typeComment, true));
+                    metaEntries.Add(new LabelEntry(rva, label, typeComment, true, u.Kind, u.Index));
                     typeCommentCount++;
                 }
                 else
                 {
-                    metaEntries.Add(new LabelEntry(rva, label, desc, false));
+                    metaEntries.Add(new LabelEntry(rva, label, desc, false, u.Kind, u.Index));
                 }
             }
         }

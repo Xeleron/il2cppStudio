@@ -16,11 +16,26 @@ public sealed class AnnotationScriptExporterTests(TemplateBuildFixture fx)
 
             Assert.NotNull(summary.IdaScriptPath);
             Assert.NotNull(summary.GhidraScriptPath);
+            Assert.NotNull(summary.HeaderPath);
+            Assert.NotNull(summary.ScriptJsonPath);
+            Assert.NotNull(summary.StringLiteralJsonPath);
             Assert.True(File.Exists(summary.IdaScriptPath));
             Assert.True(File.Exists(summary.GhidraScriptPath));
+            Assert.True(File.Exists(summary.HeaderPath));
+            Assert.True(File.Exists(summary.ScriptJsonPath));
+            Assert.True(File.Exists(summary.StringLiteralJsonPath));
+            Assert.True(summary.StructCount > 100);
             Assert.True(summary.MethodCount > 100);
             Assert.True(summary.StringLiteralCount > 10);
             Assert.True(summary.TypeCommentCount > 10);
+
+            var header = File.ReadAllText(summary.HeaderPath);
+            Assert.Contains("struct Il2CppObject {", header);
+            Assert.Contains("struct Il2CppClass {", header);
+            var scriptJson = System.Text.Json.JsonDocument.Parse(File.ReadAllText(summary.ScriptJsonPath));
+            Assert.True(scriptJson.RootElement.TryGetProperty("ScriptMethod", out var sm) && sm.GetArrayLength() == summary.MethodCount);
+            var strLitJson = System.Text.Json.JsonDocument.Parse(File.ReadAllText(summary.StringLiteralJsonPath));
+            Assert.Equal(summary.StringLiteralCount, strLitJson.RootElement.GetArrayLength());
 
             var ida = File.ReadAllText(summary.IdaScriptPath);
             Assert.Contains("idaapi.get_imagebase()", ida);

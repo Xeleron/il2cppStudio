@@ -140,7 +140,12 @@ public sealed class McpServer : IDisposable
                     ("path", "string", "Path to the IL2CPP game folder or archive."),
                     ("substitute_bcl", "boolean", "Use pristine BCL reference assemblies (default: true)."),
                     ("no_backup", "boolean", "Ignore detected build backup folder and force native lifting (default: false)."),
-                    ("metadata_xor_key", "string", "Optional hex XOR key (e.g. '5A' or 'DEADBEEF') to decrypt obfuscated global-metadata.dat.")),
+                    ("metadata_xor_key", "string", "Optional hex XOR key (e.g. '5A' or 'DEADBEEF') to decrypt obfuscated global-metadata.dat."),
+                    ("memory_dump", "boolean", "Treat native binary as a RAM/memory-mapped dump (or raw flat dump with image_base and arch)."),
+                    ("image_base", "string", "Optional hex image base virtual address override (e.g. '0x180000000')."),
+                    ("arch", "string", "Optional architecture for headerless raw dumps: x64, x86, arm64, or arm."),
+                    ("code_registration", "string", "Optional manual Il2CppCodeRegistration VA override in hex."),
+                    ("metadata_registration", "string", "Optional manual Il2CppMetadataRegistration VA override in hex.")),
                 "path"),
             ToolSchema("list_assemblies", "List all loaded assemblies in the active workspace.", new JsonObject()),
             ToolSchema("search_types", "Search types by name or full name across the active workspace.",
@@ -205,11 +210,13 @@ public sealed class McpServer : IDisposable
                     ("query", "string", "Case-insensitive string literal substring."),
                     ("limit", "integer", "Maximum results to return (default: 50).")),
                 "query"),
-            ToolSchema("export_scripts", "Generate IDA Pro (ida_il2cpp.py) and Ghidra (ghidra_il2cpp.py) annotation scripts.",
+            ToolSchema("export_scripts", "Generate IDA Pro (ida_il2cpp.py), Ghidra (ghidra_il2cpp.py), il2cpp.h, script.json, and stringliteral.json.",
                 Props(
-                    ("output_dir", "string", "Destination output directory for generated .py scripts."),
+                    ("output_dir", "string", "Destination output directory for generated scripts, header, and JSON sidecars."),
                     ("ida", "boolean", "Generate ida_il2cpp.py (default: true)."),
-                    ("ghidra", "boolean", "Generate ghidra_il2cpp.py (default: true).")),
+                    ("ghidra", "boolean", "Generate ghidra_il2cpp.py (default: true)."),
+                    ("header", "boolean", "Generate il2cpp.h C header (default: true)."),
+                    ("json_sidecars", "boolean", "Generate script.json and stringliteral.json sidecars (default: true).")),
                 "output_dir")
         ),
     };
@@ -262,12 +269,45 @@ public sealed class McpServer : IDisposable
         var substituteBcl = OptionalBool(args, "substitute_bcl", defaultValue: true);
         var noBackup = OptionalBool(args, "no_backup", defaultValue: false);
         var metadataXorKey = OptionalString(args, "metadata_xor_key");
+        var isMemoryDump = OptionalBool(args, "memory_dump", defaultValue: false);
+        ulong? imageBase = null;
+        if (OptionalString(args, "image_base") is { Length: > 0 } ibRaw)
+        {
+            if (!Il2CppWorkspace.TryParseHexAddress(ibRaw, out var v))
+                throw new McpToolException($"Invalid hex image_base '{ibRaw}'.");
+            imageBase = v;
+        }
+        var arch = Core.Binary.CpuArchitecture.Unknown;
+        if (OptionalString(args, "arch") is { Length: > 0 } archRaw
+            && !Il2CppWorkspace.TryParseArchitecture(archRaw, out arch))
+        {
+            throw new McpToolException($"Invalid arch '{archRaw}'. Expected x64, x86, arm64, or arm.");
+        }
+        ulong? codeRegVa = null;
+        if (OptionalString(args, "code_registration") is { Length: > 0 } crRaw)
+        {
+            if (!Il2CppWorkspace.TryParseHexAddress(crRaw, out var v))
+                throw new McpToolException($"Invalid hex code_registration '{crRaw}'.");
+            codeRegVa = v;
+        }
+        ulong? metaRegVa = null;
+        if (OptionalString(args, "metadata_registration") is { Length: > 0 } mrRaw)
+        {
+            if (!Il2CppWorkspace.TryParseHexAddress(mrRaw, out var v))
+                throw new McpToolException($"Invalid hex metadata_registration '{mrRaw}'.");
+            metaRegVa = v;
+        }
 
         var next = Il2CppWorkspace.Load(path, _sink, new WorkspaceOptions
         {
             SubstituteBcl = substituteBcl,
             UseBuildBackup = !noBackup,
             MetadataXorKey = metadataXorKey,
+            IsMemoryDump = isMemoryDump,
+            ImageBaseOverride = imageBase,
+            ArchitectureOverride = arch,
+            CodeRegistrationVa = codeRegVa,
+            MetadataRegistrationVa = metaRegVa,
         });
         try
         {
@@ -582,8 +622,10 @@ public sealed class McpServer : IDisposable
         var outDir = RequireString(args, "output_dir");
         var exportIda = OptionalBool(args, "ida", defaultValue: true);
         var exportGhidra = OptionalBool(args, "ghidra", defaultValue: true);
+        var exportHeader = OptionalBool(args, "header", defaultValue: true);
+        var exportJson = OptionalBool(args, "json_sidecars", defaultValue: true);
 
-        var summary = AnnotationScriptExporter.Export(ws, outDir, exportIda, exportGhidra);
+        var summary = AnnotationScriptExporter.Export(ws, outDir, exportIda, exportGhidra, exportHeader, exportJson);
         return JsonSerializer.Serialize(summary, McpJsonContext.Default.ScriptExportSummary);
     }
 
