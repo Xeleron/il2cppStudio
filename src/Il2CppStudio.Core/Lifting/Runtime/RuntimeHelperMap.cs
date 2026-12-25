@@ -46,7 +46,7 @@ public sealed partial class RuntimeHelperMap
 
     public HelperDiscovery? DiscoveryOf(ulong va) => _discovery.GetValueOrDefault(va);
 
-    /// <summary>Targets identified by an exact user-generated signature pattern (docs/helper-signatures.md).</summary>
+    /// <summary>Targets identified by an exact user-generated signature pattern.</summary>
     public int SignatureIdentified { get; private set; }
 
     /// <summary>Signature-identified targets by role (which roles the library actually added).</summary>
@@ -423,7 +423,7 @@ public sealed partial class RuntimeHelperMap
             if (toRaise >= 0.8 * s.Sites) map.Add(va, RuntimeHelperKind.ExceptionFactory, $"{toRaise}/{s.Sites} sites pass the result to raise_exception", s.Sites);
         }
 
-        // Role-discovery pass (docs/helper-discovery.md): score every target from call-site
+        // Role-discovery pass: score every target from call-site
         // statistics plus bounded body facts. Targets the classification chain already proved
         // keep that identity (its exact body proofs are signals the scorer does not model);
         // unclassified targets are assigned only when the scorer clears its threshold and
@@ -471,7 +471,7 @@ public sealed partial class RuntimeHelperMap
             }
         }
 
-        // Signature pass (docs/helper-signatures.md): a user-generated library is an
+        // Signature pass: a user-generated library is an
         // accelerator over discovery, never a substitute for it. Only targets role
         // discovery left unknown are checked; an exact normalized-pattern match for
         // exactly one role identifies, two or more roles decline as ambiguous, and

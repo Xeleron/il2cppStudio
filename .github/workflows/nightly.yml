@@ -1,0 +1,102 @@
+name: Nightly
+
+# Nightly build: runs on every push to main/master, on a daily schedule,
+# and on demand. Build and tests must pass on all three desktop OSes;
+# CLI artifacts are uploaded unsigned with checksums.
+
+on:
+  push:
+    branches: [main, master]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+
+jobs:
+  nightly:
+    name: ${{ matrix.rid }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+          - os: ubuntu-latest
+            rid: linux-x64
+          - os: macos-latest
+            rid: osx-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('Directory.Packages.props', '**/*.csproj', 'global.json') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj
+
+      - name: Build
+        run: dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj --no-restore --nologo
+
+      # In-process xUnit v3 runner, mirroring test.ps1 (vstest hangs with
+      # this project setup; see build-test workflow).
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet tests/Il2CppStudio.Tests/bin/Debug/net11.0/Il2CppStudio.Tests.dll -noColor -xml test-results.xml 2>&1 | tee test-output.log
+
+      - name: Census gate
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet src/Il2CppStudio.Cli/bin/Debug/net11.0/il2cppstudio.dll census-gate | tee census-gate-1.log
+          dotnet src/Il2CppStudio.Cli/bin/Debug/net11.0/il2cppstudio.dll census-gate > census-gate-2.log
+          diff census-gate-1.log census-gate-2.log
+
+      - name: Publish CLI nightly (${{ matrix.rid }}, unsigned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet publish src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj \
+            -c Release -r ${{ matrix.rid }} --self-contained \
+            -o "dist/il2cppstudio-nightly-${{ matrix.rid }}-unsigned"
+          cd dist
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            7z a "il2cppstudio-nightly-${{ matrix.rid }}-unsigned.zip" "il2cppstudio-nightly-${{ matrix.rid }}-unsigned" >/dev/null
+          else
+            tar -czf "il2cppstudio-nightly-${{ matrix.rid }}-unsigned.tar.gz" "il2cppstudio-nightly-${{ matrix.rid }}-unsigned"
+          fi
+          ls il2cppstudio-nightly-*.* | while read -r f; do
+            if command -v sha256sum >/dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi
+          done > "SHA256SUMS-nightly-${{ matrix.rid }}.txt"
+          cat "SHA256SUMS-nightly-${{ matrix.rid }}.txt"
+
+      - name: Upload nightly artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-${{ matrix.rid }}
+          path: |
+            dist/il2cppstudio-nightly-${{ matrix.rid }}-unsigned.*
+            dist/SHA256SUMS-nightly-${{ matrix.rid }}.txt
+          if-no-files-found: error

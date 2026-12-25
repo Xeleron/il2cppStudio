@@ -50,11 +50,11 @@ public static class LedgerReasonCodes
 /// <summary>
 /// Stable identifiers for the elision rules whose deletions are booked as
 /// <see cref="LedgerDisposition.BoilerplateElided"/>. A rule id names the pass that owns the
-/// proof obligations (docs/reconstruction-rules.md); deleting without a rule id is not allowed.
+/// proof obligations; deleting without a rule id is not allowed.
 /// </summary>
 public static class LedgerProofRules
 {
-    /// <summary>Inlined P/Invoke lazy-resolve cache probe (reconstruction rule in docs/reconstruction-rules.md).</summary>
+    /// <summary>Inlined P/Invoke lazy-resolve cache probe (proven cache-probe elision).</summary>
     public const string PInvokeCacheProbe = "pinvoke-cache-probe";
 
     /// <summary>Internal-call lazy-resolve cache guard sequence.</summary>

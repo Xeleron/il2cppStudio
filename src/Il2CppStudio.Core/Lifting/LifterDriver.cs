@@ -330,7 +330,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     && (Expr.KindOf(shape.ReturnType) == ValueKind.I8 || (Expr.KindOf(shape.ReturnType) == ValueKind.Struct && mem.ValueSize(shape.ReturnType) == 8))
                     ? new[] { Register.RAX, Register.RDX }
                 : null;
-            // Proven P/Invoke cache-probe elision (docs/reconstruction-rules.md): when a marshalling
+            // Proven P/Invoke cache-probe elision: when a marshalling
             // stub was inlined here and its declaration was recovered, the probe block is runtime
             // plumbing the recovered extern call already implies. Plan it before the block graph so
             // control flow and liveness see the body without the probe. The candidate gate is

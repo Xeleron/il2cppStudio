@@ -68,7 +68,7 @@ public sealed class LiftingBodyProvider(IMethodLifter driver, IDiagnosticSink si
                 member, rvaText, note,
                 note.StartsWith("unsupported") ? "Destination register set to NativeIntrinsics.Asm(\"<instruction>\")."
                 : note.StartsWith("probe-not-elided:")
-                    ? "Cache probe left as visible residue; the reason code names the unproven obligation (docs/reconstruction-rules.md)."
+                    ? "Cache probe left as visible residue; the reason code names the unproven obligation."
                     : "Value reinterpreted with NativeIntrinsics.Reinterpret<T>.");
         if (r.UnresolvedCalls > 0)
             ErrorLog.Add(asm, "UnresolvedCall", member, rvaText, $"{r.UnresolvedCalls} call(s) to functions without a metadata method or known helper.",

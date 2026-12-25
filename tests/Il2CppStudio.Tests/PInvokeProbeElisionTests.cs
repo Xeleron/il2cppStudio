@@ -10,7 +10,7 @@ namespace Il2CppStudio.Tests;
 /// Synthetic wrappers with an inlined P/Invoke lazy-resolve cache probe for a generic declaration
 /// (<c>NativeLib.ComputeValue</c>). The proven shapes must plan elision of the whole probe block so
 /// only wrapper work and the recovered call remain; each must-not-elide variant breaks exactly one
-/// proof obligation from docs/reconstruction-rules.md and must decline with its reason code.
+/// proof obligation from the reconstruction rules and must decline with its reason code.
 /// </summary>
 public sealed class PInvokeProbeElisionTests
 {
@@ -98,7 +98,7 @@ public sealed class PInvokeProbeElisionTests
     [Fact]
     public void OutOfLineResolveArmIsNotYetASite()
     {
-        // Deferred shape (docs/reconstruction-rules.md): the cold arm ends in a jump back to the
+        // Deferred shape: the cold arm ends in a jump back to the
         // join, so the site finder reports no inlined copy and the probe stays as residue.
         var (_, sites, reader) = Load(Wrapper("cold arm"));
         using var _ = reader;

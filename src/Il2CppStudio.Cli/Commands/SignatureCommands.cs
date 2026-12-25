@@ -11,7 +11,7 @@ namespace Il2CppStudio.Cli.Commands;
 /// signature-library keying + protected-metadata status), <c>decompile</c>
 /// (export C#/IL/DLL for an assembly or the whole game), and the legit
 /// signature workflow <c>generate-signatures</c> / <c>use-signatures</c>
-/// (docs/helper-signatures.md). <c>dump</c> is an alias of <c>decls</c>.
+/// <c>dump</c> is an alias of <c>decls</c>.
 /// </summary>
 internal static class SignatureCommands
 {

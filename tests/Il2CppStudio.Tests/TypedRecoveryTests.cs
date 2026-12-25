@@ -14,7 +14,7 @@ namespace Il2CppStudio.Tests;
 
 /// <summary>
 /// Synthetic fixtures for typed-recovery / guard-elision reconstruction rules
-/// (docs/reconstruction-rules.md). Generic shapes only: a flag cell at 0x1100, a
+///. Generic shapes only: a flag cell at 0x1100, a
 /// metadata-usage cell at 0x1110 and an identified metadata-init helper at 0x1200.
 /// </summary>
 public sealed class TypedRecoveryTests

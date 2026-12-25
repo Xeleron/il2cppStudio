@@ -225,7 +225,7 @@ internal static class CodeCommands
     /// exit gate — census ratchet against the checked-in baseline, compile check with
     /// syntax/binding separation, and a determinism double-run. Exit code 1 on any violation.
     /// <c>--update-baseline</c> rewrites the baseline from the current corpus (deliberate
-    /// ratchet moves only; see docs/provenance-census.md).
+    /// ratchet moves only; see the census bundle).
     /// </summary>
     public static Command CensusGateCommand(Option<bool> verbose, Option<bool> json)
     {

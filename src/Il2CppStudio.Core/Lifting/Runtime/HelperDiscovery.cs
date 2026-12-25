@@ -62,7 +62,7 @@ public sealed record HelperBodyFacts(
     double NextCallRaiseRatio = 0);
 
 /// <summary>
-/// Scored role discovery over call-site statistics plus body facts (docs/helper-discovery.md).
+/// Scored role discovery over call-site statistics plus body facts.
 /// Each role accumulates independent signals; contradictions subtract. A role is assigned only
 /// when a discriminating signal fired, the score clears <see cref="IdentifyThreshold"/>, and it
 /// beats every other candidate by <see cref="AmbiguityMargin"/>. Otherwise the target declines with

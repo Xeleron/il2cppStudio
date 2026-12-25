@@ -13,7 +13,7 @@ public sealed record UpdateCheckResult(
 /// <summary>
 /// Pure update-check logic: version comparison and checksum verification. This type performs
 /// no network access and never downloads or installs anything. The design contract
-/// (docs/release-and-updates.md) is: an explicit, user-triggered check against the project's
+/// is: an explicit, user-triggered check against the project's
 /// release feed; the result is shown with the release URL; artifacts are unsigned unless
 /// signing is configured outside the repo, so a SHA-256 checksum match proves integrity
 /// against the published sums file, never publisher identity, and the UI must say so.

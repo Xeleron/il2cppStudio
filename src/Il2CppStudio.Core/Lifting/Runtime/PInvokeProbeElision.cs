@@ -3,7 +3,7 @@ using Iced.Intel;
 namespace Il2CppStudio.Core.Lifting.Runtime;
 
 /// <summary>Why a proven inlined P/Invoke site's cache probe was not elided. One reason per failed proof
-/// obligation in docs/reconstruction-rules.md; the residue stays visible either way.</summary>
+/// obligation in the reconstruction rules; the residue stays visible either way.</summary>
 internal enum PInvokeProbeDeclineReason
 {
     DeclarationNotRecovered,
@@ -35,7 +35,7 @@ internal sealed record PInvokeProbePlan(HashSet<int> Elided, int SitesElided, Li
 
 /// <summary>
 /// Plans elision of the inlined P/Invoke lazy-resolve cache probe (see the reconstruction rule in
-/// docs/reconstruction-rules.md). <see cref="PInvokeStubReader.FindInlined"/> has already proven the
+/// the reconstruction rules). <see cref="PInvokeStubReader.FindInlined"/> has already proven the
 /// site itself: a complete frame-built <c>PInvokeArguments</c> naming module and entry point, the
 /// resolve call, the cache store into the cell, and the native call through the cached pointer.
 /// What remains to prove before deleting the probe block is that the recovered <c>extern</c> call

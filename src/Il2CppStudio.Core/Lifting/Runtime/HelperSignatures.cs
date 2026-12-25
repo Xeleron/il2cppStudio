@@ -85,7 +85,7 @@ public sealed record HelperSignatureLibraryStatus(
 }
 
 /// <summary>
-/// Own-format runtime-helper signature library (docs/helper-signatures.md).
+/// Own-format runtime-helper signature library.
 ///
 /// A signature is the normalized instruction-token sequence of a helper body:
 /// instruction codes and operand kinds/registers are exact, while addresses

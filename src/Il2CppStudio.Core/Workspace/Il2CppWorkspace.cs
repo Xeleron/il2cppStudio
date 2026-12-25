@@ -57,7 +57,7 @@ public sealed record WorkspaceOptions
     /// <summary>Optional manual override for Il2CppMetadataRegistration virtual address.</summary>
     public ulong? MetadataRegistrationVa { get; init; }
     /// <summary>
-    /// Optional user-generated helper signature library (docs/helper-signatures.md),
+    /// Optional user-generated helper signature library,
     /// applied to targets role discovery leaves unknown. Keyed exactly by the
     /// detected Unity version and binary architecture unless
     /// <see cref="HelperSignaturesClosestFallback"/> is set.
