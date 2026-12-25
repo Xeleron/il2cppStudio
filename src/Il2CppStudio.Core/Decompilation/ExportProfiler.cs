@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 
 namespace Il2CppStudio.Core.Decompilation;
@@ -54,6 +55,11 @@ internal static class ExportProfiler
     private static long _tmplCoreTicks;
     private static long _tmplExtractTicks;
     private static long _tmplLocalReconstructTicks;
+    private static long _fixCompileFixupsTicks;
+    private static long _fixQualificationTicks;
+    private static long _fixOtherTicks;
+    private static long _tmplPrewarmEmpty;
+    private static readonly ConcurrentDictionary<string, long> PassTicks = new(StringComparer.Ordinal);
 
     public static void Reset()
     {
@@ -103,6 +109,11 @@ internal static class ExportProfiler
         Interlocked.Exchange(ref _tmplCoreTicks, 0);
         Interlocked.Exchange(ref _tmplExtractTicks, 0);
         Interlocked.Exchange(ref _tmplLocalReconstructTicks, 0);
+        Interlocked.Exchange(ref _fixCompileFixupsTicks, 0);
+        Interlocked.Exchange(ref _fixQualificationTicks, 0);
+        Interlocked.Exchange(ref _fixOtherTicks, 0);
+        Interlocked.Exchange(ref _tmplPrewarmEmpty, 0);
+        PassTicks.Clear();
     }
 
     public static long Start() => Enabled ? Stopwatch.GetTimestamp() : 0;
@@ -147,6 +158,16 @@ internal static class ExportProfiler
     public static void RecordTemplateCore(long start) { if (start != 0) Interlocked.Add(ref _tmplCoreTicks, Stopwatch.GetTimestamp() - start); }
     public static void RecordTemplateExtract(long start) { if (start != 0) Interlocked.Add(ref _tmplExtractTicks, Stopwatch.GetTimestamp() - start); }
     public static void RecordTemplateLocalReconstruct(long start) { if (start != 0) Interlocked.Add(ref _tmplLocalReconstructTicks, Stopwatch.GetTimestamp() - start); }
+    public static void RecordFixCompileFixups(long start) { if (start != 0) Interlocked.Add(ref _fixCompileFixupsTicks, Stopwatch.GetTimestamp() - start); }
+    public static void RecordFixQualification(long start) { if (start != 0) Interlocked.Add(ref _fixQualificationTicks, Stopwatch.GetTimestamp() - start); }
+    public static void RecordFixOther(long start) { if (start != 0) Interlocked.Add(ref _fixOtherTicks, Stopwatch.GetTimestamp() - start); }
+    public static void CountTemplatePrewarmEmpty() { if (Enabled) Interlocked.Increment(ref _tmplPrewarmEmpty); }
+    public static void RecordPass(string name, long start)
+    {
+        if (start == 0) return;
+        PassTicks.AddOrUpdate(name, Stopwatch.GetTimestamp() - start,
+            (_, old) => old + (Stopwatch.GetTimestamp() - start));
+    }
 
     public static void Report(TimeSpan wallElapsed)
     {
@@ -200,6 +221,9 @@ internal static class ExportProfiler
         Console.Error.WriteLine($"  C++ Headers            : {cpp,8:F3} s");
         Console.Error.WriteLine($"  ProjectRefs + .csproj  : {refs,8:F3} s");
         Console.Error.WriteLine($"  ExportArtifacts        : {art,8:F3} s");
-        Console.Error.WriteLine($"  Template cache         : hits={Volatile.Read(ref _tmplHits)} extractions={Volatile.Read(ref _tmplExtractions)} produced={Volatile.Read(ref _tmplProduced)} gateWait={Sec(Volatile.Read(ref _tmplGateWaitTicks)):F2}s decompile={Sec(Volatile.Read(ref _tmplDecompileTicks)):F2}s coreLoop={Sec(Volatile.Read(ref _tmplCoreTicks)):F2}s extract={Sec(Volatile.Read(ref _tmplExtractTicks)):F2}s localReconstruct={Sec(Volatile.Read(ref _tmplLocalReconstructTicks)):F2}s");
+        Console.Error.WriteLine($"  Template cache         : hits={Volatile.Read(ref _tmplHits)} extractions={Volatile.Read(ref _tmplExtractions)} produced={Volatile.Read(ref _tmplProduced)} gateWait={Sec(Volatile.Read(ref _tmplGateWaitTicks)):F2}s decompile={Sec(Volatile.Read(ref _tmplDecompileTicks)):F2}s coreLoop={Sec(Volatile.Read(ref _tmplCoreTicks)):F2}s extract={Sec(Volatile.Read(ref _tmplExtractTicks)):F2}s localReconstruct={Sec(Volatile.Read(ref _tmplLocalReconstructTicks)):F2}s prewarmEmpty={Volatile.Read(ref _tmplPrewarmEmpty)}");
+        Console.Error.WriteLine($"      · Fix split: CompileFixups={Sec(Volatile.Read(ref _fixCompileFixupsTicks)):F2}s Qualification={Sec(Volatile.Read(ref _fixQualificationTicks)):F2}s Other={Sec(Volatile.Read(ref _fixOtherTicks)):F2}s");
+        foreach (var (name, ticks) in PassTicks.OrderByDescending(kv => kv.Value).Take(14))
+            Console.Error.WriteLine($"      · Pass {name}: {Sec(ticks):F2}s CPU");
     }
 }

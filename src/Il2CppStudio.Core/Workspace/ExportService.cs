@@ -222,6 +222,32 @@ public static class ExportService
             var parallelOpts = new ParallelOptions { CancellationToken = ct };
 
             progress?.Report($"Generating headers and decompiling {plans.Length} assemblies…");
+
+            // Census, artifacts and reference warming only read the pre-lifted
+            // stub modules and the model, and write to their own files, so they
+            // overlap the header/stub phases and decompilation instead of
+            // running serially between them. Reference warming must complete
+            // before decompilation: the decompiler resolves cross-assembly
+            // symbols from exactly those files, so a publicized reference
+            // member binds instead of collapsing into a native call.
+            var exportedNamesEarly = new HashSet<string>(assemblies.Select(a => a.Name), StringComparer.Ordinal);
+            censusTask = Task.Run(
+                () => WorkspaceCensus.Build(ws, a => exportedNamesEarly.Contains(a.Name), ct: ct), ct);
+            artifactsTask = Task.Run(() =>
+            {
+                var tArt = ExportProfiler.Start();
+                var result = ws.ExportArtifacts(Path.Combine(outDir, "_artifacts"), includeRawSections: true);
+                ExportProfiler.RecordArtifacts(tArt);
+                return result;
+            }, ct);
+            ws.Decompiler.ReferenceDirectory = refsDir;
+            var warmRefsTask = Task.Run(() =>
+            {
+                var tRefsEarly = ExportProfiler.Start();
+                ProjectReferences.WarmAll(ws, plans.Where(p => p.Image >= 0 && !p.Substituted).Select(p => p.Asm), refsDir, sharedBcl, materializedRefs);
+                ExportProfiler.RecordProjectRefs(tRefsEarly);
+            }, ct);
+
             Parallel.ForEach(plans, parallelOpts, p =>
             {
                 try
@@ -251,27 +277,7 @@ public static class ExportService
                 }
             });
 
-            // Write the project's reference copies before decompiling: the decompiler resolves cross-assembly symbols from
-            // exactly these files, so a publicized reference member binds instead of collapsing into a native call.
-            var tRefsEarly = ExportProfiler.Start();
-            ProjectReferences.WarmAll(ws, plans.Where(p => p.Image >= 0 && !p.Substituted).Select(p => p.Asm), refsDir, sharedBcl, materializedRefs);
-            ws.Decompiler.ReferenceDirectory = refsDir;
-            ExportProfiler.RecordProjectRefs(tRefsEarly);
-
-            // Census and artifacts only read the pre-lifted stub modules and the
-            // model, so they run concurrently with decompilation instead of
-            // serially after it; outputs are unchanged (same inputs, same order
-            // of writes to their own files).
-            var exportedNamesEarly = new HashSet<string>(assemblies.Select(a => a.Name), StringComparer.Ordinal);
-            censusTask = Task.Run(
-                () => WorkspaceCensus.Build(ws, a => exportedNamesEarly.Contains(a.Name), ct: ct), ct);
-            artifactsTask = Task.Run(() =>
-            {
-                var tArt = ExportProfiler.Start();
-                var result = ws.ExportArtifacts(Path.Combine(outDir, "_artifacts"), includeRawSections: true);
-                ExportProfiler.RecordArtifacts(tArt);
-                return result;
-            }, ct);
+            warmRefsTask.GetAwaiter().GetResult();
 
             var batchPlans = new List<AssemblyPlan>(plans.Length);
             var requests = new List<DecompilerService.BatchImageRequest>(plans.Length);
@@ -354,7 +360,7 @@ public static class ExportService
             ws.Sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExportCompleted, $"Error log written: {log}", new() { File = log });
         var collector = ws.Sink as DiagnosticCollector;
         if (collector is not null)
-            WorkspaceSerializer.WriteJson(Path.Combine(outDir, "diagnostics.json"), collector.Snapshot(), WorkspaceSerializer.JsonContext.IReadOnlyListDiagnostic);
+            WorkspaceSerializer.WriteJson(Path.Combine(outDir, "diagnostics.json"), DeterministicDiagnostics(collector), WorkspaceSerializer.JsonContext.IReadOnlyListDiagnostic);
 
         var cleanlinessReport = cleanliness.Build();
         // Census bundle: per-method category, reason codes, intrinsic counts and provenance
@@ -480,7 +486,7 @@ public static class ExportService
         var collector = ws.Sink as DiagnosticCollector;
         if (collector is not null)
             WorkspaceSerializer.WriteJson(Path.Combine(outDir, "diagnostics.json"),
-                collector.Snapshot(), WorkspaceSerializer.JsonContext.IReadOnlyListDiagnostic);
+                DeterministicDiagnostics(collector), WorkspaceSerializer.JsonContext.IReadOnlyListDiagnostic);
         WriteExportExtras(ws, outDir, assemblies, census, options, ct);
 
         var summary = new ExportSummary(outDir, ws.ModeLabel, ws.SubstituteBcl, results, artifacts,
@@ -526,6 +532,45 @@ public static class ExportService
             InteropExport.ExportDiffSplit(outDir, Path.Combine(outDir, "diff"), ct);
         if (options.Interop)
             InteropExport.ExportInterop(ws, outDir, a => exportedNames.Contains(a.Name), ct: ct);
+    }
+
+    /// <summary>
+    /// Exported diagnostics in a content-defined order with timestamps zeroed
+    /// and elapsed-time figures in messages normalized: parallel workers record
+    /// events in completion order, so the raw snapshot differs between runs and
+    /// thread counts even when the export is identical.
+    /// </summary>
+    private static IReadOnlyList<Diagnostic> DeterministicDiagnostics(DiagnosticCollector collector) =>
+        collector.Snapshot()
+            .Select(d => d with
+            {
+                Timestamp = default,
+                Message = NormalizeDiagnosticMessage(d.Message),
+            })
+            .OrderBy(d => d.Code, StringComparer.Ordinal)
+            .ThenBy(d => d.Category)
+            .ThenBy(d => d.Severity)
+            .ThenBy(d => d.Message, StringComparer.Ordinal)
+            .ThenBy(d => d.Location?.AssemblyName, StringComparer.Ordinal)
+            .ThenBy(d => d.Location?.TypeName, StringComparer.Ordinal)
+            .ThenBy(d => d.Location?.MethodName, StringComparer.Ordinal)
+            .ThenBy(d => d.Location?.Rva)
+            .ThenBy(d => d.Location?.File, StringComparer.Ordinal)
+            .ThenBy(d => d.ExceptionType, StringComparer.Ordinal)
+            .ThenBy(d => d.ExceptionText, StringComparer.Ordinal)
+            .ToList();
+
+    private static string NormalizeDiagnosticMessage(string message)
+    {
+        message = System.Text.RegularExpressions.Regex.Replace(
+            message, @"\bin \d+(\.\d+)?s\b|\(candidates \d+ms[^)]*\)", "(timing omitted)");
+        // Cold and cache-hit attribution report the same counts in different
+        // words; the exported bundle records the counts only.
+        message = System.Text.RegularExpressions.Regex.Replace(
+            message,
+            @"^(Matched \d+ of \d+ non-metadata call targets to managed method bodies) (?:\(timing omitted\) \(timing omitted\)|\(cached attribution\))\.$",
+            "$1.");
+        return message;
     }
 
     private static void WriteUtf8Fast(string path, string content)

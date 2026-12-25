@@ -199,6 +199,7 @@ public sealed partial class StubAssemblyBuilder
                 foreach (var ex in bag.Exceptions.Take(20))
                     _sink.Warn(DiagnosticCategory.Lifting, DiagnosticCodes.LiftFailed, $"{stub.AssemblyName}: {ex.Message}", new() { AssemblyName = stub.AssemblyName });
                 var bytes = ms.ToArray();
+                DeterministicModuleId.PatchInPlace(bytes);
                 _lastWriteSizes[stub.ImageIndex] = bytes.Length + 16 * 1024;
                 return bytes;
             }

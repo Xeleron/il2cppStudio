@@ -34,12 +34,20 @@ public static partial class CompileFixups
     internal static void Apply(SyntaxTree tree, in TreeFlags flags, Func<IMember, bool>? visibleInReference, ICompilation? compilation = null, Il2CppStudio.Core.Metadata.MetadataModel? model = null)
     {
         // ILSpy bridges an instantiation it could not resolve with (X<object>)(object)expr; that cast exists in no IL.
-        BridgeCastRecovery.Apply(tree);
+        var flagsCopy = flags;
+        void Pass(string name, Action run)
+        {
+            if (!ExportProfiler.Enabled) { run(); return; }
+            var tPass = ExportProfiler.Start();
+            run();
+            ExportProfiler.RecordPass(name, tPass);
+        }
+        Pass("BridgeCastRecovery.Apply", () => BridgeCastRecovery.Apply(tree));
         // Note: the empty-parameter-list spelling fixup for anonymous methods (`delegate { … }` vs
         // `delegate() { … }`) is gone: the current decompiler AST has no such flag and always prints
         // the parameterless form for an empty list, so there is nothing to spell.
         // Late pass: reconstructed inlined calls to an explicit interface implementation print as a bare member name.
-        ExplicitCallQualifier.Apply(tree);
+        Pass("ExplicitCallQualifier.Apply", () => ExplicitCallQualifier.Apply(tree));
         // A state machine's back-pointer is often accessed through the register that still held `this` after a call,
         // so it prints against the call result or an interface-typed local: `SetupEmptyBackGround().__4__this = x`,
         // `routine.__4__this`. The field belongs to the machine, which is `this` here.
@@ -112,7 +120,7 @@ public static partial class CompileFixups
             }
         }
 
-        RewriteMemberCalls(tree, compilation, visibleInReference);
+        Pass("RewriteMemberCalls", () => RewriteMemberCalls(tree, compilation, visibleInReference));
 
         var eulerStmts = new List<ExpressionStatement>();
         var coroutineDecls = new List<VariableDeclarationStatement>();
@@ -129,17 +137,17 @@ public static partial class CompileFixups
                     break;
             }
         });
-        MergeEulerRotationDefault(eulerStmts);
-        CollapseCrossTypeCoroutineFactories(coroutineDecls);
+        Pass("MergeEulerRotationDefault", () => MergeEulerRotationDefault(eulerStmts));
+        Pass("CollapseCrossTypeCoroutineFactories", () => CollapseCrossTypeCoroutineFactories(coroutineDecls));
         // Discarded position reads are not evidence for an invented distance call or
         // branch; they stay discarded reads for the dead-statement purge to judge.
 
-        NativeEscapeSanitizer.Apply(tree, in flags);
-        DropZeroByteCopyBlockUnaligned(tree);
-        IteratorFixups.DropUnrecoveredArrayInitializers(tree);
-        PurgeDiscardsAndDeadStatements(tree);
-        FixLeakedAndConstantPatterns(tree);
-        FoldDoubleUnaryMinus(tree);
+        Pass("NativeEscapeSanitizer.Apply", () => NativeEscapeSanitizer.Apply(tree, in flagsCopy));
+        Pass("DropZeroByteCopyBlockUnaligned", () => DropZeroByteCopyBlockUnaligned(tree));
+        Pass("IteratorFixups.DropUnrecoveredArrayInitializers", () => IteratorFixups.DropUnrecoveredArrayInitializers(tree));
+        Pass("PurgeDiscardsAndDeadStatements", () => PurgeDiscardsAndDeadStatements(tree));
+        Pass("FixLeakedAndConstantPatterns", () => FixLeakedAndConstantPatterns(tree));
+        Pass("FoldDoubleUnaryMinus", () => FoldDoubleUnaryMinus(tree));
 
         var emptyTypeArgs = new List<SimpleType>();
         var boxedCtorCasts = new List<CastExpression>();
@@ -175,7 +183,7 @@ public static partial class CompileFixups
 
         // new D(target, (IntPtr)0) / new D(target, default(nint)) / new D(target, (nint)Asm("…")): the delegate's
         // target method could not be recovered. Keep it compilable and explicit; an Asm provenance keeps its text.
-        RewriteUnresolvedDelegateCreations(delegOces);
+        Pass("RewriteUnresolvedDelegateCreations", () => RewriteUnresolvedDelegateCreations(delegOces));
 
         // new D(((T)(object)x).Member): a delegate target lifted through a type-parameter cast
         // cannot name a member the type parameter does not declare. Keep the target visible.
@@ -201,80 +209,80 @@ public static partial class CompileFixups
             if (dir.Parent is ParenthesizedExpression or CastExpression or BinaryOperatorExpression or UnaryOperatorExpression)
                 dir.ReplaceWith(dir.Expression.Detach());
 
-        CompilePatterns.Apply(tree, in flags, visibleInReference);
-        ErasedCollectionRepairs.ApplyEarly(tree);
-        CastFixups.StripObjectDelegateCasts(tree);
-        CastFixups.StripObjectAssignmentCasts(tree);
-        CastFixups.RetargetOpaqueCasts(tree);
-        ReinterpretFixups.Apply(tree);
-        RetargetValuePointerCasts(tree);
-        CastFixups.RetargetInvalidValueCasts(tree, compilation);
-        CastFixups.RetargetStructPointerCasts(tree);
-        CastFixups.RetargetArrayStoreCasts(tree);
-        CastFixups.InsertObjectCastsFromTypeParameters(tree);
-        DisambiguateMathRound(tree);
+        Pass("CompilePatterns.Apply", () => CompilePatterns.Apply(tree, in flagsCopy, visibleInReference));
+        Pass("ErasedCollectionRepairs.ApplyEarly", () => ErasedCollectionRepairs.ApplyEarly(tree));
+        Pass("CastFixups.StripObjectDelegateCasts", () => CastFixups.StripObjectDelegateCasts(tree));
+        Pass("CastFixups.StripObjectAssignmentCasts", () => CastFixups.StripObjectAssignmentCasts(tree));
+        Pass("CastFixups.RetargetOpaqueCasts", () => CastFixups.RetargetOpaqueCasts(tree));
+        Pass("ReinterpretFixups.Apply", () => ReinterpretFixups.Apply(tree));
+        Pass("RetargetValuePointerCasts", () => RetargetValuePointerCasts(tree));
+        Pass("CastFixups.RetargetInvalidValueCasts", () => CastFixups.RetargetInvalidValueCasts(tree, compilation));
+        Pass("CastFixups.RetargetStructPointerCasts", () => CastFixups.RetargetStructPointerCasts(tree));
+        Pass("CastFixups.RetargetArrayStoreCasts", () => CastFixups.RetargetArrayStoreCasts(tree));
+        Pass("CastFixups.InsertObjectCastsFromTypeParameters", () => CastFixups.InsertObjectCastsFromTypeParameters(tree));
+        Pass("DisambiguateMathRound", () => DisambiguateMathRound(tree));
         if (model is null || BclReferenceProvider.IsCoreClrModel(model))
             RewriteRuntimeTypeHandleValueField(tree);
-        WrapConstantOverflowInUnchecked(tree);
-        DropHiddenStateMachineCalls(tree);
-        CastFixups.WrapNullPatternOperands(tree);
-        IteratorFixups.UnaddressIteratorAddressOf(tree);
-        IteratorFixups.StripThisStoreStatements(tree);
-        UnwrapRefArgumentsToValueParameters(tree, compilation);
-        DropProvenObjectReinterpretWrappers(tree);
-        RepairErasedArguments(tree, compilation, model);
+        Pass("WrapConstantOverflowInUnchecked", () => WrapConstantOverflowInUnchecked(tree));
+        Pass("DropHiddenStateMachineCalls", () => DropHiddenStateMachineCalls(tree));
+        Pass("CastFixups.WrapNullPatternOperands", () => CastFixups.WrapNullPatternOperands(tree));
+        Pass("IteratorFixups.UnaddressIteratorAddressOf", () => IteratorFixups.UnaddressIteratorAddressOf(tree));
+        Pass("IteratorFixups.StripThisStoreStatements", () => IteratorFixups.StripThisStoreStatements(tree));
+        Pass("UnwrapRefArgumentsToValueParameters", () => UnwrapRefArgumentsToValueParameters(tree, compilation));
+        Pass("DropProvenObjectReinterpretWrappers", () => DropProvenObjectReinterpretWrappers(tree));
+        Pass("RepairErasedArguments", () => RepairErasedArguments(tree, compilation, model));
         // Pointer receiver and cast lowering (e.g. RetargetInvalidValueCasts below) can
         // concretize a Reinterpret<T>'s type argument after the first repair; the
         // erased-argument witness then exists in the tree, so repair once more to
         // use it (the pass is idempotent on already-repaired calls).
-        CastFixups.RetargetInvalidValueCasts(tree, compilation);
-        RepairErasedArguments(tree, compilation, model);
-        AlignErasedDelegateReceiverCasts(tree);
-        FoldIteratorFactoryStores(tree);
-        FoldBaseConstructorStores(tree);
-        TrimExcessBaseConstructorArguments(tree);
-        DropBaseCastThisReceivers(tree);
-        QualifyHiddenMemberReceivers(tree);
-        CastFixups.RepairUnboundGenericCasts(tree, compilation);
-        CastFixups.RetargetInvalidValueCasts(tree, compilation);
-        CastFixups.RepairUnconstrainedTypeParameterNullComparisons(tree);
-        RetargetDisjointFieldReceivers(tree);
-        RepairDefaultRefValueTargets(tree);
-        MaterializeRefArguments(tree, compilation: compilation);
-        FixNullCastToStructTypeParameter(tree);
-        RestoreNullableFieldReads(tree, model);
-        RetargetUnboundParameterCasts(tree, compilation);
-        RepairPointerSubtraction(tree);
-        RepairErasedAssignments(tree, model);
-        CastFixups.RetargetArrayStoreCasts(tree);
-        ErasedCollectionRepairs.CastNarrowIntegralAssignments(tree);
-        WrapThrowOperands(tree);
-        FixNumericReferenceCasts(tree, compilation);
-        FixBitwiseNotOnFloatOperands(tree);
-        UnwrapReinterpretBool(tree);
-        ReinterpretFixups.FoldEnums(tree);
-        ReinterpretFixups.FoldZeroes(tree);
-        StripRedundantZeroFieldStores(tree);
-        HoistRefAssignTargetLocals(tree);
-        DeclareUndeclaredAssignedLocals(tree);
-        SpellStructNegationAsUnaryMinus(tree);
-        RetargetKeyValuePairCasts(tree);
-        SpellSwitchLabelsInGoverningType(tree);
-        SinkRefAssignTargetLocals(tree);
-        StripImmutableKeyValuePairFieldStores(tree);
-        FoldReinterpretFloatLocals(tree);
-        RepairZeroIndexersAndMembers(tree);
-        PromoteMixedVectorBinaryOperands(tree);
-        RepairConstrainedGenericObjectArgs(tree, compilation);
-        CastFloatLiteralsAssignedToIntegrals(tree);
+        Pass("CastFixups.RetargetInvalidValueCasts", () => CastFixups.RetargetInvalidValueCasts(tree, compilation));
+        Pass("RepairErasedArguments", () => RepairErasedArguments(tree, compilation, model));
+        Pass("AlignErasedDelegateReceiverCasts", () => AlignErasedDelegateReceiverCasts(tree));
+        Pass("FoldIteratorFactoryStores", () => FoldIteratorFactoryStores(tree));
+        Pass("FoldBaseConstructorStores", () => FoldBaseConstructorStores(tree));
+        Pass("TrimExcessBaseConstructorArguments", () => TrimExcessBaseConstructorArguments(tree));
+        Pass("DropBaseCastThisReceivers", () => DropBaseCastThisReceivers(tree));
+        Pass("QualifyHiddenMemberReceivers", () => QualifyHiddenMemberReceivers(tree));
+        Pass("CastFixups.RepairUnboundGenericCasts", () => CastFixups.RepairUnboundGenericCasts(tree, compilation));
+        Pass("CastFixups.RetargetInvalidValueCasts", () => CastFixups.RetargetInvalidValueCasts(tree, compilation));
+        Pass("CastFixups.RepairUnconstrainedTypeParameterNullComparisons", () => CastFixups.RepairUnconstrainedTypeParameterNullComparisons(tree));
+        Pass("RetargetDisjointFieldReceivers", () => RetargetDisjointFieldReceivers(tree));
+        Pass("RepairDefaultRefValueTargets", () => RepairDefaultRefValueTargets(tree));
+        Pass("MaterializeRefArguments", () => MaterializeRefArguments(tree, compilation: compilation));
+        Pass("FixNullCastToStructTypeParameter", () => FixNullCastToStructTypeParameter(tree));
+        Pass("RestoreNullableFieldReads", () => RestoreNullableFieldReads(tree, model));
+        Pass("RetargetUnboundParameterCasts", () => RetargetUnboundParameterCasts(tree, compilation));
+        Pass("RepairPointerSubtraction", () => RepairPointerSubtraction(tree));
+        Pass("RepairErasedAssignments", () => RepairErasedAssignments(tree, model));
+        Pass("CastFixups.RetargetArrayStoreCasts", () => CastFixups.RetargetArrayStoreCasts(tree));
+        Pass("ErasedCollectionRepairs.CastNarrowIntegralAssignments", () => ErasedCollectionRepairs.CastNarrowIntegralAssignments(tree));
+        Pass("WrapThrowOperands", () => WrapThrowOperands(tree));
+        Pass("FixNumericReferenceCasts", () => FixNumericReferenceCasts(tree, compilation));
+        Pass("FixBitwiseNotOnFloatOperands", () => FixBitwiseNotOnFloatOperands(tree));
+        Pass("UnwrapReinterpretBool", () => UnwrapReinterpretBool(tree));
+        Pass("ReinterpretFixups.FoldEnums", () => ReinterpretFixups.FoldEnums(tree));
+        Pass("ReinterpretFixups.FoldZeroes", () => ReinterpretFixups.FoldZeroes(tree));
+        Pass("StripRedundantZeroFieldStores", () => StripRedundantZeroFieldStores(tree));
+        Pass("HoistRefAssignTargetLocals", () => HoistRefAssignTargetLocals(tree));
+        Pass("DeclareUndeclaredAssignedLocals", () => DeclareUndeclaredAssignedLocals(tree));
+        Pass("SpellStructNegationAsUnaryMinus", () => SpellStructNegationAsUnaryMinus(tree));
+        Pass("RetargetKeyValuePairCasts", () => RetargetKeyValuePairCasts(tree));
+        Pass("SpellSwitchLabelsInGoverningType", () => SpellSwitchLabelsInGoverningType(tree));
+        Pass("SinkRefAssignTargetLocals", () => SinkRefAssignTargetLocals(tree));
+        Pass("StripImmutableKeyValuePairFieldStores", () => StripImmutableKeyValuePairFieldStores(tree));
+        Pass("FoldReinterpretFloatLocals", () => FoldReinterpretFloatLocals(tree));
+        Pass("RepairZeroIndexersAndMembers", () => RepairZeroIndexersAndMembers(tree));
+        Pass("PromoteMixedVectorBinaryOperands", () => PromoteMixedVectorBinaryOperands(tree));
+        Pass("RepairConstrainedGenericObjectArgs", () => RepairConstrainedGenericObjectArgs(tree, compilation));
+        Pass("CastFloatLiteralsAssignedToIntegrals", () => CastFloatLiteralsAssignedToIntegrals(tree));
         RewriteUnresolvedDelegateCreations(AstWalk.Collect<ObjectCreateExpression>(tree, static oce => oce.Arguments.Count == 2));
-        FixDoubleToFloatAndThisAddress(tree, in flags);
+        Pass("FixDoubleToFloatAndThisAddress", () => FixDoubleToFloatAndThisAddress(tree, in flagsCopy));
         // Pointer receiver and cast lowering mints Reinterpret<T> for ref-like receivers after the first repair.
-        ReinterpretFixups.FixByRefLikeTypeArguments(tree);
-        FixLeakedTypeParameters(tree);
-        PurgeDiscardsAndDeadStatements(tree);
-        EmptyIfRemover.Apply(tree);
-        CompileHygiene.RefreshUnsafe(tree);
+        Pass("ReinterpretFixups.FixByRefLikeTypeArguments", () => ReinterpretFixups.FixByRefLikeTypeArguments(tree));
+        Pass("FixLeakedTypeParameters", () => FixLeakedTypeParameters(tree));
+        Pass("PurgeDiscardsAndDeadStatements", () => PurgeDiscardsAndDeadStatements(tree));
+        Pass("EmptyIfRemover.Apply", () => EmptyIfRemover.Apply(tree));
+        Pass("CompileHygiene.RefreshUnsafe", () => CompileHygiene.RefreshUnsafe(tree));
     }
 
 }

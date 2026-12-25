@@ -31,8 +31,29 @@ public sealed partial class Il2CppWorkspace
                 CrtMathDiscovery.Discover(Symbolizer, Disassembler, map, iatNames);
 
                 // Out-of-line copies of managed methods (_inline functions) become aliases of the original method.
-                var unknownTargets = map.Stats.Keys.Where(va => map.KindOf(va) == RuntimeHelperKind.Unknown && !map.ExportNames.ContainsKey(va));
-                InlineCopies = InlineCopyMatcher.Match(Symbolizer, Disassembler, unknownTargets, Sink, map);
+                // The attribution sweep is cached content-addressed (binary +
+                // metadata + build + helper classification); a validated hit
+                // reproduces the sweep's result without re-disassembling the
+                // whole image on every load.
+                var unknownTargets = map.Stats.Keys
+                    .Where(va => map.KindOf(va) == RuntimeHelperKind.Unknown && !map.ExportNames.ContainsKey(va))
+                    .ToList();
+                var copyKey = Binary is not null && AddressMap is not null
+                    ? InlineCopyCache.ComputeKey(Binary, Metadata, map)
+                    : null;
+                if (copyKey is not null && AddressMap is not null
+                    && InlineCopyCache.TryRead(copyKey, unknownTargets.ToHashSet(), AddressMap, out var cachedCopies))
+                {
+                    InlineCopies = cachedCopies;
+                    Sink.Info(DiagnosticCategory.Registration, DiagnosticCodes.InlineCopyMatched,
+                        $"Matched {cachedCopies.Count} of {unknownTargets.Count} non-metadata call targets to managed method bodies (cached attribution).");
+                }
+                else
+                {
+                    InlineCopies = InlineCopyMatcher.Match(Symbolizer, Disassembler, unknownTargets, Sink, map);
+                    if (copyKey is not null)
+                        InlineCopyCache.TryWrite(copyKey, InlineCopies);
+                }
                 AddressMap!.AddAliases(InlineCopies.Select(m => (m.Va, m.Original)));
                 AddPdbAliases(map);
                 Volatile.Write(ref _runtimeHelpers, map);

@@ -314,9 +314,89 @@ public static class ProjectReferences
     {
         var cache = DependenciesCache.GetOrCreateValue(ws);
         if (cache.TryGetValue(asm.Name, out var cached)) return [.. cached];
+        // The stub-signature sweep is a pure function of the binary, the
+        // metadata and this build, so it is also cached content-addressed
+        // across runs; a validated hit skips re-parsing every dependency stub.
+        var diskKey = DependenciesDiskKey(ws, asm);
+        if (diskKey is not null && TryReadDependenciesDiskCache(diskKey, ws, out var diskResult))
+        {
+            cache[asm.Name] = diskResult;
+            return [.. diskResult];
+        }
         var result = DependenciesOfUncached(ws, asm);
         cache[asm.Name] = result;
+        if (diskKey is not null) TryWriteDependenciesDiskCache(diskKey, result);
         return [.. result];
+    }
+
+    private static readonly ConditionalWeakTable<Il2CppWorkspace, string> WorkspaceContentKeys = new();
+
+    private static string? DependenciesDiskKey(Il2CppWorkspace ws, AssemblyModel asm)
+    {
+        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE") == "1" || ws.Binary is null)
+            return null;
+        try
+        {
+            var contentKey = WorkspaceContentKeys.GetValue(ws,
+                static w => Registration.RegistrationCache.ComputeKey(w.Binary!, w.Metadata));
+            Span<byte> mvid = stackalloc byte[16];
+            typeof(ProjectReferences).Assembly.ManifestModule.ModuleVersionId.TryWriteBytes(mvid);
+            return SecureCache.ContentKey("project-deps-v1",
+                System.Text.Encoding.UTF8.GetBytes(contentKey),
+                System.Text.Encoding.UTF8.GetBytes(asm.Name),
+                mvid.ToArray());
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string DependenciesDiskPath(string key) =>
+        Path.Combine(SecureCache.Root, "project-deps-cache", SafePath.SanitizeSegment(key) + ".txt");
+
+    private static bool TryReadDependenciesDiskCache(string key, Il2CppWorkspace ws, out List<AssemblyModel> result)
+    {
+        result = [];
+        var path = DependenciesDiskPath(key);
+        if (!File.Exists(path) || SecureCache.IsSymlink(path)) return false;
+        try
+        {
+            var lines = File.ReadAllLines(path);
+            if (lines.Length < 2 || lines[0] != key) return false;
+            var byName = new Dictionary<string, AssemblyModel>(StringComparer.Ordinal);
+            foreach (var a in ws.Model.Assemblies) byName.TryAdd(a.Name, a);
+            var list = new List<AssemblyModel>(lines.Length - 1);
+            foreach (var name in lines.Skip(1))
+            {
+                if (!byName.TryGetValue(name, out var dep)) return false;
+                list.Add(dep);
+            }
+            result = list;
+            return true;
+        }
+        catch
+        {
+            result = [];
+            return false;
+        }
+    }
+
+    private static void TryWriteDependenciesDiskCache(string key, List<AssemblyModel> result)
+    {
+        var path = DependenciesDiskPath(key);
+        var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            SecureCache.CreatePrivateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllLines(tmp, new[] { key }.Concat(result.Select(a => a.Name)));
+            SecureCache.RestrictFile(tmp);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* best-effort temp cleanup */ }
+        }
     }
 
     private static List<AssemblyModel> DependenciesOfUncached(Il2CppWorkspace ws, AssemblyModel asm)
@@ -677,6 +757,15 @@ public static class ProjectReferences
 
     private static void WriteAtomic(string target, string referencesDir, byte[] content)
     {
+        // Warm re-export into the same directory: identical reference bytes
+        // are already in place, so skip the rewrite entirely.
+        try
+        {
+            if (File.Exists(target) && new FileInfo(target).Length == content.Length
+                && File.ReadAllBytes(target).AsSpan().SequenceEqual(content))
+                return;
+        }
+        catch (IOException) { /* fall through to the atomic write */ }
         Directory.CreateDirectory(referencesDir);
         var tmp = Path.Combine(referencesDir, $"{Path.GetFileName(target)}.{Guid.NewGuid():N}.tmp");
         try

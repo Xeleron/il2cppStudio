@@ -126,7 +126,9 @@ public static class ReferencePublicizer
         }
         using var ms = new MemoryStream();
         module.Write(ms);
-        return ms.ToArray();
+        var bytes = ms.ToArray();
+        DeterministicModuleId.PatchInPlace(bytes);
+        return bytes;
     }
 
     /// <summary>

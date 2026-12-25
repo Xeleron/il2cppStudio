@@ -45,6 +45,9 @@ public static class GenericSpecCopyMatcher
         var candidatePrints = new ConcurrentDictionary<ulong, (string Print, string Loose, string Bag, string[] Norm, int NormTokens, int Count, List<Instruction> Ins, ulong Start, ulong End)>();
         Parallel.ForEach(unmatched, va =>
         {
+            // Bounds past the cap truncate and decline without decoding.
+            var (cbStart, cbEnd) = sym.Map.GetFunctionBounds(va, 0x2000);
+            if (cbEnd - cbStart > 0x2000) return;
             var fn = disasm.Disassemble(va, 0x2000);
             var count = fn.Instructions.Count(i => i.Mnemonic != Mnemonic.Int3);
             if (fn.Truncated || count < 3) return;
@@ -92,6 +95,8 @@ public static class GenericSpecCopyMatcher
         Parallel.ForEach(sym.Map.Symbols.Values, s =>
         {
             if (candidatePrints.ContainsKey(s.Va)) return;
+            var (obStart, obEnd) = sym.Map.GetFunctionBounds(s.Va, 0x2000);
+            if (obEnd - obStart > 0x2000) return;
             var fn = disasm.Disassemble(s.Va, 0x2000);
             var count = fn.Instructions.Count(i => i.Mnemonic != Mnemonic.Int3);
             if (fn.Truncated || (!counts.Contains(count) && !nearCounts.Contains(count))) return;

@@ -55,6 +55,59 @@ public static class FunctionFingerprint
         return sb.ToString();
     }
 
+    /// <summary>
+    /// FNV-1a hash over exactly the token stream <see cref="Compute"/> prints.
+    /// Equal fingerprints hash equal, so callers can skip the string build for
+    /// bodies whose hash matches no candidate and only verify hash hits with
+    /// the full fingerprint — the exact-match standard is unchanged.
+    /// </summary>
+    public static ulong ComputeHash(IReadOnlyList<Instruction> ins, ulong start, ulong end)
+    {
+        var hash = 14695981039346656037UL;
+        void Mix(ulong value)
+        {
+            for (var i = 0; i < 8; i++)
+            {
+                hash ^= (byte)(value >> (i * 8));
+                hash *= 1099511628211UL;
+            }
+        }
+        foreach (var i in ins)
+        {
+            if (i.Mnemonic == Mnemonic.Int3) continue;
+            Mix((ulong)(uint)i.Code);
+            for (var op = 0; op < i.OpCount; op++)
+            {
+                switch (i.GetOpKind(op))
+                {
+                    case OpKind.Register:
+                        Mix(1); Mix((ulong)(uint)i.GetOpRegister(op)); break;
+                    case OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64:
+                        var t = i.NearBranchTarget;
+                        Mix(2); Mix(t >= start && t < end ? t - start : t); Mix(t >= start && t < end ? 1UL : 0UL);
+                        break;
+                    case OpKind.Memory when i.IsIPRelativeMemoryOperand:
+                        Mix(3); Mix(IsGuardFlagShape(i) ? ulong.MaxValue : i.IPRelativeMemoryAddress); break;
+                    case OpKind.Memory when i.MemoryBase == Register.None && i.MemoryIndex == Register.None && i.MemoryDisplacement32 != 0:
+                        Mix(3); Mix(IsGuardFlagShape(i) ? ulong.MaxValue : i.MemoryDisplacement32); break;
+                    case OpKind.Memory:
+                        Mix(4);
+                        Mix((ulong)(uint)i.MemoryBase); Mix((ulong)(uint)i.MemoryIndex);
+                        Mix((ulong)i.MemoryIndexScale); Mix(i.MemoryDisplacement64);
+                        Mix((ulong)(uint)i.MemorySize); Mix((ulong)(uint)i.MemorySegment);
+                        break;
+                    case OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate64 or OpKind.Immediate8_2nd
+                        or OpKind.Immediate8to16 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32to64:
+                        Mix(5); Mix(i.GetImmediate(op)); break;
+                    default:
+                        Mix(6); Mix((ulong)(uint)i.GetOpKind(op)); Mix((ulong)(uint)i.MemorySegment); break;
+                }
+            }
+            Mix(ulong.MaxValue - 1);
+        }
+        return hash;
+    }
+
     /// <summary>Whether a byte-sized absolute memory operand can only be an initialization guard flag:
     /// it is read (load/test/compare) or written with the constant 0 or 1. Any other access (register store,
     /// read-modify-write, wider operand) names a real field and must match exactly.</summary>

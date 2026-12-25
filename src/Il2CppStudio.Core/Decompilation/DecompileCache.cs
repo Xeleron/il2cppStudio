@@ -15,7 +15,7 @@ internal readonly record struct CachedDecompiledType(int TypeIndex, string FileN
 internal static class DecompileCache
 {
     private const uint Magic = 0x43444C49; // "ILDC"
-    private const int FormatVersion = 2;
+    private const int FormatVersion = 3;
     private const long MaxDecompressedBytes = 1L << 30; // 1 GiB decompression cap
 
     public static bool IsDisabled => Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE") == "1";
@@ -75,9 +75,17 @@ internal static class DecompileCache
         hasher.AppendData(bytes);
     }
 
-    public static bool TryRead(string cacheKey, out List<CachedDecompiledType> entries, string? cacheDir = null)
+    public static bool TryRead(string cacheKey, out List<CachedDecompiledType> entries, string? cacheDir = null) =>
+        TryRead(cacheKey, out entries, out _, cacheDir);
+
+    public static bool TryRead(
+        string cacheKey,
+        out List<CachedDecompiledType> entries,
+        out List<DecompilationErrorLog.Entry> errorEntries,
+        string? cacheDir = null)
     {
         entries = [];
+        errorEntries = [];
         if (IsDisabled || string.IsNullOrEmpty(cacheKey)) return false;
 
         var path = Path.Combine(cacheDir ?? CacheDirectory, SafePath.SanitizeSegment(cacheKey) + ".dcache");
@@ -106,16 +114,32 @@ internal static class DecompileCache
                 var il = br.ReadString();
                 entries.Add(new CachedDecompiledType(typeIndex, fileName, cs, il));
             }
+            // Error-log entries the decompilation produced, replayed on a hit
+            // so the exported error log is identical cold and warm.
+            var errorCount = br.ReadInt32();
+            if (errorCount < 0 || errorCount > 1_000_000) return false;
+            errorEntries = new List<DecompilationErrorLog.Entry>(errorCount);
+            for (var i = 0; i < errorCount; i++)
+            {
+                var kind = br.ReadString();
+                var member = br.ReadString();
+                var rva = br.ReadBoolean() ? br.ReadString() : null;
+                var message = br.ReadString();
+                var action = br.ReadBoolean() ? br.ReadString() : null;
+                errorEntries.Add(new DecompilationErrorLog.Entry(default, kind, member, rva, message, action));
+            }
             return true;
         }
         catch
         {
             entries = [];
+            errorEntries = [];
             return false;
         }
     }
 
-    public static void Write(string cacheKey, IReadOnlyList<CachedDecompiledType> entries, string? cacheDir = null)
+    public static void Write(string cacheKey, IReadOnlyList<CachedDecompiledType> entries, string? cacheDir = null,
+        IReadOnlyList<DecompilationErrorLog.Entry>? errorEntries = null)
     {
         if (IsDisabled || string.IsNullOrEmpty(cacheKey)) return;
 
@@ -144,6 +168,18 @@ internal static class DecompileCache
                     bw.Write(e.CSharpText);
                     bw.Write(e.IlText);
                 }
+                bw.Write(errorEntries?.Count ?? 0);
+                if (errorEntries is not null)
+                    foreach (var e in errorEntries)
+                    {
+                        bw.Write(e.Kind);
+                        bw.Write(e.Member);
+                        bw.Write(e.Rva is not null);
+                        if (e.Rva is not null) bw.Write(e.Rva);
+                        bw.Write(e.Message);
+                        bw.Write(e.Action is not null);
+                        if (e.Action is not null) bw.Write(e.Action);
+                    }
             }
             SecureCache.RestrictFile(tmp);
             File.Move(tmp, path, overwrite: true);

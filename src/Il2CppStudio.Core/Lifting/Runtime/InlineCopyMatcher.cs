@@ -27,7 +27,7 @@ public static class InlineCopyMatcher
         // Fingerprint the candidates first; only metadata bodies with a matching instruction count are fingerprinted.
         // A body whose bounds exceed the disassembly cap is truncated and rejected below either way, so
         // bounds alone decide that case without decoding a single instruction.
-        var candidatePrints = new ConcurrentDictionary<ulong, (string Print, int Count, int BodyBytes)>();
+        var candidatePrints = new ConcurrentDictionary<ulong, (string Print, int Count, int BodyBytes, ulong Hash)>();
         Parallel.ForEach(wanted, va =>
         {
             if (!BoundsMayMatch(BoundsLength(sym, va), minBodyBytes: 0)) return;
@@ -35,10 +35,19 @@ public static class InlineCopyMatcher
             var bodyCount = CountBodyInstructions(fn.Instructions);
             if (fn.Truncated || bodyCount < 3) return;
             var bodyBytes = fn.Instructions.Where(i => i.Mnemonic != Mnemonic.Int3).Sum(i => i.Length);
-            candidatePrints[va] = (FunctionFingerprint.Compute(fn.Instructions, fn.StartVa, fn.EndVa), bodyCount, bodyBytes);
+            candidatePrints[va] = (FunctionFingerprint.Compute(fn.Instructions, fn.StartVa, fn.EndVa), bodyCount, bodyBytes,
+                FunctionFingerprint.ComputeHash(fn.Instructions, fn.StartVa, fn.EndVa));
         });
         var byPrint = candidatePrints.GroupBy(c => c.Value.Print).ToDictionary(g => g.Key, g => g.Select(x => x.Key).ToList());
-        var counts = candidatePrints.Values.Select(v => v.Count).ToHashSet();
+        // Exact prefilters for the originals sweep: equal fingerprints imply
+        // equal (instruction count, body bytes) and equal fingerprint hash, so
+        // bodies failing either cannot match and skip the string build; hash
+        // hits are still verified with the full fingerprint below.
+        var shapes = candidatePrints.Values.Select(v => (v.Count, v.BodyBytes)).ToHashSet();
+        var candidateHashes = new HashSet<ulong>();
+        foreach (var (_, print) in candidatePrints)
+            candidateHashes.Add(print.Hash);
+        var candidateMs = sw.ElapsedMilliseconds;
         // Equal fingerprints mean equal instruction forms, hence equal body byte lengths; an
         // original shorter than every candidate body cannot match, whatever its padding.
         var minBodyBytes = candidatePrints.Count == 0 ? int.MaxValue : candidatePrints.Values.Min(v => v.BodyBytes);
@@ -50,7 +59,10 @@ public static class InlineCopyMatcher
             if (!BoundsMayMatch(BoundsLength(sym, s.Va), minBodyBytes)) return;
             var fn = disasm.Disassemble(s.Va, MaxBodyBytes);
             var bodyCount = CountBodyInstructions(fn.Instructions);
-            if (fn.Truncated || !counts.Contains(bodyCount)) return;
+            if (fn.Truncated) return;
+            var bodyBytes = fn.Instructions.Where(i => i.Mnemonic != Mnemonic.Int3).Sum(i => i.Length);
+            if (!shapes.Contains((bodyCount, bodyBytes))) return;
+            if (!candidateHashes.Contains(FunctionFingerprint.ComputeHash(fn.Instructions, fn.StartVa, fn.EndVa))) return;
             var print = FunctionFingerprint.Compute(fn.Instructions, fn.StartVa, fn.EndVa);
             if (byPrint.TryGetValue(print, out var copies))
                 foreach (var c in copies) matches.Add(new InlineCopyMatch(c, s, bodyCount));
@@ -59,6 +71,8 @@ public static class InlineCopyMatcher
         // One original per copy, and only when the fingerprint identifies a single method. Identical-code
         // folding can give several distinct originals with the same fingerprint; picking any of them (by name
         // length or list order) would attribute the copy to a method it may not be.
+        var originalsMs = sw.ElapsedMilliseconds - candidateMs;
+        long calleeMs = 0, thunkMs = 0, wrapperMs = 0, genericMs = 0;
         var result = matches.GroupBy(m => m.Va)
             .Select(g => ChooseOriginal(g))
             .OfType<InlineCopyMatch>()
@@ -68,14 +82,19 @@ public static class InlineCopyMatcher
         {
             var matchedVas = result.Select(m => m.Va).ToHashSet();
             var unmatched = wanted.Where(va => !matchedVas.Contains(va)).ToList();
+            var tPhase = sw.ElapsedMilliseconds;
             result.AddRange(InlinedCalleeMatcher.Match(sym, disasm, map, unmatched));
+            calleeMs = sw.ElapsedMilliseconds - tPhase; tPhase = sw.ElapsedMilliseconds;
             var stillUnmatched = unmatched.Except(result.Select(m => m.Va)).ToList();
             result.AddRange(AdjustorThunkMatcher.Match(sym, disasm, stillUnmatched));
+            thunkMs = sw.ElapsedMilliseconds - tPhase; tPhase = sw.ElapsedMilliseconds;
             stillUnmatched = stillUnmatched.Except(result.Select(m => m.Va)).ToList();
             result.AddRange(MatchForwardingWrappers(sym, disasm, stillUnmatched));
+            wrapperMs = sw.ElapsedMilliseconds - tPhase; tPhase = sw.ElapsedMilliseconds;
             stillUnmatched = stillUnmatched.Except(result.Select(m => m.Va)).ToList();
             result.AddRange(GenericSpecCopyMatcher.Match(sym, disasm, map, stillUnmatched,
                 extraCallers: result.Select(m => m.Va).ToList()));
+            genericMs = sw.ElapsedMilliseconds - tPhase;
         }
         result.Sort((a, b) => a.Va.CompareTo(b.Va));
         var imageBase = sym.Registration.Reader.ImageBase;
@@ -84,7 +103,8 @@ public static class InlineCopyMatcher
                 $"sub_{m.Va - imageBase:X} is an out-of-line copy of {m.Original.DisplayName} ({m.Instructions} instructions, exact fingerprint match)",
                 new() { Rva = m.Va - imageBase });
         sink.Info(DiagnosticCategory.Registration, DiagnosticCodes.InlineCopyMatched,
-            $"Matched {result.Count} of {wanted.Count} non-metadata call targets to managed method bodies in {sw.Elapsed.TotalSeconds:F1}s.");
+            $"Matched {result.Count} of {wanted.Count} non-metadata call targets to managed method bodies in {sw.Elapsed.TotalSeconds:F1}s " +
+            $"(candidates {candidateMs}ms, originals {originalsMs}ms, callee {calleeMs}ms, thunk {thunkMs}ms, wrapper {wrapperMs}ms, generic {genericMs}ms).");
         return result;
     }
 

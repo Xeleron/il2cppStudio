@@ -322,16 +322,20 @@ public sealed class DecompilerService : IDisposable
             if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.Apply")) Transforms.CallBindingRepair.Apply(tree);
             // CompileFixups mints new member/type references (casts, enum sugar, restored receivers); the
             // qualification passes below and the late AmbiguousTypeQualification call in Finish qualify them.
+            var tFixPass = ExportProfiler.Start();
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.Apply")) Transforms.CompileFixups.Apply(tree, in flags,
                 ReferenceDirectory is null ? null : IsVisibleInReference, compilation, _model);
+            ExportProfiler.RecordFixCompileFixups(tFixPass);
             // A `value:` label can only come from a property setter the lifter resolved the call through (CS1739).
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.DropUnmatchedArgumentLabels")) Transforms.CompileFixups.DropUnmatchedArgumentLabels(tree);
             if (Transforms.PassSwitch.IsEnabled("SharedGenericRecovery.Apply")) Transforms.SharedGenericRecovery.Apply(tree, compilation);
             if (Transforms.PassSwitch.IsEnabled("LocalTypeNarrowing.Apply")) Transforms.LocalTypeNarrowing.Apply(tree);
             if (Transforms.PassSwitch.IsEnabled("NestedTypeQualification.Apply")) Transforms.NestedTypeQualification.Apply(tree);
             if (Transforms.PassSwitch.IsEnabled("KeywordNestedTypeQualification.Apply")) Transforms.KeywordNestedTypeQualification.Apply(tree);
+            tFixPass = ExportProfiler.Start();
             if (Transforms.PassSwitch.IsEnabled("AmbiguousTypeQualification.Apply"))
                 Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value, _allReferenceNestedTypeNames.Value);
+            ExportProfiler.RecordFixQualification(tFixPass);
             if (Transforms.PassSwitch.IsEnabled("StructLambdaThisCopier.Apply")) Transforms.StructLambdaThisCopier.Apply(tree);
             if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.CleanNullComparisonCasts")) Transforms.NullGuardCleaner.CleanNullComparisonCasts(tree);
             ExportProfiler.RecordHygFixups(tSub);
@@ -909,7 +913,7 @@ public sealed class DecompilerService : IDisposable
                 ? DecompileCache.ComputeKey(fingerprint!, req.ImageName, effectiveIl, SubstituteBcl, showTokens, bclDir, RelaxInlinedAccess)
                 : null;
             cacheKeys[reqIdx] = key;
-            if (key is null || !DecompileCache.TryRead(key, out var cached) || cached.Count != req.TopLevelTypes.Count)
+            if (key is null || !DecompileCache.TryRead(key, out var cached, out var cachedErrors) || cached.Count != req.TopLevelTypes.Count)
                 return;
 
             var byIndex = new Dictionary<int, TypeModel>(req.TopLevelTypes.Count);
@@ -925,6 +929,8 @@ public sealed class DecompilerService : IDisposable
             }
 
             hitFlags[reqIdx] = true;
+            foreach (var e in cachedErrors)
+                ErrorLog.Add(req.ImageName, e.Kind, e.Member, e.Rva, e.Message, e.Action);
             for (var j = 0; j < cached.Count; j++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -1025,10 +1031,11 @@ public sealed class DecompilerService : IDisposable
                 ClearInlinedTemplateCacheForImage(req.ImageIndex);
                 if (cacheBuf is not null)
                 {
+                    var errorSnapshot = ErrorLog.EntriesFor(req.ImageName);
                     cacheWriteTasks.Add(Task.Run(() =>
                     {
                         cacheWriteGate.Wait();
-                        try { DecompileCache.Write(key!, cacheBuf); }
+                        try { DecompileCache.Write(key!, cacheBuf, errorEntries: errorSnapshot); }
                         finally { cacheWriteGate.Release(); }
                     }, CancellationToken.None));
                 }
@@ -1077,10 +1084,11 @@ public sealed class DecompilerService : IDisposable
 
                     if (cacheBuf is not null)
                     {
+                        var errorSnapshot = ErrorLog.EntriesFor(req.ImageName);
                         cacheWriteTasks.Add(Task.Run(() =>
                         {
                             cacheWriteGate.Wait();
-                            try { DecompileCache.Write(key!, cacheBuf); }
+                            try { DecompileCache.Write(key!, cacheBuf, errorEntries: errorSnapshot); }
                             finally { cacheWriteGate.Release(); }
                         }, CancellationToken.None));
                     }
@@ -1151,9 +1159,14 @@ public sealed class DecompilerService : IDisposable
                 if (Transforms.PassSwitch.IsEnabled("LocalDeclarationCleaner.PruneUnreachable"))
                     Transforms.LocalDeclarationCleaner.PruneUnreachable(clone);
                 var tExt = ExportProfiler.Start();
+                // Collect declarations once: per-target extraction from the
+                // tree rescans every declaration for each target.
+                var cloneDecls = Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.TypeDeclaration>(clone);
                 foreach (var t in targets)
-                    pre[t.FullName] = Transforms.TemplateExtractor.ExtractFromType(clone, t.FullName);
+                    pre[t.FullName] = Transforms.TemplateExtractor.ExtractFromTypes(cloneDecls, t.FullName);
                 ExportProfiler.RecordTemplateExtract(tExt);
+                if (pre.Values.All(static list => list.Count == 0))
+                    ExportProfiler.CountTemplatePrewarmEmpty();
                 if (Transforms.PassSwitch.IsEnabled("InlinedCallReconstructor.Apply"))
                 {
                     var tLocal = ExportProfiler.Start();
@@ -1162,9 +1175,10 @@ public sealed class DecompilerService : IDisposable
                 }
             }
             var tPost = ExportProfiler.Start();
+            var postDecls = Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.TypeDeclaration>(clone);
             foreach (var t in targets)
             {
-                var post = Transforms.TemplateExtractor.ExtractFromType(clone, t.FullName);
+                var post = Transforms.TemplateExtractor.ExtractFromTypes(postDecls, t.FullName);
                 var extracted = pre.TryGetValue(t.FullName, out var preList) && preList.Count > 0
                     ? Transforms.TemplateExtractor.MergeTemplates(post, preList)
                     : post;

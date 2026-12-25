@@ -52,11 +52,17 @@ public sealed class DecompilationErrorLog
     public static string Format(string assembly, IReadOnlyList<Entry> entries)
     {
         var sb = new StringBuilder();
-        sb.AppendLine($"Il2CppStudio error log for {assembly} - {entries.Count} entries, generated {DateTimeOffset.Now:u}");
-        foreach (var g in entries.GroupBy(e => e.Kind).OrderBy(g => g.Key))
+        // No generation timestamp and a fully content-defined entry order: the
+        // exported log is byte-identical across runs and thread counts.
+        sb.AppendLine($"Il2CppStudio error log for {assembly} - {entries.Count} entries");
+        foreach (var g in entries.GroupBy(e => e.Kind).OrderBy(g => g.Key, StringComparer.Ordinal))
             sb.AppendLine($"  {g.Key}: {g.Count()}");
         sb.AppendLine(new string('=', 100));
-        foreach (var e in entries.OrderBy(e => e.Member, StringComparer.Ordinal).ThenBy(e => e.Time))
+        foreach (var e in entries.OrderBy(e => e.Member, StringComparer.Ordinal)
+                     .ThenBy(e => e.Kind, StringComparer.Ordinal)
+                     .ThenBy(e => e.Rva, StringComparer.Ordinal)
+                     .ThenBy(e => e.Message, StringComparer.Ordinal)
+                     .ThenBy(e => e.Action, StringComparer.Ordinal))
         {
             sb.AppendLine($"[{e.Kind}] {e.Member}{(e.Rva is null ? "" : $"  (RVA {e.Rva})")}");
             foreach (var line in e.Message.Split('\n')) sb.AppendLine("    " + line.TrimEnd('\r'));

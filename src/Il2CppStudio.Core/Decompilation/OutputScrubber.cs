@@ -72,36 +72,56 @@ public static partial class OutputScrubber
         code = SuppressObsoleteErrorUses(code);
         if (!code.Contains("IL_", StringComparison.Ordinal) && !code.Contains("/*", StringComparison.Ordinal))
             return code;
+        // Span line walk with substring prefilters: the regexes only run on
+        // lines that can match them, and untouched lines are appended without
+        // allocating a string per line. Output is identical to the naive walk.
         var sb = new StringBuilder(code.Length);
         string member = "<type>";
         string? rva = null;
         var awaitingDeclaration = false;
-        foreach (var raw in code.Split('\n'))
+        var rest = code.AsSpan();
+        while (true)
         {
+            var newline = rest.IndexOf('\n');
+            var raw = newline < 0 ? rest : rest[..newline];
             var line = raw.TrimEnd('\r');
-            if (TokenLine().Match(line) is { Success: true } tm)
+            if (line.Contains("// Token:", StringComparison.Ordinal)
+                && TokenLine().Match(line.ToString()) is { Success: true } tm)
             {
                 rva = tm.Groups["rva"].Success ? tm.Groups["rva"].Value : null;
                 awaitingDeclaration = true;
             }
-            else if (awaitingDeclaration && line.Trim().Length > 0 && !line.TrimStart().StartsWith("//") && !line.TrimStart().StartsWith('['))
+            else if (awaitingDeclaration)
             {
-                member = line.Trim();
-                awaitingDeclaration = false;
+                var trimmed = line.Trim();
+                if (trimmed.Length > 0 && !trimmed.StartsWith("//") && !trimmed.StartsWith("["))
+                {
+                    member = trimmed.ToString();
+                    awaitingDeclaration = false;
+                }
             }
 
-            if (IlWarningLine().IsMatch(line))
+            if (line.Contains("IL_", StringComparison.Ordinal) && IlWarningLine().IsMatch(line.ToString()))
             {
-                log?.Add(assembly, "DecompilerWarning", member, rva, line.Trim().TrimStart('/').Trim(),
+                log?.Add(assembly, "DecompilerWarning", member, rva,
+                    line.Trim().TrimStart('/').Trim().ToString(),
                     "Removed from C# output; the decompiler inserted an implicit conversion to continue.");
-                continue;
             }
-            var cleaned = InlineError().Replace(line, m =>
+            else if (line.Contains("/*", StringComparison.Ordinal))
             {
-                log?.Add(assembly, "DecompilerError", member, rva, m.Value, "Comment removed from C# output.");
-                return "";
-            });
-            sb.Append(cleaned).Append('\n');
+                var cleaned = InlineError().Replace(line.ToString(), m =>
+                {
+                    log?.Add(assembly, "DecompilerError", member, rva, m.Value, "Comment removed from C# output.");
+                    return "";
+                });
+                sb.Append(cleaned).Append('\n');
+            }
+            else
+            {
+                sb.Append(line).Append('\n');
+            }
+            if (newline < 0) break;
+            rest = rest[(newline + 1)..];
         }
         return sb.ToString();
     }
