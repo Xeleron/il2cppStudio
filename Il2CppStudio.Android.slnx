@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Il2CppStudio.Core/Il2CppStudio.Core.csproj" />
+    <Project Path="src/Il2CppStudio.Ui/Il2CppStudio.Ui.csproj" />
+    <Project Path="src/Il2CppStudio.Android/Il2CppStudio.Android.csproj" />
+  </Folder>
+  <Folder Name="/src/vendor/">
+    <Project Path="src/vendor/WasmDisassembler/WasmDisassembler.csproj" />
+  </Folder>
+</Solution>

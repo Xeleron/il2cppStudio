@@ -591,49 +591,82 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Status = $"Saved metadata XOR key ({trimmed}).";
     }
 
-    [RelayCommand]
-    private async Task ExportAll()
+    private async Task RunDirectoryExportAsync(string title, string zipBaseName, Func<string, Task<string?>> exportToDir)
     {
         if (_ws is null || Ui is null) return;
-        var dir = await Ui.PickFolderAsync("Export all to…");
-        if (dir is null) return;
-        ExportSummary? summary = null;
-        await RunBusy("Exporting…", () => summary = ExportService.ExportAll(_ws, dir, includeIl: true,
-            progress: new Progress<string>(m => Ui.Post(() => Status = m)), includeScripts: IncludeAnnotationScripts), activity: "Exporting");
-        if (summary is not null)
+        if (!OperatingSystem.IsAndroid())
         {
-            Status = $"Exported {summary.Assemblies.Count} assemblies to {dir} in {summary.Elapsed.TotalSeconds:F1}s.";
-            ShowArtifacts(summary.Artifacts);
+            var dir = await Ui.PickFolderAsync(title);
+            if (dir is null) return;
+            var desktopStatus = await exportToDir(dir);
+            if (desktopStatus is not null) Status = desktopStatus;
+            return;
+        }
+
+        var stageDir = Path.Combine(Path.GetTempPath(), "Il2CppStudio", "export", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stageDir);
+        try
+        {
+            var summaryStatus = await exportToDir(stageDir);
+            if (summaryStatus is null) return;
+            var zipName = $"{WorkspaceSerializer.Sanitize(zipBaseName)}.zip";
+            var saved = await Ui.SaveZipFromDirectoryAsync(title, zipName, stageDir);
+            Status = saved is not null
+                ? $"{summaryStatus} (saved archive: {saved})"
+                : "Export cancelled.";
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(stageDir)) Directory.Delete(stageDir, recursive: true);
+            }
+            catch
+            {
+                // Best-effort export staging cleanup.
+            }
         }
     }
 
     [RelayCommand]
-    private async Task ExportScripts()
+    private Task ExportAll() => RunDirectoryExportAsync("Export all to…", "Il2CppStudio-Export", async dir =>
     {
-        if (_ws is null || Ui is null) return;
-        var dir = await Ui.PickFolderAsync("Export IDA Pro & Ghidra scripts to…");
-        if (dir is null) return;
+        ExportSummary? summary = null;
+        await RunBusy("Exporting…", () => summary = ExportService.ExportAll(_ws!, dir, includeIl: true,
+            progress: new Progress<string>(m => Ui?.Post(() => Status = m)), includeScripts: IncludeAnnotationScripts), activity: "Exporting");
+        if (summary is null) return null;
+        ShowArtifacts(summary.Artifacts);
+        return $"Exported {summary.Assemblies.Count} assemblies to {dir} in {summary.Elapsed.TotalSeconds:F1}s.";
+    });
+
+    [RelayCommand]
+    private Task ExportScripts() => RunDirectoryExportAsync("Export IDA Pro & Ghidra scripts to…", "Il2CppStudio-Scripts", async dir =>
+    {
         ScriptExportSummary? summary = null;
-        await RunBusy("Generating annotation scripts…", () => summary = AnnotationScriptExporter.Export(_ws, dir), activity: "Exporting");
-        if (summary is not null)
-            Status = $"Exported scripts, il2cpp.h ({summary.StructCount:N0} structs) & JSON sidecars ({summary.MethodCount:N0} methods, {summary.StringLiteralCount:N0} strings) to {dir}.";
-    }
+        await RunBusy("Generating annotation scripts…", () => summary = AnnotationScriptExporter.Export(_ws!, dir), activity: "Exporting");
+        return summary is null
+            ? null
+            : $"Exported scripts, il2cpp.h ({summary.StructCount:N0} structs) & JSON sidecars ({summary.MethodCount:N0} methods, {summary.StringLiteralCount:N0} strings) to {dir}.";
+    });
 
     /// <summary>Sidebar right-click on an assembly: export just that project (optionally with its reference closure).</summary>
-    public async Task ExportAssemblyAsync(TreeNodeViewModel node, bool withReferences)
+    public Task ExportAssemblyAsync(TreeNodeViewModel node, bool withReferences)
     {
-        if (_ws is null || Ui is null || node.Assembly is not { } asm) return;
-        var dir = await Ui.PickFolderAsync($"Export {asm.Name}{(withReferences ? " + references" : "")} to…");
-        if (dir is null) return;
-        var set = withReferences ? AssemblyClosure.Of(_ws.Model, asm) : [asm];
-        ExportSummary? summary = null;
-        await RunBusy($"Exporting {asm.Name}…", () => summary = ExportService.ExportAll(_ws, dir, includeIl: true,
-            AssemblyClosure.Filter(set), new Progress<string>(m => Ui.Post(() => Status = m)), includeScripts: IncludeAnnotationScripts), activity: "Exporting");
-        if (summary is not null)
-        {
-            Status = $"Exported {summary.Assemblies.Count} assemblies ({string.Join(", ", set.Select(a => a.Name).Take(6))}{(set.Count > 6 ? ", …" : "")}) to {dir} in {summary.Elapsed.TotalSeconds:F1}s.";
-            ShowArtifacts(summary.Artifacts);
-        }
+        if (_ws is null || Ui is null || node.Assembly is not { } asm) return Task.CompletedTask;
+        var suffix = withReferences ? "-with-refs" : "";
+        return RunDirectoryExportAsync(
+            $"Export {asm.Name}{(withReferences ? " + references" : "")} to…",
+            $"{asm.Name}{suffix}",
+            async dir =>
+            {
+                var set = withReferences ? AssemblyClosure.Of(_ws!.Model, asm) : [asm];
+                ExportSummary? summary = null;
+                await RunBusy($"Exporting {asm.Name}…", () => summary = ExportService.ExportAll(_ws!, dir, includeIl: true,
+                    AssemblyClosure.Filter(set), new Progress<string>(m => Ui?.Post(() => Status = m)), includeScripts: IncludeAnnotationScripts), activity: "Exporting");
+                if (summary is null) return null;
+                ShowArtifacts(summary.Artifacts);
+                return $"Exported {summary.Assemblies.Count} assemblies ({string.Join(", ", set.Select(a => a.Name).Take(6))}{(set.Count > 6 ? ", …" : "")}) to {dir} in {summary.Elapsed.TotalSeconds:F1}s.";
+            });
     }
 
     // ------------------------------------------------------------------ Tools menu
@@ -646,15 +679,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private async Task ExportResources()
+    private Task ExportResources() => RunDirectoryExportAsync("Export resources to…", "Il2CppStudio-Resources", async dir =>
     {
-        if (_ws is null || Ui is null) return;
-        var dir = await Ui.PickFolderAsync("Export resources to…");
-        if (dir is null) return;
         SerializationSummary? s = null;
-        await RunBusy("Exporting resources…", () => s = _ws.ExportArtifacts(dir));
-        if (s is not null) { ShowArtifacts(s); Status = $"{s.Resources} resources, {s.StringLiterals:N0} string literals exported to {dir}."; }
-    }
+        await RunBusy("Exporting resources…", () => s = _ws!.ExportArtifacts(dir));
+        if (s is null) return null;
+        ShowArtifacts(s);
+        return $"{s.Resources} resources, {s.StringLiterals:N0} string literals exported to {dir}.";
+    });
 
     private void ShowArtifacts(SerializationSummary s)
     {
@@ -1398,6 +1430,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _runtimeLog.Dispose();
         _ws?.Dispose();
         _ws = null;
+        Ui?.CleanupStagedFiles();
         _logger.Dispose();
     }
 }

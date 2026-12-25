@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.IO.Compression;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
@@ -31,6 +33,7 @@ public sealed partial class MainView : UserControl, IUiServices
     private TextMate.Installation? _csTextMate;
     private bool _managedHighlightingFallbackActive;
     private readonly List<(DiagnosticSeverity Severity, string Message, Exception? Ex)> _pendingDiagnostics = [];
+    private static readonly ConcurrentBag<string> _stagedDirs = [];
 
     public MainView()
     {
@@ -457,11 +460,28 @@ public sealed partial class MainView : UserControl, IUiServices
         var cleanName = string.Concat(rawName.Select(ch => Path.GetInvalidFileNameChars().Contains(ch) ? '_' : ch));
         var dir = Path.Combine(Path.GetTempPath(), "Il2CppStudio", "picked", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
+        _stagedDirs.Add(dir);
         var dest = Path.Combine(dir, cleanName);
         await using var src = await file.OpenReadAsync();
         await using var dst = File.Create(dest);
         await src.CopyToAsync(dst);
         return dest;
+    }
+
+    public void CleanupStagedFiles()
+    {
+        while (_stagedDirs.TryTake(out var dir))
+        {
+            try
+            {
+                if (Directory.Exists(dir))
+                    Directory.Delete(dir, recursive: true);
+            }
+            catch
+            {
+                // Best-effort cache cleanup on exit/dispose.
+            }
+        }
     }
 
     public async Task<string?> PromptTextAsync(string title, string message, string watermark, bool maskInput = false)
@@ -533,6 +553,48 @@ public sealed partial class MainView : UserControl, IUiServices
         await writer.WriteAsync(content);
         await writer.FlushAsync();
         return file.Name;
+    }
+
+    public async Task<string?> SaveZipFromDirectoryAsync(string title, string suggestedName, string sourceDirectory)
+    {
+        if (HostTopLevel?.StorageProvider is not { } sp) return null;
+        var file = await sp.SaveFilePickerAsync(new FilePickerSaveOptions
+        {
+            Title = title,
+            SuggestedFileName = suggestedName,
+            DefaultExtension = "zip",
+            FileTypeChoices = [new FilePickerFileType("ZIP Archive") { Patterns = ["*.zip"] }],
+        });
+        if (file is null) return null;
+
+        var tempZip = Path.Combine(Path.GetTempPath(), "Il2CppStudio", "export", $"{Guid.NewGuid():N}.zip");
+        Directory.CreateDirectory(Path.GetDirectoryName(tempZip)!);
+        try
+        {
+            await Task.Run(() => ZipFile.CreateFromDirectory(sourceDirectory, tempZip, CompressionLevel.Optimal, includeBaseDirectory: false));
+            if (file.TryGetLocalPath() is { } localPath)
+            {
+                File.Copy(tempZip, localPath, overwrite: true);
+                return localPath;
+            }
+
+            await using var src = File.OpenRead(tempZip);
+            await using var dst = await file.OpenWriteAsync();
+            await src.CopyToAsync(dst);
+            await dst.FlushAsync();
+            return file.Name;
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempZip)) File.Delete(tempZip);
+            }
+            catch
+            {
+                // Best-effort temp archive cleanup.
+            }
+        }
     }
 
     public async Task SetClipboardAsync(string text)

@@ -441,6 +441,21 @@ public sealed class DiagnosticsAndStabilityTests
         }
     }
 
+    [Fact]
+    public async Task UiServices_DefaultAndroidBridgeMethods_AreNoOps_AndDesktopSolutionExcludesAndroid()
+    {
+        IUiServices ui = new HeadlessUiServices();
+        Assert.Null(await ui.SaveZipFromDirectoryAsync("Export", "out.zip", Path.GetTempPath()));
+        ui.CleanupStagedFiles();
+
+        var root = TemplateBuildFixture.RepositoryRoot;
+        if (root is null) return;
+        var desktopSlnx = File.ReadAllText(Path.Combine(root, "Il2CppStudio.slnx"));
+        var androidSlnx = File.ReadAllText(Path.Combine(root, "Il2CppStudio.Android.slnx"));
+        Assert.DoesNotContain("Il2CppStudio.Android.csproj", desktopSlnx, StringComparison.Ordinal);
+        Assert.Contains("Il2CppStudio.Android.csproj", androidSlnx, StringComparison.Ordinal);
+    }
+
     private sealed class TrackingCompanionUiServices : IUiServices
     {
         public int BinaryPrompts { get; private set; }

@@ -52,7 +52,7 @@
 
   <Target Name="CopyReleaseApkToDist"
           AfterTargets="Build"
-          Condition="'$(Configuration)' == 'Release' and '$(BuildingInsideVisualStudio)' != 'true' and Exists('$(ApkFileSigned)')">
+          Condition="'$(Configuration)' == 'Release' and '$(BuildingInsideVisualStudio)' != 'true' and '$(CI)' != 'true' and Exists('$(ApkFileSigned)')">
     <PropertyGroup>
       <_DistAndroidDir>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..\dist\android-arm64'))</_DistAndroidDir>
       <_ApkSignedDest>$([System.IO.Path]::Combine('$(_DistAndroidDir)', '$([System.IO.Path]::GetFileName('$(ApkFileSigned)'))'))</_ApkSignedDest>

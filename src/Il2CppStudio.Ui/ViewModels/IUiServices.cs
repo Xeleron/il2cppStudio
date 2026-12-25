@@ -27,6 +27,8 @@ public interface IUiServices
     Task<string?> PromptTextAsync(string title, string message, string watermark, bool maskInput = false);
     Task<string?> SaveFileAsync(string title, string suggestedName, string extension);
     Task<string?> SaveTextFileAsync(string title, string suggestedName, string extension, string content);
+    Task<string?> SaveZipFromDirectoryAsync(string title, string suggestedName, string sourceDirectory) => Task.FromResult<string?>(null);
+    void CleanupStagedFiles() { }
     Task SetClipboardAsync(string text);
     Task ShowBootConfigDialogAsync(BootConfigViewModel vm);
     void Post(Action action);
