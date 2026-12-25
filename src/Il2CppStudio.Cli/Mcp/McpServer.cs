@@ -240,6 +240,13 @@ public sealed class McpServer : IDisposable
                     ("limit", "integer", "Maximum results to return (default: 50).")),
                 "query"),
             ToolSchema("export_scripts", "Generate IDA Pro (ida_il2cpp.py), Ghidra (ghidra_il2cpp.py), il2cpp.h, script.json, and stringliteral.json.",
+                Props(
+                    ("output_dir", "string", "Destination output directory for generated scripts, header, and JSON sidecars."),
+                    ("ida", "boolean", "Generate ida_il2cpp.py (default: true)."),
+                    ("ghidra", "boolean", "Generate ghidra_il2cpp.py (default: true)."),
+                    ("header", "boolean", "Generate il2cpp.h C header (default: true)."),
+                    ("json_sidecars", "boolean", "Generate script.json and stringliteral.json sidecars (default: true).")),
+                "output_dir"),
             ToolSchema("census", "Census reconstruction residue for the loaded workspace: empty-silent headline, category/intrinsic/reason counts, ledger totals and bounded unresolved evidence. Lifts the selected assemblies first unless ensure_lifted is false.",
                 Props(
                     ("assembly", "string", "Optional assembly name or image filename filter (recommended for large workspaces)."),
@@ -257,14 +264,7 @@ public sealed class McpServer : IDisposable
                     ("content", "string", "Text content to write (max 262144 characters)."),
                     ("dry_run", "boolean", "Report hashes without writing (default: true)."),
                     ("allow_overwrite", "boolean", "Allow replacing an existing file, snapshotting it first (default: false).")),
-                "root", "relative_path", "content"),
-                Props(
-                    ("output_dir", "string", "Destination output directory for generated scripts, header, and JSON sidecars."),
-                    ("ida", "boolean", "Generate ida_il2cpp.py (default: true)."),
-                    ("ghidra", "boolean", "Generate ghidra_il2cpp.py (default: true)."),
-                    ("header", "boolean", "Generate il2cpp.h C header (default: true)."),
-                    ("json_sidecars", "boolean", "Generate script.json and stringliteral.json sidecars (default: true).")),
-                "output_dir")
+                "root", "relative_path", "content")
         ),
     };
 

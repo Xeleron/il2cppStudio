@@ -560,3 +560,136 @@ public sealed class WasmBinaryImage : IBinaryImage
                     if (!isPassiveOrDeclarative && funcIdx is { } fi) _table[(uint)offset + k] = fi;
                 }
             }
+        }
+    }
+
+    private uint? ElemFuncExpr(ref int p)
+    {
+        uint? result = null;
+        while (p < _data.Length)
+        {
+            var op = _data[p++];
+            if (op == 0x0B) return result;                                              // end
+            switch (op)
+            {
+                case 0xD2: result = Leb.U32(_data, ref p); break;                       // ref.func
+                case 0xD0: _ = Leb.S64(_data, ref p); break;                            // ref.null
+                case 0x23: _ = Leb.U32(_data, ref p); break;                            // global.get
+                case 0x41 or 0x42: _ = Leb.S64(_data, ref p); break;                   // i32/i64.const
+                case 0x43: p += 4; break;                                               // f32.const
+                case 0x44: p += 8; break;                                               // f64.const
+                case 0xFD:
+                    var sub = Leb.U32(_data, ref p);
+                    if (sub == 0x0C) p += 16;
+                    break;
+            }
+        }
+        return result;
+    }
+
+    private void ParseCode(int p)
+    {
+        var n = Leb.U32(_data, ref p);
+        for (var i = 0; i < n; i++)
+        {
+            var size = (int)Leb.U32(_data, ref p);
+            _bodies.Add((p, size));
+            p += size;
+        }
+    }
+
+    private void ParseData(int p)
+    {
+        // Active segments are copied into one linear-memory image appended after the file bytes (Data = file ++ memory),
+        // exposed as a single section: structures that straddle segment boundaries read contiguously.
+        var segments = new List<(long Offset, int FileOffset, int Size)>();
+        var n = Leb.U32(_data, ref p);
+        for (var i = 0; i < n; i++)
+        {
+            var flags = Leb.U32(_data, ref p);
+            if (flags == 2) Leb.U32(_data, ref p);                                     // memory index
+            var offset = flags == 1 ? -1 : ConstExpr(ref p);                            // 1 = passive (no address)
+            var size = Leb.U32(_data, ref p);
+            Require(p, size);
+            if (offset >= 0) segments.Add((offset, p, (int)size));
+            p += (int)size;
+        }
+        if (segments.Count == 0) return;
+        var lo = segments.Min(s => s.Offset) & ~7L;
+        var hi = segments.Max(s => s.Offset + s.Size);
+        // A sparse segment pair must not force a multi-gigabyte linear-memory allocation.
+        if (lo < 0 || hi < lo || hi - lo > IO.BoundedStream.MaxEntryBytes)
+            throw new InvalidDataException("WebAssembly data segments span an unreasonable linear-memory range.");
+        _memory = new byte[hi - lo];
+        foreach (var s in segments) Buffer.BlockCopy(_data, s.FileOffset, _memory, (int)(s.Offset - lo), s.Size);
+        _memoryBase = lo;
+        DataSegments = segments.Count;
+    }
+
+    private byte[]? _memory;
+    private long _memoryBase;
+    public int DataSegments { get; private set; }
+
+    private void FinishLayout()
+    {
+        if (_memory is null) return;
+        var combined = new byte[_data.Length + _memory.Length];
+        Buffer.BlockCopy(_data, 0, combined, 0, _data.Length);
+        Buffer.BlockCopy(_memory, 0, combined, _data.Length, _memory.Length);
+        _combined = combined;
+        _sections.Add(new BinarySection("memory", (ulong)_memoryBase, (ulong)_memory.Length, _data.Length, _memory.Length, false, true, true));
+        _memory = null;
+    }
+
+    private byte[]? _combined;
+
+    /// <summary><c>i32.const N; end</c>, <c>i64.const</c>, or immutable <c>global.get</c>; other initializers yield 0.</summary>
+    private long ConstExpr(ref int p)
+    {
+        Require(p, 1);
+        var op = _data[p++];
+        long v = op switch
+        {
+            0x41 or 0x42 => Leb.S64(_data, ref p),
+            0x23 when Leb.U32(_data, ref p) is var gi && (int)gi < _globals.Count && !_globals[(int)gi].Mutable => _globals[(int)gi].Init,
+            _ => 0,
+        };
+        while (true)
+        {
+            Require(p, 1);
+            if (_data[p++] == 0x0B) break;
+        }
+        return v;
+    }
+
+    private void SkipName(ref int p) { var len = Leb.U32(_data, ref p); Require(p, len); p += (int)len; }
+    private void Limits(ref int p) { var f = _data[p++]; Leb.U32(_data, ref p); if ((f & 1) != 0) Leb.U32(_data, ref p); }
+
+    /// <summary>
+    /// Skips a code body's local declarations: a vec of (count, valtype) groups. Returns the number of declared
+    /// locals (parameters are not included) and the offset of the first instruction.
+    /// </summary>
+    public static bool TryReadLocals(ReadOnlySpan<byte> body, out List<byte> locals, out int instructionOffset)
+    {
+        locals = [];
+        instructionOffset = 0;
+        try
+        {
+            var p = 0;
+            var groups = Leb.U32(body, ref p);
+            for (var g = 0u; g < groups; g++)
+            {
+                var count = Leb.U32(body, ref p);
+                if (count > 1_000_000) return false;
+                var type = body[p++];
+                for (var i = 0u; i < count; i++) locals.Add(type);
+            }
+            instructionOffset = p;
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+}

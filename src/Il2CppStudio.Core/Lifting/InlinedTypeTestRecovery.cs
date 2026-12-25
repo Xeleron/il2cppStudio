@@ -47,7 +47,7 @@ internal static class InlinedTypeTestRecovery
                 // Ceiling detail: a depth-byte compare is a type-test candidate
                 // even when the surrounding core shape differs.
                 if (instructions[i0] is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, MemorySize: MemorySize.UInt8,
-                        MemoryDisplacement64: TypeHierarchyDepthOffset })
+                        MemoryDisplacement64: var depthDisp } && depthDisp == typeHierarchyDepthOffset)
                     ShapeCounters.Hit("type-test-decline:core-shape");
                 continue;
             }

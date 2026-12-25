@@ -139,3 +139,111 @@ public sealed class ElfBinaryImage : IBinaryImage
                           || (long)count * entSize > _data.Length - phoff))
             throw new InvalidDataException("ELF program header table is outside the file.");
         var list = new List<RawElfSegment>();
+        for (var i = 0; i < count; i++)
+        {
+            var p = phoff + (long)i * entSize;
+            var type = BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan((int)p));
+            uint flags = Is64Bit ? BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan((int)p + 4)) : BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan((int)p + 24));
+            long off = Is64Bit ? (long)Word(p + 8) : (long)Word(p + 4);
+            ulong vaddr = Is64Bit ? Word(p + 16) : Word(p + 8);
+            ulong filesz = Is64Bit ? Word(p + 32) : Word(p + 16);
+            ulong memsz = Is64Bit ? Word(p + 40) : Word(p + 20);
+            list.Add(new RawElfSegment(type, flags, off, vaddr, filesz, memsz));
+        }
+        // Segment bounds: fail fast on segments outside the file, unless the
+        // segment is plausible as a memory-mapped dump region (its virtual
+        // span relative to the lowest load address fits inside the dump).
+        var loadSegs = list.Where(s => s.Type is 1 or 0x61000010).ToList();
+        var minLoadVaddr = loadSegs.Count > 0 ? loadSegs.Min(s => s.VAddr) : 0UL;
+        foreach (var s in list)
+        {
+            if (s.Type is not (1 or 2 or 0x61000000 or 0x61000010)) continue;
+            if (s.FileOffset >= 0 && s.FileSize <= (ulong)_data.Length
+                && s.FileOffset <= _data.Length - (long)s.FileSize) continue;
+            var mmapPlausible = s.VAddr >= minLoadVaddr
+                && s.VAddr - minLoadVaddr <= (ulong)_data.Length
+                && s.FileSize <= (ulong)_data.Length - (s.VAddr - minLoadVaddr);
+            if (!mmapPlausible)
+                throw new InvalidDataException("ELF segment extends outside the file.");
+        }
+        return list;
+    }
+
+    private bool DetectMemoryMappedElf(List<RawElfSegment> rawSegs, ulong minLoadVaddr)
+    {
+        var loadSegs = rawSegs.Where(s => s.Type is 1 or 0x61000010).ToList();
+        if (loadSegs.Count == 0) return false;
+        if (!loadSegs.Any(s => s.VAddr - minLoadVaddr != (ulong)Math.Max(0, s.FileOffset) && s.MemSize > 0))
+            return false;
+
+        var maxVirtSpan = loadSegs.Max(s => (s.VAddr - minLoadVaddr) + Math.Max(s.MemSize, s.FileSize));
+        if ((ulong)_data.Length < maxVirtSpan) return false;
+
+        var dyn = rawSegs.FirstOrDefault(s => s.Type == 2);
+        if (dyn is not null && dyn.VAddr >= minLoadVaddr)
+        {
+            var dynVirtOff = (long)(dyn.VAddr - minLoadVaddr);
+            var dynVirtOk = HasPlausibleDynamicEntries(dynVirtOff, Math.Max(dyn.MemSize, dyn.FileSize));
+            var dynFileOk = HasPlausibleDynamicEntries(dyn.FileOffset, dyn.FileSize);
+            if (dynVirtOk && !dynFileOk) return true;
+            if (dynFileOk && !dynVirtOk) return false;
+        }
+
+        var shoff = (long)Word(Is64Bit ? 0x28 : 0x20);
+        if (shoff >= _data.Length && dyn is not null && dyn.VAddr >= minLoadVaddr
+            && HasPlausibleDynamicEntries((long)(dyn.VAddr - minLoadVaddr), Math.Max(dyn.MemSize, dyn.FileSize)))
+            return true;
+
+        return false;
+    }
+
+    private bool HasPlausibleDynamicEntries(long off, ulong size)
+    {
+        var ptr = Is64Bit ? 8 : 4;
+        var ent = 2 * ptr;
+        if (off < 0 || size < (ulong)ent || off + (long)size > _data.Length) return false;
+        bool sawStrTab = false, sawSymTab = false, sawNull = false;
+        var maxEntries = (int)Math.Min(size / (ulong)ent, 256UL);
+        for (var i = 0; i < maxEntries; i++)
+        {
+            var p = off + i * ent;
+            var tag = (long)Word(p);
+            if (tag == 0) { sawNull = true; break; }
+            if (tag == 5) sawStrTab = true;
+            else if (tag == 6) sawSymTab = true;
+        }
+        return sawNull && sawStrTab && sawSymTab;
+    }
+
+    private List<BinarySection> ReadSections()
+    {
+        var shoff = (long)Word(Is64Bit ? 0x28 : 0x20);
+        int entSize = BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(Is64Bit ? 0x3A : 0x2E));
+        int count = BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(Is64Bit ? 0x3C : 0x30));
+        int strIdx = BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(Is64Bit ? 0x3E : 0x32));
+        var result = new List<BinarySection>();
+        var minEntSize = Is64Bit ? 64 : 40;
+        if (shoff <= 0 || count == 0 || entSize < minEntSize || shoff > _data.Length
+            || (long)count * entSize > _data.Length - shoff || strIdx >= count) return result;
+        long Field(int i, int off64, int off32) => shoff + (long)i * entSize + (Is64Bit ? off64 : off32);
+        var strOff = (long)Word(Field(strIdx, 0x18, 0x10));
+        for (var i = 0; i < count; i++)
+        {
+            var type = BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan((int)Field(i, 4, 4)));
+            var flags = Word(Field(i, 8, 8));
+            if ((flags & 2) == 0) continue;   // SHF_ALLOC
+            var addr = Word(Field(i, 0x10, 0x0C));
+            var off = (long)Word(Field(i, 0x18, 0x10));
+            var size = Word(Field(i, 0x20, 0x14));
+            var nameOff = BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan((int)Field(i, 0, 0)));
+            var nameStart = strOff + nameOff;
+            var nameEnd = nameStart >= 0 && nameStart < _data.Length ? Array.IndexOf(_data, (byte)0, (int)nameStart) : -1;
+            var name = nameEnd > nameStart ? Encoding.ASCII.GetString(_data, (int)nameStart, nameEnd - (int)nameStart) : $"sec{i}";
+            var raw = type == 8 ? 0 : (long)size;   // SHT_NOBITS (.bss) has no file data
+            result.Add(new BinarySection(name, addr, size, off, raw, (flags & 4) != 0, (flags & 1) != 0, true));
+        }
+        return result;
+    }
+
+    public void Dispose() { }
+}

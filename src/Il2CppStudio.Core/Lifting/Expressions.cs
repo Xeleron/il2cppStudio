@@ -107,12 +107,13 @@ public abstract class Expr
             {
                 stack.Push((expr, true));
                 foreach (var child in ChildrenOf(expr))
-                    if (!memo.ContainsKey(child)) stack.Push((child, false));
+                    if (child is not null && !memo.ContainsKey(child)) stack.Push((child, false));
                 continue;
             }
             long size = 1;
             foreach (var child in ChildrenOf(expr))
             {
+                if (child is null) continue;
                 size += memo.GetValueOrDefault(child, 1);
                 if (size >= cap) { size = cap; break; }
             }
