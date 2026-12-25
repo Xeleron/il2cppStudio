@@ -14,7 +14,7 @@
   },
   "ReasonCounts": {
     "DeclarationOnly": 1,
-    "EmptyBodyWithoutReason": 1,
+    "EmptyBodyReconstructedOverBound": 1,
     "IntrinsicResidue": 2,
     "LiftFailed": 1,
     "MarkerOnlyBody": 1,

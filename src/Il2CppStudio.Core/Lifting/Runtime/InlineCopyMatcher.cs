@@ -25,22 +25,30 @@ public static class InlineCopyMatcher
         if (wanted.Count == 0) return [];
 
         // Fingerprint the candidates first; only metadata bodies with a matching instruction count are fingerprinted.
-        var candidatePrints = new ConcurrentDictionary<ulong, (string Print, int Count)>();
+        // A body whose bounds exceed the disassembly cap is truncated and rejected below either way, so
+        // bounds alone decide that case without decoding a single instruction.
+        var candidatePrints = new ConcurrentDictionary<ulong, (string Print, int Count, int BodyBytes)>();
         Parallel.ForEach(wanted, va =>
         {
-            var fn = disasm.Disassemble(va, 0x2000);
+            if (!BoundsMayMatch(BoundsLength(sym, va), minBodyBytes: 0)) return;
+            var fn = disasm.Disassemble(va, MaxBodyBytes);
             var bodyCount = CountBodyInstructions(fn.Instructions);
             if (fn.Truncated || bodyCount < 3) return;
-            candidatePrints[va] = (FunctionFingerprint.Compute(fn.Instructions, fn.StartVa, fn.EndVa), bodyCount);
+            var bodyBytes = fn.Instructions.Where(i => i.Mnemonic != Mnemonic.Int3).Sum(i => i.Length);
+            candidatePrints[va] = (FunctionFingerprint.Compute(fn.Instructions, fn.StartVa, fn.EndVa), bodyCount, bodyBytes);
         });
         var byPrint = candidatePrints.GroupBy(c => c.Value.Print).ToDictionary(g => g.Key, g => g.Select(x => x.Key).ToList());
         var counts = candidatePrints.Values.Select(v => v.Count).ToHashSet();
+        // Equal fingerprints mean equal instruction forms, hence equal body byte lengths; an
+        // original shorter than every candidate body cannot match, whatever its padding.
+        var minBodyBytes = candidatePrints.Count == 0 ? int.MaxValue : candidatePrints.Values.Min(v => v.BodyBytes);
 
         var matches = new ConcurrentBag<InlineCopyMatch>();
         var originals = sym.Map.Symbols.Values.Where(s => !candidatePrints.ContainsKey(s.Va)).ToList();
         Parallel.ForEach(originals, s =>
         {
-            var fn = disasm.Disassemble(s.Va, 0x2000);
+            if (!BoundsMayMatch(BoundsLength(sym, s.Va), minBodyBytes)) return;
+            var fn = disasm.Disassemble(s.Va, MaxBodyBytes);
             var bodyCount = CountBodyInstructions(fn.Instructions);
             if (fn.Truncated || !counts.Contains(bodyCount)) return;
             var print = FunctionFingerprint.Compute(fn.Instructions, fn.StartVa, fn.EndVa);
@@ -94,6 +102,24 @@ public static class InlineCopyMatcher
         }
         return chosen;
     }
+
+    /// <summary>Disassembly cap for copy matching; bodies beyond it are declined as truncated.</summary>
+    internal const int MaxBodyBytes = 0x2000;
+
+    private static ulong BoundsLength(NativeSymbolizer sym, ulong va)
+    {
+        var (start, end) = sym.Map.GetFunctionBounds(va, MaxBodyBytes);
+        return end > start ? end - start : 0;
+    }
+
+    /// <summary>
+    /// Whether a function of <paramref name="boundsLength"/> bytes can possibly fingerprint-match a
+    /// candidate: bounds past the disassembly cap truncate (and decline) regardless, and bounds
+    /// shorter than the smallest candidate body cannot contain an equal-length body. Both skips
+    /// are exact — they only avoid decoding bodies the matcher would reject anyway.
+    /// </summary>
+    internal static bool BoundsMayMatch(ulong boundsLength, int minBodyBytes) =>
+        boundsLength <= MaxBodyBytes && boundsLength >= (ulong)Math.Max(0, minBodyBytes);
 
     private static int CountBodyInstructions(IReadOnlyList<Instruction> ins) =>
         ins.Count(i => i.Mnemonic != Mnemonic.Int3);

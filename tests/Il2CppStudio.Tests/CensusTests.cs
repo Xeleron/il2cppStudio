@@ -87,7 +87,9 @@ public sealed class CensusTests
         // was substantial, and no reason was recorded anywhere.
         var method = CensusClassifier.Classify(Input(native: 40, trivial: true, cil: 1, nonMarker: 0));
         Assert.Equal(CensusCategory.EmptySilent, method.Category);
-        Assert.Contains(CensusReasonCodes.EmptyBodyWithoutReason, method.ReasonCodes);
+        // Ledger balances but 40 reconstructed behind a bare return cannot be
+        // represented by it: the over-bound sub-reason, not incomplete accounting.
+        Assert.Contains(CensusReasonCodes.EmptyBodyReconstructedOverBound, method.ReasonCodes);
     }
 
     [Fact]
@@ -113,10 +115,13 @@ public sealed class CensusTests
             trivial: true, cil: 1, nonMarker: 0));
         Assert.Equal(CensusCategory.EmptySilent, silent.Category);
 
-        // Unresolved residue behind a trivial body stays empty-silent.
+        // Unresolved residue behind a trivial body stays empty-silent, with the
+        // incomplete-accounting reason rather than the over-bound one.
         var unresolved = CensusClassifier.Classify(Input(native: 40, elided: 37,
             unresolved: 1, trivial: true, cil: 2, nonMarker: 0));
         Assert.Equal(CensusCategory.EmptySilent, unresolved.Category);
+        Assert.Contains(CensusReasonCodes.EmptyBodyWithoutReason, unresolved.ReasonCodes);
+        Assert.DoesNotContain(CensusReasonCodes.EmptyBodyReconstructedOverBound, unresolved.ReasonCodes);
     }
 
     [Fact]
@@ -161,12 +166,32 @@ public sealed class CensusTests
         Assert.Equal(1, report.IntrinsicCounts["CallNative"]);
         Assert.Equal(2, report.IntrinsicCounts["Asm"]);
         Assert.Equal(report.Ledger.TotalNativeInstructions, report.Ledger.Accounted);
-        Assert.Equal(1, report.ReasonCounts[CensusReasonCodes.EmptyBodyWithoutReason]);
+        Assert.Equal(1, report.ReasonCounts[CensusReasonCodes.EmptyBodyReconstructedOverBound]);
 
         var summary = report.SummaryText();
         Assert.Contains("empty-silent (headline): 1", summary);
         Assert.Contains("intrinsic residue: 3", summary);
         Assert.Contains("unresolved", summary);
+    }
+
+    [Fact]
+    public void NearFlipHistogramCountsExactlyOneIntrinsicPartials()
+    {
+        var report = CensusClassifier.BuildReport(
+        [
+            ("Synthetic", CensusClassifier.Classify(Input("OneIntrinsic",
+                intrinsics: new Dictionary<string, int> { ["Asm"] = 1 }))),
+            ("Synthetic", CensusClassifier.Classify(Input("TwoIntrinsics",
+                intrinsics: new Dictionary<string, int> { ["Asm"] = 2 }))),
+            ("Synthetic", CensusClassifier.Classify(Input("UnresolvedOnly", unresolved: 1))),
+            ("Synthetic", CensusClassifier.Classify(Input("Restored", elided: 9))),
+        ]);
+        Assert.Equal(1, report.PartialExactlyOneIntrinsic);
+        Assert.Equal(1, report.PartialByIntrinsicCount["0"]);
+        Assert.Equal(1, report.PartialByIntrinsicCount["1"]);
+        Assert.Equal(1, report.PartialByIntrinsicCount["2"]);
+        Assert.Equal(2, report.PartialSoleReasonCounts[CensusReasonCodes.IntrinsicResidue]);
+        Assert.Contains("exactly-one-intrinsic 1", report.SummaryText());
     }
 
     [Fact]

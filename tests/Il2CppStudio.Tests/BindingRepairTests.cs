@@ -1,0 +1,135 @@
+using AsmResolver.DotNet;
+using AsmResolver.DotNet.Code.Cil;
+using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Cil;
+using Il2CppStudio.Core.Decompilation;
+using Il2CppStudio.Core.Decompilation.Transforms;
+using Il2CppStudio.Core.Lifting.Runtime;
+using Il2CppStudio.Core.Provenance;
+using MethodAttributes = AsmResolver.PE.DotNet.Metadata.Tables.MethodAttributes;
+using TypeAttributes = AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes;
+
+namespace Il2CppStudio.Tests;
+
+/// <summary>Synthetic fixtures for late binding repairs and census/DLL reconciliation.</summary>
+public sealed class BindingRepairTests
+{
+    [Fact]
+    public void FlattenedExplicitName_SplitsOnlyOnExactFlattening()
+    {
+        var parts = BindingRepair.FlattenedExplicitName(
+            "Synthetic.Widgets.IWidget.Current", "Synthetic_Widgets_IWidget_Current");
+        Assert.NotNull(parts);
+        Assert.Equal("Synthetic.Widgets.IWidget", parts!.Value.Interface);
+        Assert.Equal("Current", parts.Value.Name);
+
+        Assert.Null(BindingRepair.FlattenedExplicitName("Current", "Current"));
+        Assert.Null(BindingRepair.FlattenedExplicitName(
+            "Synthetic.Widgets.IWidget.Current", "Other_IWidget_Current"));
+        Assert.Null(BindingRepair.FlattenedExplicitName(
+            "Synthetic.Widgets.IWidget.Current", "Current"));
+    }
+
+    [Fact]
+    public void ObsoleteErrorUseInSameFile_DowngradesAttributeWithComment()
+    {
+        var code = """
+            using System;
+            public class Widget
+            {
+                [Obsolete("Not used anymore", true)]
+                protected bool m_Legacy;
+                public void Reset() { m_Legacy = true; }
+            }
+            """;
+        var scrubbed = OutputScrubber.Scrub(code, "Synthetic.dll", null);
+        Assert.Contains("obsolete-as-error", scrubbed);
+        Assert.Contains("m_Legacy = true;", scrubbed);
+        Assert.Contains("[Obsolete(\"Not used anymore\")]", scrubbed);
+        Assert.DoesNotContain(", true)]", scrubbed);
+    }
+
+    [Fact]
+    public void ObsoleteErrorDeclarationWithoutUse_IsUnchanged()
+    {
+        var code = """
+            using System;
+            public class Widget
+            {
+                [Obsolete("Not used anymore", true)]
+                protected bool m_Legacy;
+            }
+            """;
+        Assert.Equal(code, OutputScrubber.Scrub(code, "Synthetic.dll", null));
+    }
+
+    [Fact]
+    public void MatcherBounds_SkipOnlyWhatDisassemblyWouldDecline()
+    {
+        Assert.True(InlineCopyMatcher.BoundsMayMatch(100, minBodyBytes: 10));
+        Assert.True(InlineCopyMatcher.BoundsMayMatch(InlineCopyMatcher.MaxBodyBytes, minBodyBytes: 10));
+        Assert.False(InlineCopyMatcher.BoundsMayMatch(InlineCopyMatcher.MaxBodyBytes + 1, minBodyBytes: 10));
+        Assert.False(InlineCopyMatcher.BoundsMayMatch(5, minBodyBytes: 10));
+    }
+
+    [Fact]
+    public void Reconcile_JoinsCensusAndDllByToken()
+    {
+        var module = new ModuleDefinition("Synthetic", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        new AssemblyDefinition("Synthetic", new Version(1, 0, 0, 0)).Modules.Add(module);
+        var corlib = module.CorLibTypeFactory;
+        var type = new TypeDefinition("Synthetic", "Widget",
+            TypeAttributes.Public | TypeAttributes.Class, corlib.Object.Type);
+        module.TopLevelTypes.Add(type);
+
+        MethodDefinition Add(string name, params CilInstruction[] instructions)
+        {
+            var method = new MethodDefinition(name,
+                MethodAttributes.Public | MethodAttributes.Static,
+                MethodSignature.CreateStatic(corlib.Int32));
+            method.CilMethodBody = new CilMethodBody();
+            foreach (var ins in instructions) method.CilMethodBody.Instructions.Add(ins);
+            type.Methods.Add(method);
+            return method;
+        }
+
+        var real = Add("Compute",
+            new CilInstruction(CilOpCodes.Ldc_I4_1), new CilInstruction(CilOpCodes.Ldc_I4_2),
+            new CilInstruction(CilOpCodes.Add), new CilInstruction(CilOpCodes.Ret));
+        var empty = new MethodDefinition("Reset",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(corlib.Void));
+        empty.CilMethodBody = new CilMethodBody();
+        empty.CilMethodBody.Instructions.Add(new CilInstruction(CilOpCodes.Ret));
+        type.Methods.Add(empty);
+        // Round-trip so metadata tokens are real RIDs, as in a written DLL.
+        var stream = new MemoryStream();
+        module.Write(stream);
+        module = ModuleDefinition.FromBytes(stream.ToArray());
+        var written = module.GetAllTypes().Single(t => t.Name == "Widget").Methods.ToList();
+        real = written.Single(m => m.Name == "Compute");
+        empty = written.Single(m => m.Name == "Reset");
+
+        CensusMethod Census(MethodDefinition method, CensusCategory category) =>
+            new(new MethodIdentity("Synthetic", "Widget", method.Name!,
+                    "int Compute()", $"0x{method.MetadataToken.ToUInt32():X8}"),
+                category, [], new Dictionary<string, int>(), 0, 4,
+                LedgerBuilder.FromCounts(null, 10, 0, 0, 0));
+
+        var report = CensusClassifier.BuildReport(
+        [
+            ("Synthetic", Census(real, CensusCategory.Restored)),
+            ("Synthetic", Census(empty, CensusCategory.LegitEmpty)),
+        ]);
+        var reconciliation = RebuiltAssemblyCensus.Reconcile(report, module);
+
+        Assert.True(reconciliation.Matrix.TryGetValue("restored|real", out var restoredReal)
+            && restoredReal == 1, reconciliation.SummaryText());
+        Assert.True(reconciliation.Matrix.TryGetValue("legit-empty|empty", out var legitEmpty)
+            && legitEmpty == 1, reconciliation.SummaryText());
+        Assert.Equal(0, reconciliation.CensusOnly);
+        Assert.Equal(2, reconciliation.IntrinsicAgree);
+        Assert.Equal(0, reconciliation.IntrinsicMismatch);
+        Assert.Contains("restored real", reconciliation.SummaryText());
+    }
+}

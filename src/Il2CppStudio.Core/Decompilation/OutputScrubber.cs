@@ -18,8 +18,58 @@ public static partial class OutputScrubber
     [GeneratedRegex(@"^\s*// Token: 0x[0-9A-F]{8} RID: \d+(?: RVA: (?<rva>0x[0-9A-F]+))?")]
     private static partial Regex TokenLine();
 
+    [GeneratedRegex(@"\[Obsolete\([^\]]*,\s*true\)\]")]
+    private static partial Regex ObsoleteErrorAttribute();
+
+    [GeneratedRegex(@"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:;|=|\(|\{)")]
+    private static partial Regex DeclaredName();
+
+    /// <summary>
+    /// A member declared obsolete-as-error in metadata can still be used by
+    /// reconstructed code in the same file (the native body does use it).
+    /// Suppress only that diagnostic, only in that file, with the reason
+    /// stated — the declaration and the use both stay visible. Uses in other
+    /// files are not covered and remain binding errors rather than being
+    /// silently rewritten.
+    /// </summary>
+    internal static string SuppressObsoleteErrorUses(string code)
+    {
+        if (!code.Contains("Obsolete(", StringComparison.Ordinal)) return code;
+        var lines = code.Split('\n');
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (!ObsoleteErrorAttribute().IsMatch(lines[i])) continue;
+            // The declaration follows the attribute (possibly after more attributes).
+            for (var j = i + 1; j < Math.Min(i + 4, lines.Length); j++)
+            {
+                var decl = lines[j].Trim();
+                if (decl.Length == 0 || decl.StartsWith('[') || decl.StartsWith("//", StringComparison.Ordinal)) continue;
+                var name = DeclaredName().Matches(decl).FirstOrDefault()?.Groups[1].Value;
+                if (name is null) break;
+                var uses = Regex.Matches(code, $@"\b{Regex.Escape(name)}\b").Count;
+                if (uses > 1)
+                {
+                    // A pragma cannot suppress obsolete-as-error, so downgrade
+                    // this declaration to warning-only and say so in place;
+                    // the attribute and every use stay visible.
+                    var downgraded = ObsoleteErrorAttribute().Replace(lines[i],
+                        m => m.Value.Replace(", true)", ")").Replace(",true)", ")"), 1);
+                    var indent = lines[i][..(lines[i].Length - lines[i].TrimStart().Length)];
+                    lines[i] = indent
+                        + "// Metadata marks this member obsolete-as-error; reconstructed code in this file uses it,\n"
+                        + indent + "// so the attribute is printed warning-only to keep the use binding.\n"
+                        + downgraded;
+                    return string.Join("\n", lines);
+                }
+                break;
+            }
+        }
+        return code;
+    }
+
     public static string Scrub(string code, string assembly, DecompilationErrorLog? log)
     {
+        code = SuppressObsoleteErrorUses(code);
         if (!code.Contains("IL_", StringComparison.Ordinal) && !code.Contains("/*", StringComparison.Ordinal))
             return code;
         var sb = new StringBuilder(code.Length);

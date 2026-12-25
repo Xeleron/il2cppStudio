@@ -1,0 +1,159 @@
+{
+  "version": 1,
+  "mutants": [
+    {
+      "id": "CM1",
+      "file": "src/Il2CppStudio.Core/Lifting/ConditionMapper.cs",
+      "find": "ConditionCode.l => new CompareExpr(Condition.Lt, a, b),",
+      "replace": "ConditionCode.l => new CompareExpr(Condition.Le, a, b),",
+      "description": "signed jl: Lt -> Le (boundary)"
+    },
+    {
+      "id": "CM2",
+      "file": "src/Il2CppStudio.Core/Lifting/ConditionMapper.cs",
+      "find": "        ConditionCode.g => new CompareExpr(Condition.Gt, a, b),\n        ConditionCode.b => new CompareExpr(Condition.LtUn, a, b),",
+      "replace": "        ConditionCode.g => new CompareExpr(Condition.Gt, a, b),\n        ConditionCode.b => new CompareExpr(Condition.Lt, a, b),",
+      "description": "unsigned jb: LtUn -> Lt (signedness)"
+    },
+    {
+      "id": "CM3",
+      "file": "src/Il2CppStudio.Core/Lifting/ConditionMapper.cs",
+      "find": "        ConditionCode.s or ConditionCode.l => new CompareExpr(Condition.Lt, value, zero),",
+      "replace": "        ConditionCode.s or ConditionCode.l => new CompareExpr(Condition.Le, value, zero),",
+      "description": "ZeroTest js/jl: Lt -> Le (boundary)"
+    },
+    {
+      "id": "CM4",
+      "file": "src/Il2CppStudio.Core/Lifting/ConditionMapper.cs",
+      "find": "(0x44, ConditionCode.np) => new CompareExpr(Condition.Eq, a, b),",
+      "replace": "(0x44, ConditionCode.np) => new CompareExpr(Condition.Ne, a, b),",
+      "description": "FloatMask AH=0x44 jnp: Eq -> Ne"
+    },
+    {
+      "id": "CM5",
+      "file": "src/Il2CppStudio.Core/Lifting/ConditionMapper.cs",
+      "find": "n.Text.Contains(\"TypeInfo\", StringComparison.Ordinal)",
+      "replace": "n.Text.Contains(\"TypeInfoZZZ\", StringComparison.Ordinal)",
+      "description": "IsRuntimeCheck: TypeInfo marker unrecognised"
+    },
+    {
+      "id": "CM6",
+      "file": "src/Il2CppStudio.Core/Lifting/ConditionMapper.cs",
+      "find": "                    ConditionCode.be => new CompareExpr(Condition.Eq, value, zero32),\n                    ConditionCode.a => new CompareExpr(Condition.Ne, value, zero32),",
+      "replace": "                    ConditionCode.be => new CompareExpr(Condition.Ne, value, zero32),\n                    ConditionCode.a => new CompareExpr(Condition.Eq, value, zero32),",
+      "description": "test a,b be/a polarity swapped"
+    },
+    {
+      "id": "CN1",
+      "file": "src/Il2CppStudio.Core/Decompilation/Transforms/ComparisonNormalizer.cs",
+      "find": "BinaryOperatorType.LessThan => BinaryOperatorType.GreaterThanOrEqual,",
+      "replace": "BinaryOperatorType.LessThan => BinaryOperatorType.GreaterThan,",
+      "description": "!(a<b) -> a>b instead of a>=b (NaN/boundary)"
+    },
+    {
+      "id": "CN2",
+      "file": "src/Il2CppStudio.Core/Decompilation/Transforms/ComparisonNormalizer.cs",
+      "find": "BinaryOperatorType.LessThan => BinaryOperatorType.GreaterThan,\n                BinaryOperatorType.LessThanOrEqual => BinaryOperatorType.GreaterThanOrEqual,\n                BinaryOperatorType.GreaterThan => BinaryOperatorType.LessThan,",
+      "replace": "BinaryOperatorType.LessThan => BinaryOperatorType.LessThan,\n                BinaryOperatorType.LessThanOrEqual => BinaryOperatorType.GreaterThanOrEqual,\n                BinaryOperatorType.GreaterThan => BinaryOperatorType.LessThan,",
+      "description": "literal-left flip keeps < (0.5f > x style flip broken for <)"
+    },
+    {
+      "id": "CN3",
+      "file": "src/Il2CppStudio.Core/Decompilation/Transforms/ComparisonNormalizer.cs",
+      "find": "UnaryOperatorType.Minus or UnaryOperatorType.Plus",
+      "replace": "UnaryOperatorType.Plus",
+      "description": "negative literal not recognised as literal"
+    },
+    {
+      "id": "BN1",
+      "file": "src/Il2CppStudio.Core/Decompilation/Transforms/BoolNormalizer.cs",
+      "find": "when IsOne(x.Right) && TryBool(x.Left) is { } l: return Not(l);",
+      "replace": "when IsOne(x.Right) && TryBool(x.Left) is { } l: return l;",
+      "description": "xor-1 boolean negation dropped"
+    },
+    {
+      "id": "BN2",
+      "file": "src/Il2CppStudio.Core/Decompilation/Transforms/BoolNormalizer.cs",
+      "find": "BinaryOperatorExpression { Operator: BinaryOperatorType.Equality } b => new BinaryOperatorExpression(b.Left.Clone(), BinaryOperatorType.InEquality, b.Right.Clone()),",
+      "replace": "BinaryOperatorExpression { Operator: BinaryOperatorType.Equality } b => new BinaryOperatorExpression(b.Left.Clone(), BinaryOperatorType.Equality, b.Right.Clone()),",
+      "description": "Not(a==b) stays a==b"
+    },
+    {
+      "id": "BN3",
+      "file": "src/Il2CppStudio.Core/Decompilation/Transforms/BoolNormalizer.cs",
+      "find": "var op = a.Operator == BinaryOperatorType.BitwiseAnd\n                    ? pure ? BinaryOperatorType.ConditionalAnd : BinaryOperatorType.BitwiseAnd",
+      "replace": "var op = a.Operator == BinaryOperatorType.BitwiseAnd\n                    ? BinaryOperatorType.ConditionalAnd",
+      "description": "side-effect guard removed: & always -> && (short-circuit)"
+    },
+    {
+      "id": "BN4",
+      "file": "src/Il2CppStudio.Core/Decompilation/Transforms/BoolNormalizer.cs",
+      "find": "public static bool IsOne(Expression e) => e is PrimitiveExpression { Value: 1 or 1u or 1L or (byte)1 or true };",
+      "replace": "public static bool IsOne(Expression e) => e is PrimitiveExpression { Value: 1 or 1L or (byte)1 or true };",
+      "description": "IsOne: 1u unrecognised"
+    },
+    {
+      "id": "CRT1",
+      "file": "src/Il2CppStudio.Core/Lifting/Runtime/CrtMath.cs",
+      "find": "[\"sqrtf\"] = (\"Sqrt\", 1, true)",
+      "replace": "[\"sqrtf\"] = (\"Sqrt\", 1, false)",
+      "description": "sqrtf treated as double (no float conv)"
+    },
+    {
+      "id": "CRT2",
+      "file": "src/Il2CppStudio.Core/Lifting/Runtime/CrtMath.cs",
+      "find": "[\"atan2\"] = (\"Atan2\", 2, false)",
+      "replace": "[\"atan2\"] = (\"Atan2\", 1, false)",
+      "description": "atan2 arg count 2 -> 1"
+    },
+    {
+      "id": "CRT3",
+      "file": "src/Il2CppStudio.Core/Lifting/Runtime/CrtMath.cs",
+      "find": "var shiftOp = name == \"_allshl\" ? CilOpCodes.Shl : name == \"_allshr\" ? CilOpCodes.Shr : CilOpCodes.Shr_Un;",
+      "replace": "var shiftOp = name == \"_allshl\" ? CilOpCodes.Shl : CilOpCodes.Shr_Un;",
+      "description": "_allshr arithmetic -> logical shift"
+    },
+    {
+      "id": "CRT4",
+      "file": "src/Il2CppStudio.Core/Lifting/Runtime/CrtMath.cs",
+      "find": "var diff = new BinaryExpr(CilOpCodes.Sub, xLocal, truncVal,",
+      "replace": "var diff = new BinaryExpr(CilOpCodes.Add, xLocal, truncVal,",
+      "description": "modf frac = x + trunc instead of x - trunc"
+    },
+    {
+      "id": "CRT5",
+      "file": "src/Il2CppStudio.Core/Lifting/Runtime/CrtMath.cs",
+      "find": ": name is \"modf\" or \"modff\" or \"fmodf\" or \"_aullshr\" or \"_allshr\" or \"_allshl\" ? 2",
+      "replace": ": name is \"modf\" or \"modff\" or \"_aullshr\" or \"_allshr\" or \"_allshl\" ? 2",
+      "description": "ArgCount(fmodf) 2 -> 0"
+    },
+    {
+      "id": "NES1",
+      "file": "src/Il2CppStudio.Core/Decompilation/Transforms/NativeEscapeSanitizer.cs",
+      "find": "{ Operator: BinaryOperatorType.Divide or BinaryOperatorType.Modulus } operation",
+      "replace": "{ Operator: BinaryOperatorType.Divide } operation",
+      "description": "IsDivisor: modulus guard removed"
+    },
+    {
+      "id": "NES2",
+      "file": "src/Il2CppStudio.Core/Decompilation/Transforms/NativeEscapeSanitizer.cs",
+      "find": "    internal static bool IsIntegralPrimitive(AstType type) => type is PrimitiveType primitive\n        && primitive.Keyword is \"byte\" or \"sbyte\" or \"short\" or \"ushort\" or \"int\" or \"uint\"\n            or \"long\" or \"ulong\" or \"nint\" or \"nuint\" or \"char\";",
+      "replace": "    internal static bool IsIntegralPrimitive(AstType type) => type is PrimitiveType primitive\n        && primitive.Keyword is \"byte\" or \"sbyte\" or \"short\" or \"ushort\" or \"int\" or \"uint\"\n            or \"long\" or \"nint\" or \"nuint\" or \"char\";",
+      "description": "IsIntegralPrimitive: ulong unrecognised"
+    },
+    {
+      "id": "MR1",
+      "file": "src/Il2CppStudio.Core/Lifting/MemoryResolver.PointerCarriers.cs",
+      "find": "if (pointerSize != 8 || argument.Parameter.Index < 0",
+      "replace": "if (pointerSize != 4 || argument.Parameter.Index < 0",
+      "description": "PointerCarrier.Project: 64-bit gate -> 32-bit"
+    },
+    {
+      "id": "MR2",
+      "file": "src/Il2CppStudio.Core/Lifting/MemoryResolver.PointerCarriers.cs",
+      "find": "ReportedSize: 0 or 8, Fields:",
+      "replace": "ReportedSize: 0 or 4, Fields:",
+      "description": "PointerCarrier.Project: carrier size 8 -> 4"
+    }
+  ]
+}

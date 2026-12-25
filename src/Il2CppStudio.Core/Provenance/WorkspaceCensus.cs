@@ -103,7 +103,8 @@ public static class WorkspaceCensus
         var declarationOnly = method.IsAbstract
             || (method.ImplFlags & 0x1000) != 0
             || def is { IsPInvokeImpl: true }
-            || (def is not null && (def.ImplAttributes & AsmResolver.PE.DotNet.Metadata.Tables.MethodImplAttributes.InternalCall) != 0);
+            || (def is not null && (def.ImplAttributes & AsmResolver.PE.DotNet.Metadata.Tables.MethodImplAttributes.InternalCall) != 0)
+            || StubAssemblyBuilder.IsDelegateRuntimeMethod(def);
 
         var ledger = result?.Ledger
             ?? (result is null
@@ -130,13 +131,20 @@ public static class WorkspaceCensus
                 $":intrinsics={(intrinsicCounts.Values.Sum() > 0 ? "yes" : "no")}");
         }
 
+        if (Diagnostics.ShapeCounters.Enabled && def is not null
+            && method.Name is "Invoke" or "BeginInvoke" or "EndInvoke"
+            && !StubAssemblyBuilder.IsDelegateRuntimeMethod(def))
+            Diagnostics.ShapeCounters.Hit(
+                $"delegate-runtime-decline:{method.Name}:base{(def.DeclaringType?.BaseType?.FullName switch { "System.MulticastDelegate" => "multicast", "System.Delegate" => "delegate", "System.Object" => "object", null => "none", _ => "other" })}:methodGeneric{def.GenericParameters.Count}"
+                + $":typeGeneric{def.DeclaringType.GenericParameters.Count}:static{(def.IsStatic ? "yes" : "no")}"
+                + $":params{def.Signature?.ParameterTypes.Count ?? -1}");
         var extraReasons = new List<string>();
         if (result is not null)
             foreach (var note in result.Notes)
                 if (note.StartsWith("probe-not-elided:", StringComparison.Ordinal))
                     extraReasons.Add(CensusReasonCodes.ProbeNotElided);
 
-        return CensusClassifier.Classify(new CensusMethodInput(
+        var classified = CensusClassifier.Classify(new CensusMethodInput(
             identity,
             ledger,
             LiftAttempted: result is not null,
@@ -151,6 +159,18 @@ public static class WorkspaceCensus
             IsDeclarationOnly: declarationOnly,
             IsSubstitutedAssembly: substituted,
             ExtraReasonCodes: extraReasons));
+        // Exception-region ceiling instrument: how many census methods carry
+        // parseable handler metadata (try blocks / catch funclets), by category.
+        // Generic counts only; sizes the region-recovery slice before it is built.
+        if (Diagnostics.ShapeCounters.Enabled && rva != 0
+            && ws.Binary is Binary.PeBinaryImage pe)
+        {
+            var eh = pe.GetExceptionInfo((uint)rva);
+            Diagnostics.ShapeCounters.Hit(eh is null
+                ? $"eh-funcinfo:none:{classified.Category}"
+                : $"eh-funcinfo:try{Math.Min(eh.TryBlocks.Count, 4)}:catch{Math.Min(eh.TryBlocks.Sum(t => t.Catches.Count), 4)}:{classified.Category}");
+        }
+        return classified;
     }
 
     private static string Signature(Il2CppWorkspace ws, MethodModel method)

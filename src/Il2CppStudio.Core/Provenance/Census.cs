@@ -45,6 +45,11 @@ public static class CensusReasonCodes
     public const string PlaceholderBody = "PlaceholderBody";
     public const string MarkerOnlyBody = "MarkerOnlyBody";
     public const string EmptyBodyWithoutReason = "EmptyBodyWithoutReason";
+    /// <summary>Trivial body, ledger fully accounted, but more native instructions are booked
+    /// reconstructed than the trivial CIL can represent: frame-plumbing variance or dead
+    /// computation booked as reconstructed instead of elided. Kept empty-silent and counted
+    /// separately from incomplete-accounting cases so the two are never conflated.</summary>
+    public const string EmptyBodyReconstructedOverBound = "EmptyBodyReconstructedOverBound";
     public const string DeclarationOnly = "DeclarationOnly";
     public const string SubstitutedAssembly = "SubstitutedAssembly";
     public const string TrivialNativeBody = "TrivialNativeBody";
@@ -147,6 +152,52 @@ public sealed record CensusReport(
         }
     }
 
+    /// <summary>
+    /// Partial methods carrying exactly one intrinsic call: the near-flip pool.
+    /// Solving the last shape in each flips it to restored, so this count (not
+    /// total intrinsic mass) sizes the next completeness point.
+    /// </summary>
+    public int PartialExactlyOneIntrinsic =>
+        Assemblies.SelectMany(a => a.Methods)
+            .Count(m => m.Category == CensusCategory.Partial && m.IntrinsicTotal == 1);
+
+    /// <summary>Partial methods by intrinsic-count bucket (0, 1, 2, 3, 4-5, 6+): the near-flip histogram.</summary>
+    public IReadOnlyDictionary<string, int> PartialByIntrinsicCount
+    {
+        get
+        {
+            var buckets = new SortedDictionary<string, int>(StringComparer.Ordinal)
+            {
+                ["0"] = 0, ["1"] = 0, ["2"] = 0, ["3"] = 0, ["4-5"] = 0, ["6+"] = 0,
+            };
+            foreach (var m in Assemblies.SelectMany(a => a.Methods))
+            {
+                if (m.Category != CensusCategory.Partial) continue;
+                var key = m.IntrinsicTotal switch
+                {
+                    <= 0 => "0",
+                    1 => "1",
+                    2 => "2",
+                    3 => "3",
+                    <= 5 => "4-5",
+                    _ => "6+",
+                };
+                buckets[key]++;
+            }
+            return buckets;
+        }
+    }
+
+    /// <summary>
+    /// Partial methods whose only recorded reason is one code, by that code:
+    /// sole-cause pools are the only ones a single mechanism can flip.
+    /// </summary>
+    public IReadOnlyDictionary<string, int> PartialSoleReasonCounts =>
+        CensusClassifier.SortedCounts(Assemblies.SelectMany(a => a.Methods)
+            .Where(m => m.Category == CensusCategory.Partial && m.ReasonCodes.Count == 1)
+            .GroupBy(m => m.ReasonCodes[0])
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal));
+
     /// <summary>Human-readable summary. Residue is always shown, never folded away.</summary>
     public string SummaryText()
     {
@@ -163,6 +214,12 @@ public sealed record CensusReport(
             (intrinsics > 0 ? $" ({string.Join(", ", IntrinsicCounts.Select(kv => $"{kv.Key} {kv.Value:N0}"))})" : ""));
         sb.AppendLine(FormattableString.Invariant(
             $"  ledger: {Ledger.TotalNativeInstructions:N0} native instructions = {Ledger.Reconstructed:N0} reconstructed + {Ledger.BoilerplateElided:N0} boilerplate-elided + {Ledger.InlinedCallee:N0} inlined-callee + {Ledger.Unresolved:N0} unresolved + {Ledger.Unaccounted:N0} unaccounted"));
+        var nearFlipBuckets = string.Join(", ", PartialByIntrinsicCount.Select(kv => $"{kv.Key}:{kv.Value:N0}"));
+        sb.AppendLine(FormattableString.Invariant(
+            $"  partial near-flip: exactly-one-intrinsic {PartialExactlyOneIntrinsic:N0}; by intrinsic count {nearFlipBuckets}"));
+        if (PartialSoleReasonCounts.Count > 0)
+            sb.AppendLine("  partial sole-reason: " +
+                string.Join(", ", PartialSoleReasonCounts.Select(kv => $"{kv.Key} {kv.Value:N0}")));
         if (ReasonCounts.Count > 0)
             sb.AppendLine(FormattableString.Invariant(
                 $"  reasons: {string.Join(", ", ReasonCounts.Select(kv => $"{kv.Key} {kv.Value:N0}"))}"));
@@ -259,7 +316,13 @@ public static class CensusClassifier
             else
             {
                 category = CensusCategory.EmptySilent;
-                reasons.Add(CensusReasonCodes.EmptyBodyWithoutReason);
+                var fullyAccounted = input.HasBody && input.LiftSucceeded
+                    && intrinsicTotal == 0
+                    && input.Ledger.CountOf(LedgerDisposition.Unresolved) == 0
+                    && input.Ledger.Unaccounted == 0;
+                reasons.Add(fullyAccounted
+                    ? CensusReasonCodes.EmptyBodyReconstructedOverBound
+                    : CensusReasonCodes.EmptyBodyWithoutReason);
             }
         }
         else if (intrinsicTotal > 0 && input.NonMarkerInstructions <= 0)

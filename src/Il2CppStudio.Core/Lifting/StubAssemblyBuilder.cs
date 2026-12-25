@@ -676,6 +676,13 @@ public sealed class StubAssemblyBuilder
             var method = BuildMethod(module, mi, attrTargets);
             _methodDefs[mi] = method;
             td.Methods.Add(method);
+            if (IsDelegateRuntimeMethod(method))
+            {
+                // Runtime-implemented delegate member: the declaration is the whole
+                // source form, so no placeholder body may stand in for it.
+                method.CilMethodBody = null;
+                method.ImplAttributes |= MethodImplAttributes.Runtime;
+            }
         }
         // C# requires equality operators in pairs (CS0216). IL2CPP metadata may carry only one of the pair
         // (the other stripped as unused in the native build); synthesize the missing partner over the existing one.
@@ -1058,6 +1065,48 @@ public sealed class StubAssemblyBuilder
             _ => 0,
         })
         | (import.ExactSpelling ? ImplementationMapAttributes.NoMangle : 0);
+
+    /// <summary>
+    /// True only for the runtime-implemented members every delegate type carries by
+    /// definition: the (object, IntPtr) constructor, Invoke, and the Begin/End pair
+    /// with their exact asynchronous signatures, on a type whose base is exactly
+    /// System.MulticastDelegate. Source has no body for these members (the delegate
+    /// declaration generates them), so the native wrapper is runtime plumbing, not
+    /// unreconstructed logic. Any signature deviation declines: a same-named method
+    /// on a non-delegate type, a static Invoke, or a Begin/End pair without the
+    /// AsyncCallback/IAsyncResult shape is ordinary code and must be lifted.
+    /// </summary>
+    public static bool IsDelegateRuntimeMethod(MethodDefinition? method)
+    {
+        if (method is null || method.IsStatic || method.Signature is not { } sig)
+            return false;
+        var declaring = method.DeclaringType;
+        // A generic delegate's runtime members may carry the type's generic
+        // parameters in metadata; any other generic arity is not the runtime shape.
+        if (declaring is not null
+            && method.GenericParameters.Count != 0
+            && method.GenericParameters.Count != declaring.GenericParameters.Count)
+            return false;
+        if (declaring is null
+            || declaring.FullName is "System.MulticastDelegate" or "System.Delegate"
+            || declaring.BaseType?.FullName != "System.MulticastDelegate")
+            return false;
+        var parameters = sig.ParameterTypes;
+        return method.Name?.Value switch
+        {
+            ".ctor" => parameters.Count == 2
+                && parameters[0].FullName == "System.Object"
+                && parameters[1].FullName == "System.IntPtr",
+            "Invoke" => true,
+            "BeginInvoke" => parameters.Count >= 2
+                && parameters[^2].FullName == "System.AsyncCallback"
+                && parameters[^1].FullName == "System.Object"
+                && sig.ReturnType.FullName == "System.IAsyncResult",
+            "EndInvoke" => parameters.Count >= 1
+                && parameters[^1].FullName == "System.IAsyncResult",
+            _ => false,
+        };
+    }
 
     /// <summary>Marker text carried by every typed gap body (see <see cref="SetPlaceholderBody"/>).</summary>
     public const string GapMarkerText = "gap: body not reconstructed";

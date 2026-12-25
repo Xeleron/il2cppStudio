@@ -4,6 +4,29 @@ using Il2CppStudio.Core.Accuracy;
 
 namespace Il2CppStudio.Core.Provenance;
 
+/// <summary>Result of <see cref="RebuiltAssemblyCensus.Reconcile"/>: census category × DLL class matrix plus join/intrinsic agreement.</summary>
+public sealed record CensusReconciliation(
+    IReadOnlyDictionary<string, int> Matrix,
+    int CensusOnly,
+    int DllOnly,
+    int IntrinsicAgree,
+    int IntrinsicMismatch,
+    int IntrinsicDelta)
+{
+    public string SummaryText()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("Census x DLL reconciliation (joined by metadata token):");
+        foreach (var (key, count) in Matrix)
+            sb.AppendLine($"  {key.Replace('|', ' '),-28} {count:N0}");
+        sb.AppendLine($"  census-only {CensusOnly:N0}, dll-only {DllOnly:N0} " +
+            "(dll-only includes intrinsic marker definitions, which have no census row)");
+        sb.AppendLine($"  intrinsic counts agree {IntrinsicAgree:N0}, mismatch {IntrinsicMismatch:N0} " +
+            $"(census minus dll delta {IntrinsicDelta:+0;-0;0})");
+        return sb.ToString();
+    }
+}
+
 /// <summary>
 /// Census of rebuilt/stub assemblies (the DLL side of the IL/DLL dual view):
 /// how many methods carry a real lifted body, how many are empty, typed gap
@@ -63,6 +86,85 @@ public sealed record RebuiltAssemblyCensus(
         var totals = new Totals { ParseOk = 1 };
         totals.Add(module);
         return totals.ToCensus(1);
+    }
+
+    /// <summary>One rebuilt method's DLL-side class, joined to the census by metadata token.</summary>
+    public sealed record DllMethod(uint Token, string Class, int IntrinsicCalls);
+
+    /// <summary>Per-method DLL classification: no-body, empty, gap, throw-only, trivial, or real.</summary>
+    public static IReadOnlyList<DllMethod> ClassifyMethods(ModuleDefinition module)
+    {
+        var result = new List<DllMethod>();
+        foreach (var type in module.GetAllTypes())
+        {
+            foreach (var method in type.Methods)
+            {
+                var body = method.CilMethodBody;
+                if (body is null)
+                {
+                    result.Add(new DllMethod(method.MetadataToken.ToUInt32(), "no-body", 0));
+                    continue;
+                }
+                var instructions = body.Instructions;
+                var meaningful = instructions.Where(i => i.OpCode.Code != CilCode.Nop).ToList();
+                var isThrowOnly = meaningful.Count <= 3
+                    && meaningful.Any(i => i.OpCode.Code == CilCode.Throw);
+                var cls = CilFeatures.IsGapBody(meaningful) ? "gap"
+                    : meaningful.Count == 1 && meaningful[0].OpCode.Code == CilCode.Ret ? "empty"
+                    : isThrowOnly ? "throw-only"
+                    : meaningful.Count <= 3 ? "trivial"
+                    : "real";
+                var intrinsics = instructions.Count(i =>
+                    i.Operand is IMethodDescriptor descriptor
+                    && descriptor.DeclaringType?.FullName == "Il2CppStudio.Native.NativeIntrinsics");
+                result.Add(new DllMethod(method.MetadataToken.ToUInt32(), cls, intrinsics));
+            }
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Reconciles the census taxonomy against the DLL taxonomy method by method
+    /// (joined by metadata token): the category × DLL-class matrix, methods
+    /// present on only one side, and per-method intrinsic-count agreement.
+    /// The two views must tell the same story; off-diagonal cells and
+    /// intrinsic mismatches are reported, never folded away.
+    /// </summary>
+    public static CensusReconciliation Reconcile(CensusReport census, ModuleDefinition module)
+    {
+        var dllByToken = new Dictionary<uint, DllMethod>();
+        foreach (var m in ClassifyMethods(module)) dllByToken.TryAdd(m.Token, m);
+        var matrix = new SortedDictionary<string, int>(StringComparer.Ordinal);
+        var censusOnly = 0;
+        var intrinsicAgree = 0;
+        var intrinsicMismatch = 0;
+        var intrinsicDelta = 0;
+        var matchedTokens = new HashSet<uint>();
+        foreach (var assembly in census.Assemblies)
+        {
+            foreach (var method in assembly.Methods)
+            {
+                if (method.Identity.Token is not { } tokenText
+                    || !uint.TryParse(tokenText.AsSpan(2), System.Globalization.NumberStyles.HexNumber,
+                        System.Globalization.CultureInfo.InvariantCulture, out var token)
+                    || !dllByToken.TryGetValue(token, out var dll))
+                {
+                    censusOnly++;
+                    continue;
+                }
+                matchedTokens.Add(token);
+                var key = $"{CensusReport.CategoryName(method.Category)}|{dll.Class}";
+                matrix[key] = matrix.GetValueOrDefault(key) + 1;
+                if (method.IntrinsicTotal == dll.IntrinsicCalls) intrinsicAgree++;
+                else
+                {
+                    intrinsicMismatch++;
+                    intrinsicDelta += method.IntrinsicTotal - dll.IntrinsicCalls;
+                }
+            }
+        }
+        return new CensusReconciliation(matrix, censusOnly,
+            dllByToken.Count - matchedTokens.Count, intrinsicAgree, intrinsicMismatch, intrinsicDelta);
     }
 
     private sealed class Totals

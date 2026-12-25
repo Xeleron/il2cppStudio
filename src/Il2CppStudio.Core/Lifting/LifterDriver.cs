@@ -136,6 +136,25 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                         Evidence: new LedgerEvidence(Target: "internal-call resolver wrapper"))]),
             };
         }
+        // A delegate type's constructor/Invoke/BeginInvoke/EndInvoke are runtime-implemented
+        // by definition (see StubAssemblyBuilder.IsDelegateRuntimeMethod for the exact
+        // signature proof): the shared native wrapper is runtime plumbing and the delegate
+        // declaration is the complete source form, so there is no body to lift.
+        // A generic delegate definition may only have a donor instantiation body;
+        // it is still a declaration, never a body to lift into the definition.
+        if (StubAssemblyBuilder.IsDelegateRuntimeMethod(method))
+        {
+            stub.MarkLifted(methodIndex);
+            Diagnostics.ShapeCounters.Hit($"delegate-runtime-declaration:{method.Name}");
+            var nativeCount = NativeInstructionCount(va);
+            return new(methodIndex, true, nativeCount, 0, 0, 0, 0, null)
+            {
+                Ledger = LedgerBuilder.Build(null, nativeCount,
+                    [new LedgerEntry(LedgerDisposition.BoilerplateElided, nativeCount,
+                        ProofRuleId: LedgerProofRules.RuntimeHelperCall,
+                        Evidence: new LedgerEvidence(Target: "delegate runtime-implemented member"))]),
+            };
+        }
         // A [DllImport] method has no managed body: IL2CPP compiles it to a marshalling stub that caches the resolved
         // function pointer, and the PInvokeArguments it builds are the declaration the source had. Recovering them
         // replaces the lifted marshalling plumbing with the attribute itself, which is both the readable form and the

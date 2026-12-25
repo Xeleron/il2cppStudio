@@ -543,6 +543,75 @@ public sealed class PeBinaryImage : IBinaryImage
         }
     }
 
+    private Dictionary<uint, uint>? _handlerDataByBegin;
+
+    /// <summary>
+    /// MSVC C++ exception metadata for the function starting at <paramref name="beginRva"/>,
+    /// or null when the function has no exception handler, its handler data is not a
+    /// classic FuncInfo, or any table fails bounds validation. Attribution only:
+    /// catch funclet ranges and protected states, no managed catch typing.
+    /// </summary>
+    public X64ExceptionInfo? GetExceptionInfo(uint beginRva)
+    {
+        try
+        {
+            _handlerDataByBegin ??= BuildHandlerDataMap();
+            if (!_handlerDataByBegin.TryGetValue(beginRva, out var dataRva) || dataRva == 0)
+            {
+                Diagnostics.ShapeCounters.Hit("eh-stage:no-handler-entry");
+                return null;
+            }
+            var parsed = X64ExceptionInfoParser.TryParse(ReadRva, dataRva);
+            if (parsed is null && Diagnostics.ShapeCounters.Enabled
+                && ReadRva(dataRva, 4) is { } magicBytes)
+            {
+                var magic = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(magicBytes);
+                Diagnostics.ShapeCounters.Hit(
+                    $"eh-stage:parse-decline:magic{(magic & 0x1FFFFFFF) switch { 0x19930522 => "classic-flags", 0x19930523 => "newer", _ => "other" }}");
+            }
+            Diagnostics.ShapeCounters.Hit(parsed is null ? "eh-stage:parse-decline" : "eh-stage:parsed");
+            return parsed;
+        }
+        catch (Exception ex)
+        {
+            _sink.Warn(DiagnosticCategory.Binary, DiagnosticCodes.PeParseFailed,
+                $"Exception metadata unreadable: {ex.Message}", new() { File = Path }, ex);
+            return null;
+        }
+    }
+
+    private Dictionary<uint, uint> BuildHandlerDataMap()
+    {
+        var map = new Dictionary<uint, uint>();
+        var dir = _image.Value?.Exceptions;
+        if (dir is null) return map;
+        var functions = 0;
+        var withHandler = 0;
+        foreach (var f in dir.GetFunctions())
+        {
+            functions++;
+            if (f is AsmResolver.PE.Exceptions.X64RuntimeFunction x
+                && x.UnwindInfo is { IsExceptionHandler: true } unwind)
+            {
+                withHandler++;
+                map.TryAdd(x.Begin.Rva, unwind.ExceptionHandlerData?.Rva ?? 0);
+            }
+        }
+        Diagnostics.ShapeCounters.Hit(
+            $"eh-map:functions{(functions > 0 ? "some" : "none")}:handler{(withHandler > 0 ? "some" : "none")}");
+        if (Diagnostics.ShapeCounters.Enabled)
+            Console.Error.WriteLine($"eh-map: {functions} runtime functions, {withHandler} with exception handler");
+        return map;
+    }
+
+    private byte[]? ReadRva(uint rva, int count)
+    {
+        if (count < 0 || !TryRvaToFileOffset(rva, out var offset)) return null;
+        var data = Data;
+        if (offset < 0 || offset + count > data.Length) return null;
+        return data.Slice((int)offset, count).ToArray();
+    }
+
     public void Dispose() => _file?.Dispose();
 
     public IReadOnlyList<(string Name, ulong Rva)> GetSymbols() => [.. GetExports().Where(e => e.Name is not null).Select(e => (e.Name!, (ulong)e.Rva))];

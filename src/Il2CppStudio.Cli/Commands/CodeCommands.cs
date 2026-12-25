@@ -271,11 +271,20 @@ internal static class CodeCommands
     public static Command DllCensus(Option<bool> verbose, Option<bool> json)
     {
         var path = new Argument<string>("path") { Description = "A .dll file or a directory containing rebuilt assemblies." };
-        var cmd = new Command("dll-census", "Census rebuilt/stub DLL bodies: real, empty, gap, throw-only, trivial, intrinsic calls.") { path };
+        var censusJson = new Option<string?>("--census") { Description = "census.json bundle to reconcile against the DLL (single .dll path only): category x DLL-class matrix joined by metadata token." };
+        var cmd = new Command("dll-census", "Census rebuilt/stub DLL bodies: real, empty, gap, throw-only, trivial, intrinsic calls.") { path, censusJson };
         cmd.SetAction(pr =>
         {
             var census = RebuiltAssemblyCensus.Build(pr.GetValue(path)!);
             Console.Write(census.SummaryText());
+            if (pr.GetValue(censusJson) is { } censusPath)
+            {
+                var report = System.Text.Json.JsonSerializer.Deserialize(
+                    File.ReadAllText(censusPath), WorkspaceSerializer.JsonContext.CensusReport)
+                    ?? throw new InvalidOperationException($"Could not read census bundle: {censusPath}");
+                var module = AsmResolver.DotNet.ModuleDefinition.FromFile(pr.GetValue(path)!);
+                Console.Write(RebuiltAssemblyCensus.Reconcile(report, module).SummaryText());
+            }
             return census.ParseFailed > 0 ? 1 : 0;
         });
         return cmd;

@@ -589,6 +589,7 @@ public static class CompileFixups
         RetargetKeyValuePairCasts(tree);
         SpellSwitchLabelsInGoverningType(tree);
         CastFixups.RetargetDelegateCastLambdaParameters(tree);
+        BindingRepair.Apply(tree, compilation);
     }
 
     private static void SanitizeInaccessiblePointerAndByRefNodes(SyntaxTree tree)
