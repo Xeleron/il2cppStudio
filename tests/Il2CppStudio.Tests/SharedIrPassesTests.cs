@@ -2281,4 +2281,510 @@ public sealed class SharedIrPassesTests
         var intPlus32 = new BinaryExpr(CilOpCodes.Add, intExpr, new ConstExpr(32, ValueKind.I8), ValueKind.I8);
         Assert.False(Il2CppStudio.Core.Lifting.Arm64.Arm64BlockTranslator.TryExtractArrayDataBase(intPlus32, 32, out _));
     }
+
+    [Fact]
+    public void TryResolveVirtSlotTailCallArgs_PrefersFixedSlotOverConstantArg0()
+    {
+        var mod = CreateScratchModule(out _, out _, out _);
+        var receiver = new LocalExpr(new CilLocalVariable(mod.CorLibTypeFactory.Object));
+        var unrelated = new LocalExpr(new CilLocalVariable(mod.CorLibTypeFactory.Int32));
+        var constSlot = new ConstExpr(99, ValueKind.I4);
+
+        // Fixed-slot thunk with constant in RCX (arg0) must use fixedSlot and RDX (arg1).
+        Assert.True(CallDispatcher.TryResolveVirtSlotTailCallArgs(7, constSlot, receiver, out var slot, out var recv));
+        Assert.Equal(7, slot);
+        Assert.Same(receiver, recv);
+
+        // Fixed-slot thunk with unrelated value in RCX (arg0) must use fixedSlot and RDX (arg1).
+        Assert.True(CallDispatcher.TryResolveVirtSlotTailCallArgs(12, unrelated, receiver, out slot, out recv));
+        Assert.Equal(12, slot);
+        Assert.Same(receiver, recv);
+
+        // Slot-arg thunk (fixedSlot == -1) with constant in RCX (arg0) and receiver in RDX (arg1).
+        Assert.True(CallDispatcher.TryResolveVirtSlotTailCallArgs(-1, constSlot, receiver, out slot, out recv));
+        Assert.Equal(99, slot);
+        Assert.Same(receiver, recv);
+
+        // Slot-arg thunk with non-constant arg0 or invalid receiver must fail.
+        Assert.False(CallDispatcher.TryResolveVirtSlotTailCallArgs(-1, unrelated, receiver, out _, out _));
+        Assert.False(CallDispatcher.TryResolveVirtSlotTailCallArgs(7, unrelated, constSlot, out _, out _));
+        Assert.False(CallDispatcher.TryResolveVirtSlotTailCallArgs(7, unrelated, null, out _, out _));
+    }
+
+    [Fact]
+    public void MemZeroThunk_EmitsInitobjOrZeroesUnboundStack_AndRejectsUnsafeShapes()
+    {
+        var mod = CreateScratchModule(out _, out var vec3, out _);
+        var vec3Sig = vec3.ToTypeSignature(isValueType: true);
+        var owner = new TypeDefinition("Ns", "Holder", AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Public);
+        var field = new FieldDefinition("pos", AsmResolver.PE.DotNet.Metadata.Tables.FieldAttributes.Public, vec3Sig);
+        owner.Fields.Add(field);
+        var methodSig = MethodSignature.CreateInstance(mod.CorLibTypeFactory.Void, [new ByReferenceTypeSignature(vec3Sig)]);
+        var method = new MethodDefinition("M", AsmResolver.PE.DotNet.Metadata.Tables.MethodAttributes.Public, methodSig);
+        owner.Methods.Add(method);
+        mod.TopLevelTypes.Add(owner);
+        var byRefParam = method.Parameters[0];
+
+        int ValueSize(TypeSignature t) => t.FullName == "UnityEngine.Vector3" ? 12 : 8;
+
+        // 1. Instance struct field -> ldflda + initobj
+        {
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, mod.CorLibTypeFactory);
+            var ctx = new EmitContext(body.Instructions, mod, null!);
+            var target = new AddressExpr(new FieldExpr(new ArgExpr(method.Parameters.ThisParameter!, owner.ToTypeSignature()), field, vec3Sig));
+            Assert.Equal(HelperOutcome.Handled, RuntimeHelperEmitter.EmitMemZeroThunk(ctx, target, 12, regs, null, ValueSize));
+            Assert.Equal([CilCode.Ldarg, CilCode.Ldflda, CilCode.Initobj], body.Instructions.Select(i => i.OpCode.Code));
+        }
+
+        // 2. Static struct field -> ldsflda + initobj
+        {
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, mod.CorLibTypeFactory);
+            var ctx = new EmitContext(body.Instructions, mod, null!);
+            var target = new AddressExpr(new FieldExpr(null!, field, vec3Sig));
+            Assert.Equal(HelperOutcome.Handled, RuntimeHelperEmitter.EmitMemZeroThunk(ctx, target, 12, regs, null, ValueSize));
+            Assert.Equal([CilCode.Ldsflda, CilCode.Initobj], body.Instructions.Select(i => i.OpCode.Code));
+        }
+
+        // 3. Struct array element -> ldelema + initobj
+        {
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, mod.CorLibTypeFactory);
+            var ctx = new EmitContext(body.Instructions, mod, null!);
+            var arrLocal = new CilLocalVariable(new SzArrayTypeSignature(vec3Sig));
+            var target = new AddressExpr(new ArrayElementExpr(new LocalExpr(arrLocal), new ConstExpr(2, ValueKind.I4), vec3Sig));
+            Assert.Equal(HelperOutcome.Handled, RuntimeHelperEmitter.EmitMemZeroThunk(ctx, target, 12, regs, null, ValueSize));
+            Assert.Equal([CilCode.Ldloc, CilCode.Ldc_I4, CilCode.Ldelema, CilCode.Initobj], body.Instructions.Select(i => i.OpCode.Code));
+        }
+
+        // 4. Byref struct parameter -> ldarg + initobj
+        {
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, mod.CorLibTypeFactory);
+            var ctx = new EmitContext(body.Instructions, mod, null!);
+            var target = new ArgExpr(byRefParam, byRefParam.ParameterType);
+            Assert.Equal(HelperOutcome.Handled, RuntimeHelperEmitter.EmitMemZeroThunk(ctx, target, 12, regs, null, ValueSize));
+            Assert.Equal([CilCode.Ldarg, CilCode.Initobj], body.Instructions.Select(i => i.OpCode.Code));
+        }
+
+        // 5. Unbound StackAddrPlaceholder (24 bytes, no overlapping StructSlot) -> zeroes 3 x 8-byte slots
+        {
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, mod.CorLibTypeFactory);
+            var slots = new StructSlotTable(regs);
+            var ctx = new EmitContext(body.Instructions, mod, null!);
+            regs.SetSlot(0x40, new ConstExpr(99L, ValueKind.I8), 8);
+            regs.SetSlot(0x48, new ConstExpr(88L, ValueKind.I8), 8);
+            regs.SetSlot(0x50, new ConstExpr(77L, ValueKind.I8), 8);
+            var target = new StackAddrPlaceholder(0x40);
+            Assert.Equal(HelperOutcome.Handled, RuntimeHelperEmitter.EmitMemZeroThunk(ctx, target, 24, regs, slots, ValueSize));
+            Assert.Equal(0L, Assert.IsType<ConstExpr>(regs.GetSlot(0x40)).Value);
+            Assert.Equal(0L, Assert.IsType<ConstExpr>(regs.GetSlot(0x48)).Value);
+            Assert.Equal(0L, Assert.IsType<ConstExpr>(regs.GetSlot(0x50)).Value);
+        }
+
+        // 6. Negative: mismatched byte size, > 256 unbound stack, overlapping StructSlot -> NotHandled
+        {
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, mod.CorLibTypeFactory);
+            var slots = new StructSlotTable(regs);
+            var ctx = new EmitContext(body.Instructions, mod, null!);
+            var fieldTarget = new AddressExpr(new FieldExpr(new ArgExpr(method.Parameters.ThisParameter!, owner.ToTypeSignature()), field, vec3Sig));
+            Assert.Equal(HelperOutcome.NotHandled, RuntimeHelperEmitter.EmitMemZeroThunk(ctx, fieldTarget, 16, regs, slots, ValueSize));
+
+            var bigStack = new StackAddrPlaceholder(0x80);
+            Assert.Equal(HelperOutcome.NotHandled, RuntimeHelperEmitter.EmitMemZeroThunk(ctx, bigStack, 260, regs, slots, ValueSize));
+
+            slots.GetOrCreate(0x48, vec3Sig, 12);
+            var overlappingStack = new StackAddrPlaceholder(0x40);
+            Assert.Equal(HelperOutcome.NotHandled, RuntimeHelperEmitter.EmitMemZeroThunk(ctx, overlappingStack, 24, regs, slots, ValueSize));
+        }
+    }
+
+    [Fact]
+    public void BlockGraph_InlineWriteBarrier_XmmMovupsGuardStore_AndChainedCachedFlag_ElidesCleanly()
+    {
+        const ulong baseVa = 0x1000;
+        const ulong flagVa = 0x2000;
+        const ulong tableVa = 0x3000;
+
+        var instructions = Assemble64(baseVa, a =>
+        {
+            var retry = a.CreateLabel();
+            var skip = a.CreateLabel();
+
+            a.mov(AssemblerRegisters.ecx, AssemblerRegisters.__dword_ptr[flagVa]);
+            a.lea(AssemblerRegisters.r15, AssemblerRegisters.__qword_ptr[tableVa]);
+            a.movups(AssemblerRegisters.__xmmword_ptr[AssemblerRegisters.rbp - 0x38], AssemblerRegisters.xmm0);
+            a.test(AssemblerRegisters.ecx, AssemblerRegisters.ecx);
+            a.je(skip);
+            a.lea(AssemblerRegisters.r8, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rbp - 0x38]);
+            a.shr(AssemblerRegisters.r8, 12);
+            a.and(AssemblerRegisters.r8d, 0x1FFFFF);
+            a.mov(AssemblerRegisters.eax, AssemblerRegisters.r8d);
+            a.shr(AssemblerRegisters.rax, 6);
+            a.and(AssemblerRegisters.r8d, 63);
+            a.lea(AssemblerRegisters.rdx, AssemblerRegisters.__qword_ptr[AssemblerRegisters.r15 + AssemblerRegisters.rax * 8]);
+            a.prefetchw(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdx + 0x100]);
+            a.Label(ref retry);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdx + 0x100]);
+            a.mov(AssemblerRegisters.rcx, AssemblerRegisters.rax);
+            a.bts(AssemblerRegisters.rcx, AssemblerRegisters.r8);
+            a.@lock.cmpxchg(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdx + 0x100], AssemblerRegisters.rcx);
+            a.jne(retry);
+            a.Label(ref skip);
+            a.xor(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            a.ret();
+        });
+
+        using var img = new TestCodeBinaryImage(baseVa, new byte[0x200], withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg, elideColdGuards: false);
+            Assert.Equal(1, graph.ElidedGuards);
+            Assert.DoesNotContain(2, graph.Elided); // movups store preserved
+            Assert.Contains(0, graph.Elided); // dead hoisted flag load elided
+            Assert.Contains(1, graph.Elided); // dead hoisted table base load elided
+            Assert.Contains(instructions.FindIndex(ins => ins.Mnemonic == Mnemonic.Cmpxchg), graph.Elided);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData("match", true)]
+    [InlineData("clobbered-before-branch", false)]
+    [InlineData("different-offset", false)]
+    public void BlockGraph_InlineWriteBarrier_GuardStoreRegisterReload_ElidesOnlyWhenUnmodified(string variant, bool elides)
+    {
+        const ulong baseVa = 0x1000;
+        const ulong flagVa = 0x2000;
+        const ulong tableVa = 0x3000;
+
+        var instructions = Assemble64(baseVa, a =>
+        {
+            var retry = a.CreateLabel();
+            var skip = a.CreateLabel();
+
+            a.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rsp + 0x60], AssemblerRegisters.rax);
+            a.lea(AssemblerRegisters.rdi, AssemblerRegisters.__qword_ptr[tableVa]);
+            if (variant == "clobbered-before-branch")
+                a.mov(AssemblerRegisters.rax, AssemblerRegisters.rbx);
+            a.cmp(AssemblerRegisters.__dword_ptr[flagVa], 0);
+            a.je(skip);
+            a.lea(AssemblerRegisters.r8, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rsp + 0x60]);
+            a.shr(AssemblerRegisters.r8, 12);
+            a.and(AssemblerRegisters.r8d, 0x1FFFFF);
+            a.mov(AssemblerRegisters.edx, AssemblerRegisters.r8d);
+            a.shr(AssemblerRegisters.rdx, 6);
+            a.and(AssemblerRegisters.r8d, 63);
+            a.prefetchw(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + AssemblerRegisters.rdx * 8 + 0x100]);
+            a.Label(ref retry);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + AssemblerRegisters.rdx * 8 + 0x100]);
+            a.mov(AssemblerRegisters.rcx, AssemblerRegisters.rax);
+            a.bts(AssemblerRegisters.rcx, AssemblerRegisters.r8);
+            a.@lock.cmpxchg(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + AssemblerRegisters.rdx * 8 + 0x100], AssemblerRegisters.rcx);
+            a.jne(retry);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rsp + (variant == "different-offset" ? 0x68 : 0x60)]);
+            a.Label(ref skip);
+            a.mov(AssemblerRegisters.rbx, AssemblerRegisters.rax);
+            a.ret();
+        });
+
+        using var img = new TestCodeBinaryImage(baseVa, new byte[0x200], withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg, elideColdGuards: false);
+            Assert.Equal(elides ? 1 : 0, graph.ElidedGuards);
+            Assert.DoesNotContain(0, graph.Elided); // guard store preserved
+            Assert.Equal(elides, graph.Elided.Contains(1)); // dead hoisted lea rdi, [table] swept
+            Assert.Equal(elides, graph.Elided.Contains(instructions.FindIndex(ins => ins.Mnemonic == Mnemonic.Cmpxchg)));
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Fact]
+    public void BlockGraph_InlineWriteBarrier_ChainedEaxPostReloadBeforeCallObjectNew_ElidesCleanly()
+    {
+        const ulong baseVa = 0x1000;
+        const ulong flagVa = 0x2000;
+        const ulong tableVa = 0x3000;
+        const ulong objectNewVa = 0x1200;
+
+        var instructions = Assemble64(baseVa, a =>
+        {
+            var retry1 = a.CreateLabel();
+            var skip1 = a.CreateLabel();
+            var retry2 = a.CreateLabel();
+            var skip2 = a.CreateLabel();
+
+            a.mov(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[flagVa]);
+            a.lea(AssemblerRegisters.rbx, AssemblerRegisters.__qword_ptr[tableVa]);
+            a.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rcx], AssemblerRegisters.rdx);
+            a.mov(AssemblerRegisters.r10, AssemblerRegisters.rcx);
+            a.test(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            a.je(skip1);
+            a.mov(AssemblerRegisters.r11, AssemblerRegisters.rcx);
+            a.shr(AssemblerRegisters.r11, 12);
+            a.and(AssemblerRegisters.r11d, 0x1FFFFF);
+            a.mov(AssemblerRegisters.edx, AssemblerRegisters.r11d);
+            a.shr(AssemblerRegisters.rdx, 6);
+            a.and(AssemblerRegisters.r11d, 63);
+            a.prefetchw(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rbx + AssemblerRegisters.rdx * 8 + 0x100]);
+            a.Label(ref retry1);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rbx + AssemblerRegisters.rdx * 8 + 0x100]);
+            a.mov(AssemblerRegisters.rcx, AssemblerRegisters.rax);
+            a.bts(AssemblerRegisters.rcx, AssemblerRegisters.r11);
+            a.@lock.cmpxchg(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rbx + AssemblerRegisters.rdx * 8 + 0x100], AssemblerRegisters.rcx);
+            a.jne(retry1);
+            a.mov(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[flagVa]);
+            a.Label(ref skip1);
+            a.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.r10 + 8], AssemblerRegisters.r8);
+            a.test(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            a.je(skip2);
+            a.lea(AssemblerRegisters.r8, AssemblerRegisters.__qword_ptr[AssemblerRegisters.r10 + 8]);
+            a.shr(AssemblerRegisters.r8, 12);
+            a.and(AssemblerRegisters.r8d, 0x1FFFFF);
+            a.mov(AssemblerRegisters.edx, AssemblerRegisters.r8d);
+            a.shr(AssemblerRegisters.rdx, 6);
+            a.and(AssemblerRegisters.r8d, 63);
+            a.prefetchw(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rbx + AssemblerRegisters.rdx * 8 + 0x100]);
+            a.Label(ref retry2);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rbx + AssemblerRegisters.rdx * 8 + 0x100]);
+            a.mov(AssemblerRegisters.rcx, AssemblerRegisters.rax);
+            a.bts(AssemblerRegisters.rcx, AssemblerRegisters.r8);
+            a.@lock.cmpxchg(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rbx + AssemblerRegisters.rdx * 8 + 0x100], AssemblerRegisters.rcx);
+            a.jne(retry2);
+            a.mov(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[flagVa]);
+            a.Label(ref skip2);
+            a.mov(AssemblerRegisters.rcx, AssemblerRegisters.r10);
+            a.call(objectNewVa);
+            a.mov(AssemblerRegisters.rcx, AssemblerRegisters.rax);
+            a.ret();
+        });
+
+        using var img = new TestCodeBinaryImage(baseVa, new byte[0x200], withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg, callReads: _ => [Register.RCX], elideColdGuards: false);
+            Assert.Equal(2, graph.ElidedGuards);
+            Assert.Contains(0, graph.Elided); // hoisted flag load elided across call clobber
+            Assert.Contains(1, graph.Elided); // hoisted table base load elided
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BlockGraph_InlineWriteBarrier_DeadHoistedGlobals_ElidedOnlyWhenUnreferenced(bool readAfterBarrier)
+    {
+        const ulong baseVa = 0x1000;
+        const ulong flagVa = 0x2000;
+        const ulong tableVa = 0x3000;
+
+        var instructions = Assemble64(baseVa, a =>
+        {
+            var retry = a.CreateLabel();
+            var skip = a.CreateLabel();
+
+            a.mov(AssemblerRegisters.ecx, AssemblerRegisters.__dword_ptr[flagVa]);
+            a.lea(AssemblerRegisters.r15, AssemblerRegisters.__qword_ptr[tableVa]);
+            a.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi], AssemblerRegisters.rsi);
+            a.test(AssemblerRegisters.ecx, AssemblerRegisters.ecx);
+            a.je(skip);
+            a.mov(AssemblerRegisters.r11, AssemblerRegisters.rdi);
+            a.shr(AssemblerRegisters.r11, 12);
+            a.and(AssemblerRegisters.r11d, 0x1FFFFF);
+            a.mov(AssemblerRegisters.edx, AssemblerRegisters.r11d);
+            a.shr(AssemblerRegisters.rdx, 6);
+            a.and(AssemblerRegisters.r11d, 63);
+            a.prefetchw(AssemblerRegisters.__qword_ptr[AssemblerRegisters.r15 + AssemblerRegisters.rdx * 8 + 0x100]);
+            a.Label(ref retry);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.r15 + AssemblerRegisters.rdx * 8 + 0x100]);
+            a.mov(AssemblerRegisters.r8, AssemblerRegisters.rax);
+            a.bts(AssemblerRegisters.r8, AssemblerRegisters.r11);
+            a.@lock.cmpxchg(AssemblerRegisters.__qword_ptr[AssemblerRegisters.r15 + AssemblerRegisters.rdx * 8 + 0x100], AssemblerRegisters.r8);
+            a.jne(retry);
+            a.Label(ref skip);
+            if (readAfterBarrier)
+                a.mov(AssemblerRegisters.eax, AssemblerRegisters.ecx);
+            else
+                a.xor(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            a.ret();
+        });
+
+        using var img = new TestCodeBinaryImage(baseVa, new byte[0x200], withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg, elideColdGuards: false);
+            Assert.Equal(1, graph.ElidedGuards);
+            Assert.Contains(1, graph.Elided); // dead lea r15, [table] elided
+            Assert.Equal(!readAfterBarrier, graph.Elided.Contains(0)); // mov ecx, [flag] kept if read later
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Fact]
+    public void SysV_HelperPredicates_MatchPositiveAndRejectNegativeShapes()
+    {
+        // StaticFieldsLoad
+        var sfPos = Assemble64(0x1000, a => { a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + 0xB8]); a.ret(); });
+        var sfNeg = Assemble64(0x1000, a => { a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rcx + 0xB8]); a.ret(); });
+        Assert.True(RuntimeHelperMap.IsStaticFieldsLoadInstructions(sfPos, 0xB8, NativeAbi.SysV));
+        Assert.False(RuntimeHelperMap.IsStaticFieldsLoadInstructions(sfNeg, 0xB8, NativeAbi.SysV));
+
+        // CheckedAdd
+        var addPos = Assemble64(0x1000, a => { a.lea(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[AssemblerRegisters.rdi + AssemblerRegisters.rsi]); a.ret(); });
+        var addComm = Assemble64(0x1000, a => { a.lea(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[AssemblerRegisters.rsi + AssemblerRegisters.rdi]); a.ret(); });
+        var addNeg = Assemble64(0x1000, a => { a.lea(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[AssemblerRegisters.rcx + AssemblerRegisters.rdx]); a.ret(); });
+        Assert.True(RuntimeHelperMap.IsCheckedAddInstructions(addPos, NativeAbi.SysV));
+        Assert.True(RuntimeHelperMap.IsCheckedAddInstructions(addComm, NativeAbi.SysV));
+        Assert.False(RuntimeHelperMap.IsCheckedAddInstructions(addNeg, NativeAbi.SysV));
+
+        // NullCheckGate
+        var ncPos = Assemble64(0x1000, a =>
+        {
+            var trap = a.CreateLabel();
+            a.test(AssemblerRegisters.rdi, AssemblerRegisters.rdi);
+            a.je(trap);
+            a.ret();
+            a.Label(ref trap);
+            a.call(0x1200UL);
+            a.int3();
+        });
+        Assert.True(RuntimeHelperMap.IsNullCheckGateInstructions(ncPos, va => va == 0x1200UL, Register.RDI));
+        Assert.False(RuntimeHelperMap.IsNullCheckGateInstructions(ncPos, va => va == 0x1200UL, Register.RCX));
+
+        // FixedSlotTailCall
+        var fstPos = Assemble64(0x1000, a =>
+        {
+            a.mov(AssemblerRegisters.rdi, AssemblerRegisters.rsi);
+            a.mov(AssemblerRegisters.rsi, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rsi]);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rsi + 0x138 + 3 * 16]);
+            a.mov(AssemblerRegisters.rsi, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rsi + 0x138 + 3 * 16 + 8]);
+            a.jmp(AssemblerRegisters.rax);
+        });
+        Assert.True(RuntimeHelperMap.IsFixedSlotTailCallInstructions(fstPos, 0x138, NativeAbi.SysV, out var fixedSlot));
+        Assert.Equal(3, fixedSlot);
+        Assert.False(RuntimeHelperMap.IsFixedSlotTailCallInstructions(fstPos, 0x138, NativeAbi.Win64, out _));
+
+        // ArrayElementStore (SysV: arr=rdi, idx=rsi, val=rdx)
+        var aesPos = Assemble64(0x1000, a =>
+        {
+            var oob = a.CreateLabel();
+            a.cmp(AssemblerRegisters.esi, AssemblerRegisters.__dword_ptr[AssemblerRegisters.rdi + 0x18]);
+            a.jae(oob);
+            a.movsxd(AssemblerRegisters.rax, AssemblerRegisters.esi);
+            a.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi + AssemblerRegisters.rax * 8 + 0x20], AssemblerRegisters.rdx);
+            a.ret();
+            a.Label(ref oob);
+            a.call(0x1300UL);
+        });
+        Assert.True(RuntimeHelperMap.IsArrayElementStoreInstructions(aesPos, 0x18, 0x20, NativeAbi.SysV));
+        Assert.False(RuntimeHelperMap.IsArrayElementStoreInstructions(aesPos, 0x18, 0x20, NativeAbi.Win64));
+
+        // SysVIsInst + canary trampoline unwrap
+        var canaryTramp = Assemble64(0x1000, a =>
+        {
+            var fail = a.CreateLabel();
+            a.push(AssemblerRegisters.rax);
+            a.db(0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00); // mov rax, fs:[0x28]
+            a.mov(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rsp], AssemblerRegisters.rax);
+            a.xor(AssemblerRegisters.edx, AssemblerRegisters.edx);
+            a.call(0x1400UL);
+            a.db(0x64, 0x48, 0x8B, 0x0C, 0x25, 0x28, 0x00, 0x00, 0x00); // mov rcx, fs:[0x28]
+            a.cmp(AssemblerRegisters.__qword_ptr[AssemblerRegisters.rsp], AssemblerRegisters.rcx);
+            a.jne(fail);
+            a.pop(AssemblerRegisters.rcx);
+            a.ret();
+            a.Label(ref fail);
+            a.call(0x1500UL);
+        });
+        Assert.True(RuntimeHelperMap.TryUnwrapSysVCanaryTrampoline(canaryTramp, out var targetVa));
+        Assert.Equal(0x1400UL, targetVa);
+
+        var isInstPos = Assemble64(0x1400, a =>
+        {
+            var isNull = a.CreateLabel();
+            a.push(AssemblerRegisters.rbx);
+            a.test(AssemblerRegisters.rdi, AssemblerRegisters.rdi);
+            a.je(isNull);
+            a.mov(AssemblerRegisters.rbx, AssemblerRegisters.rdi);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rdi]);
+            a.mov(AssemblerRegisters.rdi, AssemblerRegisters.rsi);
+            a.mov(AssemblerRegisters.rsi, AssemblerRegisters.rax);
+            a.call(0x1600UL);
+            a.test(AssemblerRegisters.al, AssemblerRegisters.al);
+            a.mov(AssemblerRegisters.ecx, 0);
+            a.cmovne(AssemblerRegisters.rax, AssemblerRegisters.rbx);
+            a.pop(AssemblerRegisters.rbx);
+            a.ret();
+            a.Label(ref isNull);
+            a.xor(AssemblerRegisters.eax, AssemblerRegisters.eax);
+            a.pop(AssemblerRegisters.rbx);
+            a.ret();
+        });
+        Assert.True(RuntimeHelperMap.IsSysVIsInstInstructions(isInstPos));
+        Assert.False(RuntimeHelperMap.IsSysVIsInstInstructions(addPos));
+
+        // SysVClassInit
+        var cinitPos = Assemble64(0x1000, a =>
+        {
+            var err = a.CreateLabel();
+            a.push(AssemblerRegisters.rbx);
+            a.mov(AssemblerRegisters.rbx, AssemblerRegisters.rdi);
+            a.call(0x1700UL);
+            a.mov(AssemblerRegisters.edi, AssemblerRegisters.__dword_ptr[AssemblerRegisters.rbx + 0xD8]);
+            a.test(AssemblerRegisters.edi, AssemblerRegisters.edi);
+            a.jne(err);
+            a.mov(AssemblerRegisters.rax, AssemblerRegisters.rbx);
+            a.pop(AssemblerRegisters.rbx);
+            a.ret();
+            a.Label(ref err);
+            a.call(0x1800UL);
+        });
+        Assert.True(RuntimeHelperMap.IsSysVClassInitInstructions(cinitPos, 0xD8));
+        Assert.False(RuntimeHelperMap.IsSysVClassInitInstructions(cinitPos, 0xD0));
+    }
+
+    [Fact]
+    public void ElfRelocator_PltImportSymbols_ResolvesX64PltFromFixture_WhenPresent()
+    {
+        var root = TemplateBuildFixture.RepositoryRoot;
+        if (root is null) Assert.Skip("Repository root not found.");
+        var soPath = Path.Combine(root, "testdata", "template", "6000700f1", "linux", "64", "GameAssembly.so");
+        if (!File.Exists(soPath)) Assert.Skip($"Linux64 fixture not found at '{soPath}'.");
+
+        var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+        using var elf = ElfBinaryImage.Load(soPath, sink);
+        var pltNames = elf.GetSymbols().Select(s => s.Name).ToHashSet(StringComparer.Ordinal);
+        Assert.Contains("sinf", pltNames);
+        Assert.Contains("cosf", pltNames);
+        Assert.Contains("fmodf", pltNames);
+    }
 }

@@ -179,7 +179,7 @@ internal sealed class ElfRelocator(ElfBinaryImage image, byte[] data)
     /// </summary>
     public IEnumerable<(string Name, ulong Rva)> PltImportSymbols()
     {
-        if (image.Architecture is not (CpuArchitecture.Arm64 or CpuArchitecture.Arm or CpuArchitecture.X86)) yield break;
+        if (image.Architecture is not (CpuArchitecture.Arm64 or CpuArchitecture.Arm or CpuArchitecture.X86 or CpuArchitecture.X64)) yield break;
         if (!_dyn.TryGetValue(DtJmpRel, out var jmp) || !_dyn.TryGetValue(DtPltRelSz, out var jmpSz)) yield break;
         if (!ToOffset(jmp, out var jmpOff) || !TryGetSymTabOffset(out var symOff, out var symEnd)) yield break;
         if (!_dyn.TryGetValue(DtStrTab, out var strtab) || !ToOffset(strtab, out var strOff)) yield break;
@@ -205,6 +205,32 @@ internal sealed class ElfRelocator(ElfBinaryImage image, byte[] data)
             if (e > s) gotToName[where] = Encoding.ASCII.GetString(data, (int)s, e - (int)s);
         }
         if (gotToName.Count == 0) yield break;
+
+        if (image.Architecture == CpuArchitecture.X64)
+        {
+            foreach (var secName in new[] { ".plt", ".plt.sec" })
+            {
+                var sec = image.Sections.FirstOrDefault(s => s.Name == secName);
+                if (sec is null || sec.RawSize < 6) continue;
+                var secStart = (int)sec.FileOffset;
+                var secEnd = (int)Math.Min(data.Length - 6, sec.FileOffset + sec.RawSize - 6);
+                for (var pos = secStart; pos <= secEnd; pos++)
+                {
+                    if (data[pos] != 0xFF || data[pos + 1] != 0x25) continue;
+                    var disp = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(pos + 2, 4));
+                    var pc = sec.Rva + (ulong)(pos - secStart);
+                    var gotVa = unchecked(pc + 6 + (ulong)(long)disp);
+                    if (!gotToName.TryGetValue(gotVa, out var name)) continue;
+                    if (pos - 4 >= secStart
+                        && data[pos - 4] == 0xF3 && data[pos - 3] == 0x0F
+                        && data[pos - 2] == 0x1E && data[pos - 1] == 0xFA)
+                        yield return (name, pc - 4);   // endbr64 landing pad
+                    yield return (name, pc);
+                    pos += 5;
+                }
+            }
+            yield break;
+        }
 
         var plt = image.Sections.FirstOrDefault(s => s.Name == ".plt");
         if (plt is null || plt.RawSize < 6) yield break;

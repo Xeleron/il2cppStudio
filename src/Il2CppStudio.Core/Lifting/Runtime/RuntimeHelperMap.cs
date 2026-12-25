@@ -208,6 +208,7 @@ public sealed class RuntimeHelperMap
         var vtableOff = sym.Registration.Ptr == 8
             ? (sym.Metadata.Version.Major >= 108 && !sym.HasTypeObjectField ? MemoryResolver.VTableOffset64V108 : MemoryResolver.VTableOffset64)
             : (sym.Metadata.Version.Major >= 29 ? 0xC0 : 0xB8);
+        var initExcOff = vtableOff == 0x130 ? 0xD0 : 0xD8;
         var ifaceSlowLookups = new List<ulong>();
 
         foreach (var (va, s) in stats)
@@ -252,10 +253,12 @@ public sealed class RuntimeHelperMap
                 map.Add(va, RuntimeHelperKind.WriteBarrier, "SysV Boehm incremental GC card-marking write barrier", s.Sites);
             else if (abi == NativeAbi.SysV && s.Sites >= 2 && s.RaxUsedAfter == 0 && IsSysVNoReturnThunk(disasm, impl))
                 map.Add(va, RuntimeHelperKind.ThrowHelper, "SysV push-rax noreturn call thunk", s.Sites);
-            else if (abi == Lifting.NativeAbi.Win64 && s.Sites >= 2 && s.FollowedByInt3 == 0
-                     && IsStaticFieldsLoadInstructions(disasm.Disassemble(va, 0x20).Instructions, staticFieldsOff))
+            else if (abi is NativeAbi.Win64 or NativeAbi.SysV && s.Sites >= 2 && s.FollowedByInt3 == 0
+                     && IsStaticFieldsLoadInstructions(disasm.Disassemble(va, 0x20).Instructions, staticFieldsOff, abi))
                 map.Add(va, RuntimeHelperKind.StaticFieldsLoad,
-                    "mov rax,[rcx+static_fields]; ret — returns the klass's static-fields block", s.Sites);
+                    abi == NativeAbi.SysV
+                        ? "mov rax,[rdi+static_fields]; ret — returns the klass's static-fields block"
+                        : "mov rax,[rcx+static_fields]; ret — returns the klass's static-fields block", s.Sites);
             else if (s.Sites >= 2 && ((Ratio(s.RcxLeaUsage, s) >= 0.8 && (s.Sites >= 10 || s.FollowedByInitFlagWrite > 0 || s.RaxUsedAfter == 0))
                 || (s.FollowedByInitFlagWrite >= 2 && Ratio(s.FollowedByInitFlagWrite, s) >= 0.8 && s.RaxUsedAfter == 0)))
                 map.Add(va, RuntimeHelperKind.MetadataInit, $"{s.RcxLeaUsage}/{s.Sites} sites: lea rcx,[metadata usage] (init-flag writes {s.FollowedByInitFlagWrite})", s.Sites);
@@ -276,22 +279,25 @@ public sealed class RuntimeHelperMap
                     abi == Lifting.NativeAbi.Win32
                         ? $"bounds-checked [ecx+0x{arrayLenOff:X}] array element store (ret 8)"
                         : $"bounds-checked [rcx+0x{arrayLenOff:X}] array element store with write barrier tail jump", s.Sites);
-            else if (abi == Lifting.NativeAbi.Win64 && s.Sites >= 2 && s.FollowedByInt3 == 0
-                     && IsWin64VirtOrFixedSlotTailCall(disasm, va, vtableOff, out var fixedSlot))
+            else if (abi is NativeAbi.Win64 or NativeAbi.SysV && s.Sites >= 2 && s.FollowedByInt3 == 0
+                     && IsVirtOrFixedSlotTailCall(disasm, va, vtableOff, abi, out var fixedSlot))
             {
                 map.Add(va, RuntimeHelperKind.VirtSlotTailCall,
-                    "Win64 virtual-slot tail thunk (slot arg or fixed slot); tail-jumps through klass vtable invoke data", s.Sites);
+                    $"{abi} virtual-slot tail thunk (slot arg or fixed slot); tail-jumps through klass vtable invoke data", s.Sites);
                 if (fixedSlot >= 0) map._fixedVirtSlots[va] = fixedSlot;
             }
-            else if (abi == Lifting.NativeAbi.Win64 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsWin64ArrayElementStore(disasm, va, arrayLenOff, arrayDataOff))
+            else if (abi is NativeAbi.Win64 or NativeAbi.SysV && s.Sites >= 2 && s.FollowedByInt3 == 0
+                     && IsArrayElementStoreInstructions(disasm.Disassemble(va, 0x100).Instructions, arrayLenOff, arrayDataOff, abi))
                 map.Add(va, RuntimeHelperKind.ArrayElementStore,
-                    $"Win64 bounds-checked [reg+0x{arrayLenOff:X}] array element store (any width, optional write barrier)", s.Sites);
-            else if (abi == Lifting.NativeAbi.Win64 && s.FollowedByInt3 == 0 && IsWin64Array2DElementLoad(disasm, va, arrayDataOff))
+                    $"{abi} bounds-checked [reg+0x{arrayLenOff:X}] array element store (any width, optional write barrier)", s.Sites);
+            else if (abi is NativeAbi.Win64 or NativeAbi.SysV && s.FollowedByInt3 == 0
+                     && IsArray2DElementLoadInstructions(disasm.Disassemble(va, 0x60).Instructions, arrayDataOff, abi))
                 map.Add(va, RuntimeHelperKind.Array2DElementLoad,
-                    "Win64 bounds-checked 2D reference-array element load (arr[i, j])", s.Sites);
-            else if (abi == Lifting.NativeAbi.Win64 && s.FollowedByInt3 == 0 && IsWin64Array2DElementStore(disasm, va, arrayDataOff))
+                    $"{abi} bounds-checked 2D reference-array element load (arr[i, j])", s.Sites);
+            else if (abi is NativeAbi.Win64 or NativeAbi.SysV && s.FollowedByInt3 == 0
+                     && IsArray2DElementStoreInstructions(disasm.Disassemble(va, 0x100).Instructions, arrayDataOff, abi))
                 map.Add(va, RuntimeHelperKind.Array2DElementStore,
-                    "Win64 bounds-checked 2D reference-array element store (arr[i, j] = val, optional write barrier)", s.Sites);
+                    $"{abi} bounds-checked 2D reference-array element store (arr[i, j] = val, optional write barrier)", s.Sites);
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsVirtSlotCall(disasm, va, vtableOff))
                 map.Add(va, RuntimeHelperKind.VirtSlotCall, $"Win32 virtual slot invoker (+0x{vtableOff:X})", s.Sites);
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsIfaceSlotCall(disasm, va, ifaceCountOff, out var slowLookup))
@@ -304,6 +310,12 @@ public sealed class RuntimeHelperMap
             else if (Agrees(s.RdxFromTypeInfo, s, 0.25) && Ratio(s.RaxUsedAfter, s) >= 0.8 && s.FollowedByInt3 == 0 && IsInstHelper(disasm, va))
                 map.Add(va, RuntimeHelperKind.IsInst,
                     $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo in rdx; body tests the object, reads [object] for its class and returns the object or null (failing yields null, so this is isinst, not castclass)", s.Sites);
+            else if (abi == NativeAbi.SysV && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsSysVIsInst(disasm, va))
+                map.Add(va, RuntimeHelperKind.IsInst,
+                    "SysV isinst helper (optional fs:0x28 stack-canary trampoline; tests obj != null, assigns klass/target, cmovne obj)", s.Sites);
+            else if (abi == NativeAbi.SysV && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsSysVClassInit(disasm, va, initExcOff))
+                map.Add(va, RuntimeHelperKind.ClassInit,
+                    $"SysV ClassInit helper (checks [klass+0x{initExcOff:X}] initializationExceptionGCHandle and returns klass)", s.Sites);
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && IsWin32CastClass(disasm, va))
                 map.Add(va, RuntimeHelperKind.Cast,
                     $"Win32 castclass helper (null-checked typeHierarchyDepth/typeHierarchy walk; {s.RdxFromTypeInfo}/{s.Sites} TypeInfo)", s.Sites);
@@ -325,11 +337,15 @@ public sealed class RuntimeHelperMap
                     $"body has no return path (no ret / indirect tail jump); result unused at {s.Sites - s.RaxUsedAfter}/{s.Sites} sites", s.Sites);
             else if (Agrees(s.MemZeroShape, s, 0.5) && s.FollowedByInt3 == 0)
                 map.Add(va, RuntimeHelperKind.MemZero, $"{s.MemZeroShape}/{s.Sites} sites: memset(stack_dst, 0, size)", s.Sites);
-            else if (abi == NativeAbi.Win64 && s.Sites >= 2 && IsWin64NullCheckGate(disasm, va, map))
+            else if (abi is NativeAbi.Win64 or NativeAbi.SysV && s.Sites >= 2 && IsNullCheckGate(disasm, va, map, abi))
                 map.Add(va, RuntimeHelperKind.NullCheck,
-                    "test rcx,rcx; je no-return trap; ret — conditional null check, checked value preserved", s.Sites);
-            else if (abi == Lifting.NativeAbi.Win64 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsCheckedAddInstructions(disasm.Disassemble(va, 0x10).Instructions))
-                map.Add(va, RuntimeHelperKind.CheckedAdd, "lea eax,[rcx+rdx]; ret — 32-bit add thunk", s.Sites);
+                    abi == NativeAbi.SysV
+                        ? "test rdi,rdi; je no-return trap; ret — conditional null check, checked value preserved"
+                        : "test rcx,rcx; je no-return trap; ret — conditional null check, checked value preserved", s.Sites);
+            else if (abi is NativeAbi.Win64 or NativeAbi.SysV && s.Sites >= 2 && s.FollowedByInt3 == 0
+                     && IsCheckedAddInstructions(disasm.Disassemble(va, 0x10).Instructions, abi))
+                map.Add(va, RuntimeHelperKind.CheckedAdd,
+                    abi == NativeAbi.SysV ? "lea eax,[rdi+rsi]; ret — 32-bit add thunk" : "lea eax,[rcx+rdx]; ret — 32-bit add thunk", s.Sites);
             else if (s.Sites >= 2 && s.FollowedByInt3 == 0 && Ratio(s.RaxUsedAfter, s) >= 0.5 && IsArrayElementAddress(disasm, va, arrayLenOff))
                 map.Add(va, RuntimeHelperKind.ArrayElementAddress, $"bounds-checked [reg+0x{arrayLenOff:X}] array element address", s.Sites);
             else if (s.Sites >= 2 && s.FollowedByInt3 == 0 && IsArrayElementCopy(disasm, va, arrayLenOff, arrayDataOff))
@@ -397,20 +413,27 @@ public sealed class RuntimeHelperMap
     /// (follow a direct call there and require <see cref="NeverReturns"/>), so an unrelated conditional-return
     /// helper whose failure path returns normally is not classified.
     /// </summary>
-    internal static bool IsWin64NullCheckGate(X64Disassembler disasm, ulong va, RuntimeHelperMap map)
+    internal static bool IsWin64NullCheckGate(X64Disassembler disasm, ulong va, RuntimeHelperMap map) =>
+        IsNullCheckGate(disasm, va, map, NativeAbi.Win64);
+
+    internal static bool IsNullCheckGate(X64Disassembler disasm, ulong va, RuntimeHelperMap map, NativeAbi abi)
     {
         var fn = disasm.Disassemble(va, 0x40).Instructions;
-        return IsWin64NullCheckGateInstructions(fn, target => NeverReturns(disasm, target) || map.KindOf(target) is RuntimeHelperKind.ThrowHelper or RuntimeHelperKind.Raise);
+        var arg0 = abi == NativeAbi.SysV ? Register.RDI : Register.RCX;
+        return IsNullCheckGateInstructions(fn, target => NeverReturns(disasm, target) || map.KindOf(target) is RuntimeHelperKind.ThrowHelper or RuntimeHelperKind.Raise, arg0);
     }
 
-    internal static bool IsWin64NullCheckGateInstructions(IReadOnlyList<Instruction> fn, Func<ulong, bool> trapNeverReturns)
+    internal static bool IsWin64NullCheckGateInstructions(IReadOnlyList<Instruction> fn, Func<ulong, bool> trapNeverReturns) =>
+        IsNullCheckGateInstructions(fn, trapNeverReturns, Register.RCX);
+
+    internal static bool IsNullCheckGateInstructions(IReadOnlyList<Instruction> fn, Func<ulong, bool> trapNeverReturns, Register arg0)
     {
-        // Optional stack adjustment, then `test rcx, rcx` / `je <trap>` / optional stack restore / `ret`,
+        // Optional stack adjustment, then `test arg0, arg0` / `je <trap>` / optional stack restore / `ret`,
         // with the trap block right after the ret: `call <noreturn>; int3`.
         var i = 0;
         if (i < fn.Count && fn[i].Mnemonic is Mnemonic.Sub or Mnemonic.Add && fn[i].Op0Register == Register.RSP) i++;
         if (i >= fn.Count || fn[i] is not { Mnemonic: Mnemonic.Test, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
-            || fn[i].Op0Register != Register.RCX || fn[i].Op1Register != Register.RCX) return false;
+            || fn[i].Op0Register != arg0 || fn[i].Op1Register != arg0) return false;
         i++;
         if (i >= fn.Count || fn[i].Mnemonic != Mnemonic.Je
             || fn[i].Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)) return false;
@@ -1022,10 +1045,16 @@ public sealed class RuntimeHelperMap
             unchecked(address + (ulong)(offset + 4) + (ulong)BinaryPrimitives.ReadInt32LittleEndian(code[offset..]));
     }
 
-    internal static bool IsWin64ArrayElementStoreInstructions(IReadOnlyList<Instruction> fn, int arrayLenOffset, int arrayDataOffset)
+    internal static bool IsWin64ArrayElementStoreInstructions(IReadOnlyList<Instruction> fn, int arrayLenOffset, int arrayDataOffset) =>
+        IsArrayElementStoreInstructions(fn, arrayLenOffset, arrayDataOffset, NativeAbi.Win64);
+
+    internal static bool IsArrayElementStoreInstructions(IReadOnlyList<Instruction> fn, int arrayLenOffset, int arrayDataOffset, NativeAbi abi)
     {
         if (fn.Count is < 5 or > 32) return false;
+        var arg0 = abi == NativeAbi.SysV ? Register.RDI : Register.RCX;
+        var arg2 = abi == NativeAbi.SysV ? Register.RDX : Register.R8;
         var indexReg = Register.None;
+        var indexAlias = Register.None;
         var hasBounds = false;
         var hasStore = false;
         var hasRet = false;
@@ -1036,18 +1065,26 @@ public sealed class RuntimeHelperMap
             if (!hasBounds)
             {
                 if (ins.Mnemonic == Mnemonic.Cmp && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
-                    && ins.MemoryBase.GetFullRegister() == Register.RCX && ins.MemoryIndex == Register.None
+                    && ins.MemoryBase.GetFullRegister() == arg0 && ins.MemoryIndex == Register.None
                     && (long)ins.MemoryDisplacement64 == arrayLenOffset)
                 {
                     indexReg = ins.Op0Register.GetFullRegister();
+                    indexAlias = indexReg;
                     hasBounds = true;
                 }
                 continue;
             }
+            if (ins.Mnemonic is Mnemonic.Movsxd or Mnemonic.Movzx or Mnemonic.Mov
+                && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op1Register.GetFullRegister() == indexReg && ins.Op0Register.IsGPR())
+            {
+                indexAlias = ins.Op0Register.GetFullRegister();
+                continue;
+            }
             if (!hasStore && ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Memory && ins.Op1Kind == OpKind.Register
-                && ins.Op1Register.GetFullRegister() == Register.R8
-                && ((ins.MemoryBase.GetFullRegister() == Register.RCX && ins.MemoryIndex.GetFullRegister() == indexReg)
-                    || (ins.MemoryBase.GetFullRegister() == indexReg && ins.MemoryIndex.GetFullRegister() == Register.RCX))
+                && ins.Op1Register.GetFullRegister() == arg2
+                && ((ins.MemoryBase.GetFullRegister() == arg0 && (ins.MemoryIndex.GetFullRegister() == indexReg || ins.MemoryIndex.GetFullRegister() == indexAlias))
+                    || ((ins.MemoryBase.GetFullRegister() == indexReg || ins.MemoryBase.GetFullRegister() == indexAlias) && ins.MemoryIndex.GetFullRegister() == arg0))
                 && (long)ins.MemoryDisplacement64 == arrayDataOffset
                 && ins.MemoryIndexScale is 1 or 2 or 4 or 8)
                 hasStore = true;
@@ -1055,26 +1092,27 @@ public sealed class RuntimeHelperMap
         return hasBounds && hasStore && hasRet;
     }
 
-    private static bool IsWin64ArrayElementStore(X64Disassembler disasm, ulong va, int arrayLenOffset, int arrayDataOffset) =>
-        IsWin64ArrayElementStoreInstructions(disasm.Disassemble(va, 0x100).Instructions, arrayLenOffset, arrayDataOffset);
-
     internal static bool IsWin64Array2DElementLoadInstructions(IReadOnlyList<Instruction> fn, int arrayDataOffset) =>
-        MatchWin64Array2DElement(fn, arrayDataOffset, isStore: false);
+        MatchArray2DElement(fn, arrayDataOffset, isStore: false, NativeAbi.Win64);
 
     internal static bool IsWin64Array2DElementStoreInstructions(IReadOnlyList<Instruction> fn, int arrayDataOffset) =>
-        MatchWin64Array2DElement(fn, arrayDataOffset, isStore: true);
+        MatchArray2DElement(fn, arrayDataOffset, isStore: true, NativeAbi.Win64);
 
-    private static bool IsWin64Array2DElementLoad(X64Disassembler disasm, ulong va, int arrayDataOffset) =>
-        IsWin64Array2DElementLoadInstructions(disasm.Disassemble(va, 0x60).Instructions, arrayDataOffset);
+    internal static bool IsArray2DElementLoadInstructions(IReadOnlyList<Instruction> fn, int arrayDataOffset, NativeAbi abi) =>
+        MatchArray2DElement(fn, arrayDataOffset, isStore: false, abi);
 
-    private static bool IsWin64Array2DElementStore(X64Disassembler disasm, ulong va, int arrayDataOffset) =>
-        IsWin64Array2DElementStoreInstructions(disasm.Disassemble(va, 0x100).Instructions, arrayDataOffset);
+    internal static bool IsArray2DElementStoreInstructions(IReadOnlyList<Instruction> fn, int arrayDataOffset, NativeAbi abi) =>
+        MatchArray2DElement(fn, arrayDataOffset, isStore: true, abi);
 
-    private static bool MatchWin64Array2DElement(IReadOnlyList<Instruction> fn, int arrayDataOffset, bool isStore)
+    private static bool MatchArray2DElement(IReadOnlyList<Instruction> fn, int arrayDataOffset, bool isStore, NativeAbi abi)
     {
         fn = UpToFirstRet(fn);
         var maxCount = isStore ? 48 : 20;
         if (fn.Count < 8 || fn.Count > maxCount) return false;
+        var arg0 = abi == NativeAbi.SysV ? Register.RDI : Register.RCX;
+        var arg1 = abi == NativeAbi.SysV ? Register.RSI : Register.RDX;
+        var arg2 = abi == NativeAbi.SysV ? Register.RDX : Register.R8;
+        var arg3 = abi == NativeAbi.SysV ? Register.RCX : Register.R9;
         var boundsReg = Register.None;
         var len1Reg = Register.None;
         var idxReg = Register.None;
@@ -1087,7 +1125,7 @@ public sealed class RuntimeHelperMap
             {
                 case 0:
                     if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
-                        && ins.MemoryBase.GetFullRegister() == Register.RCX && ins.MemoryIndex == Register.None
+                        && ins.MemoryBase.GetFullRegister() == arg0 && ins.MemoryIndex == Register.None
                         && (long)ins.MemoryDisplacement64 == 0x10)
                     {
                         boundsReg = ins.Op0Register.GetFullRegister();
@@ -1096,7 +1134,7 @@ public sealed class RuntimeHelperMap
                     break;
                 case 1:
                     if (ins.Mnemonic == Mnemonic.Cmp && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
-                        && ins.Op0Register.GetFullRegister() == Register.RDX
+                        && ins.Op0Register.GetFullRegister() == arg1
                         && ins.MemoryBase.GetFullRegister() == boundsReg && ins.MemoryIndex == Register.None
                         && (long)ins.MemoryDisplacement64 == 0)
                         step = 2;
@@ -1118,7 +1156,7 @@ public sealed class RuntimeHelperMap
                     break;
                 case 4:
                     if (ins.Mnemonic == Mnemonic.Cmp && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
-                        && ins.Op0Register.GetFullRegister() == Register.R8
+                        && ins.Op0Register.GetFullRegister() == arg2
                         && ins.Op1Register.GetFullRegister() == len1Reg)
                         step = 5;
                     else return false;
@@ -1132,7 +1170,7 @@ public sealed class RuntimeHelperMap
                     {
                         var r0 = ins.Op0Register.GetFullRegister();
                         var r1 = ins.Op1Register.GetFullRegister();
-                        if ((r0 == len1Reg && r1 == Register.RDX) || (r0 == Register.RDX && r1 == len1Reg))
+                        if ((r0 == len1Reg && r1 == arg1) || (r0 == arg1 && r1 == len1Reg))
                         {
                             idxReg = r0;
                             step = 7;
@@ -1143,12 +1181,12 @@ public sealed class RuntimeHelperMap
                     break;
                 case 7:
                     if (ins.Mnemonic == Mnemonic.Add && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
-                        && ins.Op0Register.GetFullRegister() == idxReg && ins.Op1Register.GetFullRegister() == Register.R8)
+                        && ins.Op0Register.GetFullRegister() == idxReg && ins.Op1Register.GetFullRegister() == arg2)
                         step = 8;
                     else if (ins.Mnemonic == Mnemonic.Lea && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
                         && ins.MemoryDisplacement64 == 0
-                        && ((ins.MemoryBase.GetFullRegister() == idxReg && ins.MemoryIndex.GetFullRegister() == Register.R8)
-                            || (ins.MemoryBase.GetFullRegister() == Register.R8 && ins.MemoryIndex.GetFullRegister() == idxReg))
+                        && ((ins.MemoryBase.GetFullRegister() == idxReg && ins.MemoryIndex.GetFullRegister() == arg2)
+                            || (ins.MemoryBase.GetFullRegister() == arg2 && ins.MemoryIndex.GetFullRegister() == idxReg))
                         && ins.MemoryIndexScale == 1)
                     {
                         idxReg = ins.Op0Register.GetFullRegister();
@@ -1161,12 +1199,12 @@ public sealed class RuntimeHelperMap
                 case 8:
                     if (!isStore && ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
                         && ins.Op0Register.GetFullRegister() == Register.RAX
-                        && ins.MemoryBase.GetFullRegister() == Register.RCX && ins.MemoryIndex.GetFullRegister() == idxReg
+                        && ins.MemoryBase.GetFullRegister() == arg0 && ins.MemoryIndex.GetFullRegister() == idxReg
                         && ins.MemoryIndexScale == 8 && (long)ins.MemoryDisplacement64 == arrayDataOffset)
                         step = 9;
                     else if (isStore && ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Memory && ins.Op1Kind == OpKind.Register
-                        && ins.Op1Register.GetFullRegister() == Register.R9
-                        && ins.MemoryBase.GetFullRegister() == Register.RCX && ins.MemoryIndex.GetFullRegister() == idxReg
+                        && ins.Op1Register.GetFullRegister() == arg3
+                        && ins.MemoryBase.GetFullRegister() == arg0 && ins.MemoryIndex.GetFullRegister() == idxReg
                         && ins.MemoryIndexScale == 8 && (long)ins.MemoryDisplacement64 == arrayDataOffset)
                         step = 9;
                     else return false;
@@ -1186,83 +1224,205 @@ public sealed class RuntimeHelperMap
         return fn;
     }
 
-    /// <summary><c>mov rax,[rcx+staticFieldsOffset]; ret</c> — returns the klass's static-fields block.</summary>
-    internal static bool IsStaticFieldsLoadInstructions(IReadOnlyList<Instruction> fn, int staticFieldsOffset)
+    /// <summary><c>mov rax,[arg0+staticFieldsOffset]; ret</c> — returns the klass's static-fields block.</summary>
+    internal static bool IsStaticFieldsLoadInstructions(IReadOnlyList<Instruction> fn, int staticFieldsOffset, NativeAbi abi = NativeAbi.Win64)
     {
         fn = UpToFirstRet(fn);
         if (fn.Count != 2) return false;
+        var arg0 = abi == NativeAbi.SysV ? Register.RDI : Register.RCX;
         var load = fn[0];
         return load.Mnemonic == Mnemonic.Mov && load.Op0Register == Register.RAX && load.Op1Kind == OpKind.Memory
-            && load.MemoryBase == Register.RCX && load.MemoryIndex == Register.None
+            && load.MemoryBase == arg0 && load.MemoryIndex == Register.None
             && (long)load.MemoryDisplacement64 == staticFieldsOffset
             && fn[1].Mnemonic is Mnemonic.Ret or Mnemonic.Retf;
     }
 
-    /// <summary><c>lea eax,[rcx+rdx]; ret</c> — 32-bit add thunk of the first two integer args.</summary>
-    internal static bool IsCheckedAddInstructions(IReadOnlyList<Instruction> fn)
+    /// <summary><c>lea eax,[arg0+arg1]; ret</c> — 32-bit add thunk of the first two integer args.</summary>
+    internal static bool IsCheckedAddInstructions(IReadOnlyList<Instruction> fn, NativeAbi abi = NativeAbi.Win64)
     {
         fn = UpToFirstRet(fn);
         if (fn.Count != 2) return false;
+        var arg0 = abi == NativeAbi.SysV ? Register.RDI : Register.RCX;
+        var arg1 = abi == NativeAbi.SysV ? Register.RSI : Register.RDX;
         var lea = fn[0];
         return lea.Mnemonic == Mnemonic.Lea && lea.Op0Register == Register.EAX && lea.Op1Kind == OpKind.Memory
-            && lea.MemoryBase == Register.RCX && lea.MemoryIndex == Register.RDX && lea.MemoryIndexScale == 1
+            && ((lea.MemoryBase == arg0 && lea.MemoryIndex == arg1)
+                || (abi == NativeAbi.SysV && lea.MemoryBase == arg1 && lea.MemoryIndex == arg0))
+            && lea.MemoryIndexScale == 1
             && lea.MemoryDisplacement64 == 0
             && fn[1].Mnemonic is Mnemonic.Ret or Mnemonic.Retf;
     }
 
     /// <summary>
-    /// Win64 virtual-slot tail thunk, slot passed in rcx:
-    /// <c>mov r9,rdx; movzx edx,cx; add rdx,rdx; mov rcx,r9; mov rax,[r9]; mov r8,[rax+rdx*8+vtableOff]; mov rdx,[rax+rdx*8+vtableOff+8]; jmp r8</c>.
-    /// Call-site layout is (slot, receiver, MethodInfo?) — the tail jump forwards the receiver's registers.
+    /// Virtual-slot tail thunk, slot passed in arg0 (`rcx` on Win64, `rdi` on SysV), receiver in arg1 (`rdx`/`rsi`).
     /// </summary>
-    internal static bool IsWin64VirtSlotTailCallInstructions(IReadOnlyList<Instruction> fn, int vtableOffset, out int slotArgPosition)
+    internal static bool IsWin64VirtSlotTailCallInstructions(IReadOnlyList<Instruction> fn, int vtableOffset, out int slotArgPosition) =>
+        IsVirtSlotTailCallInstructions(fn, vtableOffset, NativeAbi.Win64, out slotArgPosition);
+
+    internal static bool IsVirtSlotTailCallInstructions(IReadOnlyList<Instruction> fn, int vtableOffset, NativeAbi abi, out int slotArgPosition)
     {
         slotArgPosition = -1;
         fn = UpToFirstRet(fn);
-        // an indirect tail jump, not a ret
         if (fn.Count is < 6 or > 10 || fn[^1].FlowControl != FlowControl.IndirectBranch) return false;
         if (fn.Any(i => i.Mnemonic is Mnemonic.Call or Mnemonic.Ret or Mnemonic.Retf)) return false;
-        // slot: movzx edx, cx (word slot)
+        if (abi == NativeAbi.SysV)
+        {
+            if (!fn.Any(i => i.Mnemonic == Mnemonic.Movzx && i.Op1Kind == OpKind.Register
+                && i.Op1Register is Register.DI or Register.RDI)) return false;
+            var hasBaseLoad = fn.Any(i => i.Op1Kind == OpKind.Memory && i.MemoryIndexScale == 8
+                && (long)i.MemoryDisplacement64 == vtableOffset);
+            var hasInfoLoad = fn.Any(i => i.Op1Kind == OpKind.Memory && i.MemoryIndexScale == 8
+                && (long)i.MemoryDisplacement64 == vtableOffset + 8);
+            if (!hasBaseLoad || !hasInfoLoad) return false;
+            slotArgPosition = 0;
+            return true;
+        }
         if (!fn.Any(i => i.Mnemonic == Mnemonic.Movzx && i.Op1Kind == OpKind.Register
             && i.Op0Register.GetFullRegister() == Register.RDX && i.Op1Register == Register.CX)) return false;
-        // receiver saved: mov r9,rdx early; vtable read through the receiver's klass
         if (!fn.Any(i => i.Mnemonic == Mnemonic.Mov && i.Op0Register == Register.R9 && i.Op1Register == Register.RDX)) return false;
-        // both invoke-data loads go through [rax + rdx*8 + vtableOff(+ptr)]
         bool HasInvokeLoad(long disp) => fn.Any(i => i.Op1Kind == OpKind.Memory
             && i.MemoryBase.GetFullRegister() == Register.RAX && i.MemoryIndex.GetFullRegister() == Register.RDX
             && i.MemoryIndexScale == 8 && (long)i.MemoryDisplacement64 == disp);
         if (!HasInvokeLoad(vtableOffset) || !HasInvokeLoad(vtableOffset + 8)) return false;
-        slotArgPosition = 0; // rcx = slot, rdx = receiver at the call site
+        slotArgPosition = 0;
         return true;
     }
 
-    /// <summary>
-    /// Win64 fixed-slot virtual tail thunk: <c>mov rcx,rdx; mov rdx,[rdx]; mov rax,[rdx+disp]; mov rdx,[rdx+disp+8]; jmp rax</c>.
-    /// Call-site layout is (receiver, MethodInfo?) with the slot baked into the helper body.
-    /// </summary>
-    internal static bool IsWin64FixedSlotTailCallInstructions(IReadOnlyList<Instruction> fn, int vtableOffset, out int fixedSlot)
+    internal static bool IsWin64FixedSlotTailCallInstructions(IReadOnlyList<Instruction> fn, int vtableOffset, out int fixedSlot) =>
+        IsFixedSlotTailCallInstructions(fn, vtableOffset, NativeAbi.Win64, out fixedSlot);
+
+    internal static bool IsFixedSlotTailCallInstructions(IReadOnlyList<Instruction> fn, int vtableOffset, NativeAbi abi, out int fixedSlot)
     {
         fixedSlot = -1;
         fn = UpToFirstRet(fn);
         if (fn.Count != 5 || fn[^1].FlowControl != FlowControl.IndirectBranch) return false;
         if (fn.Any(i => i.Mnemonic is Mnemonic.Call or Mnemonic.Ret or Mnemonic.Retf)) return false;
-        if (fn[0] is not { Mnemonic: Mnemonic.Mov, Op0Register: Register.RCX, Op1Register: Register.RDX }) return false;
-        if (fn[1] is not { Mnemonic: Mnemonic.Mov, Op0Register: Register.RDX, Op1Kind: OpKind.Memory, MemoryBase: Register.RDX, MemoryDisplacement64: 0 }) return false;
-        if (fn[2] is not { Mnemonic: Mnemonic.Mov, Op0Register: Register.RAX, Op1Kind: OpKind.Memory, MemoryBase: Register.RDX, MemoryIndex: Register.None } m2) return false;
+        var arg0 = abi == NativeAbi.SysV ? Register.RDI : Register.RCX;
+        var arg1 = abi == NativeAbi.SysV ? Register.RSI : Register.RDX;
+        if (fn[0] is not { Mnemonic: Mnemonic.Mov } m0 || m0.Op0Register != arg0 || m0.Op1Register != arg1) return false;
+        if (fn[1] is not { Mnemonic: Mnemonic.Mov, Op1Kind: OpKind.Memory, MemoryDisplacement64: 0 } m1
+            || m1.Op0Register != arg1 || m1.MemoryBase != arg1) return false;
+        if (fn[2] is not { Mnemonic: Mnemonic.Mov, Op0Register: Register.RAX, Op1Kind: OpKind.Memory, MemoryIndex: Register.None } m2
+            || m2.MemoryBase != arg1) return false;
         var disp = (long)m2.MemoryDisplacement64;
         if (disp < vtableOffset || (disp - vtableOffset) % 16 != 0) return false;
-        if (fn[3] is not { Mnemonic: Mnemonic.Mov, Op0Register: Register.RDX, Op1Kind: OpKind.Memory, MemoryBase: Register.RDX, MemoryIndex: Register.None } m3
+        if (fn[3] is not { Mnemonic: Mnemonic.Mov, Op1Kind: OpKind.Memory, MemoryIndex: Register.None } m3
+            || m3.Op0Register != arg1 || m3.MemoryBase != arg1
             || (long)m3.MemoryDisplacement64 != disp + 8) return false;
         if (fn[4] is not { Mnemonic: Mnemonic.Jmp, Op0Register: Register.RAX }) return false;
         fixedSlot = (int)((disp - vtableOffset) / 16);
         return true;
     }
 
-    private static bool IsWin64VirtOrFixedSlotTailCall(X64Disassembler disasm, ulong va, int vtableOffset, out int fixedSlot)
+    private static bool IsVirtOrFixedSlotTailCall(X64Disassembler disasm, ulong va, int vtableOffset, NativeAbi abi, out int fixedSlot)
     {
         fixedSlot = -1;
-        if (IsWin64VirtSlotTailCallInstructions(disasm.Disassemble(va, 0x60).Instructions, vtableOffset, out _)) return true;
-        return IsWin64FixedSlotTailCallInstructions(disasm.Disassemble(va, 0x30).Instructions, vtableOffset, out fixedSlot);
+        if (IsVirtSlotTailCallInstructions(disasm.Disassemble(va, 0x60).Instructions, vtableOffset, abi, out _)) return true;
+        return IsFixedSlotTailCallInstructions(disasm.Disassemble(va, 0x30).Instructions, vtableOffset, abi, out fixedSlot);
+    }
+
+    /// <summary>
+    /// SysV <c>isinst</c> helper (optionally wrapped in a single Clang <c>fs:0x28</c> stack-canary trampoline):
+    /// <c>test rdi,rdi; je null; mov rbx,rdi; mov rax,[rdi]; mov rdi,rsi; mov rsi,rax; call assignable; test al,al; cmovne rax,rbx; ret</c>.
+    /// </summary>
+    internal static bool IsSysVIsInst(X64Disassembler disasm, ulong va)
+    {
+        var fn = disasm.Disassemble(va, 0x50).Instructions;
+        if (TryUnwrapSysVCanaryTrampoline(fn, out var targetVa))
+            fn = disasm.Disassemble(targetVa, 0x60).Instructions;
+        return IsSysVIsInstInstructions(fn);
+    }
+
+    internal static bool IsSysVIsInstInstructions(IReadOnlyList<Instruction> fn)
+    {
+        if (fn.Count is < 10 or > 30) return false;
+        var hasNullTest = false;
+        var hasKlassLoad = false;
+        var hasCall = false;
+        var hasCmovne = false;
+        var hasRet = false;
+        foreach (var ins in fn)
+        {
+            if (ins.Mnemonic == Mnemonic.Int3) break;
+            if (ins.Mnemonic == Mnemonic.Test && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op0Register == Register.RDI && ins.Op1Register == Register.RDI)
+                hasNullTest = true;
+            if (hasNullTest && ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
+                && ins.MemoryBase == Register.RDI && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == 0)
+                hasKlassLoad = true;
+            if (hasKlassLoad && ins.Mnemonic == Mnemonic.Call)
+                hasCall = true;
+            if (hasCall && ins.Mnemonic == Mnemonic.Cmovne && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op0Register == Register.RAX)
+                hasCmovne = true;
+            if (hasCmovne && ins.Mnemonic == Mnemonic.Ret)
+                hasRet = true;
+        }
+        return hasNullTest && hasKlassLoad && hasCall && hasCmovne && hasRet;
+    }
+
+    /// <summary>
+    /// Unwraps a Clang <c>fs:0x28</c> stack-canary forwarding trampoline:
+    /// <c>push rax; mov rax,fs:0x28; mov [rsp],rax; [xor edx,edx]; call target; mov rcx,fs:0x28; cmp [rsp],rcx; jne fail; pop rcx; ret</c>.
+    /// </summary>
+    internal static bool TryUnwrapSysVCanaryTrampoline(IReadOnlyList<Instruction> fn, out ulong targetVa)
+    {
+        targetVa = 0;
+        var i = 0;
+        if (i + 5 >= fn.Count) return false;
+        if (fn[i].Mnemonic != Mnemonic.Push || fn[i].Op0Register != Register.RAX) return false;
+        i++;
+        if (fn[i] is not { Mnemonic: Mnemonic.Mov, SegmentPrefix: Register.FS, MemoryDisplacement64: 0x28 }) return false;
+        i++;
+        if (fn[i] is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Memory, MemoryBase: Register.RSP, MemoryDisplacement64: 0 }) return false;
+        i++;
+        if (i < fn.Count && fn[i] is { Mnemonic: Mnemonic.Xor, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+            && fn[i].Op0Register == fn[i].Op1Register && fn[i].Op0Register is Register.EDX or Register.RDX)
+            i++;
+        if (i + 4 >= fn.Count || fn[i] is not { Mnemonic: Mnemonic.Call, Op0Kind: OpKind.NearBranch64 or OpKind.NearBranch32 })
+            return false;
+        targetVa = fn[i].NearBranchTarget;
+        i++;
+        if (fn[i] is not { Mnemonic: Mnemonic.Mov, SegmentPrefix: Register.FS, MemoryDisplacement64: 0x28 }) return false;
+        i++;
+        if (fn[i] is not { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, MemoryBase: Register.RSP, MemoryDisplacement64: 0 }) return false;
+        i++;
+        if (fn[i].Mnemonic != Mnemonic.Jne) return false;
+        i++;
+        if (fn[i].Mnemonic != Mnemonic.Pop) return false;
+        i++;
+        return i < fn.Count && fn[i].Mnemonic == Mnemonic.Ret;
+    }
+
+    /// <summary>
+    /// SysV <c>ClassInit</c> helper: <c>push rbx; mov rbx,rdi; call init; mov/cmp [rbx+initExcOff]; test/jne raise; mov rax,rbx; pop rbx; ret</c>.
+    /// </summary>
+    internal static bool IsSysVClassInit(X64Disassembler disasm, ulong va, int initExcOff) =>
+        IsSysVClassInitInstructions(disasm.Disassemble(va, 0x40).Instructions, initExcOff);
+
+    internal static bool IsSysVClassInitInstructions(IReadOnlyList<Instruction> fn, int initExcOff)
+    {
+        if (fn.Count is < 7 or > 18) return false;
+        if (fn[0].Mnemonic != Mnemonic.Push || fn[0].Op0Register != Register.RBX) return false;
+        if (fn[1] is not { Mnemonic: Mnemonic.Mov, Op0Register: Register.RBX, Op1Register: Register.RDI }) return false;
+        if (fn[2].Mnemonic != Mnemonic.Call) return false;
+        var checksExc = false;
+        var returnsKlass = false;
+        var hasRet = false;
+        for (var i = 3; i < fn.Count; i++)
+        {
+            var ins = fn[i];
+            if (ins.Mnemonic == Mnemonic.Int3) break;
+            if ((ins.Mnemonic is Mnemonic.Mov or Mnemonic.Cmp)
+                && ins.MemoryBase == Register.RBX && ins.MemoryIndex == Register.None
+                && (long)ins.MemoryDisplacement64 == initExcOff)
+                checksExc = true;
+            if (checksExc && ins.Mnemonic == Mnemonic.Mov && ins.Op0Register == Register.RAX && ins.Op1Register == Register.RBX)
+                returnsKlass = true;
+            if (returnsKlass && ins.Mnemonic == Mnemonic.Ret)
+                hasRet = true;
+        }
+        return checksExc && returnsKlass && hasRet;
     }
 
     private static bool IsVirtSlotCall(X64Disassembler disasm, ulong va, int vtableOffset)
