@@ -55,7 +55,12 @@ public static class ArgumentLocations
     public static Register IntArg(int n) => IntArg(n, _abi);
 
     /// <summary>Every argument register of the convention (liveness at unknown call targets).</summary>
-    public static Register[] AllArgRegisters(NativeAbi abi) => abi switch { NativeAbi.SysV => [.. SysVInt, .. SysVFloat], NativeAbi.Win32 => [], _ => [.. IntRegs, .. FloatRegs] };
+    private static readonly Register[] SysVAllArgs = [.. SysVInt, .. SysVFloat];
+    private static readonly Register[] Win64AllArgs = [.. IntRegs, .. FloatRegs];
+    private static readonly Register[] NoArgs = [];
+
+    /// <summary>Shared cached array; callers must not mutate it.</summary>
+    public static Register[] AllArgRegisters(NativeAbi abi) => abi switch { NativeAbi.SysV => SysVAllArgs, NativeAbi.Win32 => NoArgs, _ => Win64AllArgs };
 
     public static Register IntRegister(int position) => Locate(position, false) is (var r, _) ? r : Register.None;
 

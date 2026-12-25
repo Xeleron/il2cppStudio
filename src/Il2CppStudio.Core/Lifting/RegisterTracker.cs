@@ -19,6 +19,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     private readonly Dictionary<long, CilLocalVariable> _slotLocals = [];
     private readonly Dictionary<long, ArgExpr> _slotArgs = [];
     private readonly Dictionary<Register, List<CilLocalVariable>> _spillLocals = [];
+    private readonly HashSet<CilLocalVariable> _spillLocalSet = [];
     private readonly Dictionary<Register, (CilLocalVariable Lo, CilLocalVariable Hi)> _spillFloatPairs = [];
     private readonly Dictionary<Register, (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)> _spillFloat4s = [];
     private readonly Dictionary<Register, (CilLocalVariable Lo, CilLocalVariable Hi)> _spillIntPairs = [];
@@ -1491,12 +1492,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     /// local per register: x86-64 freely mixes <c>eax</c>/<c>rax</c> writes of the same variable (mov eax, [x] …
     /// movsxd rax, [x]), and separate locals would let a join read a stale width.
     /// </summary>
-    public bool IsSpillLocal(CilLocalVariable local)
-    {
-        foreach (var list in _spillLocals.Values)
-            if (list.Contains(local)) return true;
-        return false;
-    }
+    public bool IsSpillLocal(CilLocalVariable local) => _spillLocalSet.Contains(local);
 
     public CilLocalVariable SpillLocalFor(Register r, TypeSignature type)
     {
@@ -1506,6 +1502,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             return sameRegisterInteger;   // Clang mixes eax/rax widths across joins; MSVC output keeps one local per type (distinct variables stay distinct)
         var created = NewLocal(type);
         list.Add(created);
+        _spillLocalSet.Add(created);
         return created;
     }
 

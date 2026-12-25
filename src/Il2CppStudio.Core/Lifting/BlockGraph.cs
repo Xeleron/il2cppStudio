@@ -746,17 +746,18 @@ public sealed class BlockGraph
         }
 
         var hasUnresolvedIndirectBranch = false;
-        foreach (var b in Blocks)
+        for (var bi = 0; bi < Blocks.Count; bi++)
         {
+            var b = Blocks[bi];
             var last = LastLive(b);
-            if (last < 0) { AddFallthrough(b); continue; }
+            if (last < 0) { AddFallthrough(bi, b); continue; }
             var ins = Instructions[last];
             if (IsNoReturnCall(ins)) continue;   // never falls through
             switch (ins.FlowControl)
             {
                 case FlowControl.ConditionalBranch:
                     if (_blockAt.TryGetValue(ins.NearBranchTarget, out var t)) b.Successors.Add(t);
-                    AddFallthrough(b);
+                    AddFallthrough(bi, b);
                     break;
                 case FlowControl.UnconditionalBranch:
                     if (_blockAt.TryGetValue(ins.NearBranchTarget, out var u)) b.Successors.Add(u);
@@ -773,16 +774,15 @@ public sealed class BlockGraph
                 case FlowControl.Return or FlowControl.Interrupt:
                     break;
                 default:
-                    AddFallthrough(b);
+                    AddFallthrough(bi, b);
                     break;
             }
         }
         return hasUnresolvedIndirectBranch;
     }
 
-    private void AddFallthrough(NativeBlock b)
+    private void AddFallthrough(int idx, NativeBlock b)
     {
-        var idx = Blocks.IndexOf(b);
         if (idx + 1 < Blocks.Count) b.Successors.Add(Blocks[idx + 1]);
     }
 

@@ -299,7 +299,21 @@ public static class ProjectReferences
     /// table (merged plugin images can reference none while their code still calls into third-party libraries), so the
     /// stub's own assembly references are the authoritative set — missing them leaves the project with CS0246 usings.
     /// </summary>
+    // DependenciesOf re-parses stub modules with AsmResolver; export calls it per assembly
+    // (WarmAll + per-assembly project write), so memoize per workspace. Callers only
+    // enumerate the result; a copy is returned so the cached list cannot be mutated.
+    private static readonly ConditionalWeakTable<Il2CppWorkspace, ConcurrentDictionary<string, List<AssemblyModel>>> DependenciesCache = new();
+
     internal static List<AssemblyModel> DependenciesOf(Il2CppWorkspace ws, AssemblyModel asm)
+    {
+        var cache = DependenciesCache.GetOrCreateValue(ws);
+        if (cache.TryGetValue(asm.Name, out var cached)) return [.. cached];
+        var result = DependenciesOfUncached(ws, asm);
+        cache[asm.Name] = result;
+        return [.. result];
+    }
+
+    private static List<AssemblyModel> DependenciesOfUncached(Il2CppWorkspace ws, AssemblyModel asm)
     {
         var closure = new List<AssemblyModel>(AssemblyClosure.Of(ws.Model, asm));
         var known = closure.Select(a => a.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);

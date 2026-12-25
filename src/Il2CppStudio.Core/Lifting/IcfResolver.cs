@@ -486,11 +486,22 @@ public static class IcfResolver
     internal static int ResolveImageIndex(GlobalMetadata md, int typeDefIndex)
     {
         if ((uint)typeDefIndex >= (uint)md.TypeDefinitions.Length) return -1;
-        for (var i = 0; i < md.Images.Length; i++)
+        // Images are emitted in TypeStart order; binary-search the last image starting
+        // at or before the type, then verify containment (same result as the linear scan).
+        var lo = 0;
+        var hi = md.Images.Length - 1;
+        var candidate = -1;
+        while (lo <= hi)
         {
-            var img = md.Images[i];
+            var mid = lo + ((hi - lo) >> 1);
+            if (md.Images[mid].TypeStart <= typeDefIndex) { candidate = mid; lo = mid + 1; }
+            else hi = mid - 1;
+        }
+        if (candidate >= 0)
+        {
+            var img = md.Images[candidate];
             if (typeDefIndex >= img.TypeStart && typeDefIndex < img.TypeStart + img.TypeCount)
-                return i;
+                return candidate;
         }
         return -1;
     }
