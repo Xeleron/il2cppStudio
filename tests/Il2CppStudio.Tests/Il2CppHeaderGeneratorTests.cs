@@ -45,6 +45,9 @@ public sealed class Il2CppHeaderGeneratorTests
         var childPos = res.Content.IndexOf("struct Demo_Child_Fields {", StringComparison.Ordinal);
         Assert.True(gpPos > 0 && pPos > gpPos);
         Assert.True(innerPos > 0 && childPos > innerPos && childPos > pPos);
+        Assert.Contains("typedef struct Demo_Child_o Demo_Child_o;", res.Content);
+        Assert.Contains("typedef struct Demo_Child_c Demo_Child_c;", res.Content);
+        Assert.Contains("typedef struct Demo_Child_array Demo_Child_array;", res.Content);
         Assert.Contains("struct Demo_Child_o* next;", res.Content);
         Assert.Contains("struct Demo_Inner_o inner;", res.Content);
     }

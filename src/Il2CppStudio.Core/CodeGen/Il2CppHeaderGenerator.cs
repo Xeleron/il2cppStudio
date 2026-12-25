@@ -106,17 +106,18 @@ public static class Il2CppHeaderGenerator
 
         EmitPreamble(sb, input, ptrSize);
 
-        // Upfront forward declarations for every metadata type (prevents unresolved pointer forward refs).
+        // Upfront forward declarations + typedef aliases for every metadata type
+        // (allows both `Foo_o*` and `struct Foo_o*` in Ghidra/IDA/C parsers).
         sb.AppendLine("/* ================= Forward Declarations ================= */");
         foreach (var t in sortedInput)
         {
             var n = baseNames[t.Index];
-            sb.AppendLine($"struct {n}_Fields;");
-            sb.AppendLine($"struct {n}_o;");
-            sb.AppendLine($"struct {n}_StaticFields;");
-            sb.AppendLine($"struct {n}_VTable;");
-            sb.AppendLine($"struct {n}_c;");
-            sb.AppendLine($"struct {n}_array;");
+            sb.AppendLine($"typedef struct {n}_Fields {n}_Fields;");
+            sb.AppendLine($"typedef struct {n}_o {n}_o;");
+            sb.AppendLine($"typedef struct {n}_StaticFields {n}_StaticFields;");
+            sb.AppendLine($"typedef struct {n}_VTable {n}_VTable;");
+            sb.AppendLine($"typedef struct {n}_c {n}_c;");
+            sb.AppendLine($"typedef struct {n}_array {n}_array;");
         }
         sb.AppendLine();
 
@@ -874,6 +875,186 @@ public static class Il2CppHeaderGenerator
             _ => ("Il2CppObject*", ptrSize, ptrSize),
         };
     }
+
+    public static IReadOnlyDictionary<int, string> BuildTypeNameMap(Il2CppWorkspace ws)
+    {
+        ArgumentNullException.ThrowIfNull(ws);
+        var sorted = ws.Model.Types.OrderBy(t => t.Index).ToList();
+        var usedNames = new HashSet<string>(StringComparer.Ordinal);
+        var map = new Dictionary<int, string>(sorted.Count);
+        foreach (var t in sorted)
+            map[t.Index] = AllocateUniqueTypeName(t.FullName, t.Index, usedNames);
+        return map;
+    }
+
+    public static string MapTypeToC(
+        Il2CppTypeRecord t,
+        Il2CppRegistration reg,
+        TypeNameService names,
+        MetadataModel model,
+        IReadOnlyDictionary<int, string> typeNames,
+        bool forReturnOrParam = true)
+    {
+        if (t.ByRef)
+        {
+            var nonByRef = t with { Bits = t.Bits & ~(1u << 29) };
+            var baseC = MapNonByRefTypeToC(nonByRef, reg, names, model, typeNames, forReturnOrParam);
+            return $"{baseC}*";
+        }
+        return MapNonByRefTypeToC(t, reg, names, model, typeNames, forReturnOrParam);
+    }
+
+    private static string MapNonByRefTypeToC(
+        Il2CppTypeRecord t,
+        Il2CppRegistration reg,
+        TypeNameService names,
+        MetadataModel model,
+        IReadOnlyDictionary<int, string> typeNames,
+        bool forReturnOrParam) => t.Type switch
+    {
+        Il2CppTypeEnum.Void => forReturnOrParam ? "void" : "void*",
+        Il2CppTypeEnum.Boolean => "uint8_t",
+        Il2CppTypeEnum.Char => "Il2CppChar",
+        Il2CppTypeEnum.I1 => "int8_t",
+        Il2CppTypeEnum.U1 => "uint8_t",
+        Il2CppTypeEnum.I2 => "int16_t",
+        Il2CppTypeEnum.U2 => "uint16_t",
+        Il2CppTypeEnum.I4 => "int32_t",
+        Il2CppTypeEnum.U4 => "uint32_t",
+        Il2CppTypeEnum.I8 => "int64_t",
+        Il2CppTypeEnum.U8 => "uint64_t",
+        Il2CppTypeEnum.R4 => "float",
+        Il2CppTypeEnum.R8 => "double",
+        Il2CppTypeEnum.String => "Il2CppString*",
+        Il2CppTypeEnum.Object => "Il2CppObject*",
+        Il2CppTypeEnum.I => "intptr_t",
+        Il2CppTypeEnum.U => "uintptr_t",
+        Il2CppTypeEnum.Ptr or Il2CppTypeEnum.FnPtr => "void*",
+        Il2CppTypeEnum.Class => names.ResolveTypeDefIndex(t) is var ctd && typeNames.TryGetValue(ctd, out var cn)
+            ? $"{cn}_o*"
+            : "Il2CppObject*",
+        Il2CppTypeEnum.ValueType => MapValueTypeToC(names.ResolveTypeDefIndex(t), reg, model, typeNames),
+        Il2CppTypeEnum.SzArray => reg.GetTypeAt(t.Data) is var elem && names.ResolveTypeDefIndex(elem) is var atd && typeNames.TryGetValue(atd, out var an)
+            ? $"{an}_array*"
+            : "Il2CppArray*",
+        Il2CppTypeEnum.Array => "Il2CppArray*",
+        Il2CppTypeEnum.GenericInst => MapGenericInstToC(t, reg, names, model, typeNames),
+        _ => "Il2CppObject*",
+    };
+
+    private static string MapValueTypeToC(
+        int td,
+        Il2CppRegistration reg,
+        MetadataModel model,
+        IReadOnlyDictionary<int, string> typeNames)
+    {
+        if ((uint)td >= (uint)model.Types.Count) return "void*";
+        var tm = model.Types[td];
+        if (tm.Raw.IsEnum)
+        {
+            var vf = tm.Fields.FirstOrDefault(f => f.Name == "value__");
+            if (vf is not null && reg.TryGetType(vf.TypeIndex, out var ut))
+            {
+                return ut.Type switch
+                {
+                    Il2CppTypeEnum.Boolean or Il2CppTypeEnum.I1 => "int8_t",
+                    Il2CppTypeEnum.U1 => "uint8_t",
+                    Il2CppTypeEnum.I2 => "int16_t",
+                    Il2CppTypeEnum.U2 or Il2CppTypeEnum.Char => "uint16_t",
+                    Il2CppTypeEnum.I4 => "int32_t",
+                    Il2CppTypeEnum.U4 => "uint32_t",
+                    Il2CppTypeEnum.I8 => "int64_t",
+                    Il2CppTypeEnum.U8 => "uint64_t",
+                    _ => "int32_t",
+                };
+            }
+            return "int32_t";
+        }
+        return typeNames.TryGetValue(td, out var vn) ? $"{vn}_o" : "void*";
+    }
+
+    private static string MapGenericInstToC(
+        Il2CppTypeRecord t,
+        Il2CppRegistration reg,
+        TypeNameService names,
+        MetadataModel model,
+        IReadOnlyDictionary<int, string> typeNames)
+    {
+        var gc = reg.ReadGenericClass(t.Data);
+        var def = reg.GetTypeAt(gc.TypeVa);
+        if (def.Type == Il2CppTypeEnum.ValueType)
+            return MapValueTypeToC(names.ResolveTypeDefIndex(def), reg, model, typeNames);
+        return "Il2CppObject*";
+    }
+
+    public static string FormatMethodCSignature(
+        TypeModel declaringType,
+        MethodModel method,
+        string symbolName,
+        Il2CppRegistration? reg,
+        TypeNameService names,
+        MetadataModel model,
+        IReadOnlyDictionary<int, string> typeNames)
+    {
+        var retC = reg is not null && reg.TryGetType(method.ReturnTypeIndex, out var rt)
+            ? MapTypeToC(rt, reg, names, model, typeNames, forReturnOrParam: true)
+            : "void";
+        var parms = new List<string>(method.ParameterTypeIndices.Count + 2);
+        var usedParamNames = new HashSet<string>(StringComparer.Ordinal) { "__this", "method" };
+        if (!method.IsStatic)
+        {
+            if (declaringType.Raw.IsEnum)
+            {
+                var vf = declaringType.Fields.FirstOrDefault(f => f.Name == "value__");
+                var enumC = vf is not null && reg is not null && reg.TryGetType(vf.TypeIndex, out var ut)
+                    ? MapValueTypeToC(declaringType.Index, reg, model, typeNames)
+                    : "int32_t";
+                parms.Add($"{enumC}* __this");
+            }
+            else
+            {
+                var thisC = typeNames.TryGetValue(declaringType.Index, out var declBase)
+                    ? $"{declBase}_o*"
+                    : "Il2CppObject*";
+                parms.Add($"{thisC} __this");
+            }
+        }
+        for (var i = 0; i < method.ParameterTypeIndices.Count; i++)
+        {
+            var ptC = reg is not null && reg.TryGetType(method.ParameterTypeIndices[i], out var pt)
+                ? MapTypeToC(pt, reg, names, model, typeNames, forReturnOrParam: false)
+                : "void*";
+            if (ptC == "void") ptC = "void*";
+            var rawName = i < method.ParameterNames.Count && !string.IsNullOrWhiteSpace(method.ParameterNames[i])
+                ? method.ParameterNames[i]
+                : $"arg{i}";
+            var safeName = SanitizeIdentifier(rawName);
+            if (!usedParamNames.Add(safeName))
+            {
+                var cand = $"{safeName}_{i}";
+                var n = 2;
+                while (!usedParamNames.Add(cand))
+                    cand = $"{safeName}_{i}_{n++}";
+                safeName = cand;
+            }
+            parms.Add($"{ptC} {safeName}");
+        }
+        parms.Add("const MethodInfo* method");
+        return $"{retC} {SanitizeIdentifier(symbolName)}({string.Join(", ", parms)});";
+    }
+
+    public static string FormatMetadataGlobalCType(
+        MetadataUsageKind kind,
+        int typeDefIndex,
+        IReadOnlyDictionary<int, string> typeNames) => kind switch
+    {
+        MetadataUsageKind.StringLiteral => "Il2CppString*",
+        MetadataUsageKind.TypeInfo => typeNames.TryGetValue(typeDefIndex, out var n) ? $"{n}_c*" : "Il2CppClass*",
+        MetadataUsageKind.MethodDef or MetadataUsageKind.MethodRef => "MethodInfo*",
+        MetadataUsageKind.FieldInfo or MetadataUsageKind.FieldRva => "FieldInfo*",
+        MetadataUsageKind.Il2CppType => "Il2CppType*",
+        _ => "void*",
+    };
 
     private static (string, int, int) MapClass(int td, int ptrSize) =>
         td >= 0 ? ($"__REFTYPE_{td}__", ptrSize, ptrSize) : ("Il2CppObject*", ptrSize, ptrSize);

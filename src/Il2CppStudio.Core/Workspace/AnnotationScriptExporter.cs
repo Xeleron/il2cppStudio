@@ -39,8 +39,8 @@ public sealed record ScriptExportSummary(
 /// </summary>
 public static class AnnotationScriptExporter
 {
-    private sealed record MethodEntry(ulong Rva, string SymbolName, string Comment, string TypeSignature);
-    private sealed record LabelEntry(ulong Rva, string SymbolName, string Comment, bool IsTypeComment, MetadataUsageKind Kind = MetadataUsageKind.Invalid, int Index = -1);
+    private sealed record MethodEntry(ulong Rva, string SymbolName, string Comment, string TypeSignature, string CSignature);
+    private sealed record LabelEntry(ulong Rva, string SymbolName, string Comment, bool IsTypeComment, MetadataUsageKind Kind = MetadataUsageKind.Invalid, int Index = -1, string CType = "");
 
     public static ScriptExportSummary Export(
         Il2CppWorkspace ws,
@@ -135,7 +135,7 @@ public static class AnnotationScriptExporter
         var addrs = new SortedSet<ulong>();
         foreach (var m in methods)
         {
-            scriptMethods.Add(new ScriptMethodEntry(m.Rva, m.SymbolName, m.Comment, m.TypeSignature));
+            scriptMethods.Add(new ScriptMethodEntry(m.Rva, m.SymbolName, m.CSignature, m.TypeSignature));
             addrs.Add(m.Rva);
         }
 
@@ -162,7 +162,7 @@ public static class AnnotationScriptExporter
             }
             else
             {
-                scriptMeta.Add(new ScriptMetadataEntry(md.Rva, md.SymbolName, md.IsTypeComment ? "Il2CppClass*" : ""));
+                scriptMeta.Add(new ScriptMetadataEntry(md.Rva, md.SymbolName, md.CType));
             }
         }
 
@@ -191,6 +191,12 @@ public static class AnnotationScriptExporter
         var reg = ws.Registration;
         var map = ws.AddressMap;
         var imageBase = reg?.Reader.ImageBase ?? 0;
+        var typeNames = Il2CppHeaderGenerator.BuildTypeNameMap(ws);
+
+        var methodLookup = new Dictionary<int, (TypeModel Type, MethodModel Method)>();
+        foreach (var t in model.Types)
+            foreach (var m in t.Methods)
+                methodLookup[m.Index] = (t, m);
 
         var usedNames = new HashSet<string>(StringComparer.Ordinal);
         string UniqueName(string raw, ulong rva)
@@ -207,7 +213,7 @@ public static class AnnotationScriptExporter
         }
 
         // 1. Group methods by RVA
-        var groupedMethods = new SortedDictionary<ulong, List<(string RawName, string Sig, uint Token, bool IsGeneric)>>();
+        var groupedMethods = new SortedDictionary<ulong, List<(string RawName, string Sig, uint Token, bool IsGeneric, TypeModel? DeclType, MethodModel? Method)>>();
         if (map is not null)
         {
             for (var ti = 0; ti < model.Types.Count; ti++)
@@ -220,7 +226,7 @@ public static class AnnotationScriptExporter
                     var rva = va - imageBase;
                     if (!groupedMethods.TryGetValue(rva, out var list))
                         groupedMethods[rva] = list = [];
-                    list.Add(($"{t.Name}_{m.Name}", FormatMethodSignature(t, m, names), m.Token, false));
+                    list.Add(($"{t.Name}_{m.Name}", FormatMethodSignature(t, m, names), m.Token, false, t, m));
                 }
             }
 
@@ -230,7 +236,8 @@ public static class AnnotationScriptExporter
                 var rva = sym.Va - imageBase;
                 if (groupedMethods.ContainsKey(rva)) continue;
                 var mToken = (uint)sym.MethodIndex < (uint)md.Methods.Length ? md.Methods[sym.MethodIndex].Token : 0u;
-                groupedMethods[rva] = [(sym.DisplayName, sym.DisplayName, mToken, sym.MethodSpecIndex >= 0)];
+                var hasModel = methodLookup.TryGetValue(sym.MethodIndex, out var mm);
+                groupedMethods[rva] = [(sym.DisplayName, sym.DisplayName, mToken, sym.MethodSpecIndex >= 0, hasModel ? mm.Type : null, hasModel ? mm.Method : null)];
             }
         }
 
@@ -250,7 +257,10 @@ public static class AnnotationScriptExporter
                 if (list.Count > 5) sb.Append(", ...");
                 sb.Append(')');
             }
-            methodEntries.Add(new MethodEntry(rva, symName, sb.ToString(), primary.Sig));
+            var cSig = primary.DeclType is not null && primary.Method is not null
+                ? Il2CppHeaderGenerator.FormatMethodCSignature(primary.DeclType, primary.Method, symName, reg, names, model, typeNames)
+                : $"void {symName}(const MethodInfo* method);";
+            methodEntries.Add(new MethodEntry(rva, symName, sb.ToString(), primary.Sig, cSig));
         }
 
         // 2. String literals & metadata usages + type layout comments
@@ -270,7 +280,7 @@ public static class AnnotationScriptExporter
                     var val = md.GetStringLiteral(u.Index);
                     var preview = val.Length > 160 ? val[..160] + "..." : val;
                     var symName = UniqueName($"StringLiteral_{u.Index}", rva);
-                    stringEntries.Add(new LabelEntry(rva, symName, $"\"{preview}\"", false, u.Kind, u.Index));
+                    stringEntries.Add(new LabelEntry(rva, symName, $"\"{preview}\"", false, u.Kind, u.Index, "Il2CppString*"));
                     continue;
                 }
 
@@ -282,12 +292,14 @@ public static class AnnotationScriptExporter
                     && (uint)td < (uint)model.Types.Count)
                 {
                     var typeComment = BuildTypeComment(model.Types[td], reg, names);
-                    metaEntries.Add(new LabelEntry(rva, label, typeComment, true, u.Kind, u.Index));
+                    var cType = Il2CppHeaderGenerator.FormatMetadataGlobalCType(u.Kind, td, typeNames);
+                    metaEntries.Add(new LabelEntry(rva, label, typeComment, true, u.Kind, u.Index, cType));
                     typeCommentCount++;
                 }
                 else
                 {
-                    metaEntries.Add(new LabelEntry(rva, label, desc, false, u.Kind, u.Index));
+                    var cType = Il2CppHeaderGenerator.FormatMetadataGlobalCType(u.Kind, -1, typeNames);
+                    metaEntries.Add(new LabelEntry(rva, label, desc, false, u.Kind, u.Index, cType));
                 }
             }
         }
@@ -350,20 +362,24 @@ public static class AnnotationScriptExporter
         sb.AppendLine("import ida_funcs");
         sb.AppendLine("import ida_name");
         sb.AppendLine("import idc");
+        sb.AppendLine("try:");
+        sb.AppendLine("    import ida_typeinf");
+        sb.AppendLine("except ImportError:");
+        sb.AppendLine("    ida_typeinf = None");
         sb.AppendLine();
         sb.AppendLine("METHODS = [");
         foreach (var m in methods)
-            sb.AppendLine($"    (0x{m.Rva:X}, {PyStr(m.SymbolName)}, {PyStr(m.Comment)}),");
+            sb.AppendLine($"    (0x{m.Rva:X}, {PyStr(m.SymbolName)}, {PyStr(m.Comment)}, {PyStr(m.CSignature)}),");
         sb.AppendLine("]");
         sb.AppendLine();
         sb.AppendLine("STRINGS = [");
         foreach (var s in strings)
-            sb.AppendLine($"    (0x{s.Rva:X}, {PyStr(s.SymbolName)}, {PyStr(s.Comment)}),");
+            sb.AppendLine($"    (0x{s.Rva:X}, {PyStr(s.SymbolName)}, {PyStr(s.Comment)}, {PyStr(s.CType)}),");
         sb.AppendLine("]");
         sb.AppendLine();
         sb.AppendLine("METADATA = [");
         foreach (var md in metadataSyms)
-            sb.AppendLine($"    (0x{md.Rva:X}, {PyStr(md.SymbolName)}, {PyStr(md.Comment)}),");
+            sb.AppendLine($"    (0x{md.Rva:X}, {PyStr(md.SymbolName)}, {PyStr(md.Comment)}, {PyStr(md.CType)}),");
         sb.AppendLine("]");
         sb.AppendLine();
         sb.AppendLine("def _set_name(ea, name):");
@@ -371,10 +387,42 @@ public static class AnnotationScriptExporter
         sb.AppendLine("    if not ida_name.set_name(ea, name, flags):");
         sb.AppendLine("        ida_name.set_name(ea, name, flags | getattr(ida_name, \"SN_FORCE\", 0))");
         sb.AppendLine();
+        sb.AppendLine("def _has_il2cpp_types():");
+        sb.AppendLine("    if ida_typeinf is not None:");
+        sb.AppendLine("        try:");
+        sb.AppendLine("            tif = ida_typeinf.tinfo_t()");
+        sb.AppendLine("            if tif.get_named_type(None, \"Il2CppObject\"):");
+        sb.AppendLine("                return True");
+        sb.AppendLine("        except Exception:");
+        sb.AppendLine("            pass");
+        sb.AppendLine("    return False");
+        sb.AppendLine();
+        sb.AppendLine("def _apply_signature(ea, c_sig):");
+        sb.AppendLine("    try:");
+        sb.AppendLine("        if idc.SetType(ea, c_sig):");
+        sb.AppendLine("            return True");
+        sb.AppendLine("    except Exception:");
+        sb.AppendLine("        pass");
+        sb.AppendLine("    if ida_typeinf is not None:");
+        sb.AppendLine("        try:");
+        sb.AppendLine("            if ida_typeinf.apply_cdecl(None, ea, c_sig, getattr(ida_typeinf, \"PT_SIL\", 1)):");
+        sb.AppendLine("                return True");
+        sb.AppendLine("        except Exception:");
+        sb.AppendLine("            pass");
+        sb.AppendLine("    return False");
+        sb.AppendLine();
+        sb.AppendLine("def _apply_global_type(ea, name, c_type):");
+        sb.AppendLine("    return _apply_signature(ea, \"%s %s;\" % (c_type, name))");
+        sb.AppendLine();
         sb.AppendLine("def main():");
         sb.AppendLine("    image_base = idaapi.get_imagebase()");
+        sb.AppendLine("    has_types = _has_il2cpp_types()");
+        sb.AppendLine("    if not has_types:");
+        sb.AppendLine("        print(\"[Il2CppStudio] Hint: Parse il2cpp.h first (File -> Load file -> Parse C header file...) to auto-apply function signatures and global types; falling back to names and comments.\")");
         sb.AppendLine("    named = 0");
-        sb.AppendLine("    for rva, name, comment in METHODS:");
+        sb.AppendLine("    typed_fns = 0");
+        sb.AppendLine("    typed_globals = 0");
+        sb.AppendLine("    for rva, name, comment, c_sig in METHODS:");
         sb.AppendLine("        ea = image_base + rva");
         sb.AppendLine("        if ida_funcs.get_func(ea) is None:");
         sb.AppendLine("            ida_funcs.add_func(ea)");
@@ -384,17 +432,23 @@ public static class AnnotationScriptExporter
         sb.AppendLine("            ida_funcs.set_func_cmt(fn, comment, True)");
         sb.AppendLine("        else:");
         sb.AppendLine("            idc.set_cmt(ea, comment, 1)");
+        sb.AppendLine("        if has_types and c_sig and _apply_signature(ea, c_sig):");
+        sb.AppendLine("            typed_fns += 1");
         sb.AppendLine("        named += 1");
-        sb.AppendLine("    for rva, name, comment in STRINGS:");
+        sb.AppendLine("    for rva, name, comment, c_type in STRINGS:");
         sb.AppendLine("        ea = image_base + rva");
         sb.AppendLine("        _set_name(ea, name)");
         sb.AppendLine("        idc.set_cmt(ea, comment, 1)");
-        sb.AppendLine("    for rva, name, comment in METADATA:");
+        sb.AppendLine("        if has_types and c_type and _apply_global_type(ea, name, c_type):");
+        sb.AppendLine("            typed_globals += 1");
+        sb.AppendLine("    for rva, name, comment, c_type in METADATA:");
         sb.AppendLine("        ea = image_base + rva");
         sb.AppendLine("        _set_name(ea, name)");
         sb.AppendLine("        idc.set_cmt(ea, comment, 1)");
+        sb.AppendLine("        if has_types and c_type and _apply_global_type(ea, name, c_type):");
+        sb.AppendLine("            typed_globals += 1");
         sb.AppendLine("    ida_auto.auto_wait()");
-        sb.AppendLine("    print(\"[Il2CppStudio] Annotated %d methods, %d strings, %d metadata symbols.\" % (named, len(STRINGS), len(METADATA)))");
+        sb.AppendLine("    print(\"[Il2CppStudio] Annotated %d methods (%d typed), %d strings, %d metadata symbols (%d globals typed).\" % (named, typed_fns, len(STRINGS), len(METADATA), typed_globals))");
         sb.AppendLine();
         sb.AppendLine("if __name__ == \"__main__\":");
         sb.AppendLine("    main()");
@@ -416,27 +470,64 @@ public static class AnnotationScriptExporter
         sb.AppendLine($"# Target: {SanitizeCommentLine(ws.ModeLabel)}  Unity: {SanitizeCommentLine(ws.Environment.UnityVersion ?? "unknown")}");
         sb.AppendLine();
         sb.AppendLine("from __future__ import print_function");
+        sb.AppendLine("from ghidra.app.util.cparser.C import CParserUtils");
+        sb.AppendLine("from ghidra.app.cmd.function import ApplyFunctionSignatureCmd");
         sb.AppendLine("from ghidra.program.model.symbol import SourceType");
+        sb.AppendLine("from ghidra.program.model.data import DataUtilities, PointerDataType");
         sb.AppendLine();
         sb.AppendLine("METHODS = [");
         foreach (var m in methods)
-            sb.AppendLine($"    (0x{m.Rva:X}, {PyStr(m.SymbolName)}, {PyStr(m.Comment)}),");
+            sb.AppendLine($"    (0x{m.Rva:X}, {PyStr(m.SymbolName)}, {PyStr(m.Comment)}, {PyStr(m.CSignature)}),");
         sb.AppendLine("]");
         sb.AppendLine();
         sb.AppendLine("STRINGS = [");
         foreach (var s in strings)
-            sb.AppendLine($"    (0x{s.Rva:X}, {PyStr(s.SymbolName)}, {PyStr(s.Comment)}),");
+            sb.AppendLine($"    (0x{s.Rva:X}, {PyStr(s.SymbolName)}, {PyStr(s.Comment)}, {PyStr(s.CType)}),");
         sb.AppendLine("]");
         sb.AppendLine();
         sb.AppendLine("METADATA = [");
         foreach (var md in metadataSyms)
-            sb.AppendLine($"    (0x{md.Rva:X}, {PyStr(md.SymbolName)}, {PyStr(md.Comment)}),");
+            sb.AppendLine($"    (0x{md.Rva:X}, {PyStr(md.SymbolName)}, {PyStr(md.Comment)}, {PyStr(md.CType)}),");
         sb.AppendLine("]");
+        sb.AppendLine();
+        sb.AppendLine("def _resolve_type(dtm, c_type):");
+        sb.AppendLine("    if not c_type:");
+        sb.AppendLine("        return None");
+        sb.AppendLine("    t = c_type.strip()");
+        sb.AppendLine("    ptr_depth = 0");
+        sb.AppendLine("    while t.endswith(\"*\"):");
+        sb.AppendLine("        ptr_depth += 1");
+        sb.AppendLine("        t = t[:-1].strip()");
+        sb.AppendLine("    if not t:");
+        sb.AppendLine("        return None");
+        sb.AppendLine("    matches = getDataTypes(t)");
+        sb.AppendLine("    if not matches:");
+        sb.AppendLine("        return None");
+        sb.AppendLine("    dt = matches[0]");
+        sb.AppendLine("    for _ in range(ptr_depth):");
+        sb.AppendLine("        dt = PointerDataType(dt)");
+        sb.AppendLine("    return dt");
+        sb.AppendLine();
+        sb.AppendLine("def _apply_global_type(dtm, addr, c_type):");
+        sb.AppendLine("    try:");
+        sb.AppendLine("        dt = _resolve_type(dtm, c_type)");
+        sb.AppendLine("        if dt is None:");
+        sb.AppendLine("            return False");
+        sb.AppendLine("        DataUtilities.createData(currentProgram, addr, dt, -1, False, DataUtilities.ClearDataMode.CLEAR_ALL_CONFLICT_DATA)");
+        sb.AppendLine("        return True");
+        sb.AppendLine("    except Exception:");
+        sb.AppendLine("        return False");
         sb.AppendLine();
         sb.AppendLine("def run():");
         sb.AppendLine("    image_base = currentProgram.getImageBase()");
+        sb.AppendLine("    dtm = currentProgram.getDataTypeManager()");
+        sb.AppendLine("    has_il2cpp_types = len(getDataTypes(\"Il2CppObject\")) > 0");
+        sb.AppendLine("    if not has_il2cpp_types:");
+        sb.AppendLine("        print(\"[Il2CppStudio] Hint: Parse il2cpp.h first (File -> Parse C Source...) to auto-apply function signatures and global types; falling back to names and comments.\")");
         sb.AppendLine("    fn_count = 0");
-        sb.AppendLine("    for rva, name, comment in METHODS:");
+        sb.AppendLine("    sig_count = 0");
+        sb.AppendLine("    typed_globals = 0");
+        sb.AppendLine("    for rva, name, comment, c_sig in METHODS:");
         sb.AppendLine("        addr = image_base.add(rva)");
         sb.AppendLine("        try:");
         sb.AppendLine("            fn = getFunctionAt(addr)");
@@ -447,24 +538,37 @@ public static class AnnotationScriptExporter
         sb.AppendLine("            else:");
         sb.AppendLine("                createLabel(addr, name, True)");
         sb.AppendLine("            setPlateComment(addr, comment)");
+        sb.AppendLine("            if has_il2cpp_types and c_sig:");
+        sb.AppendLine("                try:");
+        sb.AppendLine("                    func_sig = CParserUtils.parseSignature(dtm, currentProgram, c_sig.rstrip(\";\"))");
+        sb.AppendLine("                    if func_sig is not None:");
+        sb.AppendLine("                        cmd = ApplyFunctionSignatureCmd(addr, func_sig, SourceType.USER_DEFINED)");
+        sb.AppendLine("                        if cmd.applyTo(currentProgram, monitor):");
+        sb.AppendLine("                            sig_count += 1");
+        sb.AppendLine("                except Exception:");
+        sb.AppendLine("                    pass");
         sb.AppendLine("            fn_count += 1");
         sb.AppendLine("        except Exception:");
         sb.AppendLine("            pass");
-        sb.AppendLine("    for rva, name, comment in STRINGS:");
+        sb.AppendLine("    for rva, name, comment, c_type in STRINGS:");
         sb.AppendLine("        addr = image_base.add(rva)");
         sb.AppendLine("        try:");
         sb.AppendLine("            createLabel(addr, name, True)");
         sb.AppendLine("            setEOLComment(addr, comment)");
+        sb.AppendLine("            if has_il2cpp_types and c_type and _apply_global_type(dtm, addr, c_type):");
+        sb.AppendLine("                typed_globals += 1");
         sb.AppendLine("        except Exception:");
         sb.AppendLine("            pass");
-        sb.AppendLine("    for rva, name, comment in METADATA:");
+        sb.AppendLine("    for rva, name, comment, c_type in METADATA:");
         sb.AppendLine("        addr = image_base.add(rva)");
         sb.AppendLine("        try:");
         sb.AppendLine("            createLabel(addr, name, True)");
         sb.AppendLine("            setPlateComment(addr, comment)");
+        sb.AppendLine("            if has_il2cpp_types and c_type and _apply_global_type(dtm, addr, c_type):");
+        sb.AppendLine("                typed_globals += 1");
         sb.AppendLine("        except Exception:");
         sb.AppendLine("            pass");
-        sb.AppendLine("    print(\"[Il2CppStudio] Annotated %d methods, %d strings, %d metadata symbols.\" % (fn_count, len(STRINGS), len(METADATA)))");
+        sb.AppendLine("    print(\"[Il2CppStudio] Annotated %d methods (%d signatures applied), %d strings, %d metadata symbols (%d globals typed).\" % (fn_count, sig_count, len(STRINGS), len(METADATA), typed_globals))");
         sb.AppendLine();
         sb.AppendLine("run()");
         return sb.ToString();
