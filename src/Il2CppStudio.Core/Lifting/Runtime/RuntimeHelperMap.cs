@@ -224,7 +224,8 @@ public sealed partial class RuntimeHelperMap
         foreach (var (name, eva) in exports) exportNames.TryAdd(eva, name);
         var anchors = RuntimeHelperAnchors.Build(reader, exportNames.Select(e => (e.Value, e.Key)));
         var icfProfile = new IcfCrossCallerProfile();
-        var stats = CallSiteScanner.Scan(sym, disasm, abi, icfProfile);
+        var stats = CallSiteScanner.Scan(sym, disasm, abi, icfProfile,
+            abi == NativeAbi.Win64 ? new InternalCallSignatures(sym).Resolve : null);
         var map = new RuntimeHelperMap { Stats = stats, IcfProfile = icfProfile, _argDisassembler = disasm, _mapAbi = abi };
         var arrayLenOff = sym.Registration.Ptr == 8 ? MemoryResolver.ArrayLengthOffset64 : 0x0C;
         var arrayDataOff = sym.Registration.Ptr == 8 ? MemoryResolver.ArrayDataOffset64 : 0x10;
@@ -477,6 +478,140 @@ public sealed partial class RuntimeHelperMap
             {
                 map._discovery[va] = scored;
             }
+        }
+
+        // Direct use-pattern pass: guard-thrower and argument/result pattern evidence
+        // gathered by the scanner. Each pattern conjoins two independent site facts;
+        // acceptance is singleton with a multiplicative margin (metadata initializer
+        // multi-accepts by purity, as variants coexist), and hard contradictions veto a
+        // candidate before margin is even considered. Only targets earlier, more certain
+        // stages left unknown are eligible, but a kind already named elsewhere does not
+        // block a proven variant address. Identification is not emission: the emitter's
+        // per-site proof obligations still decide what each call site becomes.
+        if (abi == NativeAbi.Win64)
+        {
+            void AcceptPattern(ulong va, RuntimeHelperKind kind, string evidence, int sites)
+            {
+                map.Add(va, kind, evidence, sites);
+                map._discovery[va] = new HelperDiscovery(
+                    va, HelperDiscoveryStatus.Identified, kind,
+                    HelperDiscoveryScorer.IdentifyThreshold, HelperDiscoveryScorer.AmbiguityMargin,
+                    sites, [evidence], []);
+            }
+
+            void PatternSingleton(RuntimeHelperKind kind, string label,
+                Func<CallSiteStats, int> evidenceOf, Func<CallSiteStats, bool> vetoed,
+                int minEvidence, double margin)
+            {
+                var candidates = orderedStats
+                    .Where(kv => map.KindOf(kv.Key) == RuntimeHelperKind.Unknown && !vetoed(kv.Value))
+                    .Select(kv => (kv.Key, Evidence: evidenceOf(kv.Value)))
+                    .ToList();
+                if (UsePatternRules.SingletonWinner(candidates, minEvidence, margin) is not { } winner)
+                    return;
+                var s = stats[winner];
+                var runnerUp = candidates.Where(c => c.Key != winner)
+                    .Select(c => c.Evidence).DefaultIfEmpty(0).Max();
+                AcceptPattern(winner, kind,
+                    $"use pattern: {label} at {evidenceOf(s)}/{s.Sites} sites (runner-up {runnerUp})",
+                    s.Sites);
+            }
+
+            // Allocator: type-info slot content in arg0, result constructed by a
+            // constructor of that same class. A trap-followed site, an unused result, a
+            // type-info second argument (cast/box shape), or guard-trap evidence
+            // contradicts allocation and vetoes the candidate.
+            PatternSingleton(RuntimeHelperKind.ObjectNew,
+                "type-info arg0 constructed by same-class constructor",
+                s => s.AllocatorPattern,
+                s => s.FollowedByInt3 > 0 || Ratio(s.RaxUsedAfter, s) < 0.8
+                    || Ratio(s.RdxFromTypeInfo, s) >= 0.1
+                    || s.GuardNullThrow + s.GuardBoundsThrow > 0,
+                minEvidence: 10, margin: 3);
+
+            // Internal-call resolver: member-name string resolving to an internal-call
+            // method, result tested or cached. The purity floor separates it from a
+            // reporter receiving the same string but returning nothing: incidental
+            // result tests after such a call are rare, never half its sites.
+            PatternSingleton(RuntimeHelperKind.ResolveInternalCall,
+                "member-name arg0 resolving to an internal-call method, result tested or cached",
+                s => s.IcallResolverPattern,
+                s => s.FollowedByInt3 > 0 || Ratio(s.RaxUsedAfter, s) < 0.8
+                    || s.IcallResolverPattern < 0.5 * s.Sites
+                    || s.GuardNullThrow + s.GuardBoundsThrow > 0,
+                minEvidence: 10, margin: 3);
+
+            // Metadata initializer variants: arg0 is a metadata slot address at >=90% of
+            // sites. Several variants may coexist, so every pure candidate is accepted;
+            // trap-followed, allocator, resolver, or guard evidence contradicts it.
+            foreach (var (va, s) in orderedStats)
+            {
+                if (map.KindOf(va) != RuntimeHelperKind.Unknown) continue;
+                if (!UsePatternRules.MetadataInitializerAccepted(s.SlotAddressArg, s.Sites)) continue;
+                if (s.FollowedByInt3 > 0 || s.AllocatorPattern > 0 || s.IcallResolverPattern > 0
+                    || s.GuardNullThrow + s.GuardBoundsThrow > 0) continue;
+                AcceptPattern(va, RuntimeHelperKind.MetadataInit,
+                    $"use pattern: metadata slot address arg0 at {s.SlotAddressArg}/{s.Sites} sites",
+                    s.Sites);
+            }
+
+            // Guard throwers: a failed check branches to call+trap. Acceptance needs
+            // >=50 guard sites, >=4x the runner-up, and guard sites at >=75% of all
+            // calls — a function doing other work too is not the thrower. A used result
+            // or a freshly set arg0 (raise shape) vetoes.
+            foreach (var (label, evidenceOf) in new (string, Func<CallSiteStats, int>)[]
+            {
+                ("null-check guard to call+trap", s => s.GuardNullThrow),
+                ("bounds-check guard to call+trap", s => s.GuardBoundsThrow),
+            })
+            {
+                var before = map._byVa.Count;
+                PatternSingleton(RuntimeHelperKind.ThrowHelper, label, evidenceOf,
+                    s => evidenceOf(s) < 0.75 * s.Sites
+                        || Ratio(s.RaxUsedAfter, s) >= 0.1
+                        || Ratio(s.RcxSetJustBefore, s) >= 0.5
+                        || s.AllocatorPattern > 0 || s.IcallResolverPattern > 0,
+                    minEvidence: 50, margin: 4);
+                if (map._byVa.Count == before) continue;
+                // Pure jump aliases of the accepted thrower are the same helper: the
+                // jump preserves every register and the target never returns.
+                var winner = map._byVa.Values
+                    .Where(h => h.Kind == RuntimeHelperKind.ThrowHelper
+                        && h.Evidence.Contains(label, StringComparison.Ordinal))
+                    .OrderByDescending(h => h.CallSites).First().Va;
+                var winnerImpl = RuntimeHelperAnchors.ResolveImplementation(reader, winner);
+                foreach (var (va, s) in orderedStats)
+                {
+                    if (map.KindOf(va) != RuntimeHelperKind.Unknown) continue;
+                    var first = disasm.Disassemble(va, 0x10).Instructions;
+                    if (first.Count == 0 || first[0].IP != va
+                        || first[0].Mnemonic != Mnemonic.Jmp
+                        || first[0].Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)
+                        || first[0].NearBranchTarget != winner
+                            && first[0].NearBranchTarget != winnerImpl)
+                        continue;
+                    AcceptPattern(va, RuntimeHelperKind.ThrowHelper,
+                        $"use pattern: jump alias of the {label} thrower", s.Sites);
+                }
+            }
+
+            // Pattern leaders over all targets, identified or not: the cross-check that
+            // each pattern's strongest carrier is the kind it names.
+            string Leader(string label, Func<CallSiteStats, int> evidenceOf)
+            {
+                var top = orderedStats.OrderByDescending(kv => evidenceOf(kv.Value))
+                    .ThenBy(kv => kv.Key).FirstOrDefault();
+                return top.Value is null || evidenceOf(top.Value) == 0
+                    ? $"{label} none"
+                    : $"{label} sub_{top.Key - reader.ImageBase:X} {map.KindOf(top.Key)} {evidenceOf(top.Value)}/{top.Value.Sites}";
+            }
+            sink.Info(DiagnosticCategory.Registration, DiagnosticCodes.RuntimeHelperIdentified,
+                "Use-pattern leaders: " + string.Join("; ",
+                    Leader("guard-null", s => s.GuardNullThrow),
+                    Leader("guard-bounds", s => s.GuardBoundsThrow),
+                    Leader("allocator", s => s.AllocatorPattern),
+                    Leader("icall-resolver", s => s.IcallResolverPattern),
+                    Leader("slot-address", s => s.SlotAddressArg)));
         }
 
         // Kind-first singleton pass: for kinds still unnamed, ask which single unknown

@@ -161,15 +161,16 @@ internal static class InfoCommands
                 Console.WriteLine($"Signatures: {map.SignatureIdentified} identified, {map.SignatureAmbiguous} ambiguous (declined), {map.SignatureNoMatch} no match");
             if (pr.GetValue(unclassified) is var n and > 0)
             {
-                Console.WriteLine($"\n{"target",-13} {"sites",6} {"wbar",6} {"int3",6} {"rcxSet",6} {"rdxTI",6} {"leaUse",6} {"raxUse",6} {"deref",6} {"rdx0",6} {"r8c",6} {"leaStk",6}  top next call");
+                Console.WriteLine($"\n{"target",-13} {"sites",6} {"wbar",6} {"int3",6} {"rcxSet",6} {"rdxTI",6} {"leaUse",6} {"raxUse",6} {"deref",6} {"rdx0",6} {"r8c",6} {"leaStk",6} {"gNull",6} {"gBnd",6} {"alloc",6} {"icall",6} {"slotA",6}  top next call");
                 foreach (var (va, s) in map.Stats.Where(k => map.KindOf(k.Key) == Core.Lifting.Runtime.RuntimeHelperKind.Unknown).OrderByDescending(k => k.Value.Sites).Take(n))
                 {
                     var next = s.NextCalls.OrderByDescending(x => x.Value).FirstOrDefault();
-                    Console.WriteLine($"sub_{va - ws.Binary!.ImageBase:X8} {s.Sites,6} {s.WriteBarrierShape,6} {s.FollowedByInt3,6} {s.RcxSetJustBefore,6} {s.RdxFromTypeInfo,6} {s.RcxLeaUsage,6} {s.RaxUsedAfter,6} {s.ResultDerefAfter,6} {s.RdxConstZero,6} {s.R8Const,6} {s.RcxLeaStackWindow,6}  " +
+                    Console.WriteLine($"sub_{va - ws.Binary!.ImageBase:X8} {s.Sites,6} {s.WriteBarrierShape,6} {s.FollowedByInt3,6} {s.RcxSetJustBefore,6} {s.RdxFromTypeInfo,6} {s.RcxLeaUsage,6} {s.RaxUsedAfter,6} {s.ResultDerefAfter,6} {s.RdxConstZero,6} {s.R8Const,6} {s.RcxLeaStackWindow,6} {s.GuardNullThrow,6} {s.GuardBoundsThrow,6} {s.AllocatorPattern,6} {s.IcallResolverPattern,6} {s.SlotAddressArg,6}  " +
                         (next.Key == 0 ? "-" : $"sub_{next.Key - ws.Binary.ImageBase:X} x{next.Value}") +
                         $"  {map.DiscoveryOf(va)?.Describe() ?? "no discovery record"}");
                 }
             }
+            ShapeCounters.DumpToStderr();
             return 0;
         }));
         return cmd;

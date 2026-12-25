@@ -52,6 +52,37 @@ public sealed record HelperDiscovery(
     };
 }
 
+/// <summary>
+/// Acceptance rules for direct use-pattern evidence. Identification is kind-first and
+/// singleton: a pattern names a helper only when exactly one unknown target carries the
+/// evidence at scale and several times the runner-up, so ambiguity declines instead of
+/// guessing. The metadata initializer is the one multi-accept family (several variants
+/// coexist), gated by purity instead of margin. Hard contradictions are vetoes applied
+/// by the caller before a target enters the candidate list at all.
+/// </summary>
+public static class UsePatternRules
+{
+    /// <summary>
+    /// The single winning candidate, or null when none clears
+    /// <paramref name="minEvidence"/> evidence sites or the best does not have at least
+    /// <paramref name="margin"/> times the runner-up's evidence.
+    /// </summary>
+    public static ulong? SingletonWinner(
+        IReadOnlyList<(ulong Va, int Evidence)> candidates, int minEvidence, double margin)
+    {
+        var ordered = candidates.Where(c => c.Evidence > 0)
+            .OrderByDescending(c => c.Evidence).ThenBy(c => c.Va).ToList();
+        if (ordered.Count == 0 || ordered[0].Evidence < minEvidence) return null;
+        if (ordered.Count > 1 && ordered[0].Evidence < margin * ordered[1].Evidence) return null;
+        return ordered[0].Va;
+    }
+
+    /// <summary>Metadata-initializer acceptance: at least 10 slot-address sites and at
+    /// least 90% of all calls to the target in that form.</summary>
+    public static bool MetadataInitializerAccepted(int slotAddressSites, int sites) =>
+        slotAddressSites >= 10 && sites > 0 && slotAddressSites >= 0.9 * sites;
+}
+
 /// <summary>Structural/adjacency facts about a target body that statistics alone cannot see.</summary>
 public sealed record HelperBodyFacts(
     RuntimeHelperKind AnchorRole = RuntimeHelperKind.Unknown,

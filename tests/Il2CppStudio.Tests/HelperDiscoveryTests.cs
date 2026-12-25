@@ -244,6 +244,83 @@ public class HelperDiscoveryTests
             [0x48, 0x8B, 0xC1, 0xC3], 0x1000)));
     }
 
+    [Fact]
+    public void UsePatternSingletonRequiresScaleAndMargin()
+    {
+        // Clear winner at scale.
+        Assert.Equal(0x1000UL, UsePatternRules.SingletonWinner(
+            [(0x1000, 400), (0x2000, 50)], minEvidence: 50, margin: 4));
+        // Below the evidence floor declines even with no runner-up.
+        Assert.Null(UsePatternRules.SingletonWinner(
+            [(0x1000, 49)], minEvidence: 50, margin: 4));
+        // A runner-up inside the margin declines: two plausible carriers, no guess.
+        Assert.Null(UsePatternRules.SingletonWinner(
+            [(0x1000, 400), (0x2000, 150)], minEvidence: 50, margin: 4));
+        // Exact tie declines.
+        Assert.Null(UsePatternRules.SingletonWinner(
+            [(0x1000, 100), (0x2000, 100)], minEvidence: 10, margin: 3));
+        // No evidence at all declines.
+        Assert.Null(UsePatternRules.SingletonWinner(
+            [(0x1000, 0)], minEvidence: 10, margin: 3));
+    }
+
+    [Fact]
+    public void MetadataInitializerRequiresPurityAtScale()
+    {
+        Assert.True(UsePatternRules.MetadataInitializerAccepted(95, 100));
+        Assert.True(UsePatternRules.MetadataInitializerAccepted(10, 11));
+        // Below the site floor.
+        Assert.False(UsePatternRules.MetadataInitializerAccepted(9, 9));
+        // Slot-address form is only part of its use: some other helper family.
+        Assert.False(UsePatternRules.MetadataInitializerAccepted(80, 100));
+    }
+
+    [Fact]
+    public void GuardTrapFallthroughForms()
+    {
+        // test rcx,rcx; jne +7 (over call+trap); call 0x2000; int3; ret
+        var nullFallthrough = Decode(
+            [0x48, 0x85, 0xC9, 0x75, 0x06, 0xE8, 0xF6, 0x0F, 0x00, 0x00, 0xCC, 0xC3], 0x1000);
+        Assert.True(CallSiteScanner.IsGuardTrap(nullFallthrough, 2, null, nullGuard: true));
+        Assert.False(CallSiteScanner.IsGuardTrap(nullFallthrough, 2, null, nullGuard: false));
+
+        // cmp rdx,[rcx+18h]; jb +7 (over call+trap); call 0x2000; int3; ret
+        var boundsFallthrough = Decode(
+            [0x48, 0x3B, 0x51, 0x18, 0x72, 0x06, 0xE8, 0xF4, 0x0F, 0x00, 0x00, 0xCC, 0xC3], 0x1000);
+        Assert.True(CallSiteScanner.IsGuardTrap(boundsFallthrough, 2, null, nullGuard: false));
+        Assert.False(CallSiteScanner.IsGuardTrap(boundsFallthrough, 2, null, nullGuard: true));
+
+        // cmp rdx,[rcx+20h] — a different field offset is not the array length.
+        var wrongOffset = Decode(
+            [0x48, 0x3B, 0x51, 0x20, 0x72, 0x06, 0xE8, 0xF4, 0x0F, 0x00, 0x00, 0xCC, 0xC3], 0x1000);
+        Assert.False(CallSiteScanner.IsGuardTrap(wrongOffset, 2, null, nullGuard: false));
+
+        // test rcx,rcx; je +7 — branching to the pass block while falling into the trap
+        // inverts the guard: the trap runs when the check passes, not a guard thrower.
+        var inverted = Decode(
+            [0x48, 0x85, 0xC9, 0x74, 0x06, 0xE8, 0xF6, 0x0F, 0x00, 0x00, 0xCC, 0xC3], 0x1000);
+        Assert.False(CallSiteScanner.IsGuardTrap(inverted, 2, null, nullGuard: true));
+
+        // No trap byte behind the call: noreturn is unproven, decline.
+        var noTrap = Decode(
+            [0x48, 0x85, 0xC9, 0x75, 0x06, 0xE8, 0xF6, 0x0F, 0x00, 0x00, 0x90, 0xC3], 0x1000);
+        Assert.False(CallSiteScanner.IsGuardTrap(noTrap, 2, null, nullGuard: true));
+    }
+
+    [Fact]
+    public void GuardTrapOutOfLineForm()
+    {
+        // test rcx,rcx; je trap; ret; trap: call 0x2000; int3
+        var ins = Decode(
+            [0x48, 0x85, 0xC9, 0x74, 0x01, 0xC3, 0xE8, 0xF5, 0x0F, 0x00, 0x00, 0xCC], 0x1000);
+        var origins = new Dictionary<ulong, List<int>> { [ins[3].IP] = [1] };
+        Assert.True(CallSiteScanner.IsGuardTrap(ins, 3, origins, nullGuard: true));
+        // Without the branch origin the out-of-line trap is unattributed.
+        Assert.False(CallSiteScanner.IsGuardTrap(ins, 3, null, nullGuard: true));
+        // A bounds branch into the same trap does not make it a null guard.
+        Assert.False(CallSiteScanner.IsGuardTrap(ins, 3, origins, nullGuard: false));
+    }
+
     private static List<Instruction> Decode(byte[] code, ulong va)
     {
         var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), va);
