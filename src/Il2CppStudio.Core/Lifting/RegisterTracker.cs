@@ -187,16 +187,56 @@ public sealed partial class RegisterTracker(CilMethodBody body, CorLibTypeFactor
 
     internal void NotePhiStore(CilLocalVariable local) => _phiStoredLocals.Add(local);
 
+    // Local load/store recognition including macro forms (stloc.0-3,
+    // ldloc.0-3 carry no operand; the index is implicit).
+    internal static bool IsStoreTo(CilInstruction ins, CilLocalVariable local) =>
+        ins.OpCode.Code switch
+        {
+            CilCode.Stloc or CilCode.Stloc_S => ReferenceEquals(ins.Operand, local),
+            CilCode.Stloc_0 => local.Index == 0,
+            CilCode.Stloc_1 => local.Index == 1,
+            CilCode.Stloc_2 => local.Index == 2,
+            CilCode.Stloc_3 => local.Index == 3,
+            _ => false,
+        };
+
+    internal static bool IsLoadOf(CilInstruction ins, CilLocalVariable local) =>
+        ins.OpCode.Code switch
+        {
+            CilCode.Ldloc or CilCode.Ldloc_S or CilCode.Ldloca or CilCode.Ldloca_S =>
+                ReferenceEquals(ins.Operand, local),
+            CilCode.Ldloc_0 => local.Index == 0,
+            CilCode.Ldloc_1 => local.Index == 1,
+            CilCode.Ldloc_2 => local.Index == 2,
+            CilCode.Ldloc_3 => local.Index == 3,
+            _ => false,
+        };
+
     /// <summary>
     /// Generic upstream shape of a boxing producer whose assigned type does
     /// not prove the box: for a local, what its spill origin and merged
     /// provenance say the assigned value was, and how that relates to the
     /// target slot type. Counts only; no type name leaves here.
     /// </summary>
+    // Cached per (local, target): the shape scans the emitted body, and
+    // a mega-body with many declines for one local must not rescan it
+    // per decline (allocation budget). First computed shape wins, as
+    // with AssignmentShape.
+    private readonly Dictionary<(CilLocalVariable, string), string> _boxProducerShapes = [];
+
     internal string BoxProducerShape(Expr producer, TypeSignature target)
     {
         if (producer is not LocalExpr local)
             return $"producer={producer.GetType().Name}";
+        if (_boxProducerShapes.TryGetValue((local.Local, target.FullName), out var cached))
+            return cached;
+        var shape = BoxProducerShapeUncached(local, target);
+        _boxProducerShapes[(local.Local, target.FullName)] = shape;
+        return shape;
+    }
+
+    private string BoxProducerShapeUncached(LocalExpr local, TypeSignature target)
+    {
         var origin = GetSpillOrigin(local.Local);
         var provenance = GetLocalProvenance(local.Local);
         string Relation(TypeSignature? t) => t is null ? "none"
@@ -210,7 +250,122 @@ public sealed partial class RegisterTracker(CilMethodBody body, CorLibTypeFactor
             + $":prov={provenance.Kind}:provrelation={Relation(provenance.Type)}"
             + $":arms{Math.Min(provenance.ProvenArms.Count, 8)}"
             + $":localrelation={Relation(local.Local.VariableType)}"
-            + $":assign={AssignmentShape(local.Local, Relation)}";
+            + $":assign={AssignmentShape(local.Local, Relation)}"
+            + $":chain={AssignmentChain(local.Local, Relation)}"
+            + $":uses={LocalUses(local.Local)}";
+    }
+
+    // Emitted uses of a boxing producer local: what the body does with
+    // the value besides boxing it. Uses consistent with the assigned
+    // type (its own framework methods) mean the value really is that
+    // type and the slot/field resolution is the suspect; uses
+    // consistent with the target mean the local type is mistyped.
+    // Framework declaring definitions only; other uses stay anonymous.
+    private string LocalUses(CilLocalVariable local)
+    {
+        var forms = new SortedSet<string>();
+        var instructions = body.Instructions;
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            // The final load is the boxing emission itself, still being
+            // written; it is not a use of the value.
+            if (i == instructions.Count - 1) continue;
+            if (!IsLoadOf(instructions[i], local)) continue;
+            var next = i + 1 < instructions.Count ? instructions[i + 1] : null;
+            var form = next?.OpCode.Code switch
+            {
+                CilCode.Call or CilCode.Callvirt =>
+                    (next.Operand as AsmResolver.DotNet.IMethodDescriptor)?.DeclaringType?.FullName
+                        is { } declaring && declaring.StartsWith("System.", StringComparison.Ordinal)
+                        ? $"call-{declaring.Split('<')[0]}" : "call-other",
+                CilCode.Ldfld or CilCode.Ldflda =>
+                    (next.Operand as AsmResolver.DotNet.IFieldDescriptor)?.DeclaringType?.FullName
+                        is { } declaring && declaring.StartsWith("System.", StringComparison.Ordinal)
+                        ? $"field-{declaring.Split('<')[0]}" : "field-other",
+                CilCode.Stloc => "stloc",
+                CilCode.Box => "box",
+                null => "end",
+                var code => code.ToString().ToLowerInvariant(),
+            };
+            forms.Add(form);
+            if (forms.Count >= 6) break;
+        }
+        return forms.Count == 0 ? "none" : string.Join("+", forms.Take(6));
+    }
+
+    // Assignment chain behind a boxing producer local: follow single
+    // ldloc assignments backwards (bounded, cycle-safe) and name the
+    // terminal producer form plus each hop's type form/relation. A chain
+    // ending in a call/field/argument whose declared type relates to the
+    // target is the proof shape; a chain of unrelated locals means the
+    // assigned type itself is the value's type and the decline stands.
+    // Generic forms only; no type name leaves here.
+    private string AssignmentChain(CilLocalVariable start, Func<TypeSignature?, string> relation)
+    {
+        static string Form(TypeSignature? t)
+        {
+            // Framework definition identity (generic arguments stripped)
+            // for system types; non-system types stay anonymous forms.
+            if (t is not null)
+            {
+                var def = t is GenericInstanceTypeSignature g ? g.GenericType.FullName : t.FullName;
+                if (def.StartsWith("System.", StringComparison.Ordinal)) return def;
+            }
+            return t switch
+            {
+                null => "untyped",
+                GenericInstanceTypeSignature => "generic-instance",
+                _ when t.IsValueType => "struct",
+                _ => "class",
+            };
+        }
+        var hops = new List<string>();
+        var seen = new HashSet<CilLocalVariable> { start };
+        var current = start;
+        for (var depth = 0; depth < 4; depth++)
+        {
+            CilInstruction? prev = null;
+            var stores = 0;
+            var instructions = body.Instructions;
+            for (var i = 0; i < instructions.Count; i++)
+            {
+                if (!IsStoreTo(instructions[i], current)) continue;
+                stores++;
+                prev = i > 0 ? instructions[i - 1] : null;
+            }
+            if (stores != 1 || prev is null)
+            {
+                hops.Add($"stores{Math.Min(stores, 8)}");
+                break;
+            }
+            switch (prev.OpCode.Code)
+            {
+                case CilCode.Ldloc or CilCode.Ldloc_S when prev.Operand is CilLocalVariable next:
+                    hops.Add($"ldloc-{Form(next.VariableType)}-{relation(next.VariableType)}");
+                    if (!seen.Add(next)) { hops.Add("cycle"); return string.Join(">", hops); }
+                    current = next;
+                    break;
+                case CilCode.Call or CilCode.Callvirt:
+                    var ret = (prev.Operand as AsmResolver.DotNet.IMethodDescriptor)?.Signature?.ReturnType;
+                    hops.Add($"call-{Form(ret)}-{relation(ret)}");
+                    return string.Join(">", hops);
+                case CilCode.Ldfld or CilCode.Ldsfld:
+                    var field = (prev.Operand as AsmResolver.DotNet.IFieldDescriptor)?.Signature?.FieldType;
+                    hops.Add($"field-{Form(field)}-{relation(field)}");
+                    return string.Join(">", hops);
+                case CilCode.Ldarg:
+                    hops.Add("ldarg");
+                    return string.Join(">", hops);
+                case CilCode.Newobj:
+                    hops.Add("newobj");
+                    return string.Join(">", hops);
+                default:
+                    hops.Add(prev.OpCode.Code.ToString().ToLowerInvariant());
+                    return string.Join(">", hops);
+            }
+        }
+        hops.Add("deep");
+        return string.Join(">", hops);
     }
 
     // Assignment evidence for a boxing producer local: how many stores the
@@ -231,15 +386,14 @@ public sealed partial class RegisterTracker(CilMethodBody body, CorLibTypeFactor
         for (var i = 0; i < instructions.Count; i++)
         {
             var ins = instructions[i];
-            if (ins.OpCode.Code != AsmResolver.PE.DotNet.Cil.CilCode.Stloc
-                || !ReferenceEquals(ins.Operand, local)) continue;
+            if (!IsStoreTo(ins, local)) continue;
             stores++;
             var prev = i > 0 ? instructions[i - 1] : null;
             var form = prev?.OpCode.Code switch
             {
                 AsmResolver.PE.DotNet.Cil.CilCode.Call or AsmResolver.PE.DotNet.Cil.CilCode.Callvirt =>
                     $"call-{relation((prev.Operand as AsmResolver.DotNet.IMethodDescriptor)?.Signature?.ReturnType)}",
-                AsmResolver.PE.DotNet.Cil.CilCode.Ldloc =>
+                AsmResolver.PE.DotNet.Cil.CilCode.Ldloc or AsmResolver.PE.DotNet.Cil.CilCode.Ldloc_S =>
                     $"ldloc-{relation((prev.Operand as CilLocalVariable)?.VariableType)}",
                 AsmResolver.PE.DotNet.Cil.CilCode.Ldfld or AsmResolver.PE.DotNet.Cil.CilCode.Ldsfld =>
                     $"field-{relation((prev.Operand as AsmResolver.DotNet.IFieldDescriptor)?.Signature?.FieldType)}",

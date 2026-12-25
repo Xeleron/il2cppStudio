@@ -65,6 +65,20 @@ public sealed partial class RegisterTracker
             rejected.Add(new(join.Va, Register.None, 0, body.LocalVariables.IndexOf(local)));
             valid = false;
         }
+        foreach (var (block, key, local) in _tentativeSlotReads)
+        {
+            var reason = TentativeSlotReadDecline(key, local);
+            if (reason is null)
+            {
+                ShapeCounters.Hit("orphan-slot-recover:validated");
+                continue;
+            }
+            ShapeCounters.Hit($"orphan-slot-recover:rejected:{reason}");
+            onConflict?.Invoke($"Tentative single-write slot read at 0x{block.Va:X} failed validation ({reason}).");
+            if (rejected is null) return false;
+            rejected.Add(new(block.Va, Register.None, key));
+            valid = false;
+        }
         foreach (var (block, key, width, expected) in _deferredSlotWidths)
             foreach (var pred in block.Predecessors.Where(p => p.IsEntryReachable))
             {

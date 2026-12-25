@@ -86,14 +86,52 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         return impl != targetVa && sym.Map.SymbolAt(impl) is not null;
     }
 
+    private readonly object _warmupGate = new();
+    private bool _warmedUp;
+
     public LiftResult Lift(int methodIndex)
     {
-        var result = LiftCore(methodIndex, optimisticJoins: true, excluded: null, preferredTypes: null, out var rejected, out var inferredTypes);
-        if (!result.Success || rejected is null) return result;
-        result = LiftCore(methodIndex, optimisticJoins: true, excluded: rejected, preferredTypes: inferredTypes, out var remaining, out var moreTypes);
-        return result.Success && remaining is not null
-            ? LiftCore(methodIndex, optimisticJoins: false, excluded: null, preferredTypes: moreTypes ?? inferredTypes, out _, out _)
-            : result;
+        // Build the whole-image indexes before any per-method allocation
+        // budget starts: whichever method happened to trigger the lazy
+        // build was charged hundreds of MiB for scanning every stub in
+        // the image and declined as a budget stub, nondeterministically
+        // under parallel lifting. Index construction is workspace work,
+        // not this method's expression blowup.
+        if (!_warmedUp)
+            lock (_warmupGate)
+            {
+                if (!_warmedUp)
+                {
+                    _pinvokeIndex.ResolverVa();
+                    _ = _internalCallSignatures.Value;
+                    _warmedUp = true;
+                }
+            }
+        // Optimistic deferred joins with accumulating exclusions: each
+        // retry excludes only the sites validation rejected, so proven
+        // tentative recoveries elsewhere in the body survive. Dropping
+        // to a non-optimistic lift after two attempts lost every
+        // validated recovery in a body with two rounds of conflicts.
+        // Bounded; a body still conflicting after the bound falls back
+        // to the non-optimistic lift, which makes no tentative claim.
+        HashSet<RegisterTracker.DeferredJoinSite>? excluded = null;
+        Dictionary<RegisterTracker.DeferredJoinSite, AsmResolver.DotNet.Signatures.TypeSignature>? preferred = null;
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            var result = LiftCore(methodIndex, optimisticJoins: true, excluded, preferred,
+                out var rejected, out var inferredTypes);
+            if (!result.Success || rejected is null) return result;
+            excluded ??= [];
+            var added = false;
+            foreach (var site in rejected) added |= excluded.Add(site);
+            if (inferredTypes is not null)
+            {
+                preferred ??= [];
+                foreach (var (site, type) in inferredTypes) preferred[site] = type;
+            }
+            if (!added) break;
+        }
+        return LiftCore(methodIndex, optimisticJoins: false, excluded: null, preferred, out _, out _);
     }
 
     private LiftResult LiftCore(int methodIndex, bool optimisticJoins,
@@ -215,6 +253,12 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 BudgetBytes = LiftBudgetBytes,
             };
             var f = stub.Module.CorLibTypeFactory;
+            void AllocTrace(string phase)
+            {
+                if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_ALLOC_TRACE") != "1") return;
+                var mib = (GC.GetAllocatedBytesForCurrentThread() - ctx.AllocatedAtStart) / (1024 * 1024);
+                if (mib > 50) Console.Error.WriteLine($"alloc-trace phase={phase} mib={mib} native={nativeTotal}");
+            }
 
             var isIteratorMoveNext = IsIteratorMoveNext(method);
             var regs = new RegisterTracker(body, f)
@@ -273,6 +317,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 },
             };
             var shape = MethodShape.Create(md, sym.Registration, stubs, mem, stub.Module, methodIndex, -1);
+            AllocTrace("setup");
             var returnReg = Expr.KindOf(shape.ReturnType) == ValueKind.Void || shape.HasReturnBuffer
                 ? Register.None
                 : MethodShape.IsFloat(shape.ReturnType)
@@ -428,6 +473,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     }
                 }
             }
+            AllocTrace("probe");
             HashSet<int>? preElided = null;
             if (icallScan?.PreElided is { Count: > 0 } || probeElided is { Count: > 0 })
             {
@@ -481,6 +527,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             // that goes with them) apply only when a viable clause
             // actually needs splitting, otherwise lifting is exactly
             // the natural baseline and the emitter declines honestly.
+            AllocTrace("handlers");
             var splitForHandlers = handlerInputs.Count == 1;
             ulong[] LeaderVas(IEnumerable<HandlerRegionInput> inputs) => inputs
                 .SelectMany(input => input.Plan.ProtectedRanges
@@ -529,6 +576,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     va => sym.TryGetUsage(va, out var usage) ? usage : null,
                     usage => OperandReader.UsageValue(sym, f, usage));
             }
+            AllocTrace("graph");
             var entry = new EntryState(method, shape, regs, mem);
             var returns = new ReturnEmitter(shape, regs, entry, mem);
             var loads = new LoadMaterializer(graph, regs, branch);
@@ -561,6 +609,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 DisableInlineDuplication = splitForHandlers,
             };
 
+            AllocTrace("pre-blocks");
             var emittedOrder = new List<NativeBlock>();
             var cilRanges = new Dictionary<NativeBlock, (int Start, int End)>();
             var entrySnapshots = new Dictionary<NativeBlock, BlockEntrySnapshot>();
@@ -569,6 +618,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             {
                 if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_BLOCK_TRACE") == "1")
                     Console.Error.WriteLine($"block {n}/{graph.Blocks.Count} alloc {(GC.GetAllocatedBytesForCurrentThread() - ctx.AllocatedAtStart) / (1024 * 1024)} MiB");
+                AllocTrace($"block{n}of{graph.Blocks.Count}");
                 ctx.CheckBudget();
                 var b = graph.Blocks[n];
                 if (b.IsPadding || inlineJoinBlocks.Contains(b)) continue;   // unreachable padding or inlined into every predecessor
@@ -705,6 +755,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         }
         catch (LiftBudgetException ex)
         {
+            if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_ALLOC_TRACE") == "1")
+                Console.Error.WriteLine($"alloc-trace budget native={nativeTotal} last={ex.LastInstructionForm} stack={ex.StackTrace}");
             StubAssemblyBuilder.SetPlaceholderBody(method);
             ShapeCounters.Hit("lift-budget-bytes-decline");
             sink.Warn(DiagnosticCategory.Lifting, DiagnosticCodes.LiftFailed, ex.Message, loc(va));

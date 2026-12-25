@@ -220,6 +220,10 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
             }
         }
         regs.NoteStoreForm(null, ins.MemoryIndex == Register.None ? "untracked-base" : "untracked-indexed");
+        // A native store through a non-reference base could alias a
+        // frame slot; a reference base is a heap object and cannot.
+        if (!ins.IsIPRelativeMemoryOperand && regs.Get(ins.MemoryBase).Kind != ValueKind.Ref)
+            regs.NoteAliasingNativeStore();
         EmitNativeStore(ctx, ins, value);
     }
 

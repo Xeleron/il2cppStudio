@@ -24,6 +24,9 @@ public sealed class EmitContext(CilInstructionCollection il, ModuleDefinition mo
     /// <summary>Per-method allocated-bytes budget; 0 disables. See LifterDriver.LiftBudgetBytes.</summary>
     public long BudgetBytes { get; set; }
 
+    /// <summary>Generic form of the instruction being lifted, for allocation tracing.</summary>
+    public string? LastInstructionForm { get; set; }
+
     /// <summary>Allocates a fresh local in the method being lifted, when the lifter provides one.</summary>
     public Func<TypeSignature, CilLocalVariable>? NewLocal { get; set; }
 
@@ -48,7 +51,7 @@ public sealed class EmitContext(CilInstructionCollection il, ModuleDefinition mo
     {
         if (BudgetBytes <= 0) return;
         var allocated = GC.GetAllocatedBytesForCurrentThread() - AllocatedAtStart;
-        if (allocated > BudgetBytes) throw new LiftBudgetException(allocated, BudgetBytes);
+        if (allocated > BudgetBytes) throw new LiftBudgetException(allocated, BudgetBytes) { LastInstructionForm = LastInstructionForm };
     }
 
     public CilInstructionCollection IL => il;
@@ -69,6 +72,7 @@ internal sealed class LiftBudgetException(long allocated, long budget)
                 "(raise IL2CPPSTUDIO_LIFT_BUDGET_BYTES to lift it)")
 {
     public long Allocated { get; } = allocated;
+    public string? LastInstructionForm { get; init; }
 }
 
 /// <summary>A symbolic value produced while lifting a basic block (expression tree over registers/memory).</summary>
@@ -503,7 +507,7 @@ public abstract class Expr
         {
             Diagnostics.ShapeCounters.Hit($"exact-box-decline:{decline}:from={from}");
             CountBoxSourceShape(producer, src, target, decline);
-            if (producerExpr is not null && ctx.BoxProducerShape is { } untypedShapeOf)
+            if (Diagnostics.ShapeCounters.Enabled && producerExpr is not null && ctx.BoxProducerShape is { } untypedShapeOf)
                 Diagnostics.ShapeCounters.Hit($"exact-box-upstream:{untypedShapeOf(producerExpr, target)}");
             return false;
         }
@@ -517,7 +521,7 @@ public abstract class Expr
             Diagnostics.ShapeCounters.Hit(
                 $"exact-box-decline:target:from={from}:target={target.ElementType}");
             CountBoxSourceShape(producer, src, target, "target");
-            if (producerExpr is not null && ctx.BoxProducerShape is { } shapeOf)
+            if (Diagnostics.ShapeCounters.Enabled && producerExpr is not null && ctx.BoxProducerShape is { } shapeOf)
                 Diagnostics.ShapeCounters.Hit($"exact-box-upstream:{shapeOf(producerExpr, target)}");
             return false;
         }
@@ -617,6 +621,28 @@ public abstract class Expr
             + $":targetsystem={(target.FullName.StartsWith("System.", StringComparison.Ordinal) ? "yes" : "no")}"
             + $":targetnested={(target.FullName.Contains('+') ? "yes" : "no")}"
             + $":srcargs{Math.Min(srcArgs.Length, 4)}:targetargs{Math.Min(targetArgs.Length, 4)}");
+        // BCL definition identity for system sources/targets (fixed
+        // framework vocabulary, generic arguments stripped): which exact
+        // framework pair declines, so a missing interface-closure hop or
+        // a wrapper shape is named instead of guessed. Non-system
+        // definitions stay anonymous. Arg composition: whether a target
+        // argument is built from the source arguments (the
+        // enumerator-to-enumerator-of-pair shape) or vice versa.
+        static string BclDef(TypeSignature? t)
+        {
+            if (t is null) return "untyped";
+            var def = t is GenericInstanceTypeSignature g ? g.GenericType.FullName : t.FullName;
+            return def.StartsWith("System.", StringComparison.Ordinal) ? def : "other";
+        }
+        var composition = targetArgs.Any(a => srcArgs.Length > 0
+                && srcArgs.All(s => a.Contains(s, StringComparison.Ordinal)))
+            ? "target-arg-of-src-args"
+            : srcArgs.Any(a => targetArgs.Length > 0
+                && targetArgs.All(s => a.Contains(s, StringComparison.Ordinal)))
+                ? "src-arg-of-target-args" : "none";
+        Diagnostics.ShapeCounters.Hit(
+            $"exact-box-bcl:src={BclDef(src)}:target={BclDef(target)}"
+            + $":composition={composition}:decline={decline}");
     }
 
     /// <summary>

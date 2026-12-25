@@ -382,9 +382,14 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 return mem.MakeChunk(sv, sv.Type, d, Math.Min(size, mem.ValueSize(sv.Type) - d));
             }
         }
-        ShapeCounters.Hit($"stack-read-decline:size{size}:key{(key < 0 ? "neg" : key < 0x20 ? "low" : key < 0x100 ? "frame" : "high")}:rspdelta{(regs.RspDelta < 0 ? "neg" : "zero")}");
-        ShapeCounters.Hit($"stack-read-decline-detail:size{size}:key{(key is >= -0x100 and <= 0x200 ? key.ToString("X") : "far")}");
-        ShapeCounters.Hit($"stack-read-history:size{size}:{regs.SlotWriteHistory(key)}:{regs.SlotPredPresence(key)}");
+        if (regs.TryRecoverSingleWriteSlot(key, size) is { } recovered) return recovered;
+        if (ShapeCounters.Enabled)
+        {
+            ShapeCounters.Hit($"stack-read-decline:size{size}:key{(key < 0 ? "neg" : key < 0x20 ? "low" : key < 0x100 ? "frame" : "high")}:rspdelta{(regs.RspDelta < 0 ? "neg" : "zero")}");
+            ShapeCounters.Hit($"stack-read-decline-detail:size{size}:key{(key is >= -0x100 and <= 0x200 ? key.ToString("X") : "far")}");
+            ShapeCounters.Hit($"stack-read-history:size{size}:{regs.SlotWriteHistory(key)}:{regs.SlotPredPresence(key)}");
+            ShapeCounters.Hit($"stack-read-block:size{size}:{regs.SlotWriteHistory(key)}:{regs.SlotWriteForm(key)}");
+        }
         return new NativeExpr($"stack[0x{key:X}]", floatFallbackKind ?? (size == 4 ? ValueKind.I4 : ValueKind.I8)) { Producer = "stack-slot" };
     }
 
@@ -396,10 +401,17 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             return ReadAddressGlobal(ins.MemoryDisplacement32, MemorySize.UInt32);
         var disp = unchecked((long)ins.MemoryDisplacement64);
         if (ArgumentLocations.PointerSize == 4 && disp > int.MaxValue) disp = unchecked((int)ins.MemoryDisplacement32);
-        if (ins.MemoryBase is Register.RSP or Register.ESP && ins.MemoryIndex == Register.None) return new StackAddrPlaceholder(regs.SlotKey(disp));
+        if (ins.MemoryBase is Register.RSP or Register.ESP && ins.MemoryIndex == Register.None)
+        {
+            regs.NoteSlotAddressTaken(regs.SlotKey(disp));
+            return new StackAddrPlaceholder(regs.SlotKey(disp));
+        }
         // Frame-pointer-relative addresses (rbp = rsp - N, then lea rcx,[rbp+d]) are stack slots too.
         if (ins.MemoryIndex == Register.None && ins.MemoryBase != Register.None && regs.Get(ins.MemoryBase) is StackAddrPlaceholder frame)
+        {
+            regs.NoteSlotAddressTaken(frame.Key + disp);
             return new StackAddrPlaceholder(frame.Key + disp);
+        }
         Expr sum = ins.MemoryBase == Register.None ? new ConstExpr(0, ValueKind.I8) : regs.Get(ins.MemoryBase);
         var is32 = ins.Op0Kind == OpKind.Register && ins.Op0Register.IsGPR32();
         if (is32 && sum.Kind == ValueKind.Struct && sum.Type is not null

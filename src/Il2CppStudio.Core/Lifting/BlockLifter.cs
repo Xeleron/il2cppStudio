@@ -366,6 +366,9 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
         for (var i = block.Start; i < block.End; i++)
         {
             ctx.CheckBudget();
+            if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_ALLOC_TRACE") == "1")
+                ctx.LastInstructionForm = $"index{i}:depth{depth}:{graph.Instructions[i].Mnemonic}:{graph.Instructions[i].FlowControl}"
+                    + $":alloc{(GC.GetAllocatedBytesForCurrentThread() - ctx.AllocatedAtStart) / (1024 * 1024)}MiB";
             VisitedIndices.Add(i);
             if (graph.Elided.Contains(i)) continue;
             var ins = graph.Instructions[i];

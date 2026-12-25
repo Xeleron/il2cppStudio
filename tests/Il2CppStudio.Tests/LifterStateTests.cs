@@ -1301,4 +1301,52 @@ public sealed class LifterStateTests
         Assert.Equal(0, Assert.IsType<ConstExpr>(elemIndex).Value);
         Assert.Equal(4, fieldOffset);
     }
+
+    // A predecessor-less (handler) block reading a frame slot whose only
+    // tracked write stored a reference local recovers that local,
+    // tentatively: post-lift validation proves no overlapping write,
+    // clear, address-taken use or aliasing store changed the slot and
+    // the local was stored exactly once (short-form store included).
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    public void SingleWriteSlotRecovery_ValidatesOnlyWithoutOverlapOrAddressTaken(
+        bool overlappingWrite, bool addressTaken, bool valid)
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var module = new ModuleDefinition("OrphanSlot", KnownCorLibs.SystemRuntime_v8_0_0_0);
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, module.CorLibTypeFactory) { AllowDeferredJoins = true };
+            var local = regs.NewLocal(module.CorLibTypeFactory.Object);
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Ldnull));
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Stloc_S, local));
+
+            var writeBlock = new NativeBlock { Va = 0x4000 };
+            writeBlock.Successors.Add(new NativeBlock { Va = 0x4010 });
+            regs.EnterBlock(writeBlock, isEntry: true);
+            regs.SetSlot(-32, new LocalExpr(local), width: 8);
+            // Inner plumbing clear from the slot's own store is not an overwrite.
+            regs.ClearSlot(-31, "wide-inner");
+
+            var handler = new NativeBlock { Va = 0x4020 };
+            regs.EnterBlock(handler, isEntry: false);
+            var recovered = Assert.IsType<LocalExpr>(regs.TryRecoverSingleWriteSlot(-32, size: 8));
+            Assert.Same(local, recovered.Local);
+
+            if (overlappingWrite)
+                regs.SetSlot(-32, new ConstExpr(0, ValueKind.I8), width: 8);
+            if (addressTaken)
+                regs.NoteSlotAddressTaken(-32);
+
+            var rejected = new HashSet<RegisterTracker.DeferredJoinSite>();
+            Assert.Equal(valid, regs.ValidateDeferredJoins(rejected: rejected));
+            Assert.Equal(!valid,
+                rejected.Contains(new(handler.Va, Register.None, -32)));
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
 }
