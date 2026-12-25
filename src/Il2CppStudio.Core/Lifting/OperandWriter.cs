@@ -11,6 +11,14 @@ namespace Il2CppStudio.Core.Lifting;
 public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, MemoryResolver mem)
 {
     public int Fallbacks { get; private set; }
+
+    /// <summary>
+    /// Native instruction addresses whose store target was not proven and which
+    /// were emitted as statement markers. The provenance ledger books these as
+    /// unresolved with a named reason; without this list they would be counted
+    /// as reconstructed merely for having been visited.
+    /// </summary>
+    public List<ulong> FallbackSites { get; } = [];
     public Action<Expr, Expr>? OnExprMaterialized { get; set; }
     internal ArrayStoreCursorRecovery? ArrayCursors { get; set; }
 
@@ -271,6 +279,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
             + $":value={(value is ConstExpr { Value: 0 } ? "zero" : value is ConstExpr ? "const" : value.GetType().Name)}"
             + $":iprel{(ins.IsIPRelativeMemoryOperand ? "yes" : "no")}");
         Fallbacks++;
+        FallbackSites.Add(ins.IP);
         ctx.IL.Add(CilOpCodes.Ldstr, $"{ins} ; value = {value.Describe()}");
         ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
     }

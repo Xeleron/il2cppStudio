@@ -55,7 +55,7 @@ public sealed partial class MemoryResolver
     /// </summary>
     public Expr? Load(Expr baseExpr, Expr? index, int scale, long disp, int size, ValueKind? desiredKind = null)
     {
-        if (index is null && disp != 0 && TryRebaseFieldAddress(baseExpr, disp, out var rb, out var rd)
+        if (index is null && TryRebaseFieldAddress(baseExpr, disp, out var rb, out var rd)
             && (!ReferenceEquals(rb, baseExpr) || rd != disp))
             return Load(rb, null, scale, rd, size, desiredKind);
         // Address of a struct lvalue → its field (or a chunk for wide copies).

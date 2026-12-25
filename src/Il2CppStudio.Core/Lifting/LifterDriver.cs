@@ -739,7 +739,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             {
                 Notes = notes,
                 LoadsMaterialized = loads.Materialized,
-                Ledger = BuildLedger(fn, graph, blocks, calls, probeElided, icallScan?.PreElided, inlinedSites, inlinedImports),
+                Ledger = BuildLedger(fn, graph, blocks, calls, writer, probeElided, icallScan?.PreElided, inlinedSites, inlinedImports),
             };
             sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.LiftCompleted,
                 $"{result.NativeInstructions} native -> {result.CilInstructions} CIL, {result.NativeFallbacks} unsupported, " +
@@ -782,13 +782,13 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     /// Books every native instruction of a successful lift into exactly one ledger disposition.
     /// Claims run in a fixed priority order over instruction indices (probe elision, internal-call
     /// guard, runtime guards, trap/padding, recovered inlined calls, boilerplate helper calls,
-    /// unresolved sites, unsupported instructions); visited-but-unclaimed instructions are
-    /// reconstructed, and anything never visited is explicitly unaccounted. Detailed unresolved
-    /// evidence is capped per method, with the remainder aggregated under its own reason code so
-    /// the count stays exact.
+    /// unresolved sites, unsupported instructions, unproven store targets); visited-but-unclaimed
+    /// instructions are reconstructed, and anything never visited is explicitly unaccounted.
+    /// Detailed unresolved evidence is capped per method, with the remainder aggregated under its
+    /// own reason code so the count stays exact.
     /// </summary>
     private MethodLedger BuildLedger(Disassembly.DisassembledFunction fn, BlockGraph graph, BlockLifter blocks,
-        CallDispatcher calls, HashSet<int>? probeElided, HashSet<int>? icallElided,
+        CallDispatcher calls, OperandWriter writer, HashSet<int>? probeElided, HashSet<int>? icallElided,
         List<Runtime.PInvokeStubReader.InlinedSite>? inlinedSites, Dictionary<ulong, int>? inlinedImports)
     {
         const int maxDetailedSites = 32;
@@ -866,6 +866,24 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         Claim(aggregatedUnsupported, LedgerDisposition.Unresolved, LedgerReasonCodes.AdditionalUnresolvedSites, null,
             new LedgerEvidence(MissingProof:
                 $"more than {maxDetailedSites} unsupported instructions in this method; see conversion notes for each"));
+
+        // A store emitted as a statement marker was visited but not reconstructed:
+        // name it unresolved so a marker-only body can never look ledger-clean.
+        detailed = 0;
+        var aggregatedStores = new List<int>();
+        foreach (var ip in writer.FallbackSites)
+        {
+            if (!indexOfVa.TryGetValue(ip, out var index) || claimed.Contains(index)) continue;
+            if (detailed >= maxDetailedSites) { aggregatedStores.Add(index); continue; }
+            detailed++;
+            var ins = fn.Instructions[index];
+            Claim([index], LedgerDisposition.Unresolved, LedgerReasonCodes.UnresolvedStoreTarget, null,
+                new LedgerEvidence(Target: ins.ToString(), SiteRva: Rva(ins.IP),
+                    MissingProof: "store target was not proven to be a field, element or local"));
+        }
+        Claim(aggregatedStores, LedgerDisposition.Unresolved, LedgerReasonCodes.UnresolvedStoreTarget, null,
+            new LedgerEvidence(MissingProof:
+                $"more than {maxDetailedSites} unproven store targets in this method; see the statement markers in the body"));
 
         var reconstructed = blocks.VisitedIndices.Count(i => !claimed.Contains(i));
         if (reconstructed > 0)

@@ -172,7 +172,7 @@ public sealed partial class MemoryResolver
                     return false;
             return true;
         }
-        if (index is null && disp != 0 && TryRebaseFieldAddress(baseExpr, disp, out var rb, out var rd)
+        if (index is null && TryRebaseFieldAddress(baseExpr, disp, out var rb, out var rd)
             && (!ReferenceEquals(rb, baseExpr) || rd != disp))
             return Store(ctx, rb, null, scale, rd, size, value);
         var il = ctx.IL;

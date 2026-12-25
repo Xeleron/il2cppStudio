@@ -559,13 +559,33 @@ public sealed partial class MemoryResolver
         return null;
     }
 
-    /// <summary>Address of an instance field at <c>baseExpr + disp</c> when <paramref name="baseExpr"/> is an object reference.</summary>
+    /// <summary>
+    /// Address of an instance field at <c>baseExpr + disp</c> when <paramref name="baseExpr"/> is an
+    /// object reference or the address of a struct lvalue (value-type <c>this</c>, a by-ref struct
+    /// argument, a struct local). The struct form is what an add-first field store compiles to:
+    /// <c>add rcx, fieldOffset; mov [rcx], value; jmp write-barrier</c> — the adjusted register is
+    /// the field address, so resolving it here lets the following store emit the proven field
+    /// assignment instead of a native statement marker.
+    /// </summary>
     public AddressExpr? ResolveFieldAddress(Expr baseExpr, long disp)
     {
         if (TryRebaseFieldAddress(baseExpr, disp, out var rb, out var rd))
         {
             baseExpr = rb;
             disp = rd;
+        }
+        var structValue = baseExpr switch
+        {
+            AddressExpr { Target: { Kind: ValueKind.Struct } target } => target,
+            IndirectStructExpr indirect => indirect,
+            _ => null,
+        };
+        if (structValue is not null)
+        {
+            var std = TypeDefOf(structValue.Type);
+            return std >= 0 && StructField(structValue, std, disp) is FieldExpr field
+                ? new AddressExpr(field)
+                : null;
         }
         if (baseExpr is MarkerExpr { Marker: MarkerKind.StaticFields } sm)
         {
@@ -617,7 +637,15 @@ public sealed partial class MemoryResolver
                 }
             }
         }
-        if (baseExpr is BinaryExpr { Op.Code: CilCode.Add, Left: var inner, Right: ConstExpr c } && inner.Kind == ValueKind.Ref)
+        // An add-adjusted base (`add rcx, fieldOffset` before a store through
+        // [rcx]) folds back to the unadjusted base plus the total displacement,
+        // including at disp 0 where the whole offset lives in the add. The inner
+        // base must be a proven object reference or struct lvalue address;
+        // anything else stays an unproven native address.
+        if (baseExpr is BinaryExpr { Op.Code: CilCode.Add, Left: var inner, Right: ConstExpr c }
+            && (inner.Kind == ValueKind.Ref
+                || inner is AddressExpr { Target.Kind: ValueKind.Struct }
+                || inner is IndirectStructExpr))
         {
             rebasedBase = inner;
             rebasedDisp = disp + c.Value;

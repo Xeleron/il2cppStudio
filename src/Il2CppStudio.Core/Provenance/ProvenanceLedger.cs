@@ -29,6 +29,8 @@ public static class LedgerReasonCodes
     public const string UnresolvedCall = "UnresolvedCall";
     public const string UnresolvedVTableCall = "UnresolvedVTableCall";
     public const string UnsupportedInstruction = "UnsupportedInstruction";
+    /// <summary>A native store whose target could not be proven to a field/element/local; emitted as a visible statement marker, never booked as reconstructed.</summary>
+    public const string UnresolvedStoreTarget = "UnresolvedStoreTarget";
     public const string ProbeNotElided = "ProbeNotElided";
     public const string LiftFailed = "LiftFailed";
     /// <summary>Native body exceeded the per-method lift budget; declined as visible residue instead of exhausting memory.</summary>
