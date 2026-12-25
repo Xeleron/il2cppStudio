@@ -6,6 +6,11 @@ using Il2CppStudio.Core.Metadata;
 
 namespace Il2CppStudio.Core.Registration;
 
+/// <summary>Optional manual overrides for IL2CPP registration table virtual addresses.</summary>
+public sealed record RegistrationOptions(
+    ulong? CodeRegistrationVa = null,
+    ulong? MetadataRegistrationVa = null);
+
 /// <summary>
 /// Locates and parses Il2CppCodeRegistration / Il2CppMetadataRegistration (libil2cpp il2cpp-class-internals.h,
 /// Unity 2022.3 layout) in a 64-bit binary, using the signature-scan strategy of Il2CppDumper adapted to v27+:
@@ -72,10 +77,11 @@ public sealed partial class Il2CppRegistration
 
     public bool IsComplete => CodeRegistrationVa != 0 && MetadataRegistrationVa != 0;
 
-    public static Il2CppRegistration Load(IBinaryImage image, GlobalMetadata md, IDiagnosticSink sink)
+    public static Il2CppRegistration Load(IBinaryImage image, GlobalMetadata md, IDiagnosticSink sink, RegistrationOptions? options = null)
     {
         var reader = new VirtualReader(image);
-        if (RegistrationCache.TryRead(image, md, out var cached))
+        var hasOverrides = options is { CodeRegistrationVa: not null } or { MetadataRegistrationVa: not null };
+        if (!hasOverrides && RegistrationCache.TryRead(image, md, out var cached))
         {
             var fast = new Il2CppRegistration(reader, md, sink);
             if (fast.TryLoadFromCache(in cached))
@@ -83,10 +89,18 @@ public sealed partial class Il2CppRegistration
         }
 
         var reg = new Il2CppRegistration(reader, md, sink);
-        reg.LocateMetadataRegistration();
-        reg.LocateCodeRegistration();
+        if (options?.MetadataRegistrationVa is { } manualMetaVa)
+            reg.ApplyManualMetadataRegistration(manualMetaVa);
+        else
+            reg.LocateMetadataRegistration();
+
+        if (options?.CodeRegistrationVa is { } manualCodeVa)
+            reg.ApplyManualCodeRegistration(manualCodeVa);
+        else
+            reg.LocateCodeRegistration();
+
         reg.ScanMetadataUsages();
-        if (reg.IsComplete && !reg.UsedPermutedFallback)
+        if (!hasOverrides && reg.IsComplete && !reg.UsedPermutedFallback)
         {
             var usages = reg.MetadataUsages as Dictionary<ulong, MetadataUsage>
                 ?? new Dictionary<ulong, MetadataUsage>(reg.MetadataUsages);
@@ -94,6 +108,124 @@ public sealed partial class Il2CppRegistration
                 new CachedRegistration(reg.MetadataRegistrationVa, reg.CodeRegistrationVa, reg._codeGenModulesArrayVa, usages));
         }
         return reg;
+    }
+
+    private void ApplyManualMetadataRegistration(ulong va)
+    {
+        var fieldOffIdx = MetadataFieldOffsetsWordIndex;
+        var typeSizeIdx = fieldOffIdx + 2;
+        var lastWordEnd = va + (ulong)((typeSizeIdx + 2) * Ptr);
+        if (va == 0 || !Reader.IsMapped(va) || lastWordEnd < va || !Reader.IsMapped(lastWordEnd - 1))
+        {
+            _sink.Error(DiagnosticCategory.Registration, DiagnosticCodes.AddressUnmapped,
+                $"Manual MetadataRegistration VA 0x{va:X} is unmapped or truncated.",
+                new() { File = Reader.Image.Path, VirtualAddress = va });
+            return;
+        }
+
+        var typesWord = _md.Version.HasV108EmbeddedGenerics ? 4 : 6;
+        var typesCount = At(va, typesWord);
+        var typesPtr = At(va, typesWord + 1);
+        var fieldOffCount = At(va, fieldOffIdx);
+        var fieldOffPtr = At(va, fieldOffIdx + 1);
+        var typeSizeCount = At(va, typeSizeIdx);
+        var typeSizePtr = At(va, typeSizeIdx + 1);
+
+        if (typesCount > 2_000_000 || (typesCount > 0 && !Reader.IsMapped(typesPtr))
+            || fieldOffCount > 2_000_000 || (fieldOffCount > 0 && !Reader.IsMapped(fieldOffPtr))
+            || typeSizeCount > 2_000_000 || (typeSizeCount > 0 && !Reader.IsMapped(typeSizePtr)))
+        {
+            _sink.Error(DiagnosticCategory.Registration, DiagnosticCodes.AddressUnmapped,
+                $"Manual MetadataRegistration VA 0x{va:X} does not point to valid registration tables (types={typesCount}, fieldOffsets={fieldOffCount}, typeSizes={typeSizeCount}).",
+                new() { File = Reader.Image.Path, VirtualAddress = va });
+            return;
+        }
+
+        ParseMetadataRegistration(va);
+    }
+
+    private void ApplyManualCodeRegistration(ulong va)
+    {
+        if (va == 0 || !Reader.IsMapped(va))
+        {
+            _sink.Error(DiagnosticCategory.Registration, DiagnosticCodes.AddressUnmapped,
+                $"Manual CodeRegistration VA 0x{va:X} is unmapped.",
+                new() { File = Reader.Image.Path, VirtualAddress = va });
+            return;
+        }
+
+        if (_md.Version.HasCodegenIndices)
+        {
+            var (_, _, _, totalWords) = GetPreV242CodeRegLayout(_md.Version);
+            var endVa = va + (ulong)(totalWords * Ptr);
+            if (endVa < va || !Reader.IsMapped(endVa - 1))
+            {
+                _sink.Error(DiagnosticCategory.Registration, DiagnosticCodes.AddressUnmapped,
+                    $"Manual CodeRegistration VA 0x{va:X} is truncated for v{_md.Version}.",
+                    new() { File = Reader.Image.Path, VirtualAddress = va });
+                return;
+            }
+            var methodCount = At(va, 0);
+            var ptrsVa = At(va, 1);
+            if (methodCount > 5_000_000 || (methodCount > 0 && !Reader.IsMapped(ptrsVa))
+                || !ParseCodeRegistrationV24(va, methodCount))
+            {
+                _sink.Error(DiagnosticCategory.Registration, DiagnosticCodes.AddressUnmapped,
+                    $"Manual CodeRegistration VA 0x{va:X} does not contain a valid v{_md.Version} method pointer table (methodCount={methodCount}).",
+                    new() { File = Reader.Image.Path, VirtualAddress = va });
+            }
+            return;
+        }
+
+        var expectedImgCount = (ulong)_md.Images.Length;
+        int[] candidateSlots = _md.Version.Major >= 31
+            ? [15, 13, 14, 12, 16, 17, 18]
+            : _md.Version.IsV24
+                ? [14, 15, 13, 12, 16, 17, 18]
+                : [13, 15, 14, 12, 16, 17, 18];
+
+        ulong bestArrayVa = 0;
+        var bestCount = 0;
+        var exactMatch = false;
+
+        foreach (var slot in candidateSlots)
+        {
+            var countVa = va + (ulong)(slot * Ptr);
+            var arrFieldVa = va + (ulong)((slot + 1) * Ptr);
+            if (!Reader.IsMapped(countVa) || !Reader.IsMapped(arrFieldVa)) continue;
+            var count = At(va, slot);
+            var arrayVa = At(va, slot + 1);
+            if (count == 0 || count > 100_000 || !Reader.IsMapped(arrayVa)) continue;
+            var firstModule = P(arrayVa);
+            if (!Reader.IsMapped(firstModule)) continue;
+            var name = Reader.ReadCString(P(firstModule));
+            if (string.IsNullOrEmpty(name)) continue;
+
+            if (count == expectedImgCount)
+            {
+                bestArrayVa = arrayVa;
+                bestCount = (int)count;
+                exactMatch = true;
+                break;
+            }
+            if (!exactMatch && bestArrayVa == 0)
+            {
+                bestArrayVa = arrayVa;
+                bestCount = (int)count;
+            }
+        }
+
+        if (bestArrayVa == 0)
+        {
+            _sink.Error(DiagnosticCategory.Registration, DiagnosticCodes.AddressUnmapped,
+                $"Manual CodeRegistration VA 0x{va:X} does not contain a valid codeGenModules array.",
+                new() { File = Reader.Image.Path, VirtualAddress = va });
+            return;
+        }
+
+        CodeRegistrationVa = va;
+        _codeGenModulesArrayVa = bestArrayVa;
+        ParseCodeRegistration(bestArrayVa, bestCount);
     }
 
     private bool TryLoadFromCache(in CachedRegistration cached)

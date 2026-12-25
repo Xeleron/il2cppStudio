@@ -22,15 +22,21 @@ internal sealed class ElfRelocator(ElfBinaryImage image, byte[] data)
     private bool W64 => image.Is64Bit;
     private int Ptr => W64 ? 8 : 4;
 
-    public int Apply(IDiagnosticSink sink)
+    public void ReadDynamic()
     {
-        if (image.Dynamic is not { } d) return 0;
-        for (var p = d.Offset; p + 2 * Ptr <= d.Offset + (long)d.Size; p += 2 * Ptr)
+        if (image.Dynamic is not { } d || d.Offset < 0 || d.Offset >= data.Length) return;
+        for (var p = d.Offset; p + 2 * Ptr <= d.Offset + (long)d.Size && p + 2 * Ptr <= data.Length; p += 2 * Ptr)
         {
             var tag = (long)image.Word(p);
             if (tag == DtNull) break;
             _dyn.TryAdd(tag, image.Word(p + Ptr));
         }
+    }
+
+    public int Apply(IDiagnosticSink sink)
+    {
+        if (image.Dynamic is null) return 0;
+        ReadDynamic();
         var n = 0;
         var relaLike = W64;   // ELF64 uses RELA on x86_64/AArch64; ELF32 (ARM/x86) uses REL
         if (_dyn.TryGetValue(DtRela, out var rela) && _dyn.TryGetValue(DtRelaSz, out var relaSz)) n += Table(rela, relaSz, true);
@@ -65,8 +71,9 @@ internal sealed class ElfRelocator(ElfBinaryImage image, byte[] data)
 
     private bool ToOffset(ulong va, out long off)
     {
+        var adj = image.IsMemoryMapped && va >= image.MinLoadVaddr ? va - image.MinLoadVaddr : va;
         foreach (var s in image.Segments)
-            if (va >= s.VAddr && va < s.VAddr + s.FileSize) { off = s.Offset + (long)(va - s.VAddr); return true; }
+            if (adj >= s.VAddr && adj < s.VAddr + s.FileSize) { off = s.Offset + (long)(adj - s.VAddr); return true; }
         off = -1;
         return false;
     }
@@ -169,7 +176,9 @@ internal sealed class ElfRelocator(ElfBinaryImage image, byte[] data)
             var s = strOff + name;
             if (s < 0 || s >= strEnd || s >= data.Length) continue;
             var e = Array.IndexOf(data, (byte)0, (int)s);
-            if (e > s) yield return (Encoding.ASCII.GetString(data, (int)s, e - (int)s), value & ~1UL);   // clear ARM Thumb bit
+            var rva = (value & ~1UL);
+            if (image.IsMemoryMapped && rva >= image.MinLoadVaddr) rva -= image.MinLoadVaddr;
+            if (e > s) yield return (Encoding.ASCII.GetString(data, (int)s, e - (int)s), rva);   // clear ARM Thumb bit
         }
     }
 

@@ -128,10 +128,15 @@ internal static class InfoCommands
     {
         var path = new Argument<string>("folder-path");
         var unclassified = new Option<int>("--unclassified") { Description = "Also list the N most-called unclassified targets with raw statistics.", DefaultValueFactory = _ => 0 };
+        var binOv = BinaryOverrideOptions.Create();
         var cmd = new Command("helpers", "Identify IL2CPP runtime helpers (write barrier, object_new, casts, raise…) and show the evidence.") { path, unclassified };
+        binOv.AddTo(cmd);
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
-            using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: true);
+            if (!binOv.TryParse(pr, out var isDump, out var imgBase, out var arch, out var codeReg, out var metaReg, out var parseErr))
+            { Console.Error.WriteLine(parseErr); return 2; }
+            using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: true,
+                isMemoryDump: isDump, imageBaseOverride: imgBase, archOverride: arch, codeRegVa: codeReg, metaRegVa: metaReg);
             var map = ws.RuntimeHelpers;
             if (map is null) { Console.Error.WriteLine("No native code available."); return 2; }
             var rows = map.Helpers.OrderBy(h => h.Kind).ThenByDescending(h => h.CallSites).ToList();
@@ -163,10 +168,15 @@ internal static class InfoCommands
         var type = new Option<string?>("--type") { Description = "Type to disassemble (required unless --rva is used)." };
         var method = new Option<string?>("--method");
         var rva = new Option<string?>("--rva") { Description = "Disassemble code starting at this RVA instead of a method (runtime helpers have no metadata method)." };
+        var binOv = BinaryOverrideOptions.Create();
         var cmd = new Command("disasm", "Annotated x86-64 disassembly of a method, a type, or code at an RVA.") { path, type, method, rva };
+        binOv.AddTo(cmd);
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
-            using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: true);
+            if (!binOv.TryParse(pr, out var isDump, out var imgBase, out var arch, out var codeReg, out var metaReg, out var parseErr))
+            { Console.Error.WriteLine(parseErr); return 2; }
+            using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: true,
+                isMemoryDump: isDump, imageBaseOverride: imgBase, archOverride: arch, codeRegVa: codeReg, metaRegVa: metaReg);
             if (pr.GetValue(rva) is { Length: > 0 } rvaText)
             {
                 if (ws.Binary is null || !TryParseRva(rvaText, out var rvaValue)) { Console.Error.WriteLine($"Cannot parse RVA '{rvaText}'."); return 2; }

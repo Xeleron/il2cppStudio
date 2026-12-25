@@ -27,7 +27,7 @@ public sealed class VirtualReader
         _ranges = [.. image.Sections.Where(s => s.RawSize > 0)
             .Select(s => (image.ImageBase + s.Rva, image.ImageBase + s.Rva + (ulong)s.RawSize, s.FileOffset, s.IsExecutable, s.IsWritable))
             .OrderBy(r => r.Item1)];
-        _writableRanges = [.. image.Sections.Where(s => s.IsWritable && !s.IsExecutable)
+        _writableRanges = [.. image.Sections.Where(s => s.IsWritable && (!s.IsExecutable || image.Format == BinaryFormat.RawDump))
             .Select(s => (image.ImageBase + s.Rva, image.ImageBase + s.Rva + Math.Max(s.VirtualSize, (ulong)s.RawSize)))
             .Where(r => r.Item2 > r.Item1)
             .OrderBy(r => r.Item1)];
@@ -111,9 +111,9 @@ public sealed class VirtualReader
         return end < 0 ? null : Encoding.UTF8.GetString(span[..end]);
     }
 
-    /// <summary>Enumerates the [VA start, VA end) ranges of initialized data sections (non-executable).</summary>
+    /// <summary>Enumerates the [VA start, VA end) ranges of initialized data sections (non-executable, or full range for raw memory dumps).</summary>
     public IEnumerable<(ulong Start, ulong End, bool Writable)> DataRanges() =>
-        _ranges.Where(r => !r.Exec).Select(r => (r.VaStart, r.VaEnd, r.Write));
+        _ranges.Where(r => !r.Exec || _image.Format == BinaryFormat.RawDump).Select(r => (r.VaStart, r.VaEnd, r.Write));
 
     public IBinaryImage Image => _image;
 }

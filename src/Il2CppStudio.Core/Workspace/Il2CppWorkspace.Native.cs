@@ -56,7 +56,8 @@ public sealed partial class Il2CppWorkspace
             return;
         }
 
-        Registration = Il2CppRegistration.Load(Binary, Metadata, Sink);
+        Registration = Il2CppRegistration.Load(Binary, Metadata, Sink,
+            new RegistrationOptions(Options.CodeRegistrationVa, Options.MetadataRegistrationVa));
         Names = new TypeNameService(Metadata, Model, Registration);
         if (!Registration.IsComplete)
         {

@@ -19,15 +19,19 @@ public sealed class ElfBinaryImage : IBinaryImage
     public BinaryFormat Format => BinaryFormat.Elf;
     public CpuArchitecture Architecture { get; }
     public bool Is64Bit { get; }
-    public ulong ImageBase => 0;
+    public ulong ImageBase { get; }
+    public bool IsMemoryMapped { get; }
     public IReadOnlyList<BinarySection> Sections { get; }
     public ReadOnlyMemory<byte> Data => _data;
     internal IReadOnlyList<(ulong VAddr, ulong FileSize, long Offset, uint Flags)> Segments { get; }
+    internal ulong MinLoadVaddr { get; }
     internal (long Offset, ulong Size)? Dynamic { get; private set; }
     internal (long Offset, ulong Size)? DynLibData { get; private set; }
     public int AppliedRelocations { get; }
 
-    private ElfBinaryImage(string path, byte[] data, IDiagnosticSink sink)
+    private sealed record RawElfSegment(uint Type, uint Flags, long FileOffset, ulong VAddr, ulong FileSize, ulong MemSize);
+
+    private ElfBinaryImage(string path, byte[] data, BinaryLoadOptions? options, IDiagnosticSink sink)
     {
         Path = path; _data = data;
         Is64Bit = data[4] == 2;
@@ -35,11 +39,57 @@ public sealed class ElfBinaryImage : IBinaryImage
         {
             0x3E => CpuArchitecture.X64, 0xB7 => CpuArchitecture.Arm64, 0x28 => CpuArchitecture.Arm, 0x03 => CpuArchitecture.X86, _ => CpuArchitecture.Unknown,
         };
-        Segments = ReadSegments();
-        Sections = ReadSections() is { Count: > 0 } secs ? secs
+        var rawSegs = ReadRawSegments();
+        var loadSegs = rawSegs.Where(s => s.Type is 1 or 0x61000010).ToList();
+        MinLoadVaddr = loadSegs.Count > 0 ? loadSegs.Min(s => s.VAddr) : 0UL;
+        IsMemoryMapped = options?.IsMemoryDump == true || DetectMemoryMappedElf(rawSegs, MinLoadVaddr);
+        ImageBase = options?.ImageBaseOverride ?? (IsMemoryMapped ? MinLoadVaddr : 0UL);
+
+        var segList = new List<(ulong, ulong, long, uint)>(loadSegs.Count);
+        foreach (var s in loadSegs)
+        {
+            if (IsMemoryMapped)
+            {
+                var relOff = s.VAddr >= MinLoadVaddr ? (long)(s.VAddr - MinLoadVaddr) : -1L;
+                var memSz = Math.Max(s.MemSize, s.FileSize);
+                var avail = relOff >= 0 && relOff < _data.Length ? Math.Min(memSz, (ulong)(_data.Length - relOff)) : 0UL;
+                segList.Add((s.VAddr - MinLoadVaddr, avail, Math.Max(0L, relOff), s.Flags));
+            }
+            else
+            {
+                segList.Add((s.VAddr, s.FileSize, s.FileOffset, s.Flags));
+            }
+        }
+        Segments = segList;
+
+        foreach (var s in rawSegs)
+        {
+            if (s.Type == 2)
+            {
+                Dynamic = IsMemoryMapped && s.VAddr >= MinLoadVaddr
+                    ? ((long)(s.VAddr - MinLoadVaddr), Math.Max(s.MemSize, s.FileSize))
+                    : (s.FileOffset, s.FileSize);
+            }
+            else if (s.Type == 0x61000000)
+            {
+                DynLibData = (s.FileOffset, s.FileSize);
+            }
+        }
+
+        Sections = !IsMemoryMapped && ReadSections() is { Count: > 0 } secs ? secs
             : [.. Segments.Select((s, i) => new BinarySection($"LOAD{i}", s.VAddr, s.FileSize, s.Offset, (long)s.FileSize, (s.Flags & 1) != 0, (s.Flags & 2) != 0, true))];
+
         var reloc = new ElfRelocator(this, _data);
-        AppliedRelocations = reloc.Apply(sink);
+        if (IsMemoryMapped)
+        {
+            // Runtime loader already relocated pointers in memory-mapped dumps; parse .dynamic only.
+            reloc.ReadDynamic();
+            AppliedRelocations = 0;
+        }
+        else
+        {
+            AppliedRelocations = reloc.Apply(sink);
+        }
         _symbols.AddRange(reloc.DynamicFunctionSymbols());
         var seenRvas = new HashSet<ulong>(_symbols.Select(s => s.Rva));
         foreach (var sym in reloc.PltImportSymbols())
@@ -47,17 +97,17 @@ public sealed class ElfBinaryImage : IBinaryImage
                 _symbols.Add(sym);
     }
 
-    public static ElfBinaryImage Load(string path, IDiagnosticSink sink) =>
-        Load(path, File.ReadAllBytes(path), sink);
+    public static ElfBinaryImage Load(string path, IDiagnosticSink sink, BinaryLoadOptions? options = null) =>
+        Load(path, File.ReadAllBytes(path), sink, formatLabel: null, options);
 
-    public static ElfBinaryImage Load(string path, byte[] data, IDiagnosticSink sink, string? formatLabel = null)
+    public static ElfBinaryImage Load(string path, byte[] data, IDiagnosticSink sink, string? formatLabel = null, BinaryLoadOptions? options = null)
     {
         if (data.Length < 0x40 || data[0] != 0x7F || data[1] != (byte)'E' || data[2] != (byte)'L' || data[3] != (byte)'F' || data[5] != 1)
             throw new InvalidDataException("Not a little-endian ELF file.");
-        var img = new ElfBinaryImage(path, data, sink);
+        var img = new ElfBinaryImage(path, data, options, sink);
         var label = formatLabel ?? $"ELF{(img.Is64Bit ? 64 : 32)}";
         sink.Info(DiagnosticCategory.Binary, DiagnosticCodes.BinaryFormatDetected,
-            $"{label} {img.Architecture}, {img.Sections.Count} sections, {img.AppliedRelocations:N0} relocations applied, {img._symbols.Count:N0} exported functions.",
+            $"{label} {img.Architecture}{(img.IsMemoryMapped ? $" (memory-mapped, base 0x{img.ImageBase:X})" : "")}, {img.Sections.Count} sections, {img.AppliedRelocations:N0} relocations applied, {img._symbols.Count:N0} exported functions.",
             new() { File = path });
         return img;
     }
@@ -79,12 +129,14 @@ public sealed class ElfBinaryImage : IBinaryImage
 
     internal ulong Word(long offset) => Is64Bit ? BinaryPrimitives.ReadUInt64LittleEndian(_data.AsSpan((int)offset)) : BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan((int)offset));
 
-    private List<(ulong, ulong, long, uint)> ReadSegments()
+    private List<RawElfSegment> ReadRawSegments()
     {
         var phoff = (long)Word(Is64Bit ? 0x20 : 0x1C);
         int entSize = BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(Is64Bit ? 0x36 : 0x2A));
         int count = BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(Is64Bit ? 0x38 : 0x2C));
-        var list = new List<(ulong, ulong, long, uint)>();
+        var list = new List<RawElfSegment>();
+        if (phoff < 0 || entSize < (Is64Bit ? 56 : 32) || phoff + (long)count * entSize > _data.Length)
+            return list;
         for (var i = 0; i < count; i++)
         {
             var p = phoff + (long)i * entSize;
@@ -93,12 +145,56 @@ public sealed class ElfBinaryImage : IBinaryImage
             long off = Is64Bit ? (long)Word(p + 8) : (long)Word(p + 4);
             ulong vaddr = Is64Bit ? Word(p + 16) : Word(p + 8);
             ulong filesz = Is64Bit ? Word(p + 32) : Word(p + 16);
-            // PT_LOAD = 1, PT_DYNAMIC = 2, PT_SCE_DYNLIBDATA = 0x61000000, PT_SCE_RELRO = 0x61000010
-            if (type is 1 or 0x61000010) list.Add((vaddr, filesz, off, flags));
-            else if (type == 2) Dynamic = (off, filesz);
-            else if (type == 0x61000000) DynLibData = (off, filesz);
+            ulong memsz = Is64Bit ? Word(p + 40) : Word(p + 20);
+            list.Add(new RawElfSegment(type, flags, off, vaddr, filesz, memsz));
         }
         return list;
+    }
+
+    private bool DetectMemoryMappedElf(List<RawElfSegment> rawSegs, ulong minLoadVaddr)
+    {
+        var loadSegs = rawSegs.Where(s => s.Type is 1 or 0x61000010).ToList();
+        if (loadSegs.Count == 0) return false;
+        if (!loadSegs.Any(s => s.VAddr - minLoadVaddr != (ulong)Math.Max(0, s.FileOffset) && s.MemSize > 0))
+            return false;
+
+        var maxVirtSpan = loadSegs.Max(s => (s.VAddr - minLoadVaddr) + Math.Max(s.MemSize, s.FileSize));
+        if ((ulong)_data.Length < maxVirtSpan) return false;
+
+        var dyn = rawSegs.FirstOrDefault(s => s.Type == 2);
+        if (dyn is not null && dyn.VAddr >= minLoadVaddr)
+        {
+            var dynVirtOff = (long)(dyn.VAddr - minLoadVaddr);
+            var dynVirtOk = HasPlausibleDynamicEntries(dynVirtOff, Math.Max(dyn.MemSize, dyn.FileSize));
+            var dynFileOk = HasPlausibleDynamicEntries(dyn.FileOffset, dyn.FileSize);
+            if (dynVirtOk && !dynFileOk) return true;
+            if (dynFileOk && !dynVirtOk) return false;
+        }
+
+        var shoff = (long)Word(Is64Bit ? 0x28 : 0x20);
+        if (shoff >= _data.Length && dyn is not null && dyn.VAddr >= minLoadVaddr
+            && HasPlausibleDynamicEntries((long)(dyn.VAddr - minLoadVaddr), Math.Max(dyn.MemSize, dyn.FileSize)))
+            return true;
+
+        return false;
+    }
+
+    private bool HasPlausibleDynamicEntries(long off, ulong size)
+    {
+        var ptr = Is64Bit ? 8 : 4;
+        var ent = 2 * ptr;
+        if (off < 0 || size < (ulong)ent || off + (long)size > _data.Length) return false;
+        bool sawStrTab = false, sawSymTab = false, sawNull = false;
+        var maxEntries = (int)Math.Min(size / (ulong)ent, 256UL);
+        for (var i = 0; i < maxEntries; i++)
+        {
+            var p = off + i * ent;
+            var tag = (long)Word(p);
+            if (tag == 0) { sawNull = true; break; }
+            if (tag == 5) sawStrTab = true;
+            else if (tag == 6) sawSymTab = true;
+        }
+        return sawNull && sawStrTab && sawSymTab;
     }
 
     private List<BinarySection> ReadSections()

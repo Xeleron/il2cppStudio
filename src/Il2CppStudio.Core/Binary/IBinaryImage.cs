@@ -1,6 +1,12 @@
 namespace Il2CppStudio.Core.Binary;
 
-public enum BinaryFormat { Unknown, PE, Elf, MachO, Wasm, Nso, AsmJs }
+public enum BinaryFormat { Unknown, PE, Elf, MachO, Wasm, Nso, AsmJs, RawDump }
+
+/// <summary>Optional overrides controlling binary layout interpretation during loading.</summary>
+public sealed record BinaryLoadOptions(
+    bool IsMemoryDump = false,
+    ulong? ImageBaseOverride = null,
+    CpuArchitecture ArchitectureOverride = CpuArchitecture.Unknown);
 
 public enum CpuArchitecture { Unknown, X86, X64, Arm, Arm64, Wasm32, AsmJs }
 

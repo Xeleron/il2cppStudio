@@ -1,11 +1,69 @@
+using System.CommandLine;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
+using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Workspace;
 using Serilog.Events;
 
 namespace Il2CppStudio.Cli;
+
+internal sealed record BinaryOverrideOptions(
+    Option<bool> MemoryDump,
+    Option<string?> ImageBase,
+    Option<string?> Arch,
+    Option<string?> CodeRegistration,
+    Option<string?> MetadataRegistration)
+{
+    public static BinaryOverrideOptions Create() => new(
+        new Option<bool>("--memory-dump") { Description = "Treat binary as a RAM/memory-mapped dump (or raw flat dump with --image-base and --arch)." },
+        new Option<string?>("--image-base") { Description = "Override image base virtual address in hex (e.g. 0x180000000)." },
+        new Option<string?>("--arch") { Description = "Architecture for headerless raw dumps: x64 | x86 | arm64 | arm." },
+        new Option<string?>("--code-registration") { Description = "Manual Il2CppCodeRegistration VA override in hex." },
+        new Option<string?>("--metadata-registration") { Description = "Manual Il2CppMetadataRegistration VA override in hex." });
+
+    public void AddTo(Command cmd)
+    {
+        cmd.Options.Add(MemoryDump);
+        cmd.Options.Add(ImageBase);
+        cmd.Options.Add(Arch);
+        cmd.Options.Add(CodeRegistration);
+        cmd.Options.Add(MetadataRegistration);
+    }
+
+    public bool TryParse(ParseResult pr, out bool isMemoryDump, out ulong? imageBase, out CpuArchitecture arch,
+        out ulong? codeRegVa, out ulong? metaRegVa, out string? error)
+    {
+        isMemoryDump = pr.GetValue(MemoryDump);
+        imageBase = null;
+        arch = CpuArchitecture.Unknown;
+        codeRegVa = null;
+        metaRegVa = null;
+        error = null;
+
+        if (pr.GetValue(ImageBase) is { Length: > 0 } ibRaw)
+        {
+            if (!Il2CppWorkspace.TryParseHexAddress(ibRaw, out var v)) { error = $"Invalid hex --image-base '{ibRaw}'."; return false; }
+            imageBase = v;
+        }
+        if (pr.GetValue(Arch) is { Length: > 0 } archRaw)
+        {
+            if (!Il2CppWorkspace.TryParseArchitecture(archRaw, out arch)) { error = $"Invalid --arch '{archRaw}'. Expected x64, x86, arm64, or arm."; return false; }
+        }
+        if (pr.GetValue(CodeRegistration) is { Length: > 0 } crRaw)
+        {
+            if (!Il2CppWorkspace.TryParseHexAddress(crRaw, out var v)) { error = $"Invalid hex --code-registration '{crRaw}'."; return false; }
+            codeRegVa = v;
+        }
+        if (pr.GetValue(MetadataRegistration) is { Length: > 0 } mrRaw)
+        {
+            if (!Il2CppWorkspace.TryParseHexAddress(mrRaw, out var v)) { error = $"Invalid hex --metadata-registration '{mrRaw}'."; return false; }
+            metaRegVa = v;
+        }
+        return true;
+    }
+}
 
 /// <summary>Shared plumbing for CLI verbs: logging, workspace loading, member lookup, output.</summary>
 internal static class CliHost
@@ -33,7 +91,8 @@ internal static class CliHost
         }
     }
 
-    public static Il2CppWorkspace Load(string path, DiagnosticCollector sink, bool substituteBcl, string? bclDir = null, string? switchKeysetPath = null, string? ps4Passcode = null, bool useBuildBackup = true, string? metadataXorKey = null, bool relaxInlinedAccess = false)
+    public static Il2CppWorkspace Load(string path, DiagnosticCollector sink, bool substituteBcl, string? bclDir = null, string? switchKeysetPath = null, string? ps4Passcode = null, bool useBuildBackup = true, string? metadataXorKey = null, bool relaxInlinedAccess = false,
+        bool isMemoryDump = false, ulong? imageBaseOverride = null, CpuArchitecture archOverride = CpuArchitecture.Unknown, ulong? codeRegVa = null, ulong? metaRegVa = null)
     {
         var ws = Il2CppWorkspace.Load(path, sink, new WorkspaceOptions
         {
@@ -44,6 +103,11 @@ internal static class CliHost
             SwitchKeysetPath = switchKeysetPath,
             Ps4PkgPasscode = ps4Passcode,
             MetadataXorKey = metadataXorKey,
+            IsMemoryDump = isMemoryDump,
+            ImageBaseOverride = imageBaseOverride,
+            ArchitectureOverride = archOverride,
+            CodeRegistrationVa = codeRegVa,
+            MetadataRegistrationVa = metaRegVa,
         });
         Console.Error.WriteLine(ws.ModeLabel);
         return ws;

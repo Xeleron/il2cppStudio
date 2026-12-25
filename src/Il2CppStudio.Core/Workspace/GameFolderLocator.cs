@@ -198,7 +198,8 @@ public static class GameFolderLocator
                 return LocateCore(root, sink, explicitBinary: null, options);
             }
 
-            if (explicitBinary is null && IsStandaloneBinaryFile(path))
+            if (explicitBinary is null && (IsStandaloneBinaryFile(path)
+                || ((options?.IsMemoryDump == true || options?.ArchitectureOverride != CpuArchitecture.Unknown) && !IsMetadataFile(path))))
             {
                 var dir = Path.GetDirectoryName(path)!;
                 var isWeb = WasmFiles.IsWasmPath(path) || WebDataExtractor.IsLegacyAsmJsPath(path);
@@ -476,6 +477,9 @@ public static class GameFolderLocator
             || path.EndsWith(".so", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".prx", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".dmp", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".raw", StringComparison.OrdinalIgnoreCase)
             || ConsoleBinaryPluginRegistry.CanOpen(path)
             || SafeIsElf(path)
             || MachOBinaryImage.IsMachO(path)
