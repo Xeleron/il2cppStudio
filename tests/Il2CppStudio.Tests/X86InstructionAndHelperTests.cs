@@ -491,7 +491,7 @@ public sealed class X86InstructionAndHelperTests
             var graph = new BlockGraph(insns, reg, elideColdGuards: false);
             Assert.Equal(1, graph.ElidedGuards);
             Assert.Contains(0, graph.Elided);          // cmp
-            Assert.DoesNotContain(1, graph.Elided);    // lea r15
+            Assert.Contains(1, graph.Elided);          // dead lea r15 elided after barrier
             Assert.DoesNotContain(2, graph.Elided);    // mov [rsi+0x50], rax
             Assert.Contains(3, graph.Elided);          // je
             Assert.Contains(insns.Count - 3, graph.Elided); // jne retry

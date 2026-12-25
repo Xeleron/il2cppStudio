@@ -16,13 +16,15 @@ public sealed record TypeTestResult(Register Destination, Register Object, int C
 /// </summary>
 internal static class InlinedTypeTestRecovery
 {
-    private const ulong TypeHierarchyDepthOffset = 0x130;
-    private const ulong TypeHierarchyOffset = 0xC8;
+    internal const ulong DefaultTypeHierarchyDepthOffset = 0x130;
+    internal const ulong DefaultTypeHierarchyOffset = 0xC8;
     private const int MaxBackwardSteps = 16;
 
-    internal static int Recover(BlockGraph graph, Func<ulong, MetadataUsage?> tryGetUsage)
+    internal static int Recover(BlockGraph graph, Func<ulong, MetadataUsage?> tryGetUsage,
+        ulong typeHierarchyOffset = DefaultTypeHierarchyOffset,
+        ulong typeHierarchyDepthOffset = DefaultTypeHierarchyDepthOffset)
     {
-        if (ArgumentLocations.Abi != NativeAbi.Win64) return 0;
+        if (ArgumentLocations.Abi is not (NativeAbi.Win64 or NativeAbi.SysV)) return 0;
         var instructions = graph.Instructions;
         if (instructions.Count < 7) return 0;
 
@@ -38,6 +40,7 @@ internal static class InlinedTypeTestRecovery
         {
             if (graph.Elided.Contains(i0)) continue;
             if (!TryMatchCore(instructions, graph.Elided, incomingBranches, i0,
+                    typeHierarchyOffset, typeHierarchyDepthOffset,
                     out var targetReg, out var klassReg, out var depthReg, out var idxReg, out var hierReg, out var failTarget))
                 continue;
 
@@ -124,6 +127,7 @@ internal static class InlinedTypeTestRecovery
 
     private static bool TryMatchCore(
         IReadOnlyList<Instruction> instructions, HashSet<int> elided, Dictionary<int, List<int>> incoming, int i0,
+        ulong typeHierarchyOffset, ulong typeHierarchyDepthOffset,
         out Register targetReg, out Register klassReg, out Register depthReg, out Register idxReg, out Register hierReg,
         out ulong failTarget)
     {
@@ -138,7 +142,7 @@ internal static class InlinedTypeTestRecovery
         if (dLoad is not { Mnemonic: Mnemonic.Movzx, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
             || dLoad.MemorySize != MemorySize.UInt8
             || dLoad.MemoryIndex != Register.None
-            || dLoad.MemoryDisplacement64 != TypeHierarchyDepthOffset
+            || dLoad.MemoryDisplacement64 != typeHierarchyDepthOffset
             || !IsNonFrameGpr64(dLoad.MemoryBase))
             return false;
         targetReg = dLoad.MemoryBase;
@@ -149,7 +153,7 @@ internal static class InlinedTypeTestRecovery
         if (dCmp is not { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, Op1Kind: OpKind.Register }
             || dCmp.MemorySize != MemorySize.UInt8
             || dCmp.MemoryIndex != Register.None
-            || dCmp.MemoryDisplacement64 != TypeHierarchyDepthOffset
+            || dCmp.MemoryDisplacement64 != typeHierarchyDepthOffset
             || !IsNonFrameGpr64(dCmp.MemoryBase)
             || !dCmp.Op1Register.IsGPR8()
             || dCmp.Op1Register.GetFullRegister() != depthReg
@@ -175,7 +179,7 @@ internal static class InlinedTypeTestRecovery
             || hLoad.MemorySize != MemorySize.UInt64
             || hLoad.MemoryBase != klassReg
             || hLoad.MemoryIndex != Register.None
-            || hLoad.MemoryDisplacement64 != TypeHierarchyOffset)
+            || hLoad.MemoryDisplacement64 != typeHierarchyOffset)
             return false;
         hierReg = hLoad.Op0Register.GetFullRegister();
         if (hierReg == targetReg || hierReg == idxReg) return false;

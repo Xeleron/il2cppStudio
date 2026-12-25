@@ -365,6 +365,105 @@ public sealed class InlinedTypeTestRecoveryTests
         Assert.Empty(MakeGraph(liveScratch).TypeTestResults);
     }
 
+    [Fact]
+    public void TypeHierarchyOffsets_FollowUnityMetadataVersions()
+    {
+        Assert.Equal(0xC8UL, MemoryResolver.TypeHierarchyOffset64For(29));
+        Assert.Equal(0xC8UL, MemoryResolver.TypeHierarchyOffset64For(39));
+        Assert.Equal(0xB0UL, MemoryResolver.TypeHierarchyOffset64For(107));
+        Assert.Equal(0xA8UL, MemoryResolver.TypeHierarchyOffset64For(108));
+        Assert.Equal(0xA8UL, MemoryResolver.TypeHierarchyOffset64For(112));
+
+        Assert.Equal(0x130UL, MemoryResolver.TypeHierarchyDepthOffset64For(29, hasTypeObjectField: false));
+        Assert.Equal(0x130UL, MemoryResolver.TypeHierarchyDepthOffset64For(107, hasTypeObjectField: false));
+        Assert.Equal(0x128UL, MemoryResolver.TypeHierarchyDepthOffset64For(108, hasTypeObjectField: false));
+        Assert.Equal(0x128UL, MemoryResolver.TypeHierarchyDepthOffset64For(112, hasTypeObjectField: false));
+        Assert.Equal(0x130UL, MemoryResolver.TypeHierarchyDepthOffset64For(112, hasTypeObjectField: true));
+    }
+
+    [Fact]
+    public void Recover_MatchesV108OffsetsOnlyWhenConfigured()
+    {
+        var insV108 = Assemble(a =>
+        {
+            var fail = a.CreateLabel();
+            MovTypeInfo(a, Register.R8);
+            a.mov(r9, __qword_ptr[rdx]);
+            a.movzx(eax, __byte_ptr[r8 + 0x128]);
+            a.cmp(__byte_ptr[r9 + 0x128], al);
+            a.jb(fail);
+            a.movzx(ecx, al);
+            a.mov(rax, __qword_ptr[r9 + 0xA8]);
+            a.cmp(__qword_ptr[rax + rcx * 8 - 8], r8);
+            a.jne(fail);
+            a.mov(rax, rdx);
+            a.ret();
+            a.Label(ref fail);
+            a.xor(eax, eax);
+            a.ret();
+        });
+
+        var prevAbi = ArgumentLocations.Abi;
+        try
+        {
+            ArgumentLocations.Abi = NativeAbi.Win64;
+            using var image = new TestImage();
+            var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(image));
+            Func<ulong, MetadataUsage?> usage = va =>
+                va == TypeInfoVa ? new MetadataUsage(va, MetadataUsageKind.TypeInfo, 42) : null;
+
+            var wrongOffsets = new BlockGraph(insV108, reg, tryGetUsage: usage);
+            Assert.Empty(wrongOffsets.TypeTestBranches);
+
+            var v108Graph = new BlockGraph(insV108, reg, tryGetUsage: usage,
+                typeHierarchyOffset: MemoryResolver.TypeHierarchyOffset64For(108),
+                typeHierarchyDepthOffset: MemoryResolver.TypeHierarchyDepthOffset64For(108, hasTypeObjectField: false));
+            Assert.Single(v108Graph.TypeTestBranches);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Fact]
+    public void Recover_MatchesSysVSequence()
+    {
+        var ins = Assemble(a =>
+        {
+            var fail = a.CreateLabel();
+            MovTypeInfo(a, Register.R8);
+            a.mov(r9, __qword_ptr[rsi]);
+            a.movzx(eax, __byte_ptr[r8 + 0x130]);
+            a.cmp(__byte_ptr[r9 + 0x130], al);
+            a.jb(fail);
+            a.movzx(ecx, al);
+            a.mov(rax, __qword_ptr[r9 + 0xC8]);
+            a.cmp(__qword_ptr[rax + rcx * 8 - 8], r8);
+            a.jne(fail);
+            a.mov(rax, rsi);
+            a.ret();
+            a.Label(ref fail);
+            a.xor(eax, eax);
+            a.ret();
+        });
+
+        var prevAbi = ArgumentLocations.Abi;
+        try
+        {
+            ArgumentLocations.Abi = NativeAbi.SysV;
+            using var image = new TestImage();
+            var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(image));
+            var graph = new BlockGraph(ins, reg, tryGetUsage: va =>
+                va == TypeInfoVa ? new MetadataUsage(va, MetadataUsageKind.TypeInfo, 42) : null);
+            Assert.Single(graph.TypeTestBranches);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
     private sealed class TestImage : IBinaryImage
     {
         public string Path => "empty.dll";

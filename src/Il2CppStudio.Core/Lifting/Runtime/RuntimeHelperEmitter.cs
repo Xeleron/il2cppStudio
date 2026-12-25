@@ -164,26 +164,9 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 return Result(ctx, exchangedType);
             case RuntimeHelperKind.MemZeroThunk when mem is not null && rdx is ConstExpr { Value: > 0 and <= int.MaxValue } byteCount:
             {
-                var local = rcx switch
-                {
-                    AddressExpr { Target: LocalExpr value } => value.Local,
-                    StackAddrPlaceholder p when slots is not null && slots.TryFind(p.Key, out var stackLocal, out var offset)
-                        && offset == 0 => stackLocal,
-                    _ => null,
-                };
-                if (local is null || Expr.KindOf(local.VariableType) != ValueKind.Struct
-                    || mem.ValueSize(local.VariableType) != byteCount.Value)
-                {
-                    Handled--;
-                    return HelperOutcome.NotHandled;
-                }
-                if (rcx is StackAddrPlaceholder stack)
-                    for (var i = 0; i < byteCount.Value; i++) regs.ClearSlot(stack.Key + i);
-                ctx.IL.Add(CilOpCodes.Ldloca, local);
-                ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(local.VariableType));
-                regs.ClobberVolatiles(CallEmitter.Volatile);
-                regs.Set(Register.RAX, new AddressExpr(new LocalExpr(local)));
-                return HelperOutcome.Handled;
+                var outcome = EmitMemZeroThunk(ctx, rcx, (int)byteCount.Value, regs, slots, t => mem.ValueSize(t));
+                if (outcome == HelperOutcome.NotHandled) Handled--;
+                return outcome;
             }
             case RuntimeHelperKind.MemZero:
             {
@@ -369,6 +352,96 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
         ctx.IL.Add(CilOpCodes.Throw);
         nonNull.Instruction = ctx.IL.Add(CilOpCodes.Pop);
         return true;
+    }
+
+    internal static HelperOutcome EmitMemZeroThunk(EmitContext ctx, Expr rcx, int size, RegisterTracker regs,
+        StructSlotTable? slots, Func<TypeSignature, int> valueSize)
+    {
+        if (rcx is AddressExpr { Target: FieldExpr fieldTarget }
+            && Expr.KindOf(fieldTarget.Type) == ValueKind.Struct
+            && valueSize(fieldTarget.Type) == size)
+        {
+            if (fieldTarget.Instance is not null)
+            {
+                fieldTarget.Instance.Emit(ctx);
+                ctx.IL.Add(CilOpCodes.Ldflda, fieldTarget.Field);
+            }
+            else
+            {
+                ctx.IL.Add(CilOpCodes.Ldsflda, fieldTarget.Field);
+            }
+            ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(fieldTarget.Type));
+            regs.ClobberVolatiles(CallEmitter.Volatile);
+            regs.Set(Register.RAX, rcx);
+            return HelperOutcome.Handled;
+        }
+        if (rcx is AddressExpr { Target: ArrayElementExpr elemTarget }
+            && Expr.KindOf(elemTarget.Type) == ValueKind.Struct
+            && valueSize(elemTarget.Type) == size)
+        {
+            elemTarget.Array.Emit(ctx);
+            Expr.EmitAs(ctx, elemTarget.Index, ctx.Module.CorLibTypeFactory.Int32);
+            ctx.IL.Add(CilOpCodes.Ldelema, Expr.TypeToken(elemTarget.Type));
+            ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(elemTarget.Type));
+            regs.ClobberVolatiles(CallEmitter.Volatile);
+            regs.Set(Register.RAX, rcx);
+            return HelperOutcome.Handled;
+        }
+        if (rcx is ArgExpr { Type: ByReferenceTypeSignature argByRef }
+            && Expr.KindOf(argByRef.BaseType) == ValueKind.Struct
+            && valueSize(argByRef.BaseType) == size)
+        {
+            rcx.Emit(ctx);
+            ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(argByRef.BaseType));
+            regs.ClobberVolatiles(CallEmitter.Volatile);
+            regs.Set(Register.RAX, rcx);
+            return HelperOutcome.Handled;
+        }
+
+        var local = rcx switch
+        {
+            AddressExpr { Target: LocalExpr value } => value.Local,
+            StackAddrPlaceholder p when slots is not null && slots.TryFind(p.Key, out var stackLocal, out var offset)
+                && offset == 0 => stackLocal,
+            _ => null,
+        };
+        if (local is not null && Expr.KindOf(local.VariableType) == ValueKind.Struct
+            && valueSize(local.VariableType) == size)
+        {
+            if (rcx is StackAddrPlaceholder stack)
+                for (var i = 0; i < size; i++) regs.ClearSlot(stack.Key + i);
+            ctx.IL.Add(CilOpCodes.Ldloca, local);
+            ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(local.VariableType));
+            regs.ClobberVolatiles(CallEmitter.Volatile);
+            regs.Set(Register.RAX, new AddressExpr(new LocalExpr(local)));
+            return HelperOutcome.Handled;
+        }
+        if (rcx is StackAddrPlaceholder unboundStack && size <= 256
+            && (slots is null || !slots.Overlaps(unboundStack.Key, size)))
+        {
+            // Faithfully zero the unbound stack buffer's tracked slots so subsequent loads see 0.
+            for (var i = 0; i < size; i++) regs.ClearSlot(unboundStack.Key + i);
+            var pos = 0;
+            while (pos + 8 <= size)
+            {
+                regs.SetSlot(unboundStack.Key + pos, new ConstExpr(0L, ValueKind.I8), 8);
+                pos += 8;
+            }
+            if (pos + 4 <= size)
+            {
+                regs.SetSlot(unboundStack.Key + pos, new ConstExpr(0, ValueKind.I4), 4);
+                pos += 4;
+            }
+            while (pos < size)
+            {
+                regs.SetSlot(unboundStack.Key + pos, new ConstExpr(0, ValueKind.I4), 1);
+                pos++;
+            }
+            regs.ClobberVolatiles(CallEmitter.Volatile);
+            regs.Set(Register.RAX, unboundStack);
+            return HelperOutcome.Handled;
+        }
+        return HelperOutcome.NotHandled;
     }
 
     private HelperOutcome Result(EmitContext ctx, TypeSignature type)

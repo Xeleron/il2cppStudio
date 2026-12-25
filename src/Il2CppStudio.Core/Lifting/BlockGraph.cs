@@ -58,7 +58,9 @@ public sealed class BlockGraph
         Register returnReg = Register.RAX, Func<Instruction, Register[]>? callReads = null, Register[]? returnRegs = null,
         Func<ulong, bool>? isManagedCall = null, bool elideColdGuards = true,
         IReadOnlySet<int>? preElided = null, int preElidedGuards = 0,
-        Func<ulong, MetadataUsage?>? tryGetUsage = null)
+        Func<ulong, MetadataUsage?>? tryGetUsage = null,
+        ulong typeHierarchyOffset = InlinedTypeTestRecovery.DefaultTypeHierarchyOffset,
+        ulong typeHierarchyDepthOffset = InlinedTypeTestRecovery.DefaultTypeHierarchyDepthOffset)
     {
         Instructions = instructions;
         _helperKind = helperKind ?? (_ => Runtime.RuntimeHelperKind.Unknown);
@@ -76,16 +78,26 @@ public sealed class BlockGraph
         ElideInlineClassInitGuards();
         FindInterfaceOffsetLoops(reg.Ptr);
         FindJumpTables(reg);
-        if (tryGetUsage is not null && InlinedTypeTestRecovery.Recover(this, tryGetUsage) is > 0 and var typeTests)
+        if (tryGetUsage is not null && InlinedTypeTestRecovery.Recover(this, tryGetUsage, typeHierarchyOffset, typeHierarchyDepthOffset) is > 0 and var typeTests)
             ElidedGuards += typeTests;
         BuildFlowAndLiveness();
         if (ArgumentLocations.Abi == NativeAbi.Win64)
         {
-            for (var pass = 0; pass < 16; pass++)
+            var barrierFlags = new HashSet<ulong>();
+            var barrierTables = new HashSet<ulong>();
+            for (var pass = 0; pass < 64; pass++)
             {
-                var barriers = InlineWriteBarrier.Elide(this, reg.Reader, _helperKind);
+                var barriers = InlineWriteBarrier.Elide(this, reg.Reader, _helperKind, barrierFlags, barrierTables);
                 if (barriers <= 0) break;
                 ElidedGuards += barriers;
+                Blocks.Clear();
+                _blockAt.Clear();
+                BuildFlowAndLiveness();
+            }
+            for (var pass = 0; pass < 8; pass++)
+            {
+                var deadLoads = InlineWriteBarrier.ElideDeadBarrierGlobals(this, barrierFlags, barrierTables);
+                if (deadLoads <= 0) break;
                 Blocks.Clear();
                 _blockAt.Clear();
                 BuildFlowAndLiveness();
@@ -954,6 +966,21 @@ public sealed class BlockGraph
     public bool IsLiveAfter(NativeBlock b, int index, Register r)
     {
         if (_writes?[index] is { } w && w.Contains(r)) return false;
+        for (var k = index + 1; k < b.End; k++)
+        {
+            if (Elided.Contains(k) || _reads?[k] is not { } rd) continue;
+            if (rd.Contains(r)) return true;
+            if (_writes![k].Contains(r)) return false;
+        }
+        return b.LiveOut.Contains(r);
+    }
+
+    /// <summary>
+    /// Whether the value written to <paramref name="r"/> by instruction <paramref name="index"/> is read before being
+    /// overwritten later in the block or live out of it.
+    /// </summary>
+    internal bool IsDefLiveAfter(NativeBlock b, int index, Register r)
+    {
         for (var k = index + 1; k < b.End; k++)
         {
             if (Elided.Contains(k) || _reads?[k] is not { } rd) continue;

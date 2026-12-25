@@ -132,7 +132,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var slots = new StructSlotTable(regs);
             var mem = new MemoryResolver(md, sym.Model, sym.Registration, sym.Names, stubs, stub.Module, _typeIndex, hasTypeObjectField: sym.HasTypeObjectField)
             {
-                RecoverStructMemory = abi == NativeAbi.Win64 && !isIteratorMoveNext,
+                RecoverStructMemory = abi is NativeAbi.Win64 or NativeAbi.SysV && !isIteratorMoveNext,
                 CurrentMethodIndex = methodIndex,
             };
             var ops = new OperandReader(regs, slots, mem, sym, f)
@@ -187,8 +187,10 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var graph = new BlockGraph(fn.Instructions, sym.Registration, helpers is null ? null : helpers.KindOf, returnReg, ins => CallRegisters(ins, stub.Module, mem, icallScan), returnRegs, IsManagedCallTarget,
                 elideColdGuards: method.Name != ".ctor",
                 preElided: icallScan?.PreElided, preElidedGuards: icallScan?.ElidedGuards ?? 0,
-                tryGetUsage: va => sym.TryGetUsage(va, out var usage) ? usage : null);
-            if (abi == NativeAbi.Win64)
+                tryGetUsage: va => sym.TryGetUsage(va, out var usage) ? usage : null,
+                typeHierarchyOffset: mem.TypeHierarchyOffset64,
+                typeHierarchyDepthOffset: mem.TypeHierarchyDepthOffset64);
+            if (abi is NativeAbi.Win64 or NativeAbi.SysV)
             {
                 writer.ArrayCursors = new(graph, regs, mem);
                 regs.UnliftedDefinitionMatches = (block, register, expected) => UnliftedMarkerReload.Matches(
@@ -470,10 +472,11 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     return [ArgumentLocations.IntArg(0)];
                 case Runtime.RuntimeHelperKind.WriteBarrier or Runtime.RuntimeHelperKind.ArrayNew
                     or Runtime.RuntimeHelperKind.Box or Runtime.RuntimeHelperKind.Cast
-                    or Runtime.RuntimeHelperKind.ArrayElementAddress:
+                    or Runtime.RuntimeHelperKind.IsInst or Runtime.RuntimeHelperKind.ArrayStoreCheck
+                    or Runtime.RuntimeHelperKind.ArrayElementAddress or Runtime.RuntimeHelperKind.MemZeroThunk:
                     return [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1)];
                 case Runtime.RuntimeHelperKind.Unbox or Runtime.RuntimeHelperKind.InterfaceLookup or Runtime.RuntimeHelperKind.ArrayElementCopy
-                    or Runtime.RuntimeHelperKind.ReferenceCompareExchange:
+                    or Runtime.RuntimeHelperKind.ReferenceCompareExchange or Runtime.RuntimeHelperKind.MemZero:
                     return [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1), ArgumentLocations.IntArg(2)];
                 case Runtime.RuntimeHelperKind.ArrayElementStore or Runtime.RuntimeHelperKind.ArrayElementStoreByte
                     or Runtime.RuntimeHelperKind.Array2DElementLoad:

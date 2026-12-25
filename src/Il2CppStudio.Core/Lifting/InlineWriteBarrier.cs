@@ -8,12 +8,17 @@ internal static class InlineWriteBarrier
     private const RflagsBits ArithmeticFlags = RflagsBits.OF | RflagsBits.SF | RflagsBits.ZF
         | RflagsBits.AF | RflagsBits.CF | RflagsBits.PF;
 
-    public static int Elide(BlockGraph graph, VirtualReader reader, Func<ulong, Runtime.RuntimeHelperKind>? helperKind = null)
+    public static int Elide(BlockGraph graph, VirtualReader reader,
+        Func<ulong, Runtime.RuntimeHelperKind>? helperKind = null,
+        HashSet<ulong>? elidedFlagAddrs = null,
+        HashSet<ulong>? elidedTableBases = null)
     {
         var instructions = graph.Instructions;
         var count = 0;
-        foreach (var guard in graph.Blocks)
+        var factory = new InstructionInfoFactory();
+        for (var bIdx = graph.Blocks.Count - 1; bIdx >= 0; bIdx--)
         {
+            var guard = graph.Blocks[bIdx];
             var branchIndex = graph.LastLive(guard);
             if (branchIndex < guard.Start + 1 || branchIndex + 2 >= instructions.Count
                 || instructions[branchIndex].Mnemonic != Mnemonic.Je || guard.Successors.Count != 2)
@@ -179,6 +184,7 @@ internal static class InlineWriteBarrier
             }
 
             Register ptrReg = Register.None;
+            Register usedTableBaseReg = tableBaseInSetup;
             Instruction prefetch;
             ulong cardTableAddr;
             int retryIndex;
@@ -193,9 +199,10 @@ internal static class InlineWriteBarrier
                 ulong baseAddr;
                 if (tableBaseInSetup != Register.None && prefetch.MemoryBase == tableBaseInSetup)
                     baseAddr = tableBaseAddr;
-                else if (!TryResolveRipBase(graph, guard, branchIndex, prefetch.MemoryBase, out baseAddr)
+                else if (!TryResolveRipBase(graph, guard, branchIndex, prefetch.MemoryBase, out baseAddr, allowLongWalk: true)
                     || (baseAddr != reader.ImageBase && !reader.IsWritableData(baseAddr)))
                     continue;
+                usedTableBaseReg = prefetch.MemoryBase;
                 cardTableAddr = unchecked(baseAddr + prefetch.MemoryDisplacement64);
                 retryIndex = cursor + 1;
             }
@@ -233,8 +240,9 @@ internal static class InlineWriteBarrier
                 ulong baseAddr;
                 if (tableBaseInSetup != Register.None && baseReg == tableBaseInSetup)
                     baseAddr = tableBaseAddr;
-                else if (!TryResolveRipBase(graph, guard, branchIndex, baseReg, out baseAddr))
+                else if (!TryResolveRipBase(graph, guard, branchIndex, baseReg, out baseAddr, allowLongWalk: true))
                     continue;
+                usedTableBaseReg = baseReg;
                 cardTableAddr = unchecked(baseAddr + leaPtr.MemoryDisplacement64 + prefetch.MemoryDisplacement64);
                 retryIndex = cursor + 1;
             }
@@ -261,6 +269,7 @@ internal static class InlineWriteBarrier
                 continue;
 
             var elideEnd = retry.End;
+            var reloadedGuardReg = Register.None;
             if (retry.End != join.Start)
             {
                 var tail = graph.BlockAt(instructions[retry.End].IP);
@@ -274,13 +283,27 @@ internal static class InlineWriteBarrier
                     && transfer.NearBranchTarget == join.Va;
                 if (!forwardsToJoin)
                 {
-                    if (tail.End != join.Start || cachedFlagReg == Register.None
-                        || !IsRipFlagLoad(transfer, cachedFlagReg, flagAddr) || join.LiveIn.Contains(cachedFlagReg.GetFullRegister()))
+                    if (tail.End != join.Start) continue;
+                    if (cachedFlagReg != Register.None
+                        && IsRipFlagLoad(transfer, cachedFlagReg, flagAddr)
+                        && IsRegDeadAtEntry(graph, join, cachedFlagReg.GetFullRegister(), factory))
+                    {
+                        elideEnd = tail.End;
+                    }
+                    else if (IsGuardStoreRegisterReload(instructions, graph.Elided, guard.Start, cmpIndex, branchIndex, transfer, factory, out var restoredReg))
+                    {
+                        // Slow path reloads the exact register just stored in the guard block (e.g. `mov [rsp+0x60], rax; ...; mov rax, [rsp+0x60]`).
+                        reloadedGuardReg = restoredReg;
+                        elideEnd = tail.End;
+                    }
+                    else
+                    {
                         continue;
-                    elideEnd = tail.End;
+                    }
                 }
             }
 
+            bool ClobberedAndLive(Register r) => r != Register.None && r != reloadedGuardReg && join.LiveIn.Contains(r);
             if (load is not { Mnemonic: Mnemonic.Mov, Op0Register: Register.RAX, Op1Kind: OpKind.Memory }
                 || !SameAddress(prefetch, load) || !Registers(copy, Mnemonic.Mov, update, Register.RAX)
                 || !VolatileScratch(update) || update == bit || (ptrReg == Register.None && update == word) || update == ptrReg
@@ -288,12 +311,12 @@ internal static class InlineWriteBarrier
                 || exchange is not { Mnemonic: Mnemonic.Cmpxchg, HasLockPrefix: true, Op0Kind: OpKind.Memory, MemorySize: MemorySize.UInt64, Op1Kind: OpKind.Register }
                 || exchange.Op1Register != update || !SameAddress(prefetch, exchange)
                 || retryBranch.Mnemonic != Mnemonic.Jne || retryBranch.NearBranchTarget != load.IP
-                || join.LiveIn.Contains(bit) || join.LiveIn.Contains(word) || join.LiveIn.Contains(update) || join.LiveIn.Contains(Register.RAX)
-                || (ptrReg != Register.None && join.LiveIn.Contains(ptrReg))
-                || (tableBaseInSetup != Register.None && join.LiveIn.Contains(tableBaseInSetup))
+                || ClobberedAndLive(bit) || ClobberedAndLive(word) || ClobberedAndLive(update) || ClobberedAndLive(Register.RAX)
+                || ClobberedAndLive(ptrReg)
+                || ClobberedAndLive(tableBaseInSetup)
                 || (tempInSetup != Register.None && tempInSetup != bit && tempInSetup != word && tempInSetup != update
                     && tempInSetup != ptrReg && tempInSetup != tableBaseInSetup && tempInSetup != Register.RAX
-                    && join.LiveIn.Contains(tempInSetup))
+                    && ClobberedAndLive(tempInSetup))
                 || !FlagsDieAtEntry(graph, join)
                 || graph.Elided.Contains(cmpIndex) || graph.Elided.Contains(branchIndex)
                 || Enumerable.Range(setup.Start, elideEnd - setup.Start).Any(graph.Elided.Contains))
@@ -302,9 +325,136 @@ internal static class InlineWriteBarrier
             graph.Elided.Add(cmpIndex);
             graph.Elided.Add(branchIndex);
             for (var index = setup.Start; index < elideEnd; index++) graph.Elided.Add(index);
+            elidedFlagAddrs?.Add(flagAddr);
+            if (elidedTableBases is not null)
+            {
+                if (tableBaseInSetup != Register.None) elidedTableBases.Add(tableBaseAddr);
+                if (usedTableBaseReg != Register.None && usedTableBaseReg != tableBaseInSetup
+                    && TryResolveRipBase(graph, guard, branchIndex, usedTableBaseReg, out var resolvedBase, allowLongWalk: true))
+                    elidedTableBases.Add(resolvedBase);
+                elidedTableBases.Add(cardTableAddr);
+            }
             count++;
         }
         return count;
+    }
+
+    /// <summary>
+    /// Removes now-dead hoisted loads of Boehm GC write-barrier globals (e.g. <c>mov ecx, [GC_incremental]</c>
+    /// and <c>lea r15, [GC_dirty_pages]</c>) once every barrier consuming them has been elided.
+    /// </summary>
+    internal static int ElideDeadBarrierGlobals(BlockGraph graph, HashSet<ulong> flagAddrs, HashSet<ulong> tableBases)
+    {
+        if (flagAddrs.Count == 0 && tableBases.Count == 0) return 0;
+        var instructions = graph.Instructions;
+        var elided = 0;
+
+        foreach (var block in graph.Blocks)
+        {
+            for (var i = block.End - 1; i >= block.Start; i--)
+            {
+                if (graph.Elided.Contains(i)) continue;
+                var ins = instructions[i];
+                if (ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory,
+                        MemorySize: MemorySize.UInt32, IsIPRelativeMemoryOperand: true, SegmentPrefix: Register.None }
+                    && ins.Op0Register.IsGPR32()
+                    && flagAddrs.Contains(ins.IPRelativeMemoryAddress)
+                    && !graph.IsDefLiveAfter(block, i, ins.Op0Register.GetFullRegister()))
+                {
+                    graph.Elided.Add(i);
+                    elided++;
+                    continue;
+                }
+                if (ins is { Mnemonic: Mnemonic.Lea, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory,
+                        IsIPRelativeMemoryOperand: true, SegmentPrefix: Register.None }
+                    && ins.Op0Register.IsGPR64()
+                    && tableBases.Contains(ins.IPRelativeMemoryAddress)
+                    && !graph.IsDefLiveAfter(block, i, ins.Op0Register.GetFullRegister()))
+                {
+                    graph.Elided.Add(i);
+                    elided++;
+                }
+            }
+        }
+        return elided;
+    }
+
+    private static bool IsGuardStoreRegisterReload(IReadOnlyList<Instruction> instructions, HashSet<int> elided,
+        int guardStart, int cmpIndex, int branchIndex, in Instruction reload, InstructionInfoFactory factory,
+        out Register restoredReg)
+    {
+        restoredReg = Register.None;
+        if (reload is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory,
+                MemorySize: MemorySize.UInt64, IsIPRelativeMemoryOperand: false, SegmentPrefix: Register.None }
+            || !reload.Op0Register.IsGPR64())
+            return false;
+
+        var reg = reload.Op0Register.GetFullRegister();
+        var min = Math.Max(guardStart, cmpIndex - 6);
+        for (var i = branchIndex - 1; i >= min; i--)
+        {
+            if (i == cmpIndex || elided.Contains(i)) continue;
+            var ins = instructions[i];
+            if (ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Memory, MemorySize: MemorySize.UInt64,
+                    IsIPRelativeMemoryOperand: false, SegmentPrefix: Register.None, Op1Kind: OpKind.Register }
+                && ins.Op1Register == reload.Op0Register
+                && SameAddress(reload, ins))
+            {
+                restoredReg = reg;
+                return true;
+            }
+            if (WritesRegister(factory, ins, reg)
+                || WritesRegister(factory, ins, reload.MemoryBase)
+                || WritesRegister(factory, ins, reload.MemoryIndex))
+                return false;
+        }
+        return false;
+    }
+
+    private static bool IsRegDeadAtEntry(BlockGraph graph, NativeBlock start, Register fullReg, InstructionInfoFactory factory)
+    {
+        if (!start.LiveIn.Contains(fullReg)) return true;
+        var cur = start;
+        var visited = new HashSet<NativeBlock>();
+        for (var hop = 0; hop < 256 && cur is not null && visited.Add(cur); hop++)
+        {
+            var lastLive = -1;
+            for (var i = cur.Start; i < cur.End; i++)
+            {
+                if (graph.Elided.Contains(i)) continue;
+                lastLive = i;
+                var flow = graph.Instructions[i].FlowControl;
+                if (flow is FlowControl.Call or FlowControl.IndirectCall)
+                    return fullReg is Register.RAX or Register.R10 or Register.R11;
+                var info = factory.GetInfo(graph.Instructions[i]);
+                var reads = false;
+                var writes = false;
+                foreach (var use in info.GetUsedRegisters())
+                {
+                    if (use.Register.GetFullRegister() != fullReg) continue;
+                    if (use.Access is OpAccess.Read or OpAccess.ReadWrite or OpAccess.ReadCondWrite) reads = true;
+                    else if (use.Access is OpAccess.Write or OpAccess.CondWrite) writes = true;
+                }
+                if (reads) return false;
+                if (writes) return true;
+            }
+            if (cur.Successors.Count == 1)
+            {
+                cur = cur.Successors[0];
+                continue;
+            }
+            if (cur.Successors.Count == 2
+                && (lastLive < 0 || graph.Instructions[lastLive].FlowControl == FlowControl.Next))
+            {
+                var nextIdx = cur.End;
+                while (nextIdx < graph.Instructions.Count && graph.Elided.Contains(nextIdx)) nextIdx++;
+                if (nextIdx >= graph.Instructions.Count) return !cur.LiveOut.Contains(fullReg);
+                cur = graph.BlockAt(graph.Instructions[nextIdx].IP);
+                continue;
+            }
+            return !cur.LiveOut.Contains(fullReg);
+        }
+        return false;
     }
 
     private static int FindGuardCmp(BlockGraph graph, NativeBlock guard, int branchIndex, VirtualReader reader,
@@ -360,7 +510,7 @@ internal static class InlineWriteBarrier
         Register reg32, VirtualReader reader, out ulong flagAddr) =>
         TryResolveRegisterDefinition(graph, startBlock, beforeIndex, reg32,
             ins => IsRipFlagLoad(ins, reg32, ins.IPRelativeMemoryAddress) && reader.IsWritableData(ins.IPRelativeMemoryAddress)
-                ? ins.IPRelativeMemoryAddress : null, out flagAddr);
+                ? ins.IPRelativeMemoryAddress : null, out flagAddr, blockBudget: 512);
 
     private static bool TryResolveRegisterDefinition(BlockGraph graph, NativeBlock startBlock, int beforeIndex,
         Register register, Func<Instruction, ulong?> resolve, out ulong value, int blockBudget = 64)
@@ -583,6 +733,13 @@ internal static class InlineWriteBarrier
             var ins = instructions[i];
             if (ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Memory, MemorySize: MemorySize.UInt64,
                     SegmentPrefix: Register.None, Op1Kind: OpKind.Register or OpKind.Immediate8to64 or OpKind.Immediate32to64 }
+                && ins.MemoryIndex == memoryIndex && ins.MemoryIndexScale == scale && ins.MemoryDisplacement64 == displacement
+                && (ins.MemoryBase == memoryBase
+                    || allowBaseCopy && memoryIndex == Register.None && memoryBase.IsGPR64() && ins.MemoryBase.IsGPR64()
+                    && HasGuardBaseCopy(instructions, blockStart, i, memoryBase, ins.MemoryBase, factory)))
+                return true;
+            if (ins is { Mnemonic: Mnemonic.Movups or Mnemonic.Movaps or Mnemonic.Movdqu or Mnemonic.Movdqa,
+                    Op0Kind: OpKind.Memory, Op1Kind: OpKind.Register, SegmentPrefix: Register.None }
                 && ins.MemoryIndex == memoryIndex && ins.MemoryIndexScale == scale && ins.MemoryDisplacement64 == displacement
                 && (ins.MemoryBase == memoryBase
                     || allowBaseCopy && memoryIndex == Register.None && memoryBase.IsGPR64() && ins.MemoryBase.IsGPR64()

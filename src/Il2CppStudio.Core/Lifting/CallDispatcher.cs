@@ -673,22 +673,19 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                         && emitter.Emit(ctx, tailDef.MethodStart + tailSlot, -1, tailReceiver)) return false;
                 }
             }
-            if (hk == Runtime.RuntimeHelperKind.VirtSlotTailCall && ArgumentLocations.Abi == NativeAbi.Win64)
+            if (hk == Runtime.RuntimeHelperKind.VirtSlotTailCall && ArgumentLocations.Abi is NativeAbi.Win64 or NativeAbi.SysV)
             {
-                // Slot-arg thunk: (slot in rcx, receiver in rdx). Fixed-slot thunk: (receiver in rcx).
-                // The tail jump forwards the remaining caller registers, MethodInfo included.
-                var slotExpr = ArgumentLocations.ReadHelperArg(regs, 0);
-                var receiverExpr = ArgumentLocations.ReadHelperArg(regs, 1);
-                int? slot = slotExpr is ConstExpr { Value: >= 0 and var sv } ? (int)sv : null;
-                if (slot is null)
-                {
-                    receiverExpr = slotExpr;
-                    slot = helperMap.FixedVirtSlot(target);
-                }
-                if (slot is >= 0 && receiverExpr is not null && receiverExpr is not (ConstExpr or FloatExpr))
+                // Fixed-slot thunk (`mov rcx, rdx; ...; jmp rax`): receiver is in rdx (arg 1), rcx is clobbered.
+                // Slot-arg thunk: (slot in rcx, receiver in rdx).
+                if (TryResolveVirtSlotTailCallArgs(
+                        helperMap.FixedVirtSlot(target),
+                        ArgumentLocations.ReadHelperArg(regs, 0),
+                        ArgumentLocations.ReadHelperArg(regs, 1),
+                        out var slot,
+                        out var receiverExpr))
                 {
                     var td = emitter.Mem.TypeDefOf(receiverExpr.Type);
-                    if (td >= 0 && VTableResolver.Resolve(sym.Metadata, td, slot.Value, sym.Registration, sym.Names) is { } vt)
+                    if (td >= 0 && VTableResolver.Resolve(sym.Metadata, td, slot, sym.Registration, sym.Names) is { } vt)
                     {
                         if (emitter.Emit(ctx, vt.MethodIndex, vt.SpecIndex, receiverExpr)) return false;
                     }
@@ -833,6 +830,33 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
 
     // A slot index can be materialized directly as a constant, or as constant arithmetic on a
     // zeroed register (`lea ecx, [r12+5]` with r12 tracked as 0); both are the same proven constant.
+    internal static bool TryResolveVirtSlotTailCallArgs(int fixedSlot, Expr? arg0, Expr? arg1, out int slot, out Expr receiver)
+    {
+        if (fixedSlot >= 0)
+        {
+            slot = fixedSlot;
+            receiver = arg1!;
+        }
+        else if (arg0 is ConstExpr { Value: >= 0 and var sv })
+        {
+            slot = (int)sv;
+            receiver = arg1!;
+        }
+        else
+        {
+            slot = -1;
+            receiver = null!;
+            return false;
+        }
+        if (receiver is null or ConstExpr or FloatExpr)
+        {
+            slot = -1;
+            receiver = null!;
+            return false;
+        }
+        return true;
+    }
+
     internal static bool TryConstSlot(Expr expr, out long slot)
     {
         switch (expr)
