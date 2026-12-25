@@ -249,8 +249,10 @@ public static class AppxExtractor
         static byte[] ReadAll(ZipArchiveEntry entry)
         {
             using var s = entry.Open();
+            if (entry.Length > IO.BoundedStream.MaxEntryBytes)
+                throw new InvalidDataException("Archive entry exceeds the size safety limit.");
             using var ms = new MemoryStream(entry.Length > 0 && entry.Length <= int.MaxValue ? (int)entry.Length : 4096);
-            s.CopyTo(ms);
+            IO.BoundedStream.CopyToCapped(s, ms);
             return ms.ToArray();
         }
 

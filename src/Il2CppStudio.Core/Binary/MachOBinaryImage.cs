@@ -81,9 +81,11 @@ public sealed class MachOBinaryImage : IBinaryImage
         var ncmds = BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan(16));
         var sizeofcmds = BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan(20));
         var headerSize = Is64Bit ? 32 : 28;
-        var cmdsEnd = Math.Min(_data.Length, headerSize + (int)Math.Min(sizeofcmds, (uint)(_data.Length - headerSize)));
+        if (sizeofcmds > (uint)Math.Max(0, _data.Length - headerSize) || ncmds > sizeofcmds / 8 + 1)
+            throw new InvalidDataException("Mach-O load commands extend outside the file.");
+        var cmdsEnd = headerSize + (int)sizeofcmds;
 
-        var segments = new List<(string Name, ulong VmAddr, ulong VmSize, long FileOff, long FileSize, uint InitProt, int CmdOffset, uint NumSects)>();
+        var segments = new List<(string Name, ulong VmAddr, ulong VmSize, long FileOff, long FileSize, uint InitProt, int CmdOffset, uint NumSects, int CmdSize)>();
         uint chainedOffset = 0, chainedSize = 0;
         uint funcStartsOff = 0, funcStartsSize = 0;
         uint exportOff = 0, exportSize = 0;
@@ -108,7 +110,7 @@ public sealed class MachOBinaryImage : IBinaryImage
                     var initProt = BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan(p + 60));
                     var nsects = BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan(p + 64));
                     if (segName == "__TEXT") ImageBase = vmAddr;
-                    segments.Add((segName, vmAddr, vmSize, fileOff, fileSize, initProt, p, nsects));
+                    segments.Add((segName, vmAddr, vmSize, fileOff, fileSize, initProt, p, nsects, cmdSize));
                     break;
                 }
                 case LcSegment when cmdSize >= 56:
@@ -121,7 +123,7 @@ public sealed class MachOBinaryImage : IBinaryImage
                     var initProt = BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan(p + 44));
                     var nsects = BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan(p + 48));
                     if (segName == "__TEXT") ImageBase = vmAddr;
-                    segments.Add((segName, vmAddr, vmSize, fileOff, fileSize, initProt, p, nsects));
+                    segments.Add((segName, vmAddr, vmSize, fileOff, fileSize, initProt, p, nsects, cmdSize));
                     break;
                 }
                 case LcEncryptionInfo64 or LcEncryptionInfo when cmdSize >= 20:
@@ -274,7 +276,7 @@ public sealed class MachOBinaryImage : IBinaryImage
         return slice;
     }
 
-    private void BuildSections(List<(string Name, ulong VmAddr, ulong VmSize, long FileOff, long FileSize, uint InitProt, int CmdOffset, uint NumSects)> segments)
+    private void BuildSections(List<(string Name, ulong VmAddr, ulong VmSize, long FileOff, long FileSize, uint InitProt, int CmdOffset, uint NumSects, int CmdSize)> segments)
     {
         var secStride = Is64Bit ? 80 : 68;
         var segCmdSize = Is64Bit ? 72 : 56;
@@ -296,6 +298,8 @@ public sealed class MachOBinaryImage : IBinaryImage
                 continue;
             }
 
+            if ((long)seg.NumSects * secStride > seg.CmdSize - segCmdSize)
+                throw new InvalidDataException("Mach-O section table extends outside its load command.");
             var secPos = seg.CmdOffset + segCmdSize;
             for (uint j = 0; j < seg.NumSects && secPos + secStride <= _data.Length; j++, secPos += secStride)
             {

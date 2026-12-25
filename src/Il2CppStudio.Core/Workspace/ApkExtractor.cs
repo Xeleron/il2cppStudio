@@ -136,31 +136,13 @@ public static class ApkExtractor
             : null;
         var hasNativeOnDisk = nativeSoPath is not null && File.Exists(nativeSoPath);
 
-        string cacheKey;
-        if (splits.Length == 0 && !hasNativeOnDisk)
-        {
-            cacheKey = $"{Path.GetFileName(baseApkPath)}-{info.Length:X}-{info.LastWriteTimeUtc.Ticks:X}";
-        }
-        else
-        {
-            var sb = new StringBuilder();
-            sb.Append(baseApkPath).Append('|').Append(info.Length).Append('|').Append(info.LastWriteTimeUtc.Ticks);
-            foreach (var sp in splits)
-            {
-                var si = new FileInfo(sp);
-                sb.Append('|').Append(sp).Append(':').Append(si.Exists ? si.Length : -1).Append(':').Append(si.Exists ? si.LastWriteTimeUtc.Ticks : 0);
-            }
-            if (hasNativeOnDisk && nativeSoPath is not null)
-            {
-                var ni = new FileInfo(nativeSoPath);
-                sb.Append("|nat:").Append(nativeSoPath).Append(':').Append(ni.Length).Append(':').Append(ni.LastWriteTimeUtc.Ticks);
-            }
-            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())))[..16];
-            cacheKey = $"{Path.GetFileName(baseApkPath)}-{info.Length:X}-{info.LastWriteTimeUtc.Ticks:X}-{hash}";
-        }
-
-        var cache = Path.Combine(Path.GetTempPath(), "Il2CppStudio", "apk", cacheKey);
-        if (File.Exists(Path.Combine(cache, ".complete")) && HasMetadata(cache))
+        // Content-addressed private cache: full-content hash of every input, verified marker.
+        var cacheInputs = new List<string> { baseApkPath };
+        cacheInputs.AddRange(splits.Where(File.Exists));
+        if (hasNativeOnDisk && nativeSoPath is not null) cacheInputs.Add(nativeSoPath);
+        var cacheKey = SecureCache.ContentKey(cacheInputs, "apk-v2");
+        var (cache, verifiedHit) = SecureCache.Prepare("apk", cacheKey);
+        if (verifiedHit && HasMetadata(cache))
             return cache;
 
         Directory.CreateDirectory(cache);
@@ -190,7 +172,7 @@ public static class ApkExtractor
                             using (var dst = new FileStream(tempSplitPath, FileMode.Create, FileAccess.ReadWrite,
                                        FileShare.None, 81920, FileOptions.DeleteOnClose))
                             {
-                                src.CopyTo(dst);
+                                BoundedStream.CopyToCapped(src, dst);
                                 dst.Position = 0;
                                 using var inner = new ZipArchive(dst, ZipArchiveMode.Read, leaveOpen: true);
                                 count += ExtractFromArchive(inner, cache, fullCachePrefix, ref hasBinary);
@@ -237,7 +219,7 @@ public static class ApkExtractor
         }
 
         if (count > 0 && HasMetadata(cache))
-            File.WriteAllText(Path.Combine(cache, ".complete"), baseApkPath);
+            cache = SecureCache.Publish(cache, cacheKey);
         sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExtractionCompleted,
             $"APK: extracted {count} IL2CPP files from '{Path.GetFileName(baseApkPath)}' to '{cache}'.",
             new() { File = baseApkPath });
@@ -308,7 +290,7 @@ public static class ApkExtractor
             var target = Path.GetFullPath(Path.Combine(cache, norm.Replace('/', Path.DirectorySeparatorChar)));
             if (!target.StartsWith(fullCachePrefix, StringComparison.OrdinalIgnoreCase)) continue;
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            entry.ExtractToFile(target, overwrite: true);
+            BoundedStream.ExtractEntryCapped(entry, target);
             if (norm.EndsWith("/libil2cpp.so", StringComparison.OrdinalIgnoreCase))
                 hasBinary = true;
             count++;
@@ -524,7 +506,7 @@ public static class ApkExtractor
     {
         using var s = entry.Open();
         using var ms = new MemoryStream((int)Math.Clamp(entry.Length, 0, int.MaxValue));
-        s.CopyTo(ms);
+        BoundedStream.CopyToCapped(s, ms);
         return ms.ToArray();
     }
 

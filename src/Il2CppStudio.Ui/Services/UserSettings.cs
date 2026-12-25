@@ -3,10 +3,16 @@ using System.Text.Json.Serialization;
 
 namespace Il2CppStudio.Gui.Services;
 
-/// <summary>Persists user-provided local tool settings (e.g. remembered Switch keyset path) without storing keys.</summary>
+/// <summary>
+/// Persists user-provided local tool settings (e.g. remembered Switch keyset path).
+/// Secret values are never persisted: the metadata XOR key is session-only
+/// (<see cref="JsonIgnoreAttribute"/>), so it cannot land in plaintext settings.json.
+/// </summary>
 public sealed class UserSettings
 {
     public string? SwitchKeysetPath { get; set; }
+
+    [JsonIgnore]
     public string? MetadataXorKey { get; set; }
 
     public static string SettingsFilePath
@@ -41,7 +47,14 @@ public sealed class UserSettings
         {
             var path = SettingsFilePath;
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(path, JsonSerializer.Serialize(this, UserSettingsJsonContext.Default.UserSettings));
+            var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(this, UserSettingsJsonContext.Default.UserSettings));
+            if (!OperatingSystem.IsWindows())
+            {
+                try { File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
+                catch { /* best effort */ }
+            }
+            File.Move(tmp, path, overwrite: true);
         }
         catch
         {

@@ -353,14 +353,32 @@ public sealed class WasmBinaryImage : IBinaryImage
     public bool TryFileOffsetToRva(long fileOffset, out ulong rva) => SectionMath.TryOffsetToRva(_sections, fileOffset, out rva);
     public void Dispose() { }
 
+    private int _sectionEnd;
+
+    private void Require(int p, long needed)
+    {
+        if (p < 0 || needed < 0 || p > _sectionEnd || needed > _sectionEnd - p)
+            throw new InvalidDataException("WebAssembly section content extends outside its section.");
+    }
+
+    private uint ReadCount(ref int p, int minEntryBytes = 1)
+    {
+        var count = Leb.U32(_data, ref p);
+        Require(p, (long)count * minEntryBytes);
+        return count;
+    }
+
     private void Parse()
     {
         var p = 8;
         while (p < _data.Length)
         {
             var id = _data[p++];
-            var size = (int)Leb.U32(_data, ref p);
-            var end = p + size;
+            var size = Leb.U32(_data, ref p);
+            if (size > (uint)(_data.Length - p))
+                throw new InvalidDataException("WebAssembly section extends outside the file.");
+            var end = p + (int)size;
+            _sectionEnd = end;
             switch (id)
             {
                 case 1: ParseTypes(p); break;
@@ -380,7 +398,7 @@ public sealed class WasmBinaryImage : IBinaryImage
 
     private void ParseTags(int p)
     {
-        var n = Leb.U32(_data, ref p);
+        var n = ReadCount(ref p);
         for (var i = 0; i < n; i++)
         {
             p++;                                                               // attribute byte (0 = exception)
@@ -390,28 +408,30 @@ public sealed class WasmBinaryImage : IBinaryImage
 
     private void ParseTypes(int p)
     {
-        var n = Leb.U32(_data, ref p);
+        var n = ReadCount(ref p);
         for (var i = 0; i < n; i++)
         {
             var form = _data[p++];
             if (form != 0x60) { _types.Add(default); continue; }   // only func types are legal in the type section
-            var pc = (int)Leb.U32(_data, ref p);
-            var ps = _data.AsSpan(p, pc).ToArray(); p += pc;
-            var rc = (int)Leb.U32(_data, ref p);
-            var rs = _data.AsSpan(p, rc).ToArray(); p += rc;
+            var pc = Leb.U32(_data, ref p);
+            Require(p, pc);
+            var ps = _data.AsSpan(p, (int)pc).ToArray(); p += (int)pc;
+            var rc = Leb.U32(_data, ref p);
+            Require(p, rc);
+            var rs = _data.AsSpan(p, (int)rc).ToArray(); p += (int)rc;
             _types.Add(new WasmFuncType(ps, rs));
         }
     }
 
     private void ParseFunctions(int p)
     {
-        var n = Leb.U32(_data, ref p);
+        var n = ReadCount(ref p);
         for (var i = 0; i < n; i++) _definedFunctionTypes.Add(Leb.U32(_data, ref p));
     }
 
     private void ParseGlobals(int p)
     {
-        var n = Leb.U32(_data, ref p);
+        var n = ReadCount(ref p);
         for (var i = 0; i < n; i++)
         {
             var type = _data[p++];
@@ -440,13 +460,17 @@ public sealed class WasmBinaryImage : IBinaryImage
                 break;
             default: v = 0; break;
         }
-        while (_data[p++] != 0x0B) { }
+        while (true)
+        {
+            Require(p, 1);
+            if (_data[p++] == 0x0B) break;
+        }
         return v;
     }
 
     private void ParseImports(int p)
     {
-        var n = Leb.U32(_data, ref p);
+        var n = ReadCount(ref p);
         for (var i = 0; i < n; i++)
         {
             var module = ReadName(ref p);
@@ -469,19 +493,21 @@ public sealed class WasmBinaryImage : IBinaryImage
 
     private string ReadName(ref int p)
     {
-        var len = (int)Leb.U32(_data, ref p);
-        var s = Encoding.UTF8.GetString(_data, p, len);
-        p += len;
+        var len = Leb.U32(_data, ref p);
+        Require(p, len);
+        var s = Encoding.UTF8.GetString(_data, p, (int)len);
+        p += (int)len;
         return s;
     }
 
     private void ParseExports(int p)
     {
-        var n = Leb.U32(_data, ref p);
+        var n = ReadCount(ref p);
         for (var i = 0; i < n; i++)
         {
-            var len = (int)Leb.U32(_data, ref p);
-            var name = Encoding.UTF8.GetString(_data, p, len); p += len;
+            var len = Leb.U32(_data, ref p);
+            Require(p, len);
+            var name = Encoding.UTF8.GetString(_data, p, (int)len); p += (int)len;
             var kind = _data[p++];
             var index = Leb.U32(_data, ref p);
             if (kind == 0) _exports.Add((name, index));   // function index (not a table slot)
@@ -490,7 +516,7 @@ public sealed class WasmBinaryImage : IBinaryImage
 
     private void ParseElements(int p)
     {
-        var n = Leb.U32(_data, ref p);
+        var n = ReadCount(ref p);
         for (var i = 0; i < n; i++)
         {
             var flags = Leb.U32(_data, ref p);
@@ -517,7 +543,7 @@ public sealed class WasmBinaryImage : IBinaryImage
                 }
             }
 
-            var count = Leb.U32(_data, ref p);
+            var count = ReadCount(ref p);
             if (!hasExprs)
             {
                 for (uint k = 0; k < count; k++)
@@ -534,127 +560,3 @@ public sealed class WasmBinaryImage : IBinaryImage
                     if (!isPassiveOrDeclarative && funcIdx is { } fi) _table[(uint)offset + k] = fi;
                 }
             }
-        }
-    }
-
-    private uint? ElemFuncExpr(ref int p)
-    {
-        uint? result = null;
-        while (p < _data.Length)
-        {
-            var op = _data[p++];
-            if (op == 0x0B) return result;                                              // end
-            switch (op)
-            {
-                case 0xD2: result = Leb.U32(_data, ref p); break;                       // ref.func
-                case 0xD0: _ = Leb.S64(_data, ref p); break;                            // ref.null
-                case 0x23: _ = Leb.U32(_data, ref p); break;                            // global.get
-                case 0x41 or 0x42: _ = Leb.S64(_data, ref p); break;                   // i32/i64.const
-                case 0x43: p += 4; break;                                               // f32.const
-                case 0x44: p += 8; break;                                               // f64.const
-                case 0xFD:
-                    var sub = Leb.U32(_data, ref p);
-                    if (sub == 0x0C) p += 16;
-                    break;
-            }
-        }
-        return result;
-    }
-
-    private void ParseCode(int p)
-    {
-        var n = Leb.U32(_data, ref p);
-        for (var i = 0; i < n; i++)
-        {
-            var size = (int)Leb.U32(_data, ref p);
-            _bodies.Add((p, size));
-            p += size;
-        }
-    }
-
-    private void ParseData(int p)
-    {
-        // Active segments are copied into one linear-memory image appended after the file bytes (Data = file ++ memory),
-        // exposed as a single section: structures that straddle segment boundaries read contiguously.
-        var segments = new List<(long Offset, int FileOffset, int Size)>();
-        var n = Leb.U32(_data, ref p);
-        for (var i = 0; i < n; i++)
-        {
-            var flags = Leb.U32(_data, ref p);
-            if (flags == 2) Leb.U32(_data, ref p);                                     // memory index
-            var offset = flags == 1 ? -1 : ConstExpr(ref p);                            // 1 = passive (no address)
-            var size = (int)Leb.U32(_data, ref p);
-            if (offset >= 0) segments.Add((offset, p, size));
-            p += size;
-        }
-        if (segments.Count == 0) return;
-        var lo = segments.Min(s => s.Offset) & ~7L;
-        var hi = segments.Max(s => s.Offset + s.Size);
-        _memory = new byte[hi - lo];
-        foreach (var s in segments) Buffer.BlockCopy(_data, s.FileOffset, _memory, (int)(s.Offset - lo), s.Size);
-        _memoryBase = lo;
-        DataSegments = segments.Count;
-    }
-
-    private byte[]? _memory;
-    private long _memoryBase;
-    public int DataSegments { get; private set; }
-
-    private void FinishLayout()
-    {
-        if (_memory is null) return;
-        var combined = new byte[_data.Length + _memory.Length];
-        Buffer.BlockCopy(_data, 0, combined, 0, _data.Length);
-        Buffer.BlockCopy(_memory, 0, combined, _data.Length, _memory.Length);
-        _combined = combined;
-        _sections.Add(new BinarySection("memory", (ulong)_memoryBase, (ulong)_memory.Length, _data.Length, _memory.Length, false, true, true));
-        _memory = null;
-    }
-
-    private byte[]? _combined;
-
-    /// <summary><c>i32.const N; end</c>, <c>i64.const</c>, or immutable <c>global.get</c>; other initializers yield 0.</summary>
-    private long ConstExpr(ref int p)
-    {
-        var op = _data[p++];
-        long v = op switch
-        {
-            0x41 or 0x42 => Leb.S64(_data, ref p),
-            0x23 when Leb.U32(_data, ref p) is var gi && (int)gi < _globals.Count && !_globals[(int)gi].Mutable => _globals[(int)gi].Init,
-            _ => 0,
-        };
-        while (_data[p++] != 0x0B) { }
-        return v;
-    }
-
-    private void SkipName(ref int p) { var len = (int)Leb.U32(_data, ref p); p += len; }
-    private void Limits(ref int p) { var f = _data[p++]; Leb.U32(_data, ref p); if ((f & 1) != 0) Leb.U32(_data, ref p); }
-
-    /// <summary>
-    /// Skips a code body's local declarations: a vec of (count, valtype) groups. Returns the number of declared
-    /// locals (parameters are not included) and the offset of the first instruction.
-    /// </summary>
-    public static bool TryReadLocals(ReadOnlySpan<byte> body, out List<byte> locals, out int instructionOffset)
-    {
-        locals = [];
-        instructionOffset = 0;
-        try
-        {
-            var p = 0;
-            var groups = Leb.U32(body, ref p);
-            for (var g = 0u; g < groups; g++)
-            {
-                var count = Leb.U32(body, ref p);
-                if (count > 1_000_000) return false;
-                var type = body[p++];
-                for (var i = 0u; i < count; i++) locals.Add(type);
-            }
-            instructionOffset = p;
-            return true;
-        }
-        catch (Exception)
-        {
-            return false;
-        }
-    }
-}

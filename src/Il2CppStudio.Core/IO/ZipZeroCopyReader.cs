@@ -12,7 +12,8 @@ public readonly record struct ZipZeroCopyEntry(
     ushort CompressionMethod,
     long CompressedSize,
     long UncompressedSize,
-    long LocalHeaderOffset);
+    long LocalHeaderOffset,
+    uint Crc32 = 0);
 
 /// <summary>
 /// Pure-C# span reader over a memory-mapped ZIP archive (.apk / .xapk / .ipa).
@@ -73,13 +74,16 @@ public sealed class ZipZeroCopyReader : IDisposable
             throw new InvalidDataException($"ZIP entry '{entry.FullName}' exceeds archive bounds.");
 
         var absOffset = _sliceOffset + relOff;
+        if (entry.UncompressedSize < 0 || entry.UncompressedSize > BoundedStream.MaxEntryBytes)
+            throw new InvalidDataException($"ZIP entry '{entry.FullName}' exceeds the size safety limit.");
         if (entry.CompressionMethod == 0)
+        {
+            VerifyCrc(entry, _shared.Span.Slice(absOffset, dataLen));
             return VirtualFileBuffer.FromMappedSlice(entry.FullName, _shared, absOffset, dataLen);
+        }
 
         if (entry.CompressionMethod == 8)
         {
-            if (entry.UncompressedSize > int.MaxValue)
-                throw new InvalidDataException($"ZIP entry '{entry.FullName}' exceeds 2 GiB.");
             var expected = (int)entry.UncompressedSize;
             var raw = _shared.Span.Slice(absOffset, dataLen);
             unsafe
@@ -98,15 +102,15 @@ public sealed class ZipZeroCopyReader : IDisposable
                             if (read == 0) break;
                             total += read;
                         }
-                        if (total == expected)
-                            return VirtualFileBuffer.FromArray(entry.FullName, dst);
-                        var trimmed = new byte[total];
-                        Buffer.BlockCopy(dst, 0, trimmed, 0, total);
-                        return VirtualFileBuffer.FromArray(entry.FullName, trimmed);
+                        // Truncated or over-long deflate data is corruption, not a shorter entry.
+                        if (total != expected || ds.ReadByte() != -1)
+                            throw new InvalidDataException($"ZIP entry '{entry.FullName}' decompressed length does not match its header.");
+                        VerifyCrc(entry, dst);
+                        return VirtualFileBuffer.FromArray(entry.FullName, dst);
                     }
-                    using var ms = new MemoryStream();
-                    ds.CopyTo(ms);
-                    return VirtualFileBuffer.FromArray(entry.FullName, ms.ToArray());
+                    var bytes = BoundedStream.ReadAllCapped(ds);
+                    VerifyCrc(entry, bytes);
+                    return VirtualFileBuffer.FromArray(entry.FullName, bytes);
                 }
             }
         }
@@ -178,6 +182,9 @@ public sealed class ZipZeroCopyReader : IDisposable
         if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > eocdOffset)
             throw new InvalidDataException("ZIP Central Directory is out of archive bounds.");
 
+        // Each central-directory record is at least 46 bytes; an absurd claimed count fails fast.
+        if (totalEntries < 0 || totalEntries > cdSize / 46 + 1 || totalEntries > 1_000_000)
+            throw new InvalidDataException("ZIP entry count is inconsistent with the central directory size.");
         var list = new List<ZipZeroCopyEntry>((int)Math.Min(totalEntries, 65536));
         var cursor = (int)cdOffset;
         var cdEnd = (int)(cdOffset + cdSize);
@@ -189,6 +196,7 @@ public sealed class ZipZeroCopyReader : IDisposable
 
             var flags = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(cursor + 8, 2));
             var method = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(cursor + 10, 2));
+            var crc = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(cursor + 16, 4));
             long compSize = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(cursor + 20, 4));
             long uncompSize = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(cursor + 24, 4));
             var nameLen = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(cursor + 28, 2));
@@ -209,7 +217,7 @@ public sealed class ZipZeroCopyReader : IDisposable
                 ReadZip64Extra(extraSpan, ref uncompSize, ref compSize, ref localOffset);
             }
 
-            list.Add(new ZipZeroCopyEntry(name, method, compSize, uncompSize, localOffset));
+            list.Add(new ZipZeroCopyEntry(name, method, compSize, uncompSize, localOffset, crc));
             cursor += totalRecLen;
         }
 
@@ -245,6 +253,33 @@ public sealed class ZipZeroCopyReader : IDisposable
             }
             p += size;
         }
+    }
+
+    private static void VerifyCrc(ZipZeroCopyEntry entry, ReadOnlySpan<byte> data)
+    {
+        if (Crc32(data) != entry.Crc32)
+            throw new InvalidDataException($"ZIP entry '{entry.FullName}' failed CRC-32 verification.");
+    }
+
+    private static readonly uint[] CrcTable = BuildCrcTable();
+
+    private static uint[] BuildCrcTable()
+    {
+        var table = new uint[256];
+        for (uint i = 0; i < 256; i++)
+        {
+            var c = i;
+            for (var k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+        return table;
+    }
+
+    internal static uint Crc32(ReadOnlySpan<byte> data)
+    {
+        var crc = 0xFFFFFFFFu;
+        foreach (var b in data) crc = CrcTable[(crc ^ b) & 0xFF] ^ (crc >> 8);
+        return crc ^ 0xFFFFFFFFu;
     }
 
     public void Dispose() => _shared.Dispose();

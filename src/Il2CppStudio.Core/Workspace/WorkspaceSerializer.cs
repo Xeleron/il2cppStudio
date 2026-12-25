@@ -131,13 +131,14 @@ public static class WorkspaceSerializer
     {
         var asmDir = Path.Combine(outDir, Sanitize(dat.AssemblyName));
         Directory.CreateDirectory(asmDir);
+        var usedResourceNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var entry in dat.Entries)
         {
             try
             {
                 var data = dat.GetData(entry);
-                var fileName = Sanitize(entry.Name);
+                var fileName = SafePath.UniqueSegment(entry.Name, usedResourceNames);
                 var target = Path.Combine(asmDir, fileName);
                 File.WriteAllBytes(target, data);
                 files.Add(target);
@@ -218,7 +219,7 @@ public static class WorkspaceSerializer
             {
                 var bytes = md.GetSectionBytes(s.Name);
                 if (bytes.IsEmpty) continue;
-                var p = Path.Combine(secDir, s.Name + ".bin");
+                var p = SafePath.ContainedPath(secDir, s.Name + ".bin");
                 using var fs = File.Create(p);
                 fs.Write(bytes.Span);
                 files.Add(p);
@@ -229,20 +230,13 @@ public static class WorkspaceSerializer
 
     public static void WriteJson<T>(string path, T value, JsonTypeInfo<T> typeInfo, List<string>? files = null)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var directory = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
         using var fs = File.Create(path);
         JsonSerializer.Serialize(fs, value, typeInfo);
         files?.Add(path);
     }
 
     /// <summary>Makes a resource / type name safe as a single path segment on every OS.</summary>
-    public static string Sanitize(string name)
-    {
-        if (string.IsNullOrWhiteSpace(name)) return "_";
-        var invalid = Path.GetInvalidFileNameChars();
-        var sb = new StringBuilder(name.Length);
-        foreach (var c in name) sb.Append(invalid.Contains(c) || c is '<' or '>' or '|' or '`' ? '_' : c);
-        var s = sb.ToString().Trim('.', ' ');
-        return s.Length == 0 ? "_" : s.Length > 150 ? s[..150] : s;
-    }
+    public static string Sanitize(string name) => SafePath.SanitizeSegment(name);
 }

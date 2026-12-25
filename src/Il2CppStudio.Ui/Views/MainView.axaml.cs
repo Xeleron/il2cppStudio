@@ -14,6 +14,7 @@ using Avalonia.VisualTree;
 using AvaloniaEdit;
 using AvaloniaEdit.TextMate;
 using Il2CppStudio.Core.Diagnostics;
+using Il2CppStudio.Core.Workspace;
 using Il2CppStudio.Gui.Highlighting;
 using Il2CppStudio.Gui.ViewModels;
 using TextMateSharp.Grammars;
@@ -458,13 +459,15 @@ public sealed partial class MainView : UserControl, IUiServices
 
         var rawName = string.IsNullOrWhiteSpace(file.Name) ? "picked.bin" : Path.GetFileName(file.Name);
         var cleanName = string.Concat(rawName.Select(ch => Path.GetInvalidFileNameChars().Contains(ch) ? '_' : ch));
-        var dir = Path.Combine(Path.GetTempPath(), "Il2CppStudio", "picked", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
+        var dir = PickedTempFile.CreatePickedDirectory();
         _stagedDirs.Add(dir);
         var dest = Path.Combine(dir, cleanName);
         await using var src = await file.OpenReadAsync();
-        await using var dst = File.Create(dest);
-        await src.CopyToAsync(dst);
+        await using (var dst = new FileStream(dest, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            await src.CopyToAsync(dst);
+        }
+        SecureCache.RestrictFile(dest);
         return dest;
     }
 

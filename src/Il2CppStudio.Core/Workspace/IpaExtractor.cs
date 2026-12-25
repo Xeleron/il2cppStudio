@@ -47,9 +47,9 @@ public static class IpaExtractor
             return null;
         }
 
-        var cache = Path.Combine(Path.GetTempPath(), "Il2CppStudio", "ipa",
-            $"{Path.GetFileName(ipaPath)}-{info.Length:X}-{info.LastWriteTimeUtc.Ticks:X}");
-        if (File.Exists(Path.Combine(cache, ".complete")) && HasMetadata(cache))
+        var cacheKey = SecureCache.ContentKey([ipaPath], "ipa-v2");
+        var (cache, verifiedHit) = SecureCache.Prepare("ipa", cacheKey);
+        if (verifiedHit && HasMetadata(cache))
             return cache;
 
         Directory.CreateDirectory(cache);
@@ -71,7 +71,7 @@ public static class IpaExtractor
                 var target = Path.GetFullPath(Path.Combine(cache, norm.Replace('/', Path.DirectorySeparatorChar)));
                 if (!target.StartsWith(fullCachePrefix, StringComparison.OrdinalIgnoreCase)) continue;
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                entry.ExtractToFile(target, overwrite: true);
+                BoundedStream.ExtractEntryCapped(entry, target);
                 count++;
             }
         }
@@ -83,7 +83,7 @@ public static class IpaExtractor
         }
 
         if (count > 0 && HasMetadata(cache))
-            File.WriteAllText(Path.Combine(cache, ".complete"), ipaPath);
+            cache = SecureCache.Publish(cache, cacheKey);
         sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExtractionCompleted,
             $"IPA: extracted {count} IL2CPP files from '{Path.GetFileName(ipaPath)}' to '{cache}'.",
             new() { File = ipaPath });
@@ -181,7 +181,7 @@ public static class IpaExtractor
                 if (entry is null || entry.Length <= 0 || entry.Length > 4 * 1024 * 1024) return null;
                 using var s = entry.Open();
                 using var ms = new MemoryStream((int)entry.Length);
-                s.CopyTo(ms);
+                BoundedStream.CopyToCapped(s, ms);
                 return ms.ToArray();
             },
             candNorm =>

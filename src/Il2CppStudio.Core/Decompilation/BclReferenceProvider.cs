@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Il2CppStudio.Core.Diagnostics;
+using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Core.Decompilation;
 
@@ -221,7 +222,8 @@ public sealed class BclReferenceProvider
 
     public string? Find(string assemblyName) => _found.GetOrAdd(assemblyName, name =>
     {
-        var file = name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? name : name + ".dll";
+        // Metadata-derived names must not traverse out of the search directories.
+        var file = SafePath.SanitizeSegment(name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? name : name + ".dll");
         foreach (var d in SearchDirectories)
         {
             var p = Path.Combine(d, file);

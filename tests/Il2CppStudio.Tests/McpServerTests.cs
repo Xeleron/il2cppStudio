@@ -90,7 +90,8 @@ public sealed class McpServerTests
             Assert.Skip("Test build not available for end-to-end MCP tool test.");
 
         var exportDir = Path.Combine(Path.GetTempPath(), $"il2cpp_mcp_test_{Guid.NewGuid():N}");
-        using var server = new McpServer();
+        // MCP file access is confined to allowed roots; configure them explicitly for the fixture.
+        using var server = new McpServer(allowedRoots: [gamePath!, Path.GetTempPath()]);
         try
         {
             string CallTool(int id, string name, JsonObject args)

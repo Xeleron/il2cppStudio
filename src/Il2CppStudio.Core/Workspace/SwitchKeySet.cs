@@ -7,7 +7,7 @@ namespace Il2CppStudio.Core.Workspace;
 /// Bring-your-own-keys (BYOK) parser and HAC key derivation helper for user-supplied Nintendo Switch
 /// <c>prod.keys</c> / <c>dev.keys</c> and <c>title.keys</c> files. Contains ZERO embedded proprietary keys.
 /// </summary>
-public sealed class SwitchKeySet
+public sealed class SwitchKeySet : IDisposable
 {
     private readonly Dictionary<int, byte[]> _masterKeys = new();
     private readonly Dictionary<(int Slot, int Gen), byte[]> _keyAreaKeys = new();
@@ -23,12 +23,36 @@ public sealed class SwitchKeySet
     private readonly byte[]?[] _keyAreaSources = new byte[3][];
 
     public bool HasHeaderKey => _headerKey is { Length: 32 };
-    public ReadOnlySpan<byte> HeaderKey => _headerKey;
+    /// <summary>A copy of the header key; callers cannot mutate the stored key material.</summary>
+    public ReadOnlySpan<byte> HeaderKey => _headerKey is null ? default : _headerKey.ToArray();
+
+    /// <summary>Key lines rejected during parsing (count only; values are never reported).</summary>
+    public int RejectedLineCount { get; private set; }
+
+    /// <summary>Zeroizes all stored key material.</summary>
+    public void Dispose()
+    {
+        foreach (var key in _masterKeys.Values) CryptographicOperations.ZeroMemory(key);
+        foreach (var key in _keyAreaKeys.Values) CryptographicOperations.ZeroMemory(key);
+        foreach (var key in _titleKeks.Values) CryptographicOperations.ZeroMemory(key);
+        foreach (var key in _titleKeys.Values) CryptographicOperations.ZeroMemory(key);
+        foreach (var key in _keyAreaSources) if (key is not null) CryptographicOperations.ZeroMemory(key);
+        if (_headerKey is not null) CryptographicOperations.ZeroMemory(_headerKey);
+        if (_headerKekSource is not null) CryptographicOperations.ZeroMemory(_headerKekSource);
+        if (_headerKeySource is not null) CryptographicOperations.ZeroMemory(_headerKeySource);
+        if (_aesKekGenSource is not null) CryptographicOperations.ZeroMemory(_aesKekGenSource);
+        if (_aesKeyGenSource is not null) CryptographicOperations.ZeroMemory(_aesKeyGenSource);
+        if (_titleKekSource is not null) CryptographicOperations.ZeroMemory(_titleKekSource);
+        _masterKeys.Clear(); _keyAreaKeys.Clear(); _titleKeks.Clear(); _titleKeys.Clear();
+        _headerKey = null;
+    }
 
     public static string? ResolveDefaultPath(string? explicitPath)
     {
-        if (!string.IsNullOrWhiteSpace(explicitPath) && File.Exists(explicitPath))
-            return Path.GetFullPath(explicitPath);
+        // An explicit path that does not exist is an error, never a silent fallback to
+        // different key material (env/home). Callers surface the not-found case.
+        if (!string.IsNullOrWhiteSpace(explicitPath))
+            return File.Exists(explicitPath) ? Path.GetFullPath(explicitPath) : null;
 
         var envPath = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_SWITCH_KEYS");
         if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
@@ -114,16 +138,22 @@ public sealed class SwitchKeySet
 
     public bool TryGetKeyAreaKey(int slot, int keyGen, out byte[] key)
     {
-        if (_keyAreaKeys.TryGetValue((slot, keyGen), out key!))
+        if (_keyAreaKeys.TryGetValue((slot, keyGen), out var stored))
+        {
+            key = stored.ToArray();
             return true;
+        }
         key = [];
         return false;
     }
 
     public bool TryGetTitleKey(ReadOnlySpan<byte> rightsId, out byte[] key)
     {
-        if (_titleKeys.TryGetValue(Convert.ToHexStringLower(rightsId), out key!))
+        if (_titleKeys.TryGetValue(Convert.ToHexStringLower(rightsId), out var stored))
+        {
+            key = stored.ToArray();
             return true;
+        }
         key = [];
         return false;
     }
@@ -141,12 +171,15 @@ public sealed class SwitchKeySet
                 line = line[..commentIdx].Trim();
 
             var eq = line.IndexOf('=');
-            if (eq <= 0) continue;
+            if (eq <= 0) { RejectedLineCount++; continue; }
 
             var name = line[..eq].Trim().ToLowerInvariant();
             var hex = line[(eq + 1)..].Trim().Replace(" ", string.Empty).Replace("-", string.Empty);
             if (!TryDecodeHex(hex, out var value))
+            {
+                RejectedLineCount++;
                 continue;
+            }
 
             if (isTitleKeysFile || (name.Length == 32 && IsHexString(name)))
             {

@@ -48,7 +48,7 @@ public static class ProjectReferences
                 tasks.Add(GetOrCreateBclLazy(pristine, fullRefDir, materialized, ws.Model, sharedBcl));
                 continue;
             }
-            var target = Path.GetFullPath(Path.Combine(fullRefDir, dep.ImageName));
+            var target = SafePath.ContainedPath(fullRefDir, dep.ImageName);
             tasks.Add(materialized.GetOrAdd(target, _ => new Lazy<string?>(
                 () => WriteStubReference(ws, dep, fullRefDir, target),
                 LazyThreadSafetyMode.ExecutionAndPublication)));
@@ -97,7 +97,7 @@ public static class ProjectReferences
                         SkipPublicizingFor(ws.Model, Path.GetFileNameWithoutExtension(pristine), bcl)));
                 continue;
             }
-            var target = Path.GetFullPath(Path.Combine(fullRefDir, dep.ImageName));
+            var target = SafePath.ContainedPath(fullRefDir, dep.ImageName);
             if (materialized is not null)
             {
                 var lazy = materialized.GetOrAdd(target, _ => new Lazy<string?>(

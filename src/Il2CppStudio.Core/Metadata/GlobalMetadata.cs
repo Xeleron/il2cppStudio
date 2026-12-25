@@ -425,6 +425,7 @@ public sealed class GlobalMetadata : IDisposable
     }
 
     public ReadOnlySpan<byte> RawFile => _file.Span;
+    public ReadOnlyMemory<byte> RawFileMemory => _file.Memory;
 
     // ------------------------------------------------------------------ parsing helpers
 

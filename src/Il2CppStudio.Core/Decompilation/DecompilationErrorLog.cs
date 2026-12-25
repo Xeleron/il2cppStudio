@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Text;
 
+using Il2CppStudio.Core.Workspace;
+
 namespace Il2CppStudio.Core.Decompilation;
 
 /// <summary>
@@ -27,16 +29,20 @@ public sealed class DecompilationErrorLog
     public IReadOnlyList<Entry> EntriesFor(string assembly) => _byAssembly.TryGetValue(assembly, out var q) ? [.. q] : [];
 
     public static string FileNameFor(string assembly) =>
-        (assembly.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? assembly[..^4] : assembly) + "_Error_Logs.txt";
+        SafePath.SanitizeSegment(
+            (assembly.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? assembly[..^4] : assembly)
+            + "_Error_Logs.txt");
 
     /// <summary>Writes one file per assembly that has entries; returns the written paths.</summary>
     public IReadOnlyList<string> WriteAll(string directory)
     {
         Directory.CreateDirectory(directory);
         var written = new List<string>();
-        foreach (var (asm, queue) in _byAssembly)
+        var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (asm, queue) in _byAssembly.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
-            var path = Path.Combine(directory, FileNameFor(asm));
+            var path = Path.Combine(Path.GetFullPath(directory),
+                SafePath.UniqueSegment(FileNameFor(asm), usedNames));
             File.WriteAllText(path, Format(asm, [.. queue]));
             written.Add(path);
         }

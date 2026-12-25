@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using Il2CppStudio.Core.IO;
 
 namespace Il2CppStudio.Core.Binary;
 
@@ -10,7 +11,14 @@ internal static class Leb
         uint result = 0;
         var shift = 0;
         byte b;
-        do { b = d[p++]; result |= (uint)(b & 0x7F) << shift; shift += 7; } while ((b & 0x80) != 0 && shift < 35);
+        do
+        {
+            if ((uint)p >= (uint)d.Length) throw new InvalidDataException("Truncated LEB128 value.");
+            b = d[p++];
+            if (shift == 28 && (b & 0x7F) > 0x0F) throw new InvalidDataException("LEB128 value overflows 32 bits.");
+            result |= (uint)(b & 0x7F) << shift; shift += 7;
+        } while ((b & 0x80) != 0 && shift < 35);
+        if ((b & 0x80) != 0) throw new InvalidDataException("LEB128 value is too long.");
         return result;
     }
 
@@ -19,7 +27,13 @@ internal static class Leb
         long result = 0;
         var shift = 0;
         byte b;
-        do { b = d[p++]; result |= (long)(b & 0x7F) << shift; shift += 7; } while ((b & 0x80) != 0 && shift < 70);
+        do
+        {
+            if ((uint)p >= (uint)d.Length) throw new InvalidDataException("Truncated LEB128 value.");
+            b = d[p++];
+            result |= (long)(b & 0x7F) << shift; shift += 7;
+        } while ((b & 0x80) != 0 && shift < 70);
+        if ((b & 0x80) != 0) throw new InvalidDataException("LEB128 value is too long.");
         if (shift < 64 && (b & 0x40) != 0) result |= -1L << shift;
         return result;
     }
@@ -29,7 +43,14 @@ internal static class Leb
         uint result = 0;
         var shift = 0;
         byte b;
-        do { b = d[p++]; result |= (uint)(b & 0x7F) << shift; shift += 7; } while ((b & 0x80) != 0 && shift < 35);
+        do
+        {
+            if ((uint)p >= (uint)d.Length) throw new InvalidDataException("Truncated LEB128 value.");
+            b = d[p++];
+            if (shift == 28 && (b & 0x7F) > 0x0F) throw new InvalidDataException("LEB128 value overflows 32 bits.");
+            result |= (uint)(b & 0x7F) << shift; shift += 7;
+        } while ((b & 0x80) != 0 && shift < 35);
+        if ((b & 0x80) != 0) throw new InvalidDataException("LEB128 value is too long.");
         return result;
     }
 
@@ -38,7 +59,13 @@ internal static class Leb
         long result = 0;
         var shift = 0;
         byte b;
-        do { b = d[p++]; result |= (long)(b & 0x7F) << shift; shift += 7; } while ((b & 0x80) != 0 && shift < 70);
+        do
+        {
+            if ((uint)p >= (uint)d.Length) throw new InvalidDataException("Truncated LEB128 value.");
+            b = d[p++];
+            result |= (long)(b & 0x7F) << shift; shift += 7;
+        } while ((b & 0x80) != 0 && shift < 70);
+        if ((b & 0x80) != 0) throw new InvalidDataException("LEB128 value is too long.");
         if (shift < 64 && (b & 0x40) != 0) result |= -1L << shift;
         return result;
     }
@@ -75,8 +102,6 @@ public static class WasmFiles
         using var input = new MemoryStream(raw);
         using Stream dec = raw.Length > 2 && raw[0] == 0x1F && raw[1] == 0x8B
             ? new GZipStream(input, CompressionMode.Decompress) : new BrotliStream(input, CompressionMode.Decompress);
-        using var output = new MemoryStream();
-        dec.CopyTo(output);
-        return output.ToArray();
+        return BoundedStream.ReadAllCapped(dec);
     }
 }

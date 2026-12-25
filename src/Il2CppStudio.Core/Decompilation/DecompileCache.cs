@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
+using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Core.Decompilation;
 
@@ -15,6 +16,7 @@ internal static class DecompileCache
 {
     private const uint Magic = 0x43444C49; // "ILDC"
     private const int FormatVersion = 2;
+    private const long MaxDecompressedBytes = 1L << 30; // 1 GiB decompression cap
 
     public static bool IsDisabled => Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE") == "1";
 
@@ -25,7 +27,7 @@ internal static class DecompileCache
             var overrideDir = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_CACHE_DIR");
             return !string.IsNullOrWhiteSpace(overrideDir)
                 ? overrideDir
-                : Path.Combine(Path.GetTempPath(), "Il2CppStudio", "decompile-cache");
+                : Path.Combine(SecureCache.Root, "decompile-cache");
         }
     }
 
@@ -78,8 +80,8 @@ internal static class DecompileCache
         entries = [];
         if (IsDisabled || string.IsNullOrEmpty(cacheKey)) return false;
 
-        var path = Path.Combine(cacheDir ?? CacheDirectory, cacheKey + ".dcache");
-        if (!File.Exists(path)) return false;
+        var path = Path.Combine(cacheDir ?? CacheDirectory, SafePath.SanitizeSegment(cacheKey) + ".dcache");
+        if (!File.Exists(path) || SecureCache.IsSymlink(path)) return false;
 
         try
         {
@@ -90,7 +92,8 @@ internal static class DecompileCache
             if (hdrBr.ReadString() != cacheKey) return false;
 
             using var brotli = new BrotliStream(fs, CompressionMode.Decompress, leaveOpen: false);
-            using var buffered = new BufferedStream(brotli, 65536);
+            using var capped = new CappedReadStream(brotli, MaxDecompressedBytes);
+            using var buffered = new BufferedStream(capped, 65536);
             using var br = new BinaryReader(buffered, Encoding.UTF8);
             var count = br.ReadInt32();
             if (count < 0 || count > 2_000_000) return false;
@@ -121,7 +124,7 @@ internal static class DecompileCache
         var tmp = Path.Combine(dir, $"{cacheKey}.{Guid.NewGuid():N}.tmp");
         try
         {
-            Directory.CreateDirectory(dir);
+            SecureCache.CreatePrivateDirectory(dir);
             using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 using (var hdrBw = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: true))
@@ -142,11 +145,39 @@ internal static class DecompileCache
                     bw.Write(e.IlText);
                 }
             }
+            SecureCache.RestrictFile(tmp);
             File.Move(tmp, path, overwrite: true);
         }
         catch
         {
             try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* best-effort temp cleanup */ }
+        }
+    }
+
+    /// <summary>Read stream that fails fast once a decompression budget is exceeded (zip-bomb guard).</summary>
+    private sealed class CappedReadStream(Stream inner, long limit) : Stream
+    {
+        private long _read;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => _read; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var n = inner.Read(buffer, offset, count);
+            _read += n;
+            if (_read > limit) throw new InvalidDataException("Decompressed cache exceeds size limit.");
+            return n;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
         }
     }
 }

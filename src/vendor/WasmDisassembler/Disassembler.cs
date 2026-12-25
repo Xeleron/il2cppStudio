@@ -145,6 +145,8 @@ public static class Disassembler
             case WasmMnemonic.SelectT:
             {
                 var count = s.ReadLEB128Unsigned();
+                if (count > (ulong)Math.Max(0, s.Length - s.Position))
+                    throw new InvalidDataException("Select type count exceeds remaining input.");
                 var types = reader.ReadBytes((int)count);
                 ret.Operands = [types];
                 break;
@@ -152,6 +154,8 @@ public static class Disassembler
             case WasmMnemonic.BrTable:
             {
                 var count = s.ReadLEB128Unsigned();
+                if (count > (ulong)Math.Max(0, s.Length - s.Position))
+                    throw new InvalidDataException("Branch table count exceeds remaining input.");
                 var labels = new ulong[count];
                 for (var i = 0UL; i < count; i++)
                     labels[i] = s.ReadLEB128Unsigned();

@@ -507,7 +507,7 @@ public sealed partial class AsmJsBinaryImage : IBinaryImage
             using var ms = new MemoryStream(raw);
             using var gz = new GZipStream(ms, CompressionMode.Decompress);
             using var outMs = new MemoryStream();
-            gz.CopyTo(outMs);
+            IO.BoundedStream.CopyToCapped(gz, outMs);
             return outMs.ToArray();
         }
         if (path.EndsWith(".asm.code.unityweb", StringComparison.OrdinalIgnoreCase))
@@ -525,7 +525,7 @@ public sealed partial class AsmJsBinaryImage : IBinaryImage
                 using var ms = new MemoryStream(raw);
                 using var br = new BrotliStream(ms, CompressionMode.Decompress);
                 using var outMs = new MemoryStream();
-                br.CopyTo(outMs);
+                IO.BoundedStream.CopyToCapped(br, outMs);
                 return outMs.ToArray();
             }
             catch (Exception ex) when (isUnityWeb && ex is InvalidDataException or InvalidOperationException)

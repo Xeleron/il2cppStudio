@@ -428,8 +428,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             {
                 keysetPath = await Ui.PickKeysetFileAsync("Select Nintendo Switch keyset (prod.keys / dev.keys)");
                 if (keysetPath is null) return;
-                settings.SwitchKeysetPath = keysetPath;
-                settings.Save();
+                // Never persist a materialized temp copy of key material; it is deleted after load.
+                if (!PickedTempFile.IsPickedCopy(keysetPath))
+                {
+                    settings.SwitchKeysetPath = keysetPath;
+                    settings.Save();
+                }
             }
         }
         else if (Ps4PkgExtractor.IsPkgPath(path) && Ps4PkgExtractor.NeedsUserKey(path))
@@ -437,7 +441,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             ps4Passcode = await Ui.PromptTextAsync(
                 "PS4 Package Key Required",
                 "This PS4 .pkg is encrypted with a non-default key. Enter a 64-character hex EKPFS key or 32-character passcode:",
-                "64-hex EKPFS or 32-char passcode");
+                "64-hex EKPFS or 32-char passcode", maskInput: true);
             if (string.IsNullOrWhiteSpace(ps4Passcode)) return;
         }
 
@@ -465,9 +469,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 break;
         }
 
-        await LoadFolderAsync(path, keysetPath, ps4Passcode,
-            explicitBinaryPath: explicitBinaryPath,
-            explicitMetadataPath: explicitMetadataPath);
+        try
+        {
+            await LoadFolderAsync(path, keysetPath, ps4Passcode,
+                explicitBinaryPath: explicitBinaryPath,
+                explicitMetadataPath: explicitMetadataPath);
+        }
+        finally
+        {
+            // Key-material temp copies live only for the load that needed them.
+            PickedTempFile.TryDeletePickedCopy(keysetPath);
+        }
     }
 
     public Task LoadFolderAsync(string folder) => LoadFolderAsync(folder, null, null);
@@ -567,15 +579,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         var input = await Ui.PromptTextAsync(
             "Set Metadata XOR Key",
             "Optional hex XOR key (e.g. 5A or DEADBEEF) for custom encrypted global-metadata.dat. Leave blank to auto-detect:",
-            MetadataXorKey ?? "5A or DEADBEEF (optional)");
+            "5A or DEADBEEF (optional)", maskInput: true);
         if (input is null) return;
         var trimmed = input.Trim();
         if (trimmed.Length == 0)
         {
             MetadataXorKey = null;
-            var s = UserSettings.Load();
-            s.MetadataXorKey = null;
-            s.Save();
             Status = "Cleared custom metadata XOR key (auto-detection active).";
             return;
         }
@@ -585,10 +594,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
         MetadataXorKey = trimmed;
-        var settings = UserSettings.Load();
-        settings.MetadataXorKey = trimmed;
-        settings.Save();
-        Status = $"Saved metadata XOR key ({trimmed}).";
+        // Session-only: never echoed, never persisted to plaintext settings.
+        Status = "Metadata XOR key set for this session.";
     }
 
     private async Task RunDirectoryExportAsync(string title, string zipBaseName, Func<string, Task<string?>> exportToDir)

@@ -94,12 +94,11 @@ public static class SwitchNspExtractor
             return null;
         }
 
-        var keySuffix = resolvedKeyPath is null
-            ? string.Empty
-            : "-" + ComputeKeyCacheTag(resolvedKeyPath);
-        var cache = Path.Combine(Path.GetTempPath(), "Il2CppStudio", "nsp",
-            $"{Path.GetFileName(nspPath)}-{info.Length:X}-{info.LastWriteTimeUtc.Ticks:X}{keySuffix}");
-        if (File.Exists(Path.Combine(cache, ".complete")) && HasMetadata(cache))
+        // Key material contributes only as a full-content hash fingerprint, never stored.
+        var cacheInputs = resolvedKeyPath is null ? new[] { nspPath } : new[] { nspPath, resolvedKeyPath };
+        var cacheKey = SecureCache.ContentKey(cacheInputs, "nsp-v2");
+        var (cache, verifiedHit) = SecureCache.Prepare("nsp", cacheKey);
+        if (verifiedHit && HasMetadata(cache))
             return cache;
 
         try
@@ -120,7 +119,7 @@ public static class SwitchNspExtractor
 
             if (count == 0 && sawNca && resolvedKeyPath is not null)
             {
-                var keySet = SwitchKeySet.LoadFromFile(resolvedKeyPath);
+                using var keySet = SwitchKeySet.LoadFromFile(resolvedKeyPath);
                 var topEntries = ReadPartitionEntries(fs, 0, fs.Length);
                 foreach (var tik in topEntries.Where(e => e.Name.EndsWith(".tik", StringComparison.OrdinalIgnoreCase) && e.Size is > 0 and <= 65536))
                 {
@@ -144,7 +143,7 @@ public static class SwitchNspExtractor
 
             if (count > 0 && HasMetadata(cache))
             {
-                File.WriteAllText(Path.Combine(cache, ".complete"), nspPath);
+                cache = SecureCache.Publish(cache, cacheKey);
                 sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExtractionCompleted,
                     $"NSP: extracted {count} IL2CPP files from '{Path.GetFileName(nspPath)}' to '{cache}'.",
                     new() { File = nspPath });
@@ -174,13 +173,6 @@ public static class SwitchNspExtractor
                 $"Failed to extract Switch package '{Path.GetFileName(nspPath)}': {ex.Message}", new() { File = nspPath }, ex);
             return null;
         }
-    }
-
-    private static string ComputeKeyCacheTag(string keyPath)
-    {
-        var fi = new FileInfo(keyPath);
-        var payload = Encoding.UTF8.GetBytes($"{keyPath}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}");
-        return Convert.ToHexString(SHA256.HashData(payload)).AsSpan(0, 8).ToString();
     }
 
     private static List<PartitionEntry> ReadPartitionEntries(Stream stream, long baseOffset, long containerSize)

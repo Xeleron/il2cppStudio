@@ -43,6 +43,11 @@ public static class MetadataDecryptor
             return false;
         }
 
+        if (hex.Length > 4096)
+        {
+            error = "Metadata XOR key is too long.";
+            return false;
+        }
         Span<char> clean = stackalloc char[hex.Length];
         var len = 0;
         var span = hex.AsSpan().Trim();
@@ -55,7 +60,7 @@ public static class MetadataDecryptor
         }
         if (len < 2 || (len & 1) != 0)
         {
-            error = $"Metadata XOR key '{hex}' must contain an even number of hex digits (at least 2).";
+            error = "Metadata XOR key must contain an even number of hex digits (at least 2).";
             return false;
         }
         try
@@ -65,7 +70,7 @@ public static class MetadataDecryptor
         }
         catch (FormatException)
         {
-            error = $"Metadata XOR key '{hex}' contains non-hex characters.";
+            error = "Metadata XOR key contains non-hex characters.";
             return false;
         }
     }
@@ -93,8 +98,8 @@ public static class MetadataDecryptor
                 || ValidateCandidateHeader(decrypted, decrypted.Length, allowCustomMagic: true, out ver))
             {
                 var customMagic = decSanity != MetadataHeader.ExpectedSanity;
-                var keyHex = Convert.ToHexString(explicitXorKey);
-                var desc = $"Applied explicit {explicitXorKey.Length}-byte metadata XOR key (0x{keyHex}), resolved v{ver}.";
+                // Keys are secrets: diagnostics (persisted/shared in bug reports) get length only.
+                var desc = $"Applied explicit {explicitXorKey.Length}-byte metadata XOR key, resolved v{ver}.";
                 sink.Info(DiagnosticCategory.Metadata, DiagnosticCodes.MetadataDecrypted, desc, loc);
                 if (customMagic)
                 {
@@ -105,7 +110,7 @@ public static class MetadataDecryptor
             }
 
             sink.Error(DiagnosticCategory.Metadata, DiagnosticCodes.MetadataPossiblyEncrypted,
-                $"Supplied metadata XOR key ({Convert.ToHexString(explicitXorKey)}) did not decrypt a valid IL2CPP metadata header.", loc);
+                $"Supplied {explicitXorKey.Length}-byte metadata XOR key did not decrypt a valid IL2CPP metadata header.", loc);
             throw new MetadataLoadException("Supplied metadata XOR key did not produce a valid IL2CPP metadata header.");
         }
 
@@ -115,8 +120,7 @@ public static class MetadataDecryptor
         if (TryDetectRepeatingXorKey(raw, out var detectedKey, out var detectedVersion))
         {
             var decrypted = XorCopy(raw, detectedKey);
-            var keyHex = Convert.ToHexString(detectedKey);
-            var desc = $"Auto-recovered {detectedKey.Length}-byte XOR-encrypted global-metadata.dat (key=0x{keyHex}, v{detectedVersion}).";
+            var desc = $"Auto-recovered {detectedKey.Length}-byte XOR-encrypted global-metadata.dat (v{detectedVersion}).";
             sink.Info(DiagnosticCategory.Metadata, DiagnosticCodes.MetadataDecrypted, desc, loc);
             return new MetadataRecoveryResult(decrypted, false, detectedKey, origSanity, detectedVersion.Major, desc);
         }

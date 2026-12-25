@@ -14,6 +14,14 @@ namespace Il2CppStudio.Cli.Mcp;
 /// <summary>
 /// Built-in stdio Model Context Protocol (MCP) server speaking newline-delimited JSON-RPC 2.0 over
 /// stdin/stdout, with all diagnostic logging directed exclusively to stderr.
+///
+/// File access is confined to explicit allowed roots: every path a tool reads
+/// (<c>load_workspace</c>) or writes (<c>export_assembly</c>, <c>export_scripts</c>) must resolve
+/// — with symlinks in its existing prefix resolved — under one of them. Roots come from the
+/// constructor, else the <c>IL2CPPSTUDIO_MCP_ALLOWED_ROOTS</c> environment variable
+/// (path-separator separated), else the process working directory only. This is the safe
+/// default for an MCP server: a prompt-injected tool call cannot read or overwrite
+/// arbitrary paths with the user's privileges; widen it deliberately per deployment.
 /// </summary>
 public sealed class McpServer : IDisposable
 {
@@ -31,11 +39,14 @@ public sealed class McpServer : IDisposable
     private readonly int _maxResponseChars;
     private readonly TimeSpan _toolTimeout;
     private readonly SemaphoreSlim _toolGate = new(1, 1);
+    private readonly IReadOnlyList<string> _allowedRoots;
     private Il2CppWorkspace? _workspace;
     private string? _workspacePath;
 
-    public McpServer(int? maxResponseChars = null, TimeSpan? toolTimeout = null)
+    public McpServer(int? maxResponseChars = null, TimeSpan? toolTimeout = null,
+        IEnumerable<string>? allowedRoots = null)
     {
+        _allowedRoots = ResolveAllowedRoots(allowedRoots);
         _maxResponseChars = maxResponseChars
             ?? EnvInt("IL2CPPSTUDIO_MCP_MAX_RESPONSE_CHARS", DefaultMaxResponseChars);
         _toolTimeout = toolTimeout
@@ -91,7 +102,9 @@ public sealed class McpServer : IDisposable
 
         var hasId = req.TryGetPropertyValue("id", out var idNode);
         var idClone = idNode?.DeepClone();
-        var method = req["method"]?.GetValue<string>();
+        // A non-string method (e.g. {"method":123}) is an invalid request, not a crash.
+        var method = req["method"] is JsonValue methodValue
+            && methodValue.TryGetValue<string>(out var methodText) ? methodText : null;
         if (string.IsNullOrEmpty(method))
             return hasId ? SerializeError(idClone, -32600, "Invalid Request: missing 'method'.") : null;
 
@@ -123,7 +136,8 @@ public sealed class McpServer : IDisposable
 
     private static JsonObject HandleInitialize(JsonObject? @params)
     {
-        var requested = @params?["protocolVersion"]?.GetValue<string>();
+        var requested = @params?["protocolVersion"] is JsonValue pv
+            && pv.TryGetValue<string>(out var pvText) ? pvText : null;
         var protocol = string.IsNullOrWhiteSpace(requested) ? DefaultProtocolVersion : requested;
         var ver = typeof(McpServer).Assembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
@@ -338,7 +352,7 @@ public sealed class McpServer : IDisposable
 
     private string ToolLoadWorkspace(JsonObject args)
     {
-        var path = RequireString(args, "path");
+        var path = RequireAllowedPath(RequireString(args, "path"));
         var substituteBcl = OptionalBool(args, "substitute_bcl", defaultValue: true);
         var noBackup = OptionalBool(args, "no_backup", defaultValue: false);
         var metadataXorKey = OptionalString(args, "metadata_xor_key");
@@ -593,9 +607,9 @@ public sealed class McpServer : IDisposable
 
     private string ToolExportAssembly(JsonObject args)
     {
+        var outDir = RequireAllowedPath(RequireString(args, "output_dir"));
         var ws = RequireWorkspace();
         var asmQuery = RequireString(args, "assembly");
-        var outDir = RequireString(args, "output_dir");
         var includeIl = OptionalBool(args, "include_il", defaultValue: false);
 
         var target = ws.Model.Assemblies.FirstOrDefault(a =>
@@ -734,8 +748,8 @@ public sealed class McpServer : IDisposable
 
     private string ToolExportScripts(JsonObject args)
     {
+        var outDir = RequireAllowedPath(RequireString(args, "output_dir"));
         var ws = RequireWorkspace();
-        var outDir = RequireString(args, "output_dir");
         var exportIda = OptionalBool(args, "ida", defaultValue: true);
         var exportGhidra = OptionalBool(args, "ghidra", defaultValue: true);
         var exportHeader = OptionalBool(args, "header", defaultValue: true);
@@ -743,6 +757,34 @@ public sealed class McpServer : IDisposable
 
         var summary = AnnotationScriptExporter.Export(ws, outDir, exportIda, exportGhidra, exportHeader, exportJson);
         return JsonSerializer.Serialize(summary, McpJsonContext.Default.ScriptExportSummary);
+    }
+
+    private static IReadOnlyList<string> ResolveAllowedRoots(IEnumerable<string>? configured)
+    {
+        var roots = configured?.Where(r => !string.IsNullOrWhiteSpace(r)).ToList();
+        if (roots is null or { Count: 0 })
+        {
+            var env = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_MCP_ALLOWED_ROOTS");
+            roots = string.IsNullOrWhiteSpace(env)
+                ? [Directory.GetCurrentDirectory()]
+                : [.. env.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
+        }
+        return [.. roots.Select(r => SafePath.ResolveExistingPrefix(r)).Distinct(StringComparer.Ordinal)];
+    }
+
+    /// <summary>
+    /// Returns the symlink-resolved form of a tool-supplied path when it lies under an allowed
+    /// root; otherwise throws. Writes therefore never land outside the roots, including through
+    /// a symlinked directory inside a root or <c>..</c> traversal.
+    /// </summary>
+    private string RequireAllowedPath(string path)
+    {
+        var resolved = SafePath.ResolveExistingPrefix(path);
+        if (!SafePath.IsUnderAnyRoot(_allowedRoots, resolved))
+            throw new McpToolException(
+                $"Path '{path}' is outside the allowed roots ({string.Join(", ", _allowedRoots)}). " +
+                "Set IL2CPPSTUDIO_MCP_ALLOWED_ROOTS to widen MCP file access deliberately.");
+        return resolved;
     }
 
     private Il2CppWorkspace RequireWorkspace() =>

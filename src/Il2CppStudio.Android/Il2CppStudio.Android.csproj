@@ -55,7 +55,11 @@
           Condition="'$(Configuration)' == 'Release' and '$(BuildingInsideVisualStudio)' != 'true' and '$(CI)' != 'true' and Exists('$(ApkFileSigned)')">
     <PropertyGroup>
       <_DistAndroidDir>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..\dist\android-arm64'))</_DistAndroidDir>
-      <_ApkSignedDest>$([System.IO.Path]::Combine('$(_DistAndroidDir)', '$([System.IO.Path]::GetFileName('$(ApkFileSigned)'))'))</_ApkSignedDest>
+      <!-- Honest naming: with no release keystore configured the APK is signed with the
+           Android debug key, so it must not be presented as a release-signed artifact. -->
+      <_ApkDestName Condition="'$(AndroidSigningKeyStore)' == ''">com.il2cppstudio.app-debug-signed.apk</_ApkDestName>
+      <_ApkDestName Condition="'$(AndroidSigningKeyStore)' != ''">com.il2cppstudio.app-release-signed.apk</_ApkDestName>
+      <_ApkSignedDest>$([System.IO.Path]::Combine('$(_DistAndroidDir)', '$(_ApkDestName)'))</_ApkSignedDest>
       <_ApkUnsignedDest Condition="'$(ApkFile)' != '' and Exists('$(ApkFile)')">$([System.IO.Path]::Combine('$(_DistAndroidDir)', '$([System.IO.Path]::GetFileName('$(ApkFile)'))'))</_ApkUnsignedDest>
     </PropertyGroup>
     <MakeDir Directories="$(_DistAndroidDir)" />

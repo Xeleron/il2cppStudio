@@ -166,12 +166,12 @@ public static class Ps4PkgExtractor
         if (explicitEkpfs is null && TryParseUserEkpfs(null, out var envEkpfs))
             explicitEkpfs = envEkpfs;
 
-        var keySuffix = explicitEkpfs is { Length: 32 }
-            ? "-" + Convert.ToHexString(SHA256.HashData(explicitEkpfs)).AsSpan(0, 8).ToString()
-            : string.Empty;
-        var cache = Path.Combine(Path.GetTempPath(), "Il2CppStudio", "pkg",
-            $"{Path.GetFileName(pkgPath)}-{info.Length:X}-{info.LastWriteTimeUtc.Ticks:X}{keySuffix}");
-        if (File.Exists(Path.Combine(cache, ".complete")) && HasMetadata(cache))
+        var keyTag = explicitEkpfs is { Length: 32 }
+            ? Convert.ToHexString(SHA256.HashData(explicitEkpfs)).ToLowerInvariant()
+            : "nokey";
+        var cacheKey = SecureCache.ContentKey([pkgPath], "pkg-v2:" + keyTag);
+        var (cache, verifiedHit) = SecureCache.Prepare("pkg", cacheKey);
+        if (verifiedHit && HasMetadata(cache))
             return cache;
 
         try
@@ -209,7 +209,7 @@ public static class Ps4PkgExtractor
             {
                 if (!TryDeriveFakePkgEkpfs(handle, fileLen, hdr, out ekpfs))
                 {
-                    if (TryExtractWithTool(pkgPath, cache, sink))
+                    if (TryExtractWithTool(pkgPath, cache, cacheKey, sink))
                         return cache;
 
                     sink.Error(DiagnosticCategory.Workspace, DiagnosticCodes.FileAccessFailed,
@@ -235,7 +235,7 @@ public static class Ps4PkgExtractor
                 var count = ExtractPfsImage(outerReader, cache, allowNested: true);
                 if (count > 0 && HasMetadata(cache))
                 {
-                    File.WriteAllText(Path.Combine(cache, ".complete"), pkgPath);
+                    cache = SecureCache.Publish(cache, cacheKey);
                     sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExtractionCompleted,
                         $"PKG: extracted {count} IL2CPP files from '{Path.GetFileName(pkgPath)}' to '{cache}'.",
                         new() { File = pkgPath });
@@ -425,7 +425,7 @@ public static class Ps4PkgExtractor
         }
     }
 
-    private static bool TryExtractWithTool(string pkgPath, string cache, IDiagnosticSink sink)
+    private static bool TryExtractWithTool(string pkgPath, string cache, string cacheKey, IDiagnosticSink sink)
     {
         var tool = FindPkgExtractTool();
         if (tool is null) return false;
@@ -454,7 +454,7 @@ public static class Ps4PkgExtractor
             return false;
         }
 
-        File.WriteAllText(Path.Combine(cache, ".complete"), pkgPath);
+        _ = SecureCache.Publish(cache, cacheKey);
         sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExtractionCompleted,
             $"PKG: extracted '{Path.GetFileName(pkgPath)}' via pkgextract to '{cache}'.", new() { File = pkgPath });
         return true;

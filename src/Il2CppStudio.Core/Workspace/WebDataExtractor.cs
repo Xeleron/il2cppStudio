@@ -97,9 +97,10 @@ public static partial class WebDataExtractor
     /// <summary>Extracts the container and returns the cache directory, or null when the format is unrecognized.</summary>
     public static string? Extract(string dataFile, IDiagnosticSink sink)
     {
-        var info = new FileInfo(dataFile);
-        var cache = Path.Combine(Path.GetTempPath(), "Il2CppStudio", "webdata-v2", $"{Path.GetFileName(dataFile)}-{info.Length:X}-{info.LastWriteTimeUtc.Ticks:X}");
-        if (File.Exists(Path.Combine(cache, ".complete"))) return cache;
+        if (!File.Exists(dataFile)) return null;
+        var cacheKey = SecureCache.ContentKey([dataFile], "webdata-v3");
+        var (cache, verifiedHit) = SecureCache.Prepare("webdata", cacheKey);
+        if (verifiedHit) return cache;
 
         byte[] bytes;
         try { bytes = Decompress(File.ReadAllBytes(dataFile), dataFile); }
@@ -109,24 +110,23 @@ public static partial class WebDataExtractor
             return null;
         }
 
-        if (TryExtractUnityWebData(bytes, cache, dataFile, sink))
-            return cache;
+        return TryExtractUnityWebData(bytes, cache, cacheKey, dataFile, sink)
+               ?? TryExtractEmscriptenManifest(bytes, cache, cacheKey, dataFile, sink)
+               ?? TryExtractRawMetadataFallback(bytes, cache, cacheKey, dataFile, sink)
+               ?? WarnUnrecognized(dataFile, sink);
+    }
 
-        if (TryExtractEmscriptenManifest(bytes, cache, dataFile, sink))
-            return cache;
-
-        if (TryExtractRawMetadataFallback(bytes, cache, dataFile, sink))
-            return cache;
-
+    private static string? WarnUnrecognized(string dataFile, IDiagnosticSink sink)
+    {
         sink.Warn(DiagnosticCategory.Workspace, DiagnosticCodes.MetadataNotFound,
             "File is neither a UnityWebData1.0 container nor a recognized legacy WebGL data package.", new() { File = dataFile });
         return null;
     }
 
-    private static bool TryExtractUnityWebData(byte[] bytes, string cache, string dataFile, IDiagnosticSink sink)
+    private static string? TryExtractUnityWebData(byte[] bytes, string cache, string cacheKey, string dataFile, IDiagnosticSink sink)
     {
         if (bytes.Length < 20 || !bytes.AsSpan(0, Magic.Length).SequenceEqual(Magic))
-            return false;
+            return null;
 
         var headerSize = BitConverter.ToInt32(bytes, Magic.Length);
         var pos = Magic.Length + 4;
@@ -144,15 +144,14 @@ public static partial class WebDataExtractor
                 count++;
         }
 
-        if (count == 0) return false;
-        FinalizeCache(cache, dataFile, count, "UnityWebData1.0", sink);
-        return true;
+        if (count == 0) return null;
+        return FinalizeCache(cache, cacheKey, dataFile, count, "UnityWebData1.0", sink);
     }
 
-    private static bool TryExtractEmscriptenManifest(byte[] bytes, string cache, string dataFile, IDiagnosticSink sink)
+    private static string? TryExtractEmscriptenManifest(byte[] bytes, string cache, string cacheKey, string dataFile, IDiagnosticSink sink)
     {
         var dir = Path.GetDirectoryName(dataFile);
-        if (dir is null || !Directory.Exists(dir)) return false;
+        if (dir is null || !Directory.Exists(dir)) return null;
 
         var candidates = Directory.EnumerateFiles(dir, "*.js")
             .Where(f => !Path.GetFileName(f).Equals("UnityProgress.js", StringComparison.OrdinalIgnoreCase)
@@ -207,14 +206,13 @@ public static partial class WebDataExtractor
 
             if (count > 0 && File.Exists(Directory.EnumerateFiles(cache, "global-metadata.dat", SearchOption.AllDirectories).FirstOrDefault() ?? ""))
             {
-                FinalizeCache(cache, dataFile, count, $"Emscripten manifest ({Path.GetFileName(jsFile)})", sink);
-                return true;
+                return FinalizeCache(cache, cacheKey, dataFile, count, $"Emscripten manifest ({Path.GetFileName(jsFile)})", sink);
             }
         }
-        return false;
+        return null;
     }
 
-    private static bool TryExtractRawMetadataFallback(byte[] bytes, string cache, string dataFile, IDiagnosticSink sink)
+    private static string? TryExtractRawMetadataFallback(byte[] bytes, string cache, string cacheKey, string dataFile, IDiagnosticSink sink)
     {
         var span = bytes.AsSpan();
         ReadOnlySpan<byte> metaMagic = [0xAF, 0x1B, 0xB1, 0xFA];
@@ -269,12 +267,11 @@ public static partial class WebDataExtractor
 
             if (count > 0)
             {
-                FinalizeCache(cache, dataFile, count, "raw WebGL blob fallback", sink);
-                return true;
+                return FinalizeCache(cache, cacheKey, dataFile, count, "raw WebGL blob fallback", sink);
             }
         }
 
-        return false;
+        return null;
     }
 
     private static MetadataVersion? TryResolveRawVersion(ReadOnlySpan<byte> blob)
@@ -310,11 +307,12 @@ public static partial class WebDataExtractor
         return true;
     }
 
-    private static void FinalizeCache(string cache, string dataFile, int count, string kind, IDiagnosticSink sink)
+    private static string FinalizeCache(string cache, string cacheKey, string dataFile, int count, string kind, IDiagnosticSink sink)
     {
-        File.WriteAllText(Path.Combine(cache, ".complete"), dataFile);
+        var published = SecureCache.Publish(cache, cacheKey);
         sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.WorkspaceLoadStarted,
-            $"WebGL: extracted {count} files ({kind}) from '{Path.GetFileName(dataFile)}' to '{cache}'.", new() { File = dataFile });
+            $"WebGL: extracted {count} files ({kind}) from '{Path.GetFileName(dataFile)}' to '{published}'.", new() { File = dataFile });
+        return published;
     }
 
     /// <summary>
@@ -592,7 +590,7 @@ public static partial class WebDataExtractor
                 using var ums = new UnmanagedMemoryStream(ptr, data.Length);
                 using var gz = new GZipStream(ums, CompressionMode.Decompress);
                 using var gzOutput = new MemoryStream();
-                gz.CopyTo(gzOutput);
+                IO.BoundedStream.CopyToCapped(gz, gzOutput);
                 return gzOutput.ToArray();
             }
             if (dataFile.EndsWith(".data", StringComparison.OrdinalIgnoreCase))
@@ -601,7 +599,7 @@ public static partial class WebDataExtractor
             using var brUms = new UnmanagedMemoryStream(ptr, data.Length);
             using var dec = new BrotliStream(brUms, CompressionMode.Decompress);
             using var output = new MemoryStream();
-            dec.CopyTo(output);
+            IO.BoundedStream.CopyToCapped(dec, output);
             return output.ToArray();
         }
     }
@@ -617,7 +615,7 @@ public static partial class WebDataExtractor
             using var gzInput = new MemoryStream(data);
             using var gz = new GZipStream(gzInput, CompressionMode.Decompress);
             using var gzOutput = new MemoryStream();
-            gz.CopyTo(gzOutput);
+            IO.BoundedStream.CopyToCapped(gz, gzOutput);
             return gzOutput.ToArray();
         }
         if (dataFile.EndsWith(".data", StringComparison.OrdinalIgnoreCase))
@@ -626,7 +624,7 @@ public static partial class WebDataExtractor
         using var input = new MemoryStream(data);
         using var dec = new BrotliStream(input, CompressionMode.Decompress);
         using var output = new MemoryStream();
-        dec.CopyTo(output);
+        IO.BoundedStream.CopyToCapped(dec, output);
         return output.ToArray();
     }
 

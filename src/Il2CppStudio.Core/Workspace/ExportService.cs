@@ -102,10 +102,11 @@ public static class ExportService
         }
 
         var plans = new AssemblyPlan[assemblies.Count];
+        var usedAssemblyDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (var i = 0; i < assemblies.Count; i++)
         {
             var asm = assemblies[i];
-            var dir = Path.Combine(outDir, WorkspaceSerializer.Sanitize(asm.Name));
+            var dir = Path.Combine(outDir, SafePath.UniqueSegment(asm.Name, usedAssemblyDirs));
             var image = ws.Stubs.FindImage(asm.ImageName);
             var substituted = ws.SubstituteBcl && BclReferenceProvider.IsBclAssembly(asm.Name);
             var topLevel = asm.Namespaces.SelectMany(n => n.Types).ToList();
@@ -219,7 +220,7 @@ public static class ExportService
                 if (p.Substituted || p.Image < 0) return;
                 if (ws.Decompiler.GetStubImage(p.Image) is { } bytes)
                 {
-                    var stubPath = Path.Combine(p.Dir, p.Asm.ImageName);
+                    var stubPath = SafePath.ContainedPath(p.Dir, p.Asm.ImageName);
                     File.WriteAllBytes(stubPath, bytes);
                     p.StubPath = stubPath;
                 }
@@ -415,7 +416,7 @@ public static class ExportService
         string? stubPath = null;
         if (!substituted && image >= 0 && timer.Measure("stub dll", () => ws.Decompiler.GetStubImage(image)) is { } bytes)
         {
-            stubPath = Path.Combine(dir, asm.ImageName);
+            stubPath = SafePath.ContainedPath(dir, asm.ImageName);
             File.WriteAllBytes(stubPath, bytes);
         }
 
