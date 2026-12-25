@@ -133,12 +133,15 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     // tested value's runtime type on the success edge, but the value itself
     // keeps its declared (often object) type, so inlined field loads through
     // it decline. The narrowing is recorded for the success block only and
-    // inherited through single-predecessor chains; a join with any other
-    // predecessor drops it (no dominance proof, no narrowing). Entries keyed
+    // inherited through single-predecessor chains. At a join it survives
+    // only as a meet: every predecessor must prove the same narrowing, via
+    // its exit snapshot or by being the guard block whose success edge
+    // targets the join; a predecessor not lifted yet, or carrying no such
+    // proof, drops it. Entries keyed
     // by a field/element reload are cleared at call boundaries (the field may
     // have been mutated); entries keyed by a local/argument value identity
     // survive calls and die only when that local is stored a different value.
-    private readonly Dictionary<NativeBlock, List<(Expr Object, TypeSignature Type)>> _pendingNarrowedTypes = [];
+    private readonly Dictionary<NativeBlock, List<(NativeBlock? Source, Expr Object, TypeSignature Type)>> _pendingNarrowedTypes = [];
     private readonly Dictionary<NativeBlock, List<(Expr Object, TypeSignature Type)>> _exitNarrowedTypes = [];
     private readonly List<(Expr Object, TypeSignature Type)> _narrowedTypes = [];
     private NativeBlock? _currentBlock;
@@ -149,9 +152,10 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         if (target is null || obj.Kind != ValueKind.Ref || Expr.KindOf(type) != ValueKind.Ref) return;
         if (!_pendingNarrowedTypes.TryGetValue(target, out var list))
             _pendingNarrowedTypes[target] = list = [];
-        if (!list.Any(e => AreStructurallyEqual(e.Object, obj)
+        if (!list.Any(e => ReferenceEquals(e.Source, _currentBlock)
+                && AreStructurallyEqual(e.Object, obj)
                 && SignatureComparer.Default.Equals(e.Type, type)))
-            list.Add((obj, type));
+            list.Add((_currentBlock, obj, type));
         ShapeCounters.Hit($"narrowed-type:recorded:{obj.GetType().Name}");
     }
 
@@ -479,16 +483,39 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             _regs.Clear();
             foreach (var p in block.Predecessors)
                 if (_exitRspDelta.TryGetValue(p, out var predDelta)) { RspDelta = predDelta; break; }
+            // Frame-depth meet diagnostic: predecessors reaching one block
+            // share one native frame depth, so distinct exit deltas mean a
+            // tracking gap on some path and slot keys below may be wrong.
+            if (ShapeCounters.Enabled)
+            {
+                var deltas = block.Predecessors
+                    .Where(p => _exitRspDelta.ContainsKey(p))
+                    .Select(p => _exitRspDelta[p]).Distinct().ToList();
+                if (deltas.Count > 1)
+                    ShapeCounters.Hit(
+                        $"rspdelta-join-disagree:preds{Math.Min(block.Predecessors.Count, 8)}"
+                        + $":distinct{Math.Min(deltas.Count, 8)}"
+                        + $":chosen{(RspDelta == 0 ? "zero" : "nonzero")}"
+                        + $":haszero{(deltas.Contains(0) ? "yes" : "no")}");
+                if (block.Predecessors.Count > 1 && RspDelta == 0)
+                    ShapeCounters.Hit(
+                        $"rspdelta-join-zero:preds{Math.Min(block.Predecessors.Count, 8)}"
+                        + $":lifted{Math.Min(block.Predecessors.Count(p => _exitRspDelta.ContainsKey(p)), 8)}"
+                        + $":distinct{Math.Min(deltas.Count, 8)}");
+            }
         }
         var preds = block.Predecessors.Where(p => p.IsEntryReachable).ToList();
         if (preds.Count == 0) preds = block.Predecessors;
         if (!isEntry && preds.Count == 1 && _pendingProvenBoxTypes.TryGetValue(block, out var proven))
             _provenBoxTypes.AddRange(proven);
         // Guard narrowing: snapshot the previous block's exit state, then
-        // inherit only on a single-predecessor edge (pending success-edge
-        // entries, or the sole predecessor's exit snapshot). Any join drops
-        // narrowing: without a dominance proof another path may reach this
-        // block unguarded.
+        // inherit on a single-predecessor edge (pending success-edge
+        // entries, or the sole predecessor's exit snapshot). At a join, an
+        // entry survives only when every predecessor proves it: the
+        // predecessor's exit snapshot carries it, or the predecessor is
+        // the guard block whose success edge targets this join. A
+        // predecessor not lifted yet has no snapshot and declines the
+        // meet, since an unguarded path may reach this block through it.
         if (_currentBlock is not null && !ReferenceEquals(_currentBlock, block))
             _exitNarrowedTypes[_currentBlock] = [.. _narrowedTypes];
         _narrowedTypes.Clear();
@@ -496,7 +523,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         if (!isEntry && preds.Count == 1)
         {
             if (_pendingNarrowedTypes.TryGetValue(block, out var pending))
-                _narrowedTypes.AddRange(pending);
+                foreach (var entry in pending)
+                    _narrowedTypes.Add((entry.Object, entry.Type));
             if (_exitNarrowedTypes.TryGetValue(preds[0], out var inherited))
                 foreach (var entry in inherited)
                     if (!_narrowedTypes.Any(e => AreStructurallyEqual(e.Object, entry.Object)
@@ -505,8 +533,30 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             if (_narrowedTypes.Count > 0)
                 ShapeCounters.Hit($"narrowed-type:inherited:{_narrowedTypes.Count}");
         }
-        else if (!isEntry && _pendingNarrowedTypes.ContainsKey(block))
-            ShapeCounters.Hit($"narrowed-type:join-decline:preds{Math.Min(preds.Count, 8)}");
+        else if (!isEntry && preds.Count > 1)
+        {
+            var pending = _pendingNarrowedTypes.GetValueOrDefault(block) ?? [];
+            bool SameEntry((Expr Object, TypeSignature Type) a, (Expr Object, TypeSignature Type) b) =>
+                AreStructurallyEqual(a.Object, b.Object)
+                && SignatureComparer.Default.Equals(a.Type, b.Type);
+            bool PredProves(NativeBlock pred, (Expr Object, TypeSignature Type) entry) =>
+                pending.Any(e => ReferenceEquals(e.Source, pred) && SameEntry((e.Object, e.Type), entry))
+                || _exitNarrowedTypes.TryGetValue(pred, out var exit)
+                    && exit.Any(e => SameEntry(e, entry));
+            var candidates = pending.Select(e => (e.Object, e.Type))
+                .Concat(preds.SelectMany(p => _exitNarrowedTypes.GetValueOrDefault(p) ?? []))
+                .ToList();
+            foreach (var entry in candidates)
+                if (!_narrowedTypes.Any(e => SameEntry(e, entry))
+                    && preds.All(p => PredProves(p, entry)))
+                    _narrowedTypes.Add(entry);
+            if (_narrowedTypes.Count > 0)
+                ShapeCounters.Hit(
+                    $"narrowed-type:join-meet:preds{Math.Min(preds.Count, 8)}:entries{_narrowedTypes.Count}");
+            else if (pending.Count > 0
+                     || preds.Any(p => _exitNarrowedTypes.GetValueOrDefault(p)?.Count > 0))
+                ShapeCounters.Hit($"narrowed-type:join-decline:preds{Math.Min(preds.Count, 8)}");
+        }
         bool HasPredExit(NativeBlock p) => _exit.ContainsKey(p) || _inlineEdgeInputs.ContainsKey((p, block));
         Expr? PredExitValue(NativeBlock p, Register r) =>
             _exit.TryGetValue(p, out var ex) ? ex.GetValueOrDefault(r)
@@ -1126,7 +1176,9 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 var present = records.Count(r => r.Slots.ContainsKey(k));
                 if (present < records.Count)
                     ShapeCounters.Hit(
-                        $"slot-phi-missing:present{present}of{records.Count}:kind{records.First(r => r.Slots.ContainsKey(k)).Slots[k].Kind}");
+                        $"slot-phi-missing:present{present}of{records.Count}:kind{records.First(r => r.Slots.ContainsKey(k)).Slots[k].Kind}"
+                        + $":key{(k < 0 ? "neg" : k < 0x20 ? "shadow" : k < 0x100 ? "frame" : "high")}"
+                        + $":preds{Math.Min(preds.Count, 8)}");
             }
         var commonKeys = records[0].Slots.Keys
             .Where(k => k >= minKey && records.All(r => r.Slots.ContainsKey(k)))

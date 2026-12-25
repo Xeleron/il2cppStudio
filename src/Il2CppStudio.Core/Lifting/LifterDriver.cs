@@ -330,8 +330,12 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     probeElided = plan.Elided;
                     probeSitesElided = plan.SitesElided;
                     var imageBase = sym.Registration.Reader.ImageBase;
+                    ShapeCounters.Hit($"pinvoke-probe:elided-sites:{Math.Min(plan.SitesElided, 8)}");
                     foreach (var decline in plan.Declines)
                     {
+                        // Generic decline reason only: sizes the shared-probe
+                        // attribution pool without naming any import.
+                        ShapeCounters.Hit($"pinvoke-probe-decline:{decline.Reason}");
                         notes.Add($"probe-not-elided:{decline.Reason} {decline.Import.Module}!{decline.Import.EntryPoint} " +
                             $"cell RVA 0x{decline.Cell - imageBase:X} call RVA 0x{decline.CallVa - imageBase:X}");
                         sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.PInvokeProbeNotElided,

@@ -905,6 +905,62 @@ public sealed class LifterStateTests
     }
 
     [Fact]
+    public void GuardNarrowing_JoinMeetRequiresEveryPredecessorProof()
+    {
+        var module = new ModuleDefinition("Narrowing", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+
+        // Both arms carry the narrowing to the join: the meet survives.
+        var (regs, arg, _) = NewTracker();
+        var guard = NewBlock();
+        var armA = NewBlock();
+        armA.Predecessors.Add(guard);
+        var armB = NewBlock();
+        armB.Predecessors.Add(guard);
+        var join = NewBlock();
+        join.Predecessors.Add(armA);
+        join.Predecessors.Add(armB);
+        regs.EnterBlock(guard, isEntry: true);
+        regs.RecordNarrowedType(armA, arg, corlib.String);
+        regs.RecordNarrowedType(armB, arg, corlib.String);
+        regs.EnterBlock(armA, isEntry: false);
+        regs.EnterBlock(armB, isEntry: false);
+        regs.EnterBlock(join, isEntry: false);
+        Assert.NotNull(regs.NarrowedView(arg));
+
+        // One arm is the guard's success edge straight into the join and
+        // the other arm carries the same narrowing in its exit snapshot.
+        var (regs2, arg2, _) = NewTracker();
+        var guard2 = NewBlock();
+        var arm2 = NewBlock();
+        arm2.Predecessors.Add(guard2);
+        var join2 = NewBlock();
+        join2.Predecessors.Add(guard2);
+        join2.Predecessors.Add(arm2);
+        regs2.EnterBlock(guard2, isEntry: true);
+        regs2.RecordNarrowedType(join2, arg2, corlib.String);
+        regs2.RecordNarrowedType(arm2, arg2, corlib.String);
+        regs2.EnterBlock(arm2, isEntry: false);
+        regs2.EnterBlock(join2, isEntry: false);
+        Assert.NotNull(regs2.NarrowedView(arg2));
+
+        // A predecessor that has not been lifted yet proves nothing: the
+        // meet declines even though the lifted arm carries the narrowing.
+        var (regs3, arg3, _) = NewTracker();
+        var guard3 = NewBlock();
+        var arm3 = NewBlock();
+        arm3.Predecessors.Add(guard3);
+        var join3 = NewBlock();
+        join3.Predecessors.Add(arm3);
+        join3.Predecessors.Add(NewBlock());
+        regs3.EnterBlock(guard3, isEntry: true);
+        regs3.RecordNarrowedType(arm3, arg3, corlib.String);
+        regs3.EnterBlock(arm3, isEntry: false);
+        regs3.EnterBlock(join3, isEntry: false);
+        Assert.Null(regs3.NarrowedView(arg3));
+    }
+
+    [Fact]
     public void GuardNarrowing_FieldReloadClearsAtCall_ValueIdentitySurvives()
     {
         var (regs, arg, _) = NewTracker();
