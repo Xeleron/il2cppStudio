@@ -51,6 +51,7 @@ public static class WorkspaceSerializer
     public static readonly JsonSerializerOptions Json = new()
     {
         WriteIndented = true,
+        NewLine = "\n",
         IncludeFields = true,
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
@@ -65,6 +66,7 @@ public static class WorkspaceSerializer
     public static readonly CoreJsonContext JsonContext = new(new JsonSerializerOptions
     {
         WriteIndented = true,
+        NewLine = "\n",
         IncludeFields = true,
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
