@@ -21,7 +21,7 @@ public static class InlineCopyMatcher
     public static IReadOnlyList<InlineCopyMatch> Match(NativeSymbolizer sym, X64Disassembler disasm, IEnumerable<ulong> candidates, IDiagnosticSink sink, RuntimeHelperMap? map = null)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        var wanted = candidates.Distinct().ToList();
+        var wanted = candidates.Distinct().Order().ToList();
         if (wanted.Count == 0) return [];
 
         // Fingerprint the candidates first; only metadata bodies with a matching instruction count are fingerprinted.
@@ -53,7 +53,7 @@ public static class InlineCopyMatcher
         var minBodyBytes = candidatePrints.Count == 0 ? int.MaxValue : candidatePrints.Values.Min(v => v.BodyBytes);
 
         var matches = new ConcurrentBag<InlineCopyMatch>();
-        var originals = sym.Map.Symbols.Values.Where(s => !candidatePrints.ContainsKey(s.Va)).ToList();
+        var originals = sym.Map.Symbols.Values.Where(s => !candidatePrints.ContainsKey(s.Va)).OrderBy(s => s.Va).ToList();
         Parallel.ForEach(originals, s =>
         {
             if (!BoundsMayMatch(BoundsLength(sym, s.Va), minBodyBytes)) return;
@@ -112,6 +112,9 @@ public static class InlineCopyMatcher
     /// the copy's identity is then ambiguous and must not be guessed.</summary>
     internal static InlineCopyMatch? ChooseOriginal(IEnumerable<InlineCopyMatch> matches)
     {
+        // Matches arrive from a parallel sweep in completion order; when one
+        // identity is proven at several addresses the lowest address wins so
+        // the choice does not follow thread timing.
         InlineCopyMatch? chosen = null;
         foreach (var m in matches)
         {
@@ -119,6 +122,7 @@ public static class InlineCopyMatcher
             if (m.Original.MethodIndex != chosen.Original.MethodIndex
                 || m.Original.MethodSpecIndex != chosen.Original.MethodSpecIndex)
                 return null;
+            if (m.Original.Va < chosen.Original.Va) chosen = m;
         }
         return chosen;
     }

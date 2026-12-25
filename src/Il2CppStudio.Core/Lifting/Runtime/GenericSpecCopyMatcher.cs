@@ -190,7 +190,11 @@ public static class GenericSpecCopyMatcher
                     continue;
                 }
             }
-            var definitions = originals.Select(o => o.MethodIndex).Distinct().ToList();
+            // Originals arrive from a parallel sweep in completion order;
+            // sort before any choice so attribution cannot follow timing.
+            var orderedOriginals = originals.OrderBy(o => o.Va).ThenBy(o => o.MethodIndex)
+                .ThenBy(o => o.MethodSpecIndex).ToList();
+            var definitions = orderedOriginals.Select(o => o.MethodIndex).Distinct().ToList();
             if (definitions.Count != 1)
             {
                 // An rgctx-chain proof naming one of the candidate definitions
@@ -215,7 +219,7 @@ public static class GenericSpecCopyMatcher
             // rebinding as the only attribution proofs.
             var chosen = normalizedTier
                 ? selfSpecs.Count == 1 ? selfSpecs[0] : null
-                : ChooseSpec(originals, selfSpecs);
+                : ChooseSpec(orderedOriginals, selfSpecs);
             if (chosen is null && RgctxChainSpec(sym, cand.Ins) is { } chain
                 && chain.MethodIndex == definition)
             {
@@ -240,6 +244,7 @@ public static class GenericSpecCopyMatcher
         if (rebindCandidates.Count > 0
             && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_GENERIC_SPEC_REBIND") != "1")
             result.AddRange(RebindByCallSites(sym, map, disasm, unmatched, extraCallers, rebindCandidates, markerProbeSpecs));
+        result.Sort((a, b) => a.Va.CompareTo(b.Va));
         return result;
     }
 
@@ -303,7 +308,7 @@ public static class GenericSpecCopyMatcher
             .Concat(unmatched)
             .Concat(extraCallers ?? [])
             .Concat(map?.Helpers.Select(h => h.Va) ?? [])
-            .Distinct().ToList();
+            .Distinct().Order().ToList();
         // A pointer to the copy stored in initialized data (a dispatch table)
         // is an indirect caller the call-site scan cannot see.
         foreach (var (start, end, _) in sym.Registration.Reader.DataRanges())
@@ -700,6 +705,7 @@ public static class GenericSpecCopyMatcher
             if (o.MethodSpecIndex >= 0) return null;
             if (chosen is null) chosen = o;
             else if (o.MethodIndex != chosen.MethodIndex) return null;
+            else if (o.Va < chosen.Va) chosen = o;
         }
         return chosen;
     }

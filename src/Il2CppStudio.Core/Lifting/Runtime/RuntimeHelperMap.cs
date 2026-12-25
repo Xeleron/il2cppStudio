@@ -238,7 +238,15 @@ public sealed partial class RuntimeHelperMap
         var initExcOff = vtableOff == 0x130 ? 0xD0 : 0xD8;
         var ifaceSlowLookups = new List<ulong>();
 
-        foreach (var (va, s) in stats)
+        // Classification reads the partially built map (a null-check gate
+        // consults its trap target's kind; discovery's class-init gate
+        // consults kinds discovery itself just assigned), so iteration order
+        // is part of the result. Stats arrive in a concurrent dictionary
+        // filled by a parallel scan: enumerate in address order so the
+        // classification is a pure function of the binary, independent of
+        // thread count and scan timing.
+        var orderedStats = stats.OrderBy(kv => kv.Key).ToList();
+        foreach (var (va, s) in orderedStats)
         {
             var impl = RuntimeHelperAnchors.ResolveImplementation(reader, va);
             if (abi == NativeAbi.Win64 && vtableOff == 0x138 && s.Sites >= 2
@@ -404,7 +412,7 @@ public sealed partial class RuntimeHelperMap
 
         if (abi == NativeAbi.Win64)
         {
-            foreach (var (va, s) in stats)
+            foreach (var (va, s) in orderedStats)
             {
                 if (map.KindOf(va) is not (RuntimeHelperKind.IfaceSlotTailCall or RuntimeHelperKind.Cast)
                     || !Agrees(s.RdxFromTypeInfo, s, 0.5))
@@ -416,7 +424,7 @@ public sealed partial class RuntimeHelperMap
         }
 
         // Exception factories: result feeds a Raise call at most sites.
-        foreach (var (va, s) in stats)
+        foreach (var (va, s) in orderedStats)
         {
             if (map._byVa.ContainsKey(va) || s.Sites < 2) continue;
             var toRaise = s.NextCalls.Where(n => map.KindOf(n.Key) == RuntimeHelperKind.Raise).Sum(n => n.Value);
@@ -428,7 +436,7 @@ public sealed partial class RuntimeHelperMap
         // keep that identity (its exact body proofs are signals the scorer does not model);
         // unclassified targets are assigned only when the scorer clears its threshold and
         // ambiguity margin, otherwise they decline with a reason code in the record.
-        foreach (var (va, s) in stats)
+        foreach (var (va, s) in orderedStats)
         {
             var impl = RuntimeHelperAnchors.ResolveImplementation(reader, va);
             var anchor = anchors.TryGetValue(impl, out var a) || anchors.TryGetValue(va, out a) ? a : default;
@@ -481,7 +489,7 @@ public sealed partial class RuntimeHelperMap
         if (signatures is { Entries.Count: > 0 })
         {
             var fingerprints = HelperSignatureLibrary.FingerprintResolver(disasm);
-            foreach (var (va, s) in stats.OrderBy(kv => kv.Key))
+            foreach (var (va, s) in orderedStats)
             {
                 if (map.KindOf(va) != RuntimeHelperKind.Unknown) continue;
                 var fn = disasm.Disassemble(va, 0x4000);

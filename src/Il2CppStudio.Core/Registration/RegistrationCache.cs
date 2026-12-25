@@ -36,11 +36,16 @@ internal static class RegistrationCache
 
     public static string ComputeKey(IBinaryImage image, GlobalMetadata md)
     {
-        Span<byte> header = stackalloc byte[16];
+        // The build identity is part of the key: the cached usages are the
+        // output of this build's scan logic, and serving a previous build's
+        // scan to a load whose matcher expects the current one makes results
+        // depend on which build populated the cache first.
+        Span<byte> header = stackalloc byte[32];
         BinaryPrimitives.WriteInt32LittleEndian(header[0..4], FormatVersion);
         BinaryPrimitives.WriteInt32LittleEndian(header[4..8], image.Is64Bit ? 8 : 4);
         BinaryPrimitives.WriteInt32LittleEndian(header[8..12], md.Version.Major);
         BinaryPrimitives.WriteInt32LittleEndian(header[12..16], md.Version.Minor);
+        typeof(RegistrationCache).Assembly.ManifestModule.ModuleVersionId.TryWriteBytes(header[16..32]);
         return SecureCache.ContentKey("reg-cache", header.ToArray(), image.Data, md.RawFileMemory);
     }
 

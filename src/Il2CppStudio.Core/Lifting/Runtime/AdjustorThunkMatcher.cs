@@ -68,7 +68,8 @@ public static class AdjustorThunkMatcher
         // Ambiguous identity (distinct methods or instantiations) declines rather than guessing.
         return [.. matches.GroupBy(m => m.Va)
             .Where(g => g.Select(m => (m.Original.MethodIndex, m.Original.MethodSpecIndex)).Distinct().Count() == 1)
-            .Select(g => g.First())];
+            .Select(g => g.OrderBy(m => m.Original.Va).First())
+            .OrderBy(m => m.Va)];
     }
 
     private static bool IsValueTypeInstance(NativeSymbolizer sym, NativeSymbol s)

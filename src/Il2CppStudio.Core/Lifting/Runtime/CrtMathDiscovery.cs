@@ -88,7 +88,11 @@ public static class CrtMathDiscovery
                 }
             }
         }
-        foreach (var (otherVa, stats) in map.Stats)
+        // Address order, not concurrent-dictionary order: naming is
+        // first-writer-wins (TryAdd) and later shapes consult names assigned
+        // earlier in this loop, so enumeration order is part of the result
+        // and must not follow parallel scan timing.
+        foreach (var (otherVa, stats) in map.Stats.OrderBy(kv => kv.Key))
         {
             if (map.KindOf(otherVa) != RuntimeHelperKind.Unknown || map.ExportNames.ContainsKey(otherVa)) continue;
             if (stats.FollowedByRad2Deg > 0 && stats.RcxSetJustBefore == 0)

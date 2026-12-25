@@ -22,7 +22,8 @@ public static class CallSiteScanner
     public static ConcurrentDictionary<ulong, CallSiteStats> Scan(NativeSymbolizer sym, Disassembly.X64Disassembler disasm, NativeAbi abi = NativeAbi.Win64, IcfCrossCallerProfile? icfProfile = null)
     {
         var stats = new ConcurrentDictionary<ulong, CallSiteStats>();
-        var syms = sym.Map.Symbols.Values.Where(s => s.MethodSpecIndex < 0).GroupBy(s => s.Va).Select(g => g.First()).ToList();
+        var syms = sym.Map.Symbols.Values.Where(s => s.MethodSpecIndex < 0).GroupBy(s => s.Va)
+            .Select(g => g.OrderBy(s => s.MethodIndex).First()).OrderBy(s => s.Va).ToList();
         Parallel.ForEach(syms, callerSym =>
         {
             var fn = disasm.Disassemble(callerSym.Va, 0x4000);

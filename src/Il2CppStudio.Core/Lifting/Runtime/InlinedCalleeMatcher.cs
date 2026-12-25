@@ -47,9 +47,12 @@ public static class InlinedCalleeMatcher
             if (bySig.TryGetValue(Format(tokens, convs, EntryArgReadMask(fn)), out var copies))
                 foreach (var c in copies) matches.Add(new InlineCopyMatch(c.Va, s, c.Count));
         });
+        // Parallel completion order must not pick the winner: one proven
+        // identity at several addresses resolves to the lowest address.
         return [.. matches.GroupBy(m => m.Va)
             .Where(g => g.Select(m => (m.Original.MethodIndex, m.Original.MethodSpecIndex)).Distinct().Count() == 1)
-            .Select(g => g.First())];
+            .Select(g => g.OrderBy(m => m.Original.Va).First())
+            .OrderBy(m => m.Va)];
     }
 
     private static List<ulong> NonHelperCallees(DisassembledFunction fn, RuntimeHelperMap map)

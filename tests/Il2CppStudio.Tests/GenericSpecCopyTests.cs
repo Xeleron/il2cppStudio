@@ -50,4 +50,13 @@ public class GenericSpecCopyTests
     {
         Assert.Null(GenericSpecCopyMatcher.ChooseSpec([Sym(10, -1), Sym(10, 3)], []));
     }
+
+    [Fact]
+    public void NonGenericOriginalChoiceIsOrderInvariant()
+    {
+        var low = new NativeSymbol(0x2000, 10, -1, "Widget::Compute10", null);
+        var high = new NativeSymbol(0x3000, 10, -1, "Widget::Compute10", null);
+        Assert.Equal(low, GenericSpecCopyMatcher.ChooseSpec([low, high], []));
+        Assert.Equal(low, GenericSpecCopyMatcher.ChooseSpec([high, low], []));
+    }
 }

@@ -39,7 +39,7 @@ public sealed partial class Il2CppWorkspace
                     .Where(va => map.KindOf(va) == RuntimeHelperKind.Unknown && !map.ExportNames.ContainsKey(va))
                     .ToList();
                 var copyKey = Binary is not null && AddressMap is not null
-                    ? InlineCopyCache.ComputeKey(Binary, Metadata, map)
+                    ? InlineCopyCache.ComputeKey(Binary, Metadata, map, Abi)
                     : null;
                 if (copyKey is not null && AddressMap is not null
                     && InlineCopyCache.TryRead(copyKey, unknownTargets.ToHashSet(), AddressMap, out var cachedCopies))

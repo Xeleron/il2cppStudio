@@ -36,6 +36,85 @@ public class InlineCopyMatcherTests
         Assert.Equal(a, InlineCopyMatcher.ChooseOriginal([a, a]));
     }
 
+    [Fact]
+    public void OneIdentityAtSeveralAddressesChoosesLowestRegardlessOfOrder()
+    {
+        // Parallel sweep completion order must not pick the winner.
+        var low = new InlineCopyMatch(0x1000, new NativeSymbol(0x2000, 10, -1, "Widget::ComputeValue", null), 35);
+        var high = new InlineCopyMatch(0x1000, new NativeSymbol(0x3000, 10, -1, "Widget::ComputeValue", null), 35);
+
+        Assert.Equal(low, InlineCopyMatcher.ChooseOriginal([low, high]));
+        Assert.Equal(low, InlineCopyMatcher.ChooseOriginal([high, low]));
+    }
+
+    [Fact]
+    public void CacheRoundTripsSelfAttributedAndRegisteredMatches()
+    {
+        // Self-attributed copies (identity proven from the copy body) record
+        // their own address as the original's; no registered body exists
+        // there, so read-back must reconstruct the proven identity instead
+        // of missing and re-running the sweep on every warm load.
+        var dir = Path.Combine(Path.GetTempPath(), $"inline-copy-cache-test-{Guid.NewGuid():N}");
+        try
+        {
+            var selfAttributed = new InlineCopyMatch(0x4000,
+                new NativeSymbol(0x4000, 10, 7, "Widget<int>::ComputeValue", null), 42);
+            var registered = new InlineCopyMatch(0x5000,
+                new NativeSymbol(0x6000, 20, -1, "Gadget::ComputeValue", "Gadget_ComputeValue"), 35);
+            InlineCopyCache.TryWrite("synthetic-key", [registered, selfAttributed], dir, disabled: false);
+
+            var hit = InlineCopyCache.TryRead("synthetic-key",
+                new HashSet<ulong> { 0x4000, 0x5000 },
+                va => va == 0x6000 ? [registered.Original] : [],
+                out var matches, dir, disabled: false);
+
+            Assert.True(hit);
+            Assert.Equal([selfAttributed, registered], matches);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void CacheRejectsMatchOutsideCandidateSet()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"inline-copy-cache-test-{Guid.NewGuid():N}");
+        try
+        {
+            var match = new InlineCopyMatch(0x4000,
+                new NativeSymbol(0x4000, 10, 7, "Widget<int>::ComputeValue", null), 42);
+            InlineCopyCache.TryWrite("synthetic-key", [match], dir, disabled: false);
+
+            var hit = InlineCopyCache.TryRead("synthetic-key",
+                new HashSet<ulong> { 0x9999 },
+                _ => [],
+                out var matches, dir, disabled: false);
+
+            Assert.False(hit);
+            Assert.Empty(matches);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void MatcherSwitchDigestChangesWithAnyKillSwitch()
+    {
+        // A sweep run with a tier disabled must never share a cache entry
+        // with a load that has the tier enabled.
+        var baseline = InlineCopyCache.MatcherSwitchDigest(_ => null);
+        foreach (var name in InlineCopyCache.MatcherSwitches)
+        {
+            var changed = InlineCopyCache.MatcherSwitchDigest(
+                n => n == name ? "1" : null);
+            Assert.NotEqual(baseline, changed);
+        }
+    }
+
     private static List<Instruction> Decode(byte[] code, ulong ip = 0x180001000UL)
     {
         var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), ip);
