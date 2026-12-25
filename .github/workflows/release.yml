@@ -362,6 +362,13 @@ jobs:
           notes="Rolling pre-release from commit ${{ github.sha }} built $(date -u +%Y-%m-%dT%H:%M:%SZ). Portable self-contained CLI + GUI archives, unsigned. Verify downloads against SHA256SUMS.txt."
           if gh release view pre-release --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload pre-release --repo "${{ github.repository }}" --clobber *.zip *.tar.gz *.apk SHA256SUMS.txt
+            # Remove stale assets from earlier naming schemes so the rolling
+            # pre-release only ever carries the current archive set.
+            for asset in $(gh api "repos/${{ github.repository }}/releases/tags/pre-release" --jq '.assets[].name'); do
+              if [ ! -f "$asset" ]; then
+                gh release delete-asset pre-release "$asset" --repo "${{ github.repository }}" --yes
+              fi
+            done
             gh release edit pre-release --repo "${{ github.repository }}" --title "Pre-release" --notes "$notes" --prerelease
             gh api --method PATCH "repos/${{ github.repository }}/git/refs/tags/pre-release" -f sha="${{ github.sha }}" -F force=true >/dev/null
           else
