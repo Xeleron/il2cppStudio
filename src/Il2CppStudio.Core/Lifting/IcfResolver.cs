@@ -37,6 +37,17 @@ public sealed class IcfCrossCallerProfile
     public IcfFoldedStats? GetStats(ulong va) => _byVa.GetValueOrDefault(va);
 }
 
+/// <summary>One proven native argument value at a call site, by native position
+/// (position 0 is the receiver for an instance method, the first parameter for a
+/// static one). A null entry means the register value was not recovered; it is
+/// absence of evidence, never evidence against a candidate.</summary>
+public readonly record struct IcfNativeArgument(
+    TypeSignature? Type = null,
+    ValueKind? Kind = null,
+    int TypeDef = -1,
+    bool IsConstant = false,
+    long ConstantValue = 0);
+
 /// <summary>Optional single-site and cross-caller context passed into <see cref="IcfResolver.Choose"/>.</summary>
 public readonly record struct IcfCallContext(
     int CallerTypeDef = -1,
@@ -46,7 +57,9 @@ public readonly record struct IcfCallContext(
     int? ObservedArgCount = null,
     bool? ReturnValueUsed = null,
     ValueKind? ExpectedReturnKind = null,
-    IcfCrossCallerProfile? CrossCallerProfile = null);
+    IcfCrossCallerProfile? CrossCallerProfile = null,
+    IReadOnlyList<IcfNativeArgument?>? NativeArguments = null,
+    bool ReceiverIsFreshAllocation = false);
 
 /// <summary>
 /// Chooses among methods folded to one address by identical-code folding (/OPT:ICF), or declines
@@ -132,7 +145,7 @@ public static class IcfResolver
             }
         }
 
-        var scored = new List<(NativeSymbol Symbol, int Rank, int Depth, int Signal, bool Proof, int EffectiveIndex, int Decl, string Name, ushort Flags, int ParamCount, RetCategory Ret)>();
+        var scored = new List<(NativeSymbol Symbol, int Rank, int Depth, int Signal, bool Proof, int EffectiveIndex, int Decl, string Name, ushort Flags, int ParamCount, RetCategory Ret, int BaseRank, int NativeSignal)>();
 
         foreach (var c in candidates)
         {
@@ -209,6 +222,11 @@ public static class IcfResolver
             var retAdjust = ScoreReturnUsage(reg, mdef, context, foldedStats);
 
             // Keep direct receiver match (depth >= 0) cleanly dominant over unrelated depth < 0 candidates.
+            // Proven native argument values are held back as a second pass: they may
+            // separate candidates the existing evidence leaves tied, but they never
+            // override a choice the existing evidence already makes.
+            var nativeSignal = ScoreNativeArguments(md, reg, names, mdef, context);
+            var baseRank = rank;
             var combinedSignal = argAdjust + affinityAdjust + retAdjust;
             if (depth >= 0)
                 rank = Math.Clamp(rank + combinedSignal / 4, -800, 850);
@@ -228,7 +246,7 @@ public static class IcfResolver
                 proof = true;
             }
 
-            scored.Add((c, rank, depth, combinedSignal, proof, effectiveIndex, decl, mname, mdef.Flags, mdef.ParameterCount, ClassifyReturn(reg, mdef.ReturnType)));
+            scored.Add((c, rank, depth, combinedSignal, proof, effectiveIndex, decl, mname, mdef.Flags, mdef.ParameterCount, ClassifyReturn(reg, mdef.ReturnType), baseRank, nativeSignal));
         }
 
         if (scored.Count == 0)
@@ -282,7 +300,7 @@ public static class IcfResolver
                 // agree is the return interpretation, and the winner must not need
                 // more native argument slots than every eliminated candidate: a call
                 // that only set up the smaller signature cannot bind to the larger.
-                static int NativeArity((NativeSymbol Symbol, int Rank, int Depth, int Signal, bool Proof, int EffectiveIndex, int Decl, string Name, ushort Flags, int ParamCount, RetCategory Ret) x) =>
+                static int NativeArity((NativeSymbol Symbol, int Rank, int Depth, int Signal, bool Proof, int EffectiveIndex, int Decl, string Name, ushort Flags, int ParamCount, RetCategory Ret, int BaseRank, int NativeSignal) x) =>
                     x.ParamCount + ((x.Flags & 0x0010) != 0 ? 0 : 1) + (x.Ret == RetCategory.Struct ? 1 : 0);
                 var sameShape = scored.All(x => x.Ret == winner.Ret)
                     && NativeArity(winner) <= scored.Where(x => x.Symbol != winner.Symbol).Max(NativeArity);
@@ -320,6 +338,58 @@ public static class IcfResolver
             return best.Symbol;
         }
 
+        // Second pass, only where the evidence above declined. A fresh allocation's
+        // exact type is known, so among several constructor witnesses the one declared
+        // on that exact type is this call; a base constructor is the chain's next step.
+        if (context.ReceiverIsFreshAllocation && proofs.Count > 1)
+        {
+            var exact = proofs.Where(x => x.Depth == 0).ToList();
+            if (exact.Count == 1) return exact[0].Symbol;
+        }
+        if (scored.Any(x => x.NativeSignal != 0))
+        {
+            var rescored = scored
+                .Select(x => (x.Symbol, x.Depth, x.Proof,
+                    Rank: (x.Depth >= 0
+                        ? Math.Clamp(x.BaseRank + (x.Signal + x.NativeSignal) / 4, -800, 850)
+                        : x.BaseRank + x.Signal + x.NativeSignal)
+                        - (x.Proof && receiverIsNewObject ? 10_000 : 0),
+                    Signal: x.Signal + x.NativeSignal))
+                .OrderBy(x => x.Rank)
+                .ThenBy(x => x.Symbol.MethodIndex)
+                .ThenBy(x => x.Symbol.MethodSpecIndex)
+                .ThenBy(x => x.Symbol.DisplayName, StringComparer.Ordinal)
+                .ToList();
+            var nativeBest = rescored[0];
+            var nativeMargin = rescored[1].Rank - nativeBest.Rank;
+            if ((proofs.Count == 0 || nativeBest.Proof) && nativeMargin >= 100 && nativeBest.Signal <= -150)
+            {
+                Diagnostics.ShapeCounters.Hit("icf-native-arg-choose");
+                return nativeBest.Symbol;
+            }
+        }
+
+        var runner = ordered[1];
+        var bestDef = md.Methods[EffectiveMethodIndex(best.Symbol, md, reg)];
+        var runnerDef = md.Methods[EffectiveMethodIndex(runner.Symbol, md, reg)];
+        var sameParams = bestDef.ParameterCount == runnerDef.ParameterCount
+            && Enumerable.Range(0, bestDef.ParameterCount).All(p =>
+                md.Parameters[bestDef.ParameterStart + p].TypeIndex
+                == md.Parameters[runnerDef.ParameterStart + p].TypeIndex);
+        Diagnostics.ShapeCounters.Hit(
+            $"icf-decline-rel:samedecl{(bestDef.DeclaringType == runnerDef.DeclaringType ? "y" : "n")}"
+            + $":samename{(md.GetString(bestDef.NameIndex) == md.GetString(runnerDef.NameIndex) ? "y" : "n")}"
+            + $":sameparams{(sameParams ? "y" : "n")}"
+            + $":sameret{(bestDef.ReturnType == runnerDef.ReturnType ? "y" : "n")}"
+            + $":static{(((bestDef.Flags & 0x10) != 0) == ((runnerDef.Flags & 0x10) != 0) ? "same" : "diff")}"
+            + $":depths{best.Depth}/{runner.Depth}");
+        Diagnostics.ShapeCounters.Hit(
+            $"icf-decline:cands{(candidates.Count <= 2 ? "2" : candidates.Count <= 5 ? "3-5" : "6+")}"
+            + $":inchain{(inChain.Count == 0 ? "0" : "2+")}:proofs{proofs.Count}"
+            + $":margin{(margin <= 0 ? "0" : margin < 100 ? "1-99" : "100+")}"
+            + $":signal{(best.Signal <= -150 ? "strong" : best.Signal < 0 ? "weak" : "none")}"
+            + $":bestdepth{(best.Depth < 0 ? "out" : best.Depth.ToString())}"
+            + $":recv{(receiverTypeDef >= 0 ? "typed" : "untyped")}");
         log?.Invoke($"identical-code folding: {candidates.Count} methods share 0x{best.Symbol.Va:X} and none is identified "
             + $"(best {best.Symbol.DisplayName}, margin {margin}); call left as native residue. Candidates: "
             + string.Join(", ", ordered.Select(x => x.Symbol.DisplayName)));
@@ -479,6 +549,112 @@ public static class IcfResolver
         }
 
         return score;
+    }
+
+
+    /// <summary>
+    /// Proven register values by native position, scored against this candidate's
+    /// parameter layout. The offset depends on the candidate's own layout (receiver
+    /// present or not), which separates a static candidate from an instance one
+    /// sharing the body, and argument types separate same-name overloads. A
+    /// value-type return may hide a return-buffer pointer in position 0, shifting
+    /// every parameter by one; that layout cannot be decided here, so those
+    /// candidates get no argument evidence rather than misaligned evidence.
+    /// </summary>
+    private static int ScoreNativeArguments(
+        GlobalMetadata md, Il2CppRegistration reg, TypeNameService names,
+        Il2CppMethodDefinition mdef, in IcfCallContext ctx)
+    {
+        if (ctx.NativeArguments is not { Count: > 0 } nativeArgs) return 0;
+        if (reg.TryGetType(mdef.ReturnType, out var retRec)
+            && retRec.Type == Il2CppTypeEnum.ValueType && !retRec.ByRef) return 0;
+        var score = 0;
+        var offset = (mdef.Flags & 0x10) != 0 ? 0 : 1;
+        for (var p = 0; p < mdef.ParameterCount; p++)
+        {
+            var pos = offset + p;
+            if (pos >= nativeArgs.Count) break;
+            if (nativeArgs[pos] is not { } arg) continue;
+            var pi = mdef.ParameterStart + p;
+            if ((uint)pi >= (uint)md.Parameters.Length) break;
+            if (!reg.TryGetType(md.Parameters[pi].TypeIndex, out var paramRec)) continue;
+            score += ScoreNativeArgument(md, reg, names, paramRec, arg);
+        }
+        return score;
+    }
+
+    /// <summary>
+    /// Evidence from one proven argument value against one parameter type. Exact type
+    /// identity and proven assignability support the candidate; a proven value that
+    /// cannot be passed to the parameter without a conversion the lifter would have
+    /// materialised (unrelated reference types, float into integral, reference into
+    /// integral) counts against it. Unknown values score zero: absence of evidence
+    /// is never treated as incompatibility.
+    /// </summary>
+    private static int ScoreNativeArgument(
+        GlobalMetadata md, Il2CppRegistration reg, TypeNameService names,
+        Il2CppTypeRecord paramRec, IcfNativeArgument arg)
+    {
+        if (paramRec.ByRef) return 0;
+        var paramIsFloat = paramRec.Type is Il2CppTypeEnum.R4 or Il2CppTypeEnum.R8;
+        var paramIsRef = paramRec.Type is Il2CppTypeEnum.String or Il2CppTypeEnum.Object
+            or Il2CppTypeEnum.Class or Il2CppTypeEnum.SzArray or Il2CppTypeEnum.Array
+            or Il2CppTypeEnum.GenericInst;
+        var paramIsIntegral = paramRec.Type is Il2CppTypeEnum.Boolean or Il2CppTypeEnum.Char
+            or Il2CppTypeEnum.I1 or Il2CppTypeEnum.U1 or Il2CppTypeEnum.I2 or Il2CppTypeEnum.U2
+            or Il2CppTypeEnum.I4 or Il2CppTypeEnum.U4 or Il2CppTypeEnum.I8 or Il2CppTypeEnum.U8
+            or Il2CppTypeEnum.Enum;
+
+        if (arg.IsConstant)
+        {
+            if (arg.ConstantValue == 0 && paramIsRef) return -200;
+            if (paramRec.Type == Il2CppTypeEnum.Boolean && arg.ConstantValue is 0 or 1) return -200;
+            if (paramIsIntegral) return -100;
+            return 0;
+        }
+        if (arg.Type is not null && MatchesParameterSignature(reg, names, md, paramRec, arg.Type))
+            return -350;
+        if (arg.Kind is not { } kind) return 0;
+        var argIsFloat = kind is ValueKind.R4 or ValueKind.R8;
+        if (paramIsFloat) return argIsFloat ? -150 : 350;
+        if (argIsFloat) return 350;
+        if (paramIsRef)
+        {
+            if (kind != ValueKind.Ref) return 350;
+            if (paramRec.Type == Il2CppTypeEnum.Object) return -150;
+            var paramDef = names.ResolveTypeDefIndex(paramRec);
+            if (arg.TypeDef < 0 || (uint)paramDef >= (uint)md.TypeDefinitions.Length) return -100;
+            if (IsAssignableTo(md, reg, names, arg.TypeDef, paramDef)) return -250;
+            // A base-typed value reaching a derived parameter needs a cast the lifter
+            // materialises as the derived type, so it is evidence against, not proof
+            // against: an elided cast would look exactly like this.
+            if (IsAssignableTo(md, reg, names, paramDef, arg.TypeDef)) return 150;
+            return 400;
+        }
+        if (paramIsIntegral) return kind is ValueKind.I4 or ValueKind.I8 ? -100 : 350;
+        return 0;
+    }
+
+    /// <summary>Whether a value of type <paramref name="valueDef"/> can be passed where
+    /// <paramref name="targetDef"/> is expected: same type, a base class, or an
+    /// interface implemented by the value type or any of its bases.</summary>
+    private static bool IsAssignableTo(
+        GlobalMetadata md, Il2CppRegistration reg, TypeNameService names, int valueDef, int targetDef)
+    {
+        foreach (var def in BuildInheritanceChain(valueDef, md, reg, names))
+        {
+            if (def == targetDef) return true;
+            var td = md.TypeDefinitions[def];
+            for (var i = 0; i < td.InterfacesCount; i++)
+            {
+                var index = td.InterfacesStart + i;
+                if ((uint)index >= (uint)md.Interfaces.Length) break;
+                if (reg.TryGetType(md.Interfaces[index], out var iface)
+                    && names.ResolveTypeDefIndex(iface) == targetDef)
+                    return true;
+            }
+        }
+        return false;
     }
 
     private static bool MatchesParameterSignature(

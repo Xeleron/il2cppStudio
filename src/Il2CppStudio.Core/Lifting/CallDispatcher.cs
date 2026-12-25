@@ -101,7 +101,9 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                     CallerMethodIndex: CurrentMethodIndex,
                     ReturnValueUsed: returnValueUsed,
                     ExpectedReturnKind: expectedReturnKind,
-                    CrossCallerProfile: helperMap?.IcfProfile);
+                    CrossCallerProfile: helperMap?.IcfProfile,
+                    NativeArguments: NativeArgumentEvidence(),
+                    ReceiverIsFreshAllocation: recv is NewObjExpr { IsMaterialized: false });
                 var s = IcfResolver.Choose(candidates, emitter.ReceiverTypeDef(), sym.Metadata, sym.Registration, sym.Names, ctx.InfoLog,
                     receiverIsNewObject: recv is NewObjExpr { IsMaterialized: false }
                                          || InConstructor && recv is ArgExpr { Parameter.Index: -1 },
@@ -127,6 +129,8 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                     return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call, stelemProven);
                 }
                 if (emitter.Emit(ctx, s.MethodIndex, s.MethodSpecIndex, null)) return false;
+                Diagnostics.ShapeCounters.Hit(
+                    $"icf-emit-decline:cands{(candidates.Count <= 1 ? "1" : candidates.Count <= 5 ? "2-5" : "6+")}");
             }
             return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call, stelemProven);
         }

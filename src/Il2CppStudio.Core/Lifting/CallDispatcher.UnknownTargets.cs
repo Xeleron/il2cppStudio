@@ -58,6 +58,52 @@ public sealed partial class CallDispatcher
         return string.Equals(FingerprintOf(bodyVa), _fingerprintTargetPrint, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// Proven register values by native position for folded-body disambiguation.
+    /// Only values whose type or kind the lifter actually recovered count; markers,
+    /// native residue and untyped placeholders are absence of evidence. Win64
+    /// register positions only — stack arguments stay unclaimed.
+    /// </summary>
+    private IReadOnlyList<IcfNativeArgument?>? NativeArgumentEvidence()
+    {
+        if (ArgumentLocations.Abi != NativeAbi.Win64
+            || Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_ICF_ARG_EVIDENCE") == "1") return null;
+        var args = new IcfNativeArgument?[6];
+        for (var pos = 0; pos < 6; pos++)
+        {
+            Expr? expr = null;
+            if (pos < 4)
+            {
+                if (ArgumentLocations.TryReadHelperArg(regs, pos, out var intExpr)
+                    && intExpr is not (MarkerExpr or NativeExpr or StackAddrPlaceholder))
+                    expr = intExpr;
+                else if (regs.TryGet(ArgumentLocations.FloatRegister(pos), out var floatExpr)
+                    && floatExpr.Kind is ValueKind.R4 or ValueKind.R8
+                    && floatExpr is not (MarkerExpr or NativeExpr))
+                    expr = floatExpr;
+                else
+                    expr = intExpr;
+            }
+            else
+            {
+                expr = regs.GetSlot(regs.SlotKey(0x20 + 8L * (pos - 4)));
+            }
+            if (expr is null) continue;
+            args[pos] = expr switch
+            {
+                ConstExpr c => new IcfNativeArgument(Kind: c.Kind, IsConstant: true, ConstantValue: c.Value),
+                MarkerExpr or NativeExpr or StackAddrPlaceholder => null,
+                AddressExpr a => new IcfNativeArgument(a.Target.Type, a.Target.Kind,
+                    emitter.Mem.TypeDefOf(a.Target.Type)),
+                NewObjExpr n => new IcfNativeArgument(n.Type, ValueKind.Ref, emitter.Mem.TypeDefOf(n.Type)),
+                _ when expr.Type is not null => new IcfNativeArgument(expr.Type, expr.Kind,
+                    emitter.Mem.TypeDefOf(expr.Type)),
+                _ => null,
+            };
+        }
+        return args;
+    }
+
     private bool HasCompatibleReceiver(MethodShape shape)
     {
         if (shape.IsStatic) return true;

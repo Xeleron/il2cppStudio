@@ -258,6 +258,120 @@ public sealed class IcfDisambiguationTests(TemplateBuildFixture fx)
     }
 
     [Fact]
+    public void Choose_UsesProvenArgumentType_ToSeparateSameNameOverloads()
+    {
+        var ws = fx.Workspace;
+        var md = ws.Metadata;
+        var reg = ws.Registration!;
+        var names = ws.Names;
+
+        // Two same-name instance overloads on one type, one taking a string and one
+        // taking an integral: a proven string argument identifies the string overload,
+        // and with no argument evidence the pair must still decline.
+        (int Type, int StringMethod, int IntegralMethod)? found = null;
+        for (var t = 0; t < md.TypeDefinitions.Length && found is null; t++)
+        {
+            var td = md.TypeDefinitions[t];
+            if (td.IsValueType) continue;
+            var byName = new Dictionary<string, List<int>>();
+            for (var m = td.MethodStart; m < td.MethodStart + td.MethodCount; m++)
+            {
+                var def = md.Methods[m];
+                if ((def.Flags & 0x10) != 0 || def.ParameterCount != 1) continue;
+                if (!reg.TryGetType(def.ReturnType, out var ret) || ret.Type == Il2CppTypeEnum.ValueType) continue;
+                var name = md.GetString(def.NameIndex);
+                if (name.Contains('.') || name.Contains('<')) continue;
+                if (!byName.TryGetValue(name, out var list)) byName[name] = list = [];
+                list.Add(m);
+            }
+            foreach (var (_, overloads) in byName)
+            {
+                int? stringMethod = null, integralMethod = null;
+                foreach (var m in overloads)
+                {
+                    var pi = md.Methods[m].ParameterStart;
+                    if (!reg.TryGetType(md.Parameters[pi].TypeIndex, out var param) || param.ByRef) continue;
+                    if (param.Type == Il2CppTypeEnum.String) stringMethod = m;
+                    else if (param.Type is Il2CppTypeEnum.I4 or Il2CppTypeEnum.I8) integralMethod = m;
+                }
+                if (stringMethod is not null && integralMethod is not null)
+                {
+                    found = (t, stringMethod.Value, integralMethod.Value);
+                    break;
+                }
+            }
+        }
+        Assert.NotNull(found);
+        var (typeDef, stringOverload, integralOverload) = found!.Value;
+        var fakeVa = 0x140001000UL;
+        var cString = new NativeSymbol(fakeVa, stringOverload, -1, "string-overload", null);
+        var cIntegral = new NativeSymbol(fakeVa, integralOverload, -1, "integral-overload", null);
+
+        var stringType = new AsmResolver.DotNet.ModuleDefinition("synthetic").CorLibTypeFactory.String;
+        var chosen = IcfResolver.Choose([cIntegral, cString], typeDef, md, reg, names,
+            context: new IcfCallContext(NativeArguments:
+            [
+                new IcfNativeArgument(Kind: ValueKind.Ref, TypeDef: typeDef),
+                new IcfNativeArgument(stringType, ValueKind.Ref),
+            ]));
+        Assert.Equal(stringOverload, chosen!.MethodIndex);
+
+        // No argument evidence: identical receiver evidence for both overloads declines.
+        var declined = IcfResolver.Choose([cIntegral, cString], typeDef, md, reg, names);
+        Assert.Null(declined);
+    }
+
+    [Fact]
+    public void Choose_FreshAllocationCtor_RequiresExactDeclaringType()
+    {
+        var ws = fx.Workspace;
+        var md = ws.Metadata;
+        var reg = ws.Registration!;
+        var names = ws.Names;
+
+        // A derived type and its base both declare a parameterless constructor: on a
+        // fresh allocation of the derived type only the derived constructor is proven;
+        // inside a constructor body (receiver is `this`) both remain witnesses and the
+        // pair declines rather than guessing the chain step.
+        (int Derived, int DerivedCtor, int BaseCtor)? found = null;
+        for (var t = 0; t < md.TypeDefinitions.Length && found is null; t++)
+        {
+            var td = md.TypeDefinitions[t];
+            if (td.IsValueType || td.ParentIndex < 0) continue;
+            if (!reg.TryGetType(td.ParentIndex, out var parentRec)) continue;
+            var baseDef = names.ResolveTypeDefIndex(parentRec);
+            if ((uint)baseDef >= (uint)md.TypeDefinitions.Length) continue;
+            var derivedCtor = ParameterlessCtor(t);
+            var baseCtor = ParameterlessCtor(baseDef);
+            if (derivedCtor >= 0 && baseCtor >= 0) found = (t, derivedCtor, baseCtor);
+        }
+        Assert.NotNull(found);
+        var (derived, derivedCtorIndex, baseCtorIndex) = found!.Value;
+        var fakeVa = 0x140001000UL;
+        var cDerived = new NativeSymbol(fakeVa, derivedCtorIndex, -1, "derived-ctor", null);
+        var cBase = new NativeSymbol(fakeVa, baseCtorIndex, -1, "base-ctor", null);
+
+        var chosen = IcfResolver.Choose([cBase, cDerived], derived, md, reg, names,
+            receiverIsNewObject: true,
+            context: new IcfCallContext(ReceiverIsFreshAllocation: true));
+        Assert.Equal(derivedCtorIndex, chosen!.MethodIndex);
+
+        var declined = IcfResolver.Choose([cBase, cDerived], derived, md, reg, names,
+            receiverIsNewObject: true);
+        Assert.Null(declined);
+
+        int ParameterlessCtor(int typeDef)
+        {
+            var td = md.TypeDefinitions[typeDef];
+            for (var m = td.MethodStart; m < td.MethodStart + td.MethodCount; m++)
+                if (md.GetString(md.Methods[m].NameIndex) == ".ctor"
+                    && md.Methods[m].ParameterCount == 0 && (md.Methods[m].Flags & 0x10) == 0)
+                    return m;
+            return -1;
+        }
+    }
+
+    [Fact]
     public void BaseOverrideWitness_RejectsNewSlotVirtualFlags()
     {
         Assert.True(IcfResolver.IsBaseOverrideCaller(0x0040));
