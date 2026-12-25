@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Show .NET info
+        run: dotnet --info
+
+      - name: Build CLI (Release)
+        run: dotnet build src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj -c Release
+
+      - name: Build GUI (Release)
+        run: dotnet build src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release
+
+      - name: Build Tests (Release)
+        run: dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj -c Release
+
+      - name: Check CLI AOT / Trim / Single-File analyzers
+        shell: pwsh
+        run: |
+          $output = dotnet build src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj -c Release --no-restore `
+            -p:EnableAotAnalyzer=true `
+            -p:EnableTrimAnalyzer=true `
+            -p:EnableSingleFileAnalyzer=true 2>&1
+          $exit = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host $_ }
+          if ($exit -ne 0) {
+            throw "Analyzer build failed with exit code $exit"
+          }
+          $warnings = @($output | Select-String -Pattern 'warning (IL[23]\d{3}|NU\d{4}):')
+          if ($warnings.Count -gt 0) {
+            Write-Host "Found $($warnings.Count) AOT/Trim/NuGet warning(s):"
+            $warnings | ForEach-Object { Write-Host $_.Line }
+            throw "Analyzer gate failed: expected 0 IL2xxx/IL3xxx/NU* warnings."
+          }
+
+      - name: Run Tests
+        run: dotnet tests/Il2CppStudio.Tests/bin/Release/net11.0/Il2CppStudio.Tests.dll
