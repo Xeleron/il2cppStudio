@@ -141,6 +141,122 @@ public sealed class IcfDisambiguationTests(TemplateBuildFixture fx)
         }
     }
 
+
+    [Fact]
+    public void Choose_UsesAccessibilityWitness_ForPublicPrivateTwins_AndDeclinesForDeclaringCaller()
+    {
+        var ws = fx.Workspace;
+        var md = ws.Metadata;
+        var reg = ws.Registration!;
+        var names = ws.Names;
+
+        // A public static method folded with a private static twin of the same shape on
+        // the same unrelated type: a caller in another type cannot name the private
+        // candidate, so the public one is identified structurally.
+        int declType = -1, publicMethod = -1, privateMethod = -1;
+        for (var t = 0; t < md.TypeDefinitions.Length && publicMethod < 0; t++)
+        {
+            var td = md.TypeDefinitions[t];
+            if ((td.Flags & 0x7) is not (1 or 2)) continue;
+            for (var m = td.MethodStart; m < td.MethodStart + td.MethodCount && publicMethod < 0; m++)
+            {
+                var pub = md.Methods[m];
+                if ((pub.Flags & 0x7) != 6 || (pub.Flags & 0x10) == 0) continue;
+                for (var n = td.MethodStart; n < td.MethodStart + td.MethodCount; n++)
+                {
+                    var priv = md.Methods[n];
+                    if ((priv.Flags & 0x7) != 1 || (priv.Flags & 0x10) == 0
+                        || priv.ParameterCount != pub.ParameterCount
+                        || priv.ReturnType != pub.ReturnType) continue;
+                    declType = t; publicMethod = m; privateMethod = n;
+                    break;
+                }
+            }
+        }
+        Assert.True(publicMethod >= 0, "fixture has no public/private static twin pair");
+
+        var callerType = ws.Model.Types.First(t => t.Index != declType && t.Methods.Count > 0);
+        var fakeVa = 0x140001000UL;
+        var cPublic = new NativeSymbol(fakeVa, publicMethod, -1, "public", null);
+        var cPrivate = new NativeSymbol(fakeVa, privateMethod, -1, "private", null);
+
+        var chosen = IcfResolver.Choose([cPrivate, cPublic], receiverTypeDef: -1, md, reg, names,
+            context: new IcfCallContext(CallerTypeDef: callerType.Index, CallerMethodIndex: callerType.Methods[0].Index));
+        Assert.Equal(publicMethod, chosen!.MethodIndex);
+
+        // The declaring type itself can name both candidates: no witness, decline.
+        var declined = IcfResolver.Choose([cPrivate, cPublic], receiverTypeDef: -1, md, reg, names,
+            context: new IcfCallContext(CallerTypeDef: declType, CallerMethodIndex: publicMethod));
+        Assert.Null(declined);
+    }
+
+    [Fact]
+    public void Choose_UsesDirectBaseConstructorWitness_InsideConstructor()
+    {
+        var ws = fx.Workspace;
+        var md = ws.Metadata;
+        var reg = ws.Registration!;
+        var names = ws.Names;
+
+        List<int> Chain(int typeDef)
+        {
+            var result = new List<int>();
+            for (var cur = typeDef; (uint)cur < (uint)md.TypeDefinitions.Length && result.Count < 32 && !result.Contains(cur);)
+            {
+                result.Add(cur);
+                var parentIndex = md.TypeDefinitions[cur].ParentIndex;
+                cur = parentIndex >= 0 && reg.TryGetType(parentIndex, out var parentRec) ? names.ResolveTypeDefIndex(parentRec) : -1;
+            }
+            return result;
+        }
+
+        int CtorOf(int typeDef, int paramCount)
+        {
+            var td = md.TypeDefinitions[typeDef];
+            for (var m = td.MethodStart; m < td.MethodStart + td.MethodCount; m++)
+                if (md.GetString(md.Methods[m].NameIndex) == ".ctor" && md.Methods[m].ParameterCount == paramCount)
+                    return m;
+            return -1;
+        }
+
+        var callerType = -1; var callerCtor = -1; var baseCtor = -1; var grandBaseCtor = -1;
+        for (var t = 0; t < md.TypeDefinitions.Length && callerType < 0; t++)
+        {
+            var chain = Chain(t);
+            if (chain.Count < 3) continue;
+            var own = CtorOf(t, 0);
+            var direct = CtorOf(chain[1], 0);
+            var grand = CtorOf(chain[2], 0);
+            if (own < 0 || direct < 0 || grand < 0) continue;
+            callerType = t; callerCtor = own; baseCtor = direct; grandBaseCtor = grand;
+        }
+        Assert.True(callerType >= 0, "fixture has no three-level constructor chain");
+
+        var fakeVa = 0x140001000UL;
+        var cBase = new NativeSymbol(fakeVa, baseCtor, -1, "base", null);
+        var cGrand = new NativeSymbol(fakeVa, grandBaseCtor, -1, "grand", null);
+
+        // Inside the constructor, a call on `this` binds to the direct base constructor
+        // even though the grand-base constructor folded into the same body.
+        var chosen = IcfResolver.Choose([cGrand, cBase], callerType, md, reg, names,
+            receiverIsNewObject: true,
+            context: new IcfCallContext(CallerTypeDef: callerType, CallerMethodIndex: callerCtor));
+        Assert.Equal(baseCtor, chosen!.MethodIndex);
+
+        // Outside a constructor there is no such witness: both candidates sit on the
+        // receiver chain and the call declines.
+        var otherMethod = -1;
+        var callerDef = md.TypeDefinitions[callerType];
+        for (var m = callerDef.MethodStart; m < callerDef.MethodStart + callerDef.MethodCount; m++)
+            if (md.GetString(md.Methods[m].NameIndex) != ".ctor") { otherMethod = m; break; }
+        if (otherMethod >= 0)
+        {
+            var declined = IcfResolver.Choose([cGrand, cBase], callerType, md, reg, names,
+                context: new IcfCallContext(CallerTypeDef: callerType, CallerMethodIndex: otherMethod));
+            Assert.Null(declined);
+        }
+    }
+
     [Fact]
     public void BaseOverrideWitness_RejectsNewSlotVirtualFlags()
     {

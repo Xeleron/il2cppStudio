@@ -132,7 +132,7 @@ public static class IcfResolver
             }
         }
 
-        var scored = new List<(NativeSymbol Symbol, int Rank, int Depth, int Signal, bool Proof)>();
+        var scored = new List<(NativeSymbol Symbol, int Rank, int Depth, int Signal, bool Proof, int EffectiveIndex, int Decl, string Name, ushort Flags, int ParamCount, RetCategory Ret)>();
 
         foreach (var c in candidates)
         {
@@ -228,7 +228,7 @@ public static class IcfResolver
                 proof = true;
             }
 
-            scored.Add((c, rank, depth, combinedSignal, proof));
+            scored.Add((c, rank, depth, combinedSignal, proof, effectiveIndex, decl, mname, mdef.Flags, mdef.ParameterCount, ClassifyReturn(reg, mdef.ReturnType)));
         }
 
         if (scored.Count == 0)
@@ -237,6 +237,62 @@ public static class IcfResolver
             return null;
         }
         if (scored.Count == 1) return scored[0].Symbol;
+
+        // Constructor-chain witness: inside a constructor, a call on `this` to a folded
+        // constructor of the caller's own type or its direct base type is the `this(...)` /
+        // `base(...)` call the source wrote, however many empty constructors above it the
+        // native compiler inlined into the same body. A fresh allocation likewise binds to
+        // the allocated type's own constructor, not to a folded base constructor.
+        if (context.CallerTypeDef >= 0 && receiverTypeDef == context.CallerTypeDef
+            && (uint)context.CallerMethodIndex < (uint)md.Methods.Length
+            && md.GetString(md.Methods[context.CallerMethodIndex].NameIndex) == ".ctor")
+        {
+            var directBase = callerChain.Count > 1 ? callerChain[1] : -1;
+            var chainCtors = scored.Where(x => x.Name == ".ctor"
+                && (x.Decl == context.CallerTypeDef || x.Decl == directBase)).ToList();
+            if (chainCtors.Count == 1
+                && (dominantArgCount < 0 || chainCtors[0].ParamCount == dominantArgCount))
+                return chainCtors[0].Symbol;
+        }
+        if (receiverIsNewObject && receiverTypeDef >= 0)
+        {
+            var ownCtors = scored.Where(x => x.Name == ".ctor" && x.Decl == receiverTypeDef).ToList();
+            if (ownCtors.Count == 1
+                && (dominantArgCount < 0 || ownCtors[0].ParamCount == dominantArgCount))
+                return ownCtors[0].Symbol;
+        }
+
+        // Accessibility witness: a direct call in generated code binds to a method the
+        // calling type could name in source. When every folded candidate but one is
+        // private (or protected with no inheritance relation) to an unrelated type, the
+        // remaining candidate is identified structurally, not by preference — the common
+        // shape is a public API method folded with its private implementation twin.
+        // Internal candidates stay accessible here (friend-assembly grants are not
+        // modelled), so they never serve as the eliminated side of the proof.
+        if (context.CallerTypeDef >= 0)
+        {
+            var accessible = scored.Where(x => !IsInaccessibleFrom(md, x.Flags, x.Decl, context.CallerTypeDef, callerChain)).ToList();
+            if (accessible.Count == 1 && accessible.Count < scored.Count)
+            {
+                var winner = accessible[0];
+                // Folded bodies may ignore trailing arguments, so parameter counts can
+                // differ between twins (a public instance property and its private
+                // static helper taking the receiver explicitly, or a constant getter
+                // folded with a helper whose argument the body never reads). What must
+                // agree is the return interpretation, and the winner must not need
+                // more native argument slots than every eliminated candidate: a call
+                // that only set up the smaller signature cannot bind to the larger.
+                static int NativeArity((NativeSymbol Symbol, int Rank, int Depth, int Signal, bool Proof, int EffectiveIndex, int Decl, string Name, ushort Flags, int ParamCount, RetCategory Ret) x) =>
+                    x.ParamCount + ((x.Flags & 0x0010) != 0 ? 0 : 1) + (x.Ret == RetCategory.Struct ? 1 : 0);
+                var sameShape = scored.All(x => x.Ret == winner.Ret)
+                    && NativeArity(winner) <= scored.Where(x => x.Symbol != winner.Symbol).Max(NativeArity);
+                var receiverPlausible = (winner.Flags & 0x0010) != 0 || winner.Depth >= 0 || receiverTypeDef < 0;
+                var nameable = winner.Name is ".ctor" or ".cctor" || !winner.Name.Contains('.');
+                if (sameShape && receiverPlausible && nameable
+                    && IsAccessibleFrom(md, winner.Decl, context.CallerTypeDef))
+                    return winner.Symbol;
+            }
+        }
 
         // A unique structural witness decides identity outright.
         var proofs = scored.Where(x => x.Proof).ToList();
@@ -268,6 +324,34 @@ public static class IcfResolver
             + $"(best {best.Symbol.DisplayName}, margin {margin}); call left as native residue. Candidates: "
             + string.Join(", ", ordered.Select(x => x.Symbol.DisplayName)));
         return null;
+    }
+
+    /// <summary>Whether a method is provably not nameable from the caller type: private to an
+    /// unrelated type, or protected with no inheritance or nesting relation. Internal and
+    /// protected-internal are treated as accessible (friend grants are not modelled).</summary>
+    internal static bool IsInaccessibleFrom(GlobalMetadata md, ushort methodFlags, int decl, int callerTd, IReadOnlyList<int> callerChain)
+    {
+        if (decl < 0 || callerTd < 0 || decl == callerTd) return false;
+        if (IsNestedWithin(md, callerTd, decl) || IsNestedWithin(md, decl, callerTd)) return false;
+        return (methodFlags & 0x0007) switch
+        {
+            0 or 1 => true,
+            2 or 4 => !callerChain.Contains(decl),
+            _ => false,
+        };
+    }
+
+    private static bool IsNestedWithin(GlobalMetadata md, int typeDef, int ancestor)
+    {
+        var guard = 0;
+        for (var t = typeDef; (uint)t < (uint)md.TypeDefinitions.Length && guard++ < 32;)
+        {
+            var declaring = md.TypeDefinitions[t].DeclaringTypeIndex;
+            if (declaring < 0 || declaring == t) return false;
+            if (declaring == ancestor) return true;
+            t = declaring;
+        }
+        return false;
     }
 
     /// <summary>The metadata method a candidate denotes, resolving a generic instantiation to its
