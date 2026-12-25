@@ -2169,18 +2169,25 @@ public sealed partial class MemoryResolver
                 return false;
             var sft = FieldType(sf, ownerType);
             var sk = Expr.KindOf(sft);
-            if (sk is not (ValueKind.I4 or ValueKind.R4 or ValueKind.I8 or ValueKind.R8))
-                return false;
             var fsz = ValueSize(sft);
             if (fsz <= 0 || sf.Offset + fsz > disp + size)
                 return false;
-            prevEnd = sf.Offset + fsz;
             var bitOff = (int)((sf.Offset - disp) * 8);
             var mask = fsz >= 8 ? ulong.MaxValue : ((1UL << (fsz * 8)) - 1UL);
+            var slice = hasConst ? ((rawBits >> bitOff) & mask) : 0UL;
+            if (sk == ValueKind.Ref)
+            {
+                if (!hasConst || slice != 0)
+                    return false;
+            }
+            else if (sk is not (ValueKind.I4 or ValueKind.R4 or ValueKind.I8 or ValueKind.R8))
+            {
+                return false;
+            }
+            prevEnd = sf.Offset + fsz;
             Expr partExpr;
             if (hasConst)
             {
-                var slice = (rawBits >> bitOff) & mask;
                 partExpr = PackedSliceExpr(slice, sft, sk);
             }
             else
@@ -2225,6 +2232,7 @@ public sealed partial class MemoryResolver
         ValueKind.R4 => new FloatExpr(BitConverter.UInt32BitsToSingle(unchecked((uint)slice)), true),
         ValueKind.R8 => new FloatExpr(BitConverter.UInt64BitsToDouble(slice), false),
         ValueKind.I8 => new ConstExpr(unchecked((long)slice), ValueKind.I8),
+        ValueKind.Ref => new ConstExpr(0, ValueKind.Ref),
         _ => new ConstExpr(unchecked((int)slice), ValueKind.I4),
     };
 

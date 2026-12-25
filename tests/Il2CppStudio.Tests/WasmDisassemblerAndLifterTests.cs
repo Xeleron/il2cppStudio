@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 using AsmResolver.DotNet;
+using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using AsmResolver.PE.DotNet.Metadata.Tables;
@@ -443,5 +444,298 @@ public sealed class WasmDisassemblerAndLifterTests
         Assert.NotNull(endless);
         var cs = ws.Decompiler.DecompileType(endless!);
         Assert.DoesNotContain("wasm_fn_2628", cs, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WasmMethodEmit_TrailingMethodInfoParamReuse_DoesNotShadowWithZero()
+    {
+        var mod = new ModuleDefinition("WasmParamReuseTest", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var f = mod.CorLibTypeFactory;
+        var m = MakeStaticMethod(mod, f.Int32, f.Int32);
+        // Wasm signature has trailing unused MethodInfo* parameter at local index 1.
+        // Storing p0 + 7 into local 1 and reading it back must NOT return constant 0.
+        var body = WasmMethodEmit.LiftStandaloneForTests(
+            mod,
+            m,
+            new WasmFuncType([0x7F, 0x7F], [0x7F]),
+            [],
+            [
+                new WasmInstruction { Mnemonic = WasmMnemonic.LocalGet, Operands = [0UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.I32Const, Operands = [7L] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.I32Add, Operands = [] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.LocalSet, Operands = [1UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.LocalGet, Operands = [1UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.End, Operands = [] },
+            ]);
+        Assert.Contains(body.Instructions, ins => ins.OpCode.Code == CilCode.Add);
+        Assert.Contains(body.Instructions, ins => ins.IsStloc());
+        Assert.DoesNotContain(body.Instructions, ins => ins.OpCode.Code == CilCode.Ldc_I4_0);
+        Assert.Equal(CilCode.Ret, body.Instructions[^1].OpCode.Code);
+    }
+
+    [Fact]
+    public void WasmMethodEmit_OuterBranch_DoesNotUnderflowInnerBlockValues()
+    {
+        var mod = new ModuleDefinition("WasmOuterBrTest", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var f = mod.CorLibTypeFactory;
+        var m = MakeStaticMethod(mod, f.Int32, f.Int32);
+        // Outer block (base=0) pushes 10 onto stack, then opens inner block (base=1) whose arm br's to outer.
+        // Trimming must stay at the innermost frame base (1) so the outer value isn't corrupted.
+        var body = WasmMethodEmit.LiftStandaloneForTests(
+            mod,
+            m,
+            new WasmFuncType([0x7F], [0x7F]),
+            [],
+            [
+                new WasmInstruction { Mnemonic = WasmMnemonic.Block, Operands = [0x40L - 0x80L] }, // void outer
+                new WasmInstruction { Mnemonic = WasmMnemonic.I32Const, Operands = [10L] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.Block, Operands = [0x40L - 0x80L] }, // void inner
+                new WasmInstruction { Mnemonic = WasmMnemonic.LocalGet, Operands = [0UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.If, Operands = [0x40L - 0x80L] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.Br, Operands = [2UL] }, // branch to outer block
+                new WasmInstruction { Mnemonic = WasmMnemonic.End, Operands = [] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.End, Operands = [] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.Return, Operands = [] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.End, Operands = [] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.I32Const, Operands = [99L] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.End, Operands = [] },
+            ]);
+        Assert.Contains(body.Instructions, ins => ins.OpCode.Code is CilCode.Ldc_I4_S or CilCode.Ldc_I4 && Convert.ToInt32(ins.Operand) == 10);
+        Assert.Contains(body.Instructions, ins => ins.OpCode.Code is CilCode.Ldc_I4_S or CilCode.Ldc_I4 && Convert.ToInt32(ins.Operand) == 99);
+        Assert.Equal(CilCode.Ret, body.Instructions[^1].OpCode.Code);
+    }
+
+    [Fact]
+    public void WasmMethodEmit_BrTableBlock_PreservesResultLocalAcrossArms()
+    {
+        var mod = new ModuleDefinition("WasmBrTableLocalsTest", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var f = mod.CorLibTypeFactory;
+        var m = MakeStaticMethod(mod, f.Int32, f.Int32);
+        // local 1 is written in arm 0 (42) and arm 1 (77), then read after the switch block.
+        // Function-wide _locals must NOT be rolled back across br_table arms.
+        var body = WasmMethodEmit.LiftStandaloneForTests(
+            mod,
+            m,
+            new WasmFuncType([0x7F], [0x7F]),
+            [0x7F],
+            [
+                new WasmInstruction { Mnemonic = WasmMnemonic.Block, Operands = [0x40L - 0x80L] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.Block, Operands = [0x40L - 0x80L] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.Block, Operands = [0x40L - 0x80L] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.LocalGet, Operands = [0UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.BrTable, Operands = [new ulong[] { 0UL, 1UL }, 2UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.End, Operands = [] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.I32Const, Operands = [42L] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.LocalSet, Operands = [1UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.Br, Operands = [1UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.End, Operands = [] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.I32Const, Operands = [77L] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.LocalSet, Operands = [1UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.End, Operands = [] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.LocalGet, Operands = [1UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.End, Operands = [] },
+            ]);
+        Assert.Contains(body.Instructions, ins => ins.OpCode.Code == CilCode.Switch);
+        Assert.Equal(CilCode.Ret, body.Instructions[^1].OpCode.Code);
+        // Only a single CLR local should be allocated for Wasm local 1 across both switch arms.
+        Assert.Single(body.LocalVariables);
+        Assert.Equal(2, body.Instructions.Count(ins => ins.IsStloc()));
+    }
+
+    [Fact]
+    public void WasmMethodEmit_NegativeAddPrologue_And_FrameAddrSlotStore_LiftCleanly()
+    {
+        var mod = new ModuleDefinition("WasmNegPrologueTest", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var f = mod.CorLibTypeFactory;
+        var m = MakeStaticMethod(mod, f.Int32);
+        // Emscripten negative-constant i32.add prologue + FinallyGuard storing frame address into frame slot.
+        var body = WasmMethodEmit.LiftStandaloneForTests(
+            mod,
+            m,
+            new WasmFuncType([], [0x7F]),
+            [0x7F],
+            [
+                new WasmInstruction { Mnemonic = WasmMnemonic.GlobalGet, Operands = [0UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.I32Const, Operands = [-64L] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.I32Add, Operands = [] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.LocalTee, Operands = [0UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.GlobalSet, Operands = [0UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.LocalGet, Operands = [0UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.LocalGet, Operands = [0UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.I32Const, Operands = [16L] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.I32Add, Operands = [] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.I32Store, Operands = [2UL, 8UL] }, // slot[8] = FrameAddr(16)
+                new WasmInstruction { Mnemonic = WasmMnemonic.LocalGet, Operands = [0UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.I32Load, Operands = [2UL, 8UL] },  // reloads FrameAddr(16)
+                new WasmInstruction { Mnemonic = WasmMnemonic.I32Const, Operands = [123L] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.I32Store, Operands = [2UL, 0UL] }, // stores 123 into slot[16]
+                new WasmInstruction { Mnemonic = WasmMnemonic.LocalGet, Operands = [0UL] },
+                new WasmInstruction { Mnemonic = WasmMnemonic.I32Load, Operands = [2UL, 16UL] }, // loads 123 from slot[16]
+                new WasmInstruction { Mnemonic = WasmMnemonic.End, Operands = [] },
+            ]);
+        Assert.Contains(body.Instructions, ins => ins.OpCode.Code is CilCode.Ldc_I4_S or CilCode.Ldc_I4 && Convert.ToInt32(ins.Operand) == 123);
+        Assert.Equal(CilCode.Ret, body.Instructions[^1].OpCode.Code);
+    }
+
+    [Fact]
+    public void WasmBinaryImage_SkipsPassiveElementSegmentAndResolvesImmutableGlobalOffset()
+    {
+        var tmpPath = Path.Combine(Path.GetTempPath(), $"il2cpp-wasm-elem-{Guid.NewGuid():N}.wasm");
+        try
+        {
+            static void AddSection(List<byte> dst, byte id, params byte[] payload)
+            {
+                dst.Add(id);
+                var len = (uint)payload.Length;
+                do
+                {
+                    var b = (byte)(len & 0x7F);
+                    len >>= 7;
+                    if (len != 0) b |= 0x80;
+                    dst.Add(b);
+                } while (len != 0);
+                dst.AddRange(payload);
+            }
+
+            var wasm = new List<byte> { 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 };
+            // Type section (1): () -> ()
+            AddSection(wasm, 1, 0x01, 0x60, 0x00, 0x00);
+            // Function section (3): 1 defined function (func 0)
+            AddSection(wasm, 3, 0x01, 0x00);
+            // Table section (4): 1 funcref table, min=10
+            AddSection(wasm, 4, 0x01, 0x70, 0x00, 0x0A);
+            // Global section (6): global 0 = immutable i32 const 5
+            AddSection(wasm, 6, 0x01, 0x7F, 0x00, 0x41, 0x05, 0x0B);
+            // Element section (9): 2 segments
+            //   seg 0: passive (flags=1, elemkind=0, count=1, func 0)
+            //   seg 1: active table 0 with global.get 0 offset (flags=0, 0x23 0x00 0x0B, count=1, func 0)
+            AddSection(wasm, 9, 0x02,
+                0x01, 0x00, 0x01, 0x00,
+                0x00, 0x23, 0x00, 0x0B, 0x01, 0x00);
+            // Code section (10): 1 empty function
+            AddSection(wasm, 10, 0x01, 0x02, 0x00, 0x0B);
+
+            File.WriteAllBytes(tmpPath, [.. wasm]);
+
+            var img = WasmBinaryImage.Load(tmpPath, NullDiagnosticSink.Instance);
+            Assert.False(img.TryGetFunctionIndex(0, out _));
+            Assert.True(img.TryGetFunctionIndex(5, out var fi));
+            Assert.Equal(0u, fi);
+        }
+        finally
+        {
+            if (File.Exists(tmpPath)) File.Delete(tmpPath);
+        }
+    }
+
+    [Fact]
+    public void Unity6000_7_WebGl_HelperClassifiers_MatchPositiveAndRejectNegativeFunctions()
+    {
+        var dir = RequireWebGlTarget("6000700f1");
+        using var ws = Il2CppWorkspace.Load(dir, NullDiagnosticSink.Instance, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        WorkspaceSetup.Attach(ws);
+
+        var wasm = Assert.IsType<WasmBinaryImage>(ws.Binary);
+        var lifter = new WasmLifter(ws.Symbolizer!, ws.Stubs!, wasm, NullDiagnosticSink.Instance);
+
+        // Positive checks on known 6000.7.0f1 runtime/CRT helper function indices.
+        Assert.True(lifter.IsClassInitHelper(79992));
+        Assert.True(lifter.IsIsInstHelper(2256));
+        Assert.True(lifter.IsModfHelper(7442));
+        Assert.True(lifter.IsRaiseHelper(2623));
+        Assert.True(lifter.TryGetExceptionFactory(2274, out var ns, out var name));
+        Assert.Equal("System", ns);
+        Assert.Equal("ArrayTypeMismatchException", name);
+
+        // Negative checks: unrelated functions must NOT be misclassified.
+        Assert.False(lifter.IsClassInitHelper(7442));
+        Assert.False(lifter.IsIsInstHelper(79992));
+        Assert.False(lifter.IsModfHelper(2256));
+        Assert.False(lifter.IsRaiseHelper(7442));
+        Assert.False(lifter.TryGetExceptionFactory(79992, out _, out _));
+        Assert.False(lifter.TryUnwrapForwardingWrapper(7442, out _));
+    }
+
+    [Fact]
+    public void Unity6000_7_WebGl_SfrControlsAiLocationAndCoroutines_DecompileCleanly()
+    {
+        var dir = RequireWebGlTarget("6000700f1");
+        using var ws = Il2CppWorkspace.Load(dir, NullDiagnosticSink.Instance, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        WorkspaceSetup.Attach(ws);
+
+        // Assembly_CSharp__SFR: v108+ static Il2CppType* globals become typeof(...).TypeHandle with zero Asm escapes.
+        var sfr = ws.Model.Types.FirstOrDefault(t => t.FullName == "Assembly_CSharp__SFR");
+        Assert.NotNull(sfr);
+        var sfrCs = ws.Decompiler.DecompileType(sfr!);
+        Assert.Contains("typeof(AILocationSelectorScript).TypeHandle", sfrCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("NativeIntrinsics.Asm(\"typeof(", sfrCs, StringComparison.Ordinal);
+
+        // ControlsMenu.FormatKeyText: lifted cleanly without LiftFailure.
+        var controls = ws.Model.Types.FirstOrDefault(t => t.FullName == "ControlsMenu");
+        Assert.NotNull(controls);
+        var controlsCs = ws.Decompiler.DecompileType(controls!);
+        var fmtStart = controlsCs.IndexOf("FormatKeyText", StringComparison.Ordinal);
+        Assert.True(fmtStart >= 0, "FormatKeyText not found in ControlsMenu.");
+        var fmtEnd = controlsCs.IndexOf("\n    public ", fmtStart, StringComparison.Ordinal);
+        if (fmtEnd < 0) fmtEnd = controlsCs.IndexOf("\n    private ", fmtStart, StringComparison.Ordinal);
+        var fmtSlice = fmtEnd > fmtStart ? controlsCs[fmtStart..fmtEnd] : controlsCs[fmtStart..];
+        Assert.Contains("\"ESC\"", fmtSlice, StringComparison.Ordinal);
+        Assert.Contains("ToString()", fmtSlice, StringComparison.Ordinal);
+        Assert.DoesNotContain("throw null;", fmtSlice, StringComparison.Ordinal);
+        Assert.DoesNotContain("Lifting failed", fmtSlice, StringComparison.Ordinal);
+
+        // AILocationSelectorScript.GetNewTarget: modf lifts cleanly without LiftFailure.
+        var ai = ws.Model.Types.FirstOrDefault(t => t.FullName == "AILocationSelectorScript");
+        Assert.NotNull(ai);
+        var aiCs = ws.Decompiler.DecompileType(ai!);
+        Assert.Contains("Math.Truncate", aiCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("throw null;", aiCs, StringComparison.Ordinal);
+
+        // GameControllerScript: BootAnimation and Teleporter reconstruct cleanly into yield return / yield break iterators.
+        var gc = ws.Model.Types.FirstOrDefault(t => t.FullName == "GameControllerScript");
+        Assert.NotNull(gc);
+        var gcCs = ws.Decompiler.DecompileType(gc!);
+        Assert.Contains("IEnumerator BootAnimation()", gcCs, StringComparison.Ordinal);
+        Assert.Contains("IEnumerator Teleporter()", gcCs, StringComparison.Ordinal);
+        Assert.Contains("yield return null;", gcCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("_BootAnimation_d__19", gcCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("_Teleporter_d__20", gcCs, StringComparison.Ordinal);
+
+        // MathGameScript: covariant array-store ArrayTypeMismatchException tails are elided cleanly.
+        var math = ws.Model.Types.FirstOrDefault(t => t.FullName == "MathGameScript");
+        Assert.NotNull(math);
+        var mathCs = ws.Decompiler.DecompileType(math!);
+        Assert.DoesNotContain("wasm_fn_2274", mathCs, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ExplicitImplementationFixer_SugarsExplicitInterfaceAccessorCalls()
+    {
+        var tree = new ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree();
+        var method = new ICSharpCode.Decompiler.CSharp.Syntax.MethodDeclaration
+        {
+            Name = "M",
+            ReturnType = new ICSharpCode.Decompiler.CSharp.Syntax.PrimitiveType("void"),
+            Body = new ICSharpCode.Decompiler.CSharp.Syntax.BlockStatement
+            {
+                Statements =
+                {
+                    new ICSharpCode.Decompiler.CSharp.Syntax.ExpressionStatement(
+                        new ICSharpCode.Decompiler.CSharp.Syntax.InvocationExpression(
+                            new ICSharpCode.Decompiler.CSharp.Syntax.MemberReferenceExpression(
+                                new ICSharpCode.Decompiler.CSharp.Syntax.IdentifierExpression("x"),
+                                "UnityEngine.UI.ICanvasElement.get_transform")))
+                }
+            }
+        };
+        var type = new ICSharpCode.Decompiler.CSharp.Syntax.TypeDeclaration { Name = "T" };
+        type.Members.Add(method);
+        tree.Members.Add(type);
+
+        Il2CppStudio.Core.Decompilation.Transforms.ExplicitInterfaces.ExplicitImplementationFixer.Apply(tree);
+
+        var text = tree.ToString();
+        Assert.Contains("((global::UnityEngine.UI.ICanvasElement)x).transform", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("get_transform", text, StringComparison.Ordinal);
     }
 }

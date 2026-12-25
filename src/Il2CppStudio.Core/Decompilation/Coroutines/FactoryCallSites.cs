@@ -60,7 +60,7 @@ public static class FactoryCallSites
             var factoryIsStatic = factory.Modifiers.HasFlag(Modifiers.Static);
             foreach (var oce in outer.Descendants.OfType<ObjectCreateExpression>().ToList())
             {
-                if (oce.Parent is null || oce.Parent is VariableInitializer or AssignmentExpression) continue;
+                if (oce.Parent is null || oce.Parent is VariableInitializer or AssignmentExpression or MemberReferenceExpression) continue;
                 if (FactoryTypeArguments(oce.Type, machineName, typeArity) is not { } typeArguments) continue;
                 if (oce.Arguments.Count > 1) continue;
                 if (oce.Arguments.Count == 1 && oce.Arguments.Single() is not PrimitiveExpression { Value: 0 }) continue;

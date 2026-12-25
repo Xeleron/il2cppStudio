@@ -14,6 +14,8 @@ internal sealed partial class WasmMethodEmit
 {
     private bool IsInitHelper(uint functionIndex)
     {
+        if (owner is null) return false;
+        if (owner.IsClassInitHelper(functionIndex)) return true;
         if (owner.Image.TryGetImportName(functionIndex, out _, out var name)
             && name.Contains("initialize", StringComparison.OrdinalIgnoreCase))
             return true;
@@ -325,6 +327,16 @@ internal sealed partial class WasmMethodEmit
                 return;
             }
             var reader = owner.Symbolizer.Registration.Reader;
+            if (size == 4 && resultWasm == TI32 && reader.IsMapped(targetVa))
+            {
+                var pointed = (ulong)reader.ReadU32(targetVa);
+                var typeIdx = owner.Symbolizer.Registration.TypeIndexOfVa(pointed);
+                if (typeIdx >= 0)
+                {
+                    Push(UsageExpr(new MetadataUsage(targetVa, MetadataUsageKind.Il2CppType, typeIdx)), TI32);
+                    return;
+                }
+            }
             if (!reader.IsWritableData(targetVa) && reader.IsMapped(targetVa))
             {
                 if (resultWasm == TF32 && size == 4) { Push(new FloatExpr(BitConverter.Int32BitsToSingle(reader.ReadI32(targetVa)), true), TF32); return; }
@@ -447,6 +459,20 @@ internal sealed partial class WasmMethodEmit
             throw new WasmUnsupportedException($"unknown call target function {funcIdx}");
         var args = PopArgs(ft.ParameterCount);
 
+        // Proven CRT modf(double, double*) -> double. Checked before SymbolsFor because
+        // mscorlib's System.Math::ModF(double, double*) wraps this exact CRT helper.
+        if (args.Length == 2 && ft.ResultCount == 1 && ft.Result(0) == TF64
+            && owner.IsModfHelper(funcIdx))
+        {
+            var x = SpillIfImpure(As(args[0], ValueKind.R8), _f.Double);
+            var intLocal = NewLocal(_f.Double);
+            Expr.EmitAs(ctx, new MathCallExpr("Truncate", _f.Double, x), _f.Double);
+            ctx.IL.Add(CilOpCodes.Stloc, intLocal);
+            _ = StoreTo(args[1], 8, new WValue(new LocalExpr(intLocal), TF64));
+            Push(new BinaryExpr(CilOpCodes.Sub, x, new LocalExpr(intLocal), ValueKind.R8), TF64);
+            return;
+        }
+
         var symbols = owner.SymbolsFor(funcIdx);
         if (symbols.Count > 0)
         {
@@ -487,10 +513,52 @@ internal sealed partial class WasmMethodEmit
         {
             if (args.Length >= 1 && args[0].Expr.Type is { IsValueType: false })
                 Expr.EmitAs(ctx, args[0].Expr, _f.Object);
+            else if (owner.TryGetExceptionFactory(funcIdx, out var rns, out var rname)
+                && TryEmitNewException(rns, rname, out var raisedLocal))
+                ctx.IL.Add(CilOpCodes.Ldloc, raisedLocal);
             else
                 ctx.IL.Add(CilOpCodes.Ldnull);
             ctx.IL.Add(CilOpCodes.Throw);
             _reachable = false;
+            return;
+        }
+
+        // Proven class-init helper (il2cpp_codegen_runtime_class_init).
+        if (args.Length == 1 && ft.ResultCount == 0
+            && args[0].Expr is MarkerExpr { Marker: MarkerKind.TypeInfo }
+            && owner.IsClassInitHelper(funcIdx))
+        {
+            Elided++;
+            return;
+        }
+
+        // Proven isinst helper (il2cpp_codegen_isinst).
+        if (args.Length == 2 && ft.ResultCount == 1 && ft.Result(0) == TI32
+            && owner.IsIsInstHelper(funcIdx))
+        {
+            TypeSignature? targetSig = null;
+            if (args[1].Expr is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } iu })
+                targetSig = _stubs.ToSig(_module, iu.Index);
+            else if (args[1].Expr is MarkerExpr { Marker: MarkerKind.ElementClass, Base: { Type: SzArrayTypeSignature ea } })
+                targetSig = ea.BaseType;
+            if (targetSig is not null)
+            {
+                Expr.EmitAs(ctx, args[0].Expr, _f.Object);
+                ctx.IL.Add(CilOpCodes.Isinst, targetSig.ToTypeDefOrRef());
+                var localType = targetSig.IsValueType ? _f.Object : targetSig;
+                var res = NewLocal(localType);
+                ctx.IL.Add(CilOpCodes.Stloc, res);
+                Push(new LocalExpr(res), TI32);
+                return;
+            }
+        }
+
+        // Proven exception factory helper (il2cpp_codegen_get_*_exception).
+        if (ft.ResultCount == 1 && ft.Result(0) == TI32
+            && owner.TryGetExceptionFactory(funcIdx, out var exNs, out var exName)
+            && TryEmitNewException(exNs, exName, out var exLocal))
+        {
+            Push(new LocalExpr(exLocal), TI32);
             return;
         }
 
@@ -644,6 +712,21 @@ internal sealed partial class WasmMethodEmit
             || targetSig.HasThis != !callee.IsStatic)
             return false;
 
+        if (callee.IsStatic && !callee.HasReturnBuffer && callee.Parameters.Count == 2
+            && callee.ReturnType.ElementType is AsmResolver.PE.DotNet.Metadata.Tables.ElementType.R4 or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.R8
+            && callee.Parameters[0].ElementType == callee.ReturnType.ElementType
+            && callee.Parameters[1].ElementType == callee.ReturnType.ElementType
+            && _md.GetString(_md.Methods[methodIndex].NameIndex).EndsWith(".op_Modulus", StringComparison.Ordinal))
+        {
+            EmitWasmArg(callee.Parameters[0], args[0]);
+            EmitWasmArg(callee.Parameters[1], args[1]);
+            ctx.IL.Add(CilOpCodes.Rem);
+            var remLocal = NewLocal(callee.ReturnType);
+            ctx.IL.Add(CilOpCodes.Stloc, remLocal);
+            if (ft.ResultCount > 0) Push(new LocalExpr(remLocal), WasmOf(Expr.KindOf(callee.ReturnType)));
+            return true;
+        }
+
         // Pending object_new followed by .ctor -> newobj
         if (!callee.IsStatic && argPos < args.Length && args[argPos].Expr is NewObjExpr { IsMaterialized: false } pending
             && _md.GetString(_md.Methods[methodIndex].NameIndex) == ".ctor")
@@ -710,6 +793,11 @@ internal sealed partial class WasmMethodEmit
             new AddressExpr(thisArg.Expr).Emit(ctx);
             return;
         }
+        if (thisArg.Expr is FrameAddrExpr boxedFa && TryEmitStackBoxedValue(boxedFa.Offset, out var boxedExpr))
+        {
+            boxedExpr!.Emit(ctx);
+            return;
+        }
         if (thisArg.Expr is ConstExpr { Value: 0 }) { ctx.IL.Add(CilOpCodes.Ldnull); return; }
         var decl = _stubs.TypeRefFor(_module, _md.Methods[callee.MethodIndex].DeclaringType)?.ToTypeSignature(false);
         if (decl is not null) Expr.EmitAs(ctx, thisArg.Expr, decl);
@@ -732,6 +820,21 @@ internal sealed partial class WasmMethodEmit
             new AddressExpr(arg.Expr).Emit(ctx);
             return;
         }
+        if (paramType is PointerTypeSignature ptrSig && arg.Expr is FrameAddrExpr ptrFa)
+        {
+            if (Expr.KindOf(ptrSig.BaseType) == ValueKind.Struct)
+                new AddressExpr(StructLValue(ptrFa.Offset, ptrSig.BaseType, preserveExisting: preserveExisting)).Emit(ctx);
+            else
+                ctx.IL.Add(CilOpCodes.Ldloca, ScalarSlot(ptrFa.Offset, WasmOf(Expr.KindOf(ptrSig.BaseType)), _mem.ValueSize(ptrSig.BaseType)).Local!);
+            ctx.IL.Add(CilOpCodes.Conv_U);
+            return;
+        }
+        if (paramType.FullName == "System.RuntimeTypeHandle" && arg.Expr is MarkerExpr { Marker: MarkerKind.Il2CppType, Usage: { Kind: MetadataUsageKind.Il2CppType } tu }
+            && _stubs.ToSig(_module, tu.Index) is { } tsig)
+        {
+            ctx.IL.Add(CilOpCodes.Ldtoken, tsig.ToTypeDefOrRef());
+            return;
+        }
         if (Expr.KindOf(paramType) == ValueKind.Struct)
         {
             if (arg.Expr is FrameAddrExpr fa) { StructLValue(fa.Offset, paramType, preserveExisting: true).Emit(ctx); return; }
@@ -744,10 +847,9 @@ internal sealed partial class WasmMethodEmit
             ctx.IL.Add(CilOpCodes.Ldftn, fn);
             return;
         }
-        if (paramType.FullName == "System.RuntimeTypeHandle" && arg.Expr is MarkerExpr { Marker: MarkerKind.Il2CppType, Usage: { Kind: MetadataUsageKind.Il2CppType } tu }
-            && _stubs.ToSig(_module, tu.Index) is { } tsig)
+        if (Expr.KindOf(paramType) == ValueKind.Ref && arg.Expr is FrameAddrExpr boxedFa && TryEmitStackBoxedValue(boxedFa.Offset, out var boxedExpr))
         {
-            ctx.IL.Add(CilOpCodes.Ldtoken, tsig.ToTypeDefOrRef());
+            Expr.EmitAs(ctx, boxedExpr!, paramType);
             return;
         }
         Expr.EmitAs(ctx, arg.Expr, paramType);
@@ -769,12 +871,71 @@ internal sealed partial class WasmMethodEmit
         ctx.IL.Add(CilOpCodes.Stloc, tmp);
     }
 
+    private bool TryEmitStackBoxedValue(int offset, out Expr? boxed)
+    {
+        boxed = null;
+        if (!_slots.TryGetValue(offset, out var hdr) || hdr.BoxedTypeInfo is not { } typeIdx) return false;
+        if (_stubs.ToSig(_module, typeIdx) is not { IsValueType: true } boxSig) return false;
+        if (!TryReadFrameValue(offset + 8, boxSig, out var unboxed)) return false;
+        Expr.EmitAs(ctx, unboxed!, boxSig);
+        ctx.IL.Add(CilOpCodes.Box, boxSig.ToTypeDefOrRef());
+        var local = NewLocal(_f.Object);
+        ctx.IL.Add(CilOpCodes.Stloc, local);
+        boxed = new LocalExpr(local);
+        return true;
+    }
+
+    private bool TryEmitNewException(string ns, string typeName, out CilLocalVariable local)
+    {
+        local = null!;
+        var fullName = $"{ns}.{typeName}";
+        if (!owner.TypeIndex.TryGetValue(fullName, out var td)) return false;
+        var exRef = _stubs.TypeRefFor(_module, td);
+        if (exRef is null) return false;
+        var exSig = exRef.ToTypeSignature(false);
+        var hasDefaultCtor = false;
+        var def = _md.TypeDefinitions[td];
+        for (var mi = 0; mi < def.MethodCount; mi++)
+        {
+            var mIdx = def.MethodStart + mi;
+            if ((uint)mIdx < (uint)_md.Methods.Length
+                && _md.Methods[mIdx].ParameterCount == 0
+                && _md.GetString(_md.Methods[mIdx].NameIndex) == ".ctor")
+            {
+                hasDefaultCtor = true;
+                break;
+            }
+        }
+        if (!hasDefaultCtor) return false;
+        var ctor = new MemberReference(exRef, ".ctor", MethodSignature.CreateInstance(_f.Void));
+        ctx.IL.Add(CilOpCodes.Newobj, ctor);
+        local = NewLocal(exSig);
+        ctx.IL.Add(CilOpCodes.Stloc, local);
+        return true;
+    }
+
     private void ReplaceWasmValue(Expr old, Expr replacement)
     {
         foreach (var v in _stack)
             if (ReferenceEquals(v.Expr, old)) v.Expr = replacement;
         foreach (var k in _subst.Where(p => ReferenceEquals(p.Value, old)).Select(p => p.Key).ToList())
             _subst[k] = replacement;
+        foreach (var frame in _frames)
+        {
+            ReplaceDictValue(frame.SavedSubst, old, replacement);
+            ReplaceDictValue(frame.ThenEndSubst, old, replacement);
+            ReplaceDictValue(frame.BranchSubst, old, replacement);
+        }
+
+        static void ReplaceDictValue(Dictionary<int, Expr>? dict, Expr target, Expr repl)
+        {
+            if (dict is null || dict.Count == 0) return;
+            List<int>? hits = null;
+            foreach (var (k, v) in dict)
+                if (ReferenceEquals(v, target)) (hits ??= []).Add(k);
+            if (hits is not null)
+                foreach (var k in hits) dict[k] = repl;
+        }
     }
 
     private IMethodDescriptor? DelegateCtorFor(NewObjExpr obj, IMethodDescriptor resolved)

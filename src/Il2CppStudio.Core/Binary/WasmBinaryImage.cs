@@ -494,13 +494,71 @@ public sealed class WasmBinaryImage : IBinaryImage
         for (var i = 0; i < n; i++)
         {
             var flags = Leb.U32(_data, ref p);
-            if (flags is not (0 or 2)) return;                                         // only active funcref segments (what Emscripten emits)
-            if (flags == 2) Leb.U32(_data, ref p);                                     // table index
-            var offset = ConstExpr(ref p);
-            if (flags == 2) p++;                                                       // elemkind
+            var isPassiveOrDeclarative = (flags & 1) != 0;
+            var hasTableIndex = (flags & 2) != 0 && !isPassiveOrDeclarative;
+            var hasExprs = (flags & 4) != 0;
+
+            long offset = 0;
+            if (!isPassiveOrDeclarative)
+            {
+                if (hasTableIndex) Leb.U32(_data, ref p);                               // table index
+                offset = ConstExpr(ref p);
+            }
+
+            if ((flags & 3) is 1 or 2 or 3)
+            {
+                if (hasExprs)
+                {
+                    _ = _data[p++];                                                     // reftype
+                }
+                else
+                {
+                    _ = _data[p++];                                                     // elemkind
+                }
+            }
+
             var count = Leb.U32(_data, ref p);
-            for (uint k = 0; k < count; k++) _table[(uint)offset + k] = Leb.U32(_data, ref p);
+            if (!hasExprs)
+            {
+                for (uint k = 0; k < count; k++)
+                {
+                    var funcIdx = Leb.U32(_data, ref p);
+                    if (!isPassiveOrDeclarative) _table[(uint)offset + k] = funcIdx;
+                }
+            }
+            else
+            {
+                for (uint k = 0; k < count; k++)
+                {
+                    var funcIdx = ElemFuncExpr(ref p);
+                    if (!isPassiveOrDeclarative && funcIdx is { } fi) _table[(uint)offset + k] = fi;
+                }
+            }
         }
+    }
+
+    private uint? ElemFuncExpr(ref int p)
+    {
+        uint? result = null;
+        while (p < _data.Length)
+        {
+            var op = _data[p++];
+            if (op == 0x0B) return result;                                              // end
+            switch (op)
+            {
+                case 0xD2: result = Leb.U32(_data, ref p); break;                       // ref.func
+                case 0xD0: _ = Leb.S64(_data, ref p); break;                            // ref.null
+                case 0x23: _ = Leb.U32(_data, ref p); break;                            // global.get
+                case 0x41 or 0x42: _ = Leb.S64(_data, ref p); break;                   // i32/i64.const
+                case 0x43: p += 4; break;                                               // f32.const
+                case 0x44: p += 8; break;                                               // f64.const
+                case 0xFD:
+                    var sub = Leb.U32(_data, ref p);
+                    if (sub == 0x0C) p += 16;
+                    break;
+            }
+        }
+        return result;
     }
 
     private void ParseCode(int p)
@@ -555,11 +613,16 @@ public sealed class WasmBinaryImage : IBinaryImage
 
     private byte[]? _combined;
 
-    /// <summary><c>i32.const N; end</c> (also accepts <c>i64.const</c>); other initializers yield 0.</summary>
+    /// <summary><c>i32.const N; end</c>, <c>i64.const</c>, or immutable <c>global.get</c>; other initializers yield 0.</summary>
     private long ConstExpr(ref int p)
     {
         var op = _data[p++];
-        long v = op is 0x41 or 0x42 ? Leb.S64(_data, ref p) : 0;
+        long v = op switch
+        {
+            0x41 or 0x42 => Leb.S64(_data, ref p),
+            0x23 when Leb.U32(_data, ref p) is var gi && (int)gi < _globals.Count && !_globals[(int)gi].Mutable => _globals[(int)gi].Init,
+            _ => 0,
+        };
         while (_data[p++] != 0x0B) { }
         return v;
     }

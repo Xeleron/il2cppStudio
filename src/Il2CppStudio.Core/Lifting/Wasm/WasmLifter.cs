@@ -29,6 +29,10 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
     /// <summary>Function index → the function-table slots (IL2CPP method pointers) that reference it.</summary>
     private Dictionary<uint, List<ulong>>? _slotsByFunction;
     private readonly ConcurrentDictionary<uint, bool> _raiseHelperCache = new();
+    private readonly ConcurrentDictionary<uint, bool> _classInitCache = new();
+    private readonly ConcurrentDictionary<uint, bool> _isInstCache = new();
+    private readonly ConcurrentDictionary<uint, bool> _modfCache = new();
+    private readonly ConcurrentDictionary<uint, (string Ns, string Name)?> _exFactoryCache = new();
 
     public bool SupportsParallelLifting => true;
 
@@ -118,12 +122,27 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
         if (map is null)
         {
             var built = new Dictionary<uint, List<ulong>>();
+            var wrapperTargets = new List<(uint Inner, ulong Slot)>();
             foreach (var symbol in sym.Map.Symbols.Values)
             {
                 if (wasm.FunctionBody(symbol.Va, out var fi).IsEmpty) continue;
                 AddSlot(built, fi, symbol.Va);
                 if (TryUnwrapAdjustorThunk(fi, out var inner))
                     AddSlot(built, inner, symbol.Va);
+                else if (TryUnwrapForwardingWrapper(fi, out var fwdTarget, checkRuntimeHelpers: false))
+                    wrapperTargets.Add((fwdTarget, symbol.Va));
+            }
+            // Only associate DAE/forwarding wrapper targets when the target has no direct table-slot symbol
+            // and is not a proven runtime/CRT helper. Snapshot direct keys first so multiple wrappers sharing
+            // the same non-table inner body are all kept as ICF candidates.
+            var directFunctions = new HashSet<uint>(built.Keys);
+            foreach (var (inner, slot) in wrapperTargets)
+            {
+                if (directFunctions.Contains(inner)) continue;
+                if (IsModfHelper(inner) || ComputeIsClassInitHelper(inner, checkSymbols: false)
+                    || ComputeIsIsInstHelper(inner, checkSymbols: false) || ComputeIsRaiseHelper(inner, 0, null, checkSymbols: false))
+                    continue;
+                AddSlot(built, inner, slot);
             }
             map = Interlocked.CompareExchange(ref _slotsByFunction, built, null) ?? built;
         }
@@ -190,6 +209,226 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
         return true;
     }
 
+    /// <summary>
+    /// Recognizes thin LLVM DAE / forwarding wrappers (<c>local.get...; [i32.const...]; call inner; [return;] end</c>)
+    /// that drop unused trailing parameters such as <c>const MethodInfo*</c>.
+    /// </summary>
+    internal bool TryUnwrapForwardingWrapper(uint functionIndex, out uint targetFunction, bool checkRuntimeHelpers = true)
+    {
+        targetFunction = 0;
+        if (!wasm.TryGetFunctionType(functionIndex, out var callerFt)) return false;
+        var body = wasm.FunctionBody(functionIndex);
+        if (body.Length is 0 or > 64) return false;
+        if (!WasmBinaryImage.TryReadLocals(body, out var locals, out var codeStart) || locals.Count != 0) return false;
+
+        List<WasmInstruction> insns;
+        try { insns = Disassembler.Disassemble(body[codeStart..].ToArray(), (uint)codeStart); }
+        catch { return false; }
+
+        if (insns.Count is < 2 or > 24 || insns[^1].Mnemonic != WasmMnemonic.End) return false;
+        var tail = insns[^2].Mnemonic == WasmMnemonic.Return ? insns.Count - 2 : insns.Count - 1;
+        if (tail < 1 || insns[tail - 1].Mnemonic != WasmMnemonic.Call || insns[tail - 1].Operands is not { Length: > 0 })
+            return false;
+
+        var callTarget = Convert.ToUInt32(insns[tail - 1].Operands[0]);
+        if (callTarget == functionIndex || !wasm.TryGetFunctionType(callTarget, out var targetFt)) return false;
+        if (wasm.FunctionBody(callTarget).IsEmpty) return false;
+        if (targetFt.ParameterCount > callerFt.ParameterCount || targetFt.ResultCount != callerFt.ResultCount) return false;
+        if (checkRuntimeHelpers && (IsModfHelper(callTarget) || IsClassInitHelper(callTarget) || IsIsInstHelper(callTarget) || IsRaiseHelper(callTarget)))
+            return false;
+
+        for (var i = 0; i < tail - 1; i++)
+        {
+            var m = insns[i].Mnemonic;
+            if (m is not (WasmMnemonic.LocalGet or WasmMnemonic.I32Const or WasmMnemonic.I64Const
+                or WasmMnemonic.F32Const or WasmMnemonic.F64Const or WasmMnemonic.Nop))
+                return false;
+        }
+        targetFunction = callTarget;
+        return true;
+    }
+
+    internal bool IsClassInitHelper(uint funcIdx) => _classInitCache.GetOrAdd(funcIdx, static (fi, self) => self.ComputeIsClassInitHelper(fi, true), this);
+
+    private bool ComputeIsClassInitHelper(uint funcIdx, bool checkSymbols)
+    {
+        if (checkSymbols && SymbolsFor(funcIdx).Count > 0) return false;
+        if (!wasm.TryGetFunctionType(funcIdx, out var ft)
+            || ft.ParameterCount != 1 || ft.Parameters[0] != 0x7F || ft.ResultCount != 0)
+            return false;
+        var body = wasm.FunctionBody(funcIdx);
+        if (body.IsEmpty || !WasmBinaryImage.TryReadLocals(body, out _, out var codeStart)) return false;
+        List<WasmInstruction> insns;
+        try { insns = Disassembler.Disassemble(body[codeStart..].ToArray(), (uint)codeStart); }
+        catch { return false; }
+
+        var scanLimit = Math.Min(insns.Count - 2, 25);
+        for (var i = 0; i < scanLimit; i++)
+        {
+            if (insns[i].Mnemonic == WasmMnemonic.LocalGet
+                && insns[i].Operands is { Length: > 0 } lg && Convert.ToUInt32(lg[0]) == 0
+                && insns[i + 1].Mnemonic == WasmMnemonic.I32Load
+                && insns[i + 1].Operands is { Length: >= 2 } ld
+                && Convert.ToUInt32(ld[1]) is >= 0x50u and <= 0x90u
+                && insns[i + 2].Mnemonic == WasmMnemonic.BrIf)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal bool IsIsInstHelper(uint funcIdx) => _isInstCache.GetOrAdd(funcIdx, static (fi, self) => self.ComputeIsIsInstHelper(fi, true), this);
+
+    private bool ComputeIsIsInstHelper(uint funcIdx, bool checkSymbols)
+    {
+        if (checkSymbols && SymbolsFor(funcIdx).Count > 0) return false;
+        if (!wasm.TryGetFunctionType(funcIdx, out var ft)
+            || ft.ParameterCount != 2 || ft.Parameters[0] != 0x7F || ft.Parameters[1] != 0x7F
+            || ft.ResultCount != 1 || ft.Results[0] != 0x7F)
+            return false;
+        var body = wasm.FunctionBody(funcIdx);
+        if (body.IsEmpty || !WasmBinaryImage.TryReadLocals(body, out _, out var codeStart)) return false;
+        List<WasmInstruction> insns;
+        try { insns = Disassembler.Disassemble(body[codeStart..].ToArray(), (uint)codeStart); }
+        catch { return false; }
+
+        if (insns.Count is < 10 or > 32 || insns[^1].Mnemonic != WasmMnemonic.End) return false;
+        // Null guard: local.get 0; i32.eqz; if; i32.const 0; return; end
+        if (insns[0].Mnemonic != WasmMnemonic.LocalGet || Convert.ToUInt32(insns[0].Operands[0]) != 0
+            || insns[1].Mnemonic != WasmMnemonic.I32Eqz
+            || insns[2].Mnemonic != WasmMnemonic.If
+            || insns[3].Mnemonic != WasmMnemonic.I32Const || Convert.ToInt64(insns[3].Operands[0]) != 0
+            || insns[4].Mnemonic != WasmMnemonic.Return
+            || insns[5].Mnemonic != WasmMnemonic.End)
+            return false;
+
+        var sawKlassLoad = false;
+        var sawCall = false;
+        var sawSelect = false;
+        for (var i = 6; i < insns.Count - 1; i++)
+        {
+            var m = insns[i].Mnemonic;
+            if (m == WasmMnemonic.I32Load && insns[i].Operands is { Length: >= 2 } ld && Convert.ToUInt32(ld[1]) == 0
+                && i > 6 && insns[i - 1].Mnemonic == WasmMnemonic.LocalGet && Convert.ToUInt32(insns[i - 1].Operands[0]) == 0)
+                sawKlassLoad = true;
+            else if (m == WasmMnemonic.Call)
+                sawCall = true;
+            else if (m is WasmMnemonic.Select or WasmMnemonic.SelectT)
+                sawSelect = true;
+        }
+        return sawKlassLoad && sawCall && sawSelect;
+    }
+
+    internal bool TryGetExceptionFactory(uint funcIdx, out string ns, out string typeName)
+    {
+        var hit = _exFactoryCache.GetOrAdd(funcIdx, ComputeExceptionFactory);
+        if (hit is { } pair)
+        {
+            ns = pair.Ns;
+            typeName = pair.Name;
+            return true;
+        }
+        ns = "";
+        typeName = "";
+        return false;
+    }
+
+    private (string Ns, string Name)? ComputeExceptionFactory(uint funcIdx)
+    {
+        if (SymbolsFor(funcIdx).Count > 0) return null;
+        if (!wasm.TryGetFunctionType(funcIdx, out var ft) || ft.ParameterCount > 2 || ft.ResultCount > 1)
+            return null;
+        var body = wasm.FunctionBody(funcIdx);
+        if (body.IsEmpty || !WasmBinaryImage.TryReadLocals(body, out _, out var codeStart)) return null;
+        List<WasmInstruction> insns;
+        try { insns = Disassembler.Disassemble(body[codeStart..].ToArray(), (uint)codeStart); }
+        catch { return null; }
+        if (insns.Count is < 4 or > 40) return null;
+
+        var reader = sym.Registration.Reader;
+        string? foundNs = null;
+        var nsIndex = -1;
+        for (var i = 0; i < insns.Count; i++)
+        {
+            if (insns[i].Mnemonic != WasmMnemonic.I32Const || insns[i].Operands is not { Length: > 0 })
+                continue;
+            var raw = Convert.ToInt64(insns[i].Operands[0]);
+            if (raw <= 0 || raw > uint.MaxValue) continue;
+            var va = (ulong)(uint)raw;
+            if (!reader.IsMapped(va)) continue;
+            var s = reader.ReadCString(va, 80);
+            if (string.IsNullOrEmpty(s)) continue;
+            if (s == "System" || (s.StartsWith("System.", StringComparison.Ordinal) && IsAsciiTypePath(s)))
+            {
+                foundNs = s;
+                nsIndex = i;
+                continue;
+            }
+            if (foundNs is not null && i - nsIndex <= 4 && s.EndsWith("Exception", StringComparison.Ordinal)
+                && s.Length > "Exception".Length && IsAsciiIdent(s))
+            {
+                return (foundNs, s);
+            }
+        }
+        return null;
+
+        static bool IsAsciiIdent(string s)
+        {
+            foreach (var ch in s)
+                if (!char.IsAsciiLetterOrDigit(ch) && ch != '_') return false;
+            return true;
+        }
+        static bool IsAsciiTypePath(string s)
+        {
+            foreach (var ch in s)
+                if (!char.IsAsciiLetterOrDigit(ch) && ch is not ('_' or '.')) return false;
+            return true;
+        }
+    }
+
+    internal bool IsModfHelper(uint funcIdx) => _modfCache.GetOrAdd(funcIdx, ComputeIsModfHelper);
+
+    private bool ComputeIsModfHelper(uint funcIdx)
+    {
+        if (!wasm.TryGetFunctionType(funcIdx, out var ft)
+            || ft.ParameterCount != 2 || ft.Parameters[0] != 0x7C || ft.Parameters[1] != 0x7F
+            || ft.ResultCount != 1 || ft.Results[0] != 0x7C)
+            return false;
+        var body = wasm.FunctionBody(funcIdx);
+        if (body.IsEmpty || !WasmBinaryImage.TryReadLocals(body, out _, out var codeStart)) return false;
+        List<WasmInstruction> insns;
+        try { insns = Disassembler.Disassemble(body[codeStart..].ToArray(), (uint)codeStart); }
+        catch { return false; }
+
+        if (insns.Count < 16) return false;
+        if (insns[0].Mnemonic != WasmMnemonic.LocalGet || Convert.ToUInt32(insns[0].Operands[0]) != 0
+            || insns[1].Mnemonic != WasmMnemonic.I64Reinterpret_F64)
+            return false;
+
+        bool saw1023 = false, saw1075 = false, sawMantissa = false, sawSignMask = false, sawF64Store = false;
+        foreach (var ins in insns)
+        {
+            switch (ins.Mnemonic)
+            {
+                case WasmMnemonic.I32Const when ins.Operands is { Length: > 0 }:
+                    var v32 = Convert.ToInt64(ins.Operands[0]);
+                    if (v32 == 1023) saw1023 = true;
+                    else if (v32 == 1075) saw1075 = true;
+                    break;
+                case WasmMnemonic.I64Const when ins.Operands is { Length: > 0 }:
+                    var v64 = Convert.ToInt64(ins.Operands[0]);
+                    if (v64 == 0x000F_FFFF_FFFF_FFFFL) sawMantissa = true;
+                    else if (v64 == long.MinValue) sawSignMask = true;
+                    break;
+                case WasmMnemonic.F64Store:
+                    sawF64Store = true;
+                    break;
+            }
+        }
+        return saw1023 && saw1075 && sawMantissa && sawSignMask && sawF64Store;
+    }
+
     internal bool IsRaiseHelper(uint funcIdx, int depth = 0, HashSet<uint>? visited = null)
     {
         if (depth == 0 && _raiseHelperCache.TryGetValue(funcIdx, out var cached))
@@ -199,7 +438,7 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
         bool result;
         try
         {
-            result = ComputeIsRaiseHelper(funcIdx, depth, visited);
+            result = ComputeIsRaiseHelper(funcIdx, depth, visited, checkSymbols: true);
         }
         finally
         {
@@ -216,9 +455,10 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
         return true;
     }
 
-    private bool ComputeIsRaiseHelper(uint funcIdx, int depth, HashSet<uint> visited)
+    private bool ComputeIsRaiseHelper(uint funcIdx, int depth, HashSet<uint>? visited, bool checkSymbols)
     {
-        if (SymbolsFor(funcIdx).Count > 0) return false;
+        visited ??= [];
+        if (checkSymbols && SymbolsFor(funcIdx).Count > 0) return false;
         if (wasm.TryGetImportName(funcIdx, out _, out var importName))
         {
             if (depth == 0 && (!wasm.TryGetFunctionType(funcIdx, out var ift)
@@ -229,7 +469,7 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
         }
         if (!wasm.TryGetFunctionType(funcIdx, out var ft) || ft.ResultCount != 0)
             return false;
-        if (depth == 0 && (ft.ParameterCount is not (1 or 2) || !AllI32Params(ft)))
+        if (depth == 0 && (ft.ParameterCount is not (0 or 1 or 2) || !AllI32Params(ft)))
             return false;
         if (depth >= 4) return false;
         var body = wasm.FunctionBody(funcIdx);
@@ -252,7 +492,7 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
             else if (m == WasmMnemonic.Call && insns[i].Operands is { Length: > 0 } ops)
             {
                 var callee = Convert.ToUInt32(ops[0]);
-                if (callee != funcIdx && IsRaiseHelper(callee, depth + 1, visited))
+                if (callee != funcIdx && (checkSymbols ? IsRaiseHelper(callee, depth + 1, visited) : (visited.Add(callee) && ComputeIsRaiseHelper(callee, depth + 1, visited, false))))
                     callsRaise = true;
             }
         }
@@ -292,6 +532,8 @@ internal sealed class FrameSlotState(int offset)
     public int Size { get; set; }
     public bool ScalarUsed { get; set; }
     public int? ConstBits { get; set; }
+    public int? FrameAddrTarget { get; set; }
+    public int? BoxedTypeInfo { get; set; }
 }
 
 /// <summary>An open wasm structured-control frame.</summary>
@@ -321,6 +563,11 @@ internal sealed class BlockFrame(WasmMnemonic kind, int baseHeight, WasmFuncType
     public Dictionary<int, int>? ThenEndDisp { get; set; }
     public Dictionary<int, CilLocalVariable>? ThenEndLocals { get; set; }
     public Dictionary<int, Expr>? ThenEndParamValue { get; set; }
+    public bool HasBranchState { get; set; }
+    public Dictionary<int, Expr>? BranchSubst { get; set; }
+    public Dictionary<int, TypeSignature?>? BranchPointee { get; set; }
+    public Dictionary<int, int>? BranchDisp { get; set; }
+    public Dictionary<int, Expr>? BranchParamValue { get; set; }
     public int ResultCount => Sig.ResultCount;
     public int ParamCount => Sig.ParameterCount;
 }
