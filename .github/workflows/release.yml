@@ -35,7 +35,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Compute tag and prerelease flag
         id: meta
@@ -83,19 +83,28 @@ jobs:
           - rid: win-x64
             os: windows-latest
             archive: zip
+          - rid: win-arm64
+            os: windows-latest
+            archive: zip
           - rid: linux-x64
+            os: ubuntu-latest
+            archive: tar.gz
+          - rid: linux-arm64
             os: ubuntu-latest
             archive: tar.gz
           - rid: osx-arm64
             os: macos-15
             archive: tar.gz
+          - rid: osx-x64
+            os: macos-15
+            archive: tar.gz
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup .NET SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
 
@@ -172,7 +181,7 @@ jobs:
           Get-ChildItem out | Format-Table Name, Length -AutoSize
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.rid }}
           path: out/*
@@ -188,7 +197,7 @@ jobs:
 
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -201,7 +210,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: Il2CppStudio ${{ needs.prepare.outputs.tag }}
