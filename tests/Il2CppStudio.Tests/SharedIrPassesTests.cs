@@ -270,6 +270,40 @@ public sealed class SharedIrPassesTests
         Assert.False(CallDispatcher.TryConstSlot(withFloat, out _));
     }
 
+    [Fact]
+    public void InterfaceTailArgument_RequiresExactTypeOrUnambiguousLiteral()
+    {
+        var module = CreateScratchModule(out _, out _, out _);
+        var factory = module.CorLibTypeFactory;
+        var intLocal = new LocalExpr(new CilLocalVariable(factory.Int32));
+        var longLocal = new LocalExpr(new CilLocalVariable(factory.Int64));
+        var stringLocal = new LocalExpr(new CilLocalVariable(factory.String));
+
+        Assert.True(CallDispatcher.InterfaceTailArgumentMatches(intLocal, factory.Int32));
+        Assert.True(CallDispatcher.InterfaceTailArgumentMatches(stringLocal, factory.String));
+        // A wider scalar in the shifted location is not the parameter value:
+        // dispatch must decline rather than truncate it into the member call.
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(longLocal, factory.Int32));
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(intLocal, factory.String));
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(null, factory.Int32));
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(new NativeExpr("native"), factory.Int32));
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(
+            new MarkerExpr(MarkerKind.TypeInfo, 0, "type"), factory.Object));
+    }
+
+    [Fact]
+    public void InterfaceTailArgument_AcceptsOnlyUnambiguousLiterals()
+    {
+        var module = CreateScratchModule(out _, out _, out _);
+        var factory = module.CorLibTypeFactory;
+
+        Assert.True(CallDispatcher.InterfaceTailArgumentMatches(new ConstExpr(0, ValueKind.I8), factory.String));
+        Assert.True(CallDispatcher.InterfaceTailArgumentMatches(new ConstExpr(1, ValueKind.I4), factory.Boolean));
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(new ConstExpr(2, ValueKind.I4), factory.Boolean));
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(new ConstExpr(1, ValueKind.I8), factory.String));
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(new ConstExpr(0, ValueKind.I4), factory.Int32));
+    }
+
     [Theory]
     [InlineData("08", "08", true)]
     [InlineData("00", "08", false)]

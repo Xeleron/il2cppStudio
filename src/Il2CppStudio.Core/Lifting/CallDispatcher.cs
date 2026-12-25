@@ -161,18 +161,41 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                 {
                     var slot = (int)((disp - vtOff) / vtSize);
                     var td = klass.Index;
-                    if (VTableResolver.Resolve(sym.Metadata, td, slot, sym.Registration, sym.Names) is { } t && emitter.Emit(ctx, t.MethodIndex, t.SpecIndex, obj)) return false;
+                    var resolved = VTableResolver.Resolve(sym.Metadata, td, slot, sym.Registration, sym.Names);
+                    if (resolved is { } t && emitter.Emit(ctx, t.MethodIndex, t.SpecIndex, obj)) return false;
+                    Diagnostics.ShapeCounters.Hit(
+                        $"dispatch-decline:memory-klass-slot:resolved{(resolved is null ? "no" : "yes")}"
+                        + $":slot{(slot <= 64 ? slot.ToString() : "large")}:receiver={obj.GetType().Name}/{obj.Kind}");
                     Report(DiagnosticCodes.UnresolvedVTableCall, $"vtable slot {slot} of {sym.Names.TypeDefName(td, true)} could not be resolved.", ins.IP);
+                }
+                else
+                {
+                    Diagnostics.ShapeCounters.Hit(
+                        $"dispatch-decline:memory-klass-disp:disp{(disp is >= 0 and <= 0x400 ? disp.ToString("X") : "other")}"
+                        + $":receiver={obj.GetType().Name}/{obj.Kind}");
+                    Report(DiagnosticCodes.UnresolvedVTableCall, $"Indirect call through [{ins.MemoryBase}+0x{ins.MemoryDisplacement64:X}] (interface/delegate dispatch).", ins.IP);
                 }
             }
             else if (baseExpr is MarkerExpr { Marker: MarkerKind.VTableEntry, Base: { } ifaceObj, Usage: { Kind: Registration.MetadataUsageKind.MethodDef } u } ifaceEntry && (long)ins.MemoryDisplacement64 == 0)
             {
                 var td = ifaceEntry.Index;
                 var slot = u.Index;
-                if (VTableResolver.Resolve(sym.Metadata, td, (int)slot, sym.Registration, sym.Names) is { } it
+                var resolved = VTableResolver.Resolve(sym.Metadata, td, (int)slot, sym.Registration, sym.Names);
+                if (resolved is { } it
                     && emitter.Emit(ctx, it.MethodIndex, it.SpecIndex, ifaceObj)) return false;
+                Diagnostics.ShapeCounters.Hit(
+                    $"dispatch-decline:memory-iface-entry:resolved{(resolved is null ? "no" : "yes")}"
+                    + $":slot{(slot <= 64 ? slot.ToString() : "large")}:receiver={ifaceObj.GetType().Name}/{ifaceObj.Kind}");
+                Report(DiagnosticCodes.UnresolvedVTableCall, $"interface slot {slot} of {sym.Names.TypeDefName(td, true)} could not be resolved.", ins.IP);
             }
-            else Report(DiagnosticCodes.UnresolvedVTableCall, $"Indirect call through [{ins.MemoryBase}+0x{ins.MemoryDisplacement64:X}] (interface/delegate dispatch).", ins.IP);
+            else
+            {
+                Diagnostics.ShapeCounters.Hit(
+                    $"dispatch-decline:memory-base:base={baseExpr?.GetType().Name ?? "null"}/{baseExpr?.Kind}"
+                    + $":marker={(baseExpr is MarkerExpr bm ? bm.Marker.ToString() : "-")}"
+                    + $":disp{((long)ins.MemoryDisplacement64 is >= 0 and <= 0x400 ? ((long)ins.MemoryDisplacement64).ToString("X") : "other")}");
+                Report(DiagnosticCodes.UnresolvedVTableCall, $"Indirect call through [{ins.MemoryBase}+0x{ins.MemoryDisplacement64:X}] (interface/delegate dispatch).", ins.IP);
+            }
         }
         else if (ins.Op0Kind == OpKind.Register && regs.ProvenanceMarker(regs.Get(ins.Op0Register)) is MarkerExpr { Marker: MarkerKind.VTableEntry, Base: { } regObj } vt)
         {
@@ -180,14 +203,23 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
             {
                 var td = vt.Index;
                 var slot = iu.Index;
-                if (VTableResolver.Resolve(sym.Metadata, td, (int)slot, sym.Registration, sym.Names) is { } rt
+                var resolved = VTableResolver.Resolve(sym.Metadata, td, (int)slot, sym.Registration, sym.Names);
+                if (resolved is { } rt
                     && emitter.Emit(ctx, rt.MethodIndex, rt.SpecIndex, regObj)) return false;
+                Diagnostics.ShapeCounters.Hit(
+                    $"dispatch-decline:register-iface-entry:resolved{(resolved is null ? "no" : "yes")}"
+                    + $":slot{(slot <= 64 ? slot.ToString() : "large")}:receiver={regObj.GetType().Name}/{regObj.Kind}");
+                Report(DiagnosticCodes.UnresolvedVTableCall, $"interface slot {slot} of {sym.Names.TypeDefName(td, true)} could not be resolved.", ins.IP);
             }
             else
             {
                 var td = vt.Usage is { Kind: Registration.MetadataUsageKind.TypeInfo } tu ? tu.Index : emitter.Mem.TypeDefOf(regObj.Type);
-                if (td >= 0 && VTableResolver.Resolve(sym.Metadata, td, vt.Index, sym.Registration, sym.Names) is { } t && emitter.Emit(ctx, t.MethodIndex, t.SpecIndex, regObj))
+                var resolved = td >= 0 ? VTableResolver.Resolve(sym.Metadata, td, vt.Index, sym.Registration, sym.Names) : null;
+                if (resolved is { } t && emitter.Emit(ctx, t.MethodIndex, t.SpecIndex, regObj))
                     return false;
+                Diagnostics.ShapeCounters.Hit(
+                    $"dispatch-decline:register-vtable-entry:resolved{(resolved is null ? "no" : "yes")}"
+                    + $":slot{(vt.Index <= 64 ? vt.Index.ToString() : "large")}:receiver={regObj.GetType().Name}/{regObj.Kind}");
                 Report(DiagnosticCodes.UnresolvedVTableCall, $"vtable slot {vt.Index} of {(td >= 0 ? sym.Names.TypeDefName(td, true) : regObj.Type?.FullName ?? "?")} could not be resolved.", ins.IP);
             }
         }
@@ -208,6 +240,13 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
             var markerKind = targetExpr is MarkerExpr tm
                 ? $"{tm.Marker}:base={tm.Base?.GetType().Name ?? "null"}/{tm.Base?.Kind}" : "-";
             Diagnostics.ShapeCounters.Hit($"dispatch-decline:register:expr={targetExpr.GetType().Name}/{targetExpr.Kind}:marker={markerKind}:field={fieldCategory}:rcx={rcx?.GetType().Name ?? "null"}/{rcx?.Kind}:provenance={prov}:origin={origin}");
+            Diagnostics.ShapeCounters.Hit(targetExpr switch
+            {
+                NativeExpr native => $"dispatch-decline-native:producer={native.Producer ?? "none"}:rcx={rcx?.GetType().Name ?? "null"}",
+                IndirectExpr indirect => $"dispatch-decline-indirect:base={indirect.Pointer.GetType().Name}/{indirect.Pointer.Kind}:rcx={rcx?.GetType().Name ?? "null"}",
+                LocalExpr local => $"dispatch-decline-local:provenance={regs.GetLocalProvenance(local.Local).Kind}:rcx={rcx?.GetType().Name ?? "null"}",
+                _ => $"dispatch-decline-other:expr={targetExpr.GetType().Name}",
+            });
             if (targetExpr is MarkerExpr { Marker: MarkerKind.Klass } klassTarget)
             {
                 var td = klassTarget.Index;

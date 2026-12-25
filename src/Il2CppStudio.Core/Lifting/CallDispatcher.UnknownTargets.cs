@@ -175,6 +175,87 @@ public sealed partial class CallDispatcher
         return true;
     }
 
+    /// <summary>
+    /// Exact-type argument proof for a call-site-proven interface tail dispatch:
+    /// the value's recovered type is the parameter type, or it is a literal whose
+    /// value is unambiguous for that parameter (null reference, boolean). A
+    /// marker or native value never proves an argument.
+    /// </summary>
+    internal static bool InterfaceTailArgumentMatches(Expr? value, TypeSignature parameter) =>
+        value is not (null or MarkerExpr or NativeExpr)
+        && (SignatureComparer.Default.Equals(value.Type, parameter)
+            || value is ConstExpr { Value: 0 } && Expr.KindOf(parameter) == ValueKind.Ref
+            || value is ConstExpr { Value: 0 or 1, FromFloatBits: false }
+                && parameter.ElementType == ElementType.Boolean);
+
+    private bool TryEmitInterfaceTailFromCallSite(EmitContext ctx, ulong target, int slot,
+        MarkerExpr iface, Expr receiver)
+    {
+        if ((uint)iface.Index >= (uint)sym.Metadata.TypeDefinitions.Length) return false;
+        var definition = sym.Metadata.TypeDefinitions[iface.Index];
+        if ((definition.Flags & (uint)System.Reflection.TypeAttributes.Interface) == 0
+            || (uint)slot >= (uint)definition.MethodCount)
+            return false;
+        var methodIndex = definition.MethodStart + slot;
+        var method = sym.Metadata.Methods[methodIndex];
+        var parameterCount = method.ParameterCount;
+        if (parameterCount is not (1 or 2) || method.GenericContainerIndex >= 0
+            || Environment.GetEnvironmentVariable(
+                parameterCount == 1
+                    ? "IL2CPPSTUDIO_NO_IFACE_TAIL_PARAM1"
+                    : "IL2CPPSTUDIO_NO_IFACE_TAIL_PARAM2") == "1"
+            || helperMap!.InterfaceTailArity(target) is not (-1) and var provenArity
+                && provenArity != parameterCount
+            || receiver is ConstExpr or FloatExpr or MarkerExpr or NativeExpr
+            || receiver.Kind != ValueKind.Ref || receiver.Type is not { } receiverType)
+            return false;
+
+        // Shifted incoming locations: slot, interface and receiver occupy the
+        // first three registers, so member arguments start in the fourth
+        // register and continue in the first outgoing stack slot.
+        if (!ArgumentLocations.TryReadHelperArg(regs, 3, out var first)) return false;
+        var secondKey = regs.SlotKey(4 * sizeof(long));
+        var second = parameterCount == 2 ? regs.GetSlot(secondKey) : null;
+        var secondWidth = parameterCount == 2 ? regs.GetSlotWidth(secondKey) : 0;
+        if (parameterCount == 2 && (second is null || secondWidth is not (1 or 2 or 4 or 8))) return false;
+
+        var interfaceType = iface.Usage is { Kind: Registration.MetadataUsageKind.TypeInfo } usage
+            ? emitter.Stubs.ToSig(emitter.Module, usage.Index) as GenericInstanceTypeSignature
+            : null;
+        if (definition.GenericContainerIndex >= 0
+            && (interfaceType is null || emitter.Mem.TypeDefOf(interfaceType) != iface.Index))
+            return false;
+        var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem,
+            emitter.Module, methodIndex, -1, classArgsOverride: interfaceType?.TypeArguments.ToArray());
+        var dispatchType = (TypeSignature?)interfaceType
+            ?? emitter.Stubs.TypeRefFor(emitter.Module, iface.Index)?.ToTypeSignature(false);
+        if (shape.IsStatic || shape.HasReturnBuffer || shape.Parameters.Count != parameterCount
+            || shape.Parameters.Any(p => p is ByReferenceTypeSignature || ContainsGenericParameter(p))
+            || ContainsGenericParameter(shape.ReturnType)
+            || !InterfaceTailArgumentMatches(first, shape.Parameters[0])
+            || parameterCount == 2 && (!InterfaceTailArgumentMatches(second, shape.Parameters[1])
+                || secondWidth < Math.Min(8, Math.Max(1, emitter.Mem.ValueSize(shape.Parameters[1]))))
+            || dispatchType is null
+            || !SignatureComparer.Default.Equals(receiverType, dispatchType)
+                && !InterfaceInvokePair.HasRegisteredSlot(sym, emitter, receiverType, dispatchType, slot))
+        {
+            Diagnostics.ShapeCounters.Hit(
+                $"iface-tail-callsite-decline:params{parameterCount}"
+                + $":first={first.GetType().Name}/{first.Kind}"
+                + $":second={(second is null ? "none" : second.GetType().Name + "/" + second.Kind)}"
+                + $":receiver={receiver.GetType().Name}");
+            return false;
+        }
+
+        var emitReceiver = SignatureComparer.Default.Equals(receiverType, dispatchType)
+            ? receiver
+            : new InterfaceCastExpr(receiver, dispatchType);
+        Expr[] args = parameterCount == 1 ? [first] : [first, second!];
+        if (!emitter.Emit(ctx, methodIndex, -1, emitReceiver, interfaceType, args)) return false;
+        Diagnostics.ShapeCounters.Hit($"iface-tail-param{parameterCount}:emitted");
+        return true;
+    }
+
     private bool HandleUnknown(EmitContext ctx, ulong target, ulong ip, bool resultNullTested, ValueKind? tailFloatKind, bool isCall, bool stelemProven = false)
     {
         if (isCall && TryEmitDelegateCtorFusion(ctx, target)) return false;
@@ -203,49 +284,14 @@ public sealed partial class CallDispatcher
                         && sym.Metadata.Methods[tailDef.MethodStart + tailSlot] is { ParameterCount: 0 }
                         && tailReceiver is not (ConstExpr or FloatExpr)
                         && emitter.Emit(ctx, tailDef.MethodStart + tailSlot, -1, tailReceiver)) return false;
-                    // One-parameter member whose helper body did not prove its arity:
-                    // the call site itself must prove the layout — slot, interface and
-                    // receiver as above, the argument in the fourth register with the
-                    // parameter's exact type, and a receiver proven to implement the
-                    // interface. Anything weaker stays identity-only residue.
-                    if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_IFACE_TAIL_PARAM1") != "1"
-                        && helperMap.InterfaceTailArity(target) is -1 or 1
-                        && (tailDef.Flags & (uint)System.Reflection.TypeAttributes.Interface) != 0
-                        && (uint)tailSlot < (uint)tailDef.MethodCount
-                        && sym.Metadata.Methods[tailDef.MethodStart + tailSlot] is { ParameterCount: 1, GenericContainerIndex: < 0 }
-                        && tailReceiver is not (ConstExpr or FloatExpr or MarkerExpr or NativeExpr)
-                        && tailReceiver.Kind == ValueKind.Ref
-                        && ArgumentLocations.TryReadHelperArg(regs, 3, out var tailArg)
-                        && tailArg is not (MarkerExpr or NativeExpr))
-                    {
-                        var tailMethod = tailDef.MethodStart + tailSlot;
-                        var tailIfaceType = tailIface.Usage is { Kind: Registration.MetadataUsageKind.TypeInfo } tailUsage
-                            ? emitter.Stubs.ToSig(emitter.Module, tailUsage.Index) as GenericInstanceTypeSignature
-                            : null;
-                        var tailShape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem,
-                            emitter.Module, tailMethod, -1, classArgsOverride: tailIfaceType?.TypeArguments.ToArray());
-                        var dispatchType = (TypeSignature?)tailIfaceType
-                            ?? emitter.Stubs.TypeRefFor(emitter.Module, tailIface.Index)?.ToTypeSignature(false);
-                        if (!tailShape.IsStatic && !tailShape.HasReturnBuffer
-                            && tailShape.Parameters.Count == 1
-                            && tailShape.Parameters[0] is not ByReferenceTypeSignature
-                            && !ContainsGenericParameter(tailShape.Parameters[0])
-                            && !ContainsGenericParameter(tailShape.ReturnType)
-                            && SignatureComparer.Default.Equals(tailArg.Type, tailShape.Parameters[0])
-                            && dispatchType is not null && tailReceiver.Type is { } tailReceiverType
-                            && (SignatureComparer.Default.Equals(tailReceiverType, dispatchType)
-                                || InterfaceInvokePair.HasRegisteredSlot(sym, emitter, tailReceiverType, dispatchType, tailSlot)))
-                        {
-                            var emitReceiver = SignatureComparer.Default.Equals(tailReceiverType, dispatchType)
-                                ? tailReceiver
-                                : new InterfaceCastExpr(tailReceiver, dispatchType);
-                            if (emitter.Emit(ctx, tailMethod, -1, emitReceiver, tailIfaceType, [tailArg]))
-                            {
-                                Diagnostics.ShapeCounters.Hit("iface-tail-param1:emitted");
-                                return false;
-                            }
-                        }
-                    }
+                    // One- or two-parameter member whose helper body did not prove
+                    // its arity: the call site itself must prove the layout — slot,
+                    // interface and receiver as above, every argument in its shifted
+                    // incoming location (fourth register, then first stack slot) with
+                    // the parameter's exact type, and a receiver proven to implement
+                    // the interface. Anything weaker stays identity-only residue.
+                    if (TryEmitInterfaceTailFromCallSite(ctx, target, tailSlot, tailIface, tailReceiver))
+                        return false;
                     Diagnostics.ShapeCounters.Hit(
                         $"iface-tail-decline:slot{((uint)tailSlot < (uint)tailDef.MethodCount ? "in" : "out")}" +
                         $":params{((uint)tailSlot < (uint)tailDef.MethodCount ? sym.Metadata.Methods[tailDef.MethodStart + tailSlot].ParameterCount : -1)}" +
