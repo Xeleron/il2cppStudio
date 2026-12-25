@@ -40,9 +40,9 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
         var left = flags.Left;
         var right = flags.Right;
         if (ins.OpCount > 0 && ins.Op0Kind == OpKind.Register && ins.Op0Register.IsGPR())
-            left = new NativeExpr(ins.Op0Register.ToString().ToLowerInvariant());
+            left = new NativeExpr(ins.Op0Register.ToString().ToLowerInvariant()) { Producer = "branch-register" };
         else if (ins.OpCount > 1 && ins.Op1Kind == OpKind.Register && ins.Op1Register.IsGPR())
-            right = new NativeExpr(ins.Op1Register.ToString().ToLowerInvariant());
+            right = new NativeExpr(ins.Op1Register.ToString().ToLowerInvariant()) { Producer = "branch-register" };
         else return flags;
         return flags with { Left = left, Right = right };
     }
@@ -109,7 +109,7 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
         // the register (a stale constant). Branching on the register keeps the condition true to the code instead of
         // asserting a literal comparison the program never made.
         _flags = arith.LastResult is ConstExpr or FloatExpr && destination.IsGPR()
-            ? new(FlagSource.Result, new NativeExpr(destination.ToString().ToLowerInvariant()), null, ResultSignBit: resultSignBit)
+            ? new(FlagSource.Result, new NativeExpr(destination.ToString().ToLowerInvariant()) { Producer = "branch-register" }, null, ResultSignBit: resultSignBit)
             : new(FlagSource.Result, arith.LastResult, null, ResultSignBit: resultSignBit);
         _resultRegister = destination;
         if (destination is Register.RAX or Register.EAX or Register.AX or Register.AH)
@@ -238,7 +238,7 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
         {
             // No exact model for this condition (e.g. parity/overflow after integer arithmetic):
             // keep the branch as visible residue instead of silently taking the fallthrough.
-            new NativeExpr(ins.ToString(), ValueKind.I4).Emit(ctx);
+            new NativeExpr(ins.ToString(), ValueKind.I4) { Producer = "branch-instruction" }.Emit(ctx);
             ctx.IL.Add(CilOpCodes.Brtrue, target.Label);
             return;
         }
@@ -331,7 +331,7 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
         // condition as residue in that case.
         if (cond is null || (IsNaNCondition(cond) && (ContainsNativeExpr(cond.Left) || ContainsNativeExpr(cond.Right))))
         {
-            regs.Set(ins.Op0Register, new NativeExpr(ins.ToString(), ValueKind.I4));
+            regs.Set(ins.Op0Register, new NativeExpr(ins.ToString(), ValueKind.I4) { Producer = "branch-instruction" });
             return;
         }
         regs.Set(ins.Op0Register, MaterializeConditionOperands(ctx, cond));
@@ -400,7 +400,7 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
         // condition as residue in that case.
         if (cond is null || (IsNaNCondition(cond) && (ContainsNativeExpr(cond.Left) || ContainsNativeExpr(cond.Right))))
         {
-            regs.Set(ins.Op0Register, new NativeExpr(ins.ToString()));
+            regs.Set(ins.Op0Register, new NativeExpr(ins.ToString()) { Producer = "branch-instruction" });
             return;
         }
 

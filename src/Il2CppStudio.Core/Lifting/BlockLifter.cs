@@ -521,7 +521,7 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
             Unsupported++;
             UnsupportedIndices.Add(i);
             ConversionLog.Record(ctx, $"unsupported instruction at 0x{ins.IP:X}: {ins}");
-            if (ins.Op0Kind == OpKind.Register && ins.OpCount > 0) regs.Set(ins.Op0Register, new NativeExpr(ins.ToString()));
+            if (ins.Op0Kind == OpKind.Register && ins.OpCount > 0) regs.Set(ins.Op0Register, new NativeExpr(ins.ToString()) { Producer = "unhandled-instruction" });
         }
         if (next is not null && !next.IsTrap && depth < 2 && inlineJoinBlocks is not null && inlineJoinBlocks.Contains(next))
         {

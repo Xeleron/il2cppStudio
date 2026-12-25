@@ -23,6 +23,28 @@ public sealed class NativeSymbolizer(GlobalMetadata md, MetadataModel model, Il2
 
     public bool TryGetUsage(ulong va, out MetadataUsage usage) => reg.MetadataUsages.TryGetValue(va, out usage);
 
+    private ulong[]? _usageVas;
+
+    /// <summary>
+    /// Distance from <paramref name="va"/> to the nearest runtime-metadata
+    /// global slot, or null when no usage globals were recovered. A declined
+    /// global load adjacent to usage slots is a different pool (a slot whose
+    /// encoding the scan dropped) from one far from every slot (runtime state
+    /// with no metadata identity); counters use the bucket only.
+    /// </summary>
+    public ulong? NearestUsageDistance(ulong va)
+    {
+        _usageVas ??= reg.MetadataUsages.Keys.Order().ToArray();
+        if (_usageVas.Length == 0) return null;
+        var at = Array.BinarySearch(_usageVas, va);
+        if (at >= 0) return 0;
+        at = ~at;
+        ulong? best = null;
+        if (at < _usageVas.Length) best = _usageVas[at] - va;
+        if (at > 0 && (best is null || va - _usageVas[at - 1] < best)) best = va - _usageVas[at - 1];
+        return best;
+    }
+
     public string? Describe(ulong va)
     {
         if (map.SymbolAt(va) is { } sym) return sym.CppSymbol ?? sym.DisplayName;

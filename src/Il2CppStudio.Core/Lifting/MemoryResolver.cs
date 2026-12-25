@@ -2150,6 +2150,23 @@ public sealed partial class MemoryResolver
             return false;
         var size = ValueSize(target);
         var valueSize = value.Kind is ValueKind.I4 or ValueKind.R4 ? 4 : 8;
+        if (IsEnumType(target))
+        {
+            // Primitive bits into an enum slot are the underlying value:
+            // emit the conversion to the underlying type and let the
+            // consumer store it as the enum (a cast in source form).
+            var enumFields = FieldsOf(td, target).Where(x => !x.IsStatic).ToList();
+            var underlying = enumFields is [{ Offset: 0 } enumField] ? FieldType(enumField, target) : null;
+            if (underlying is null || ValueSize(underlying) != size || size != valueSize)
+            {
+                Diagnostics.ShapeCounters.Hit(
+                    $"enum-value-decline:size{size}:value={value.Kind}:fields{Math.Min(FieldsOf(td, target).Count(x => !x.IsStatic), 8)}");
+                return false;
+            }
+            Diagnostics.ShapeCounters.Hit($"enum-value:size{size}:value={value.Kind}");
+            Expr.EmitAs(ctx, value, underlying);
+            return true;
+        }
         if (size is not (4 or 8) || size != valueSize) return false;
         var temp = ctx.NewLocal(target);
         if (FieldsOf(td, target).Where(x => !x.IsStatic).ToList() is [{ Offset: 0 } onlyField]
@@ -2220,6 +2237,14 @@ public sealed partial class MemoryResolver
             _ => 0,
         };
         if (size is not (4 or 8) || size != targetSize) return false;
+        if (IsEnumType(sourceType))
+        {
+            Diagnostics.ShapeCounters.Hit($"enum-field-value:size{size}:target={Expr.KindOf(target)}");
+            value.Emit(ctx);
+            if (Expr.KindOf(target) == ValueKind.I8 && size == 4) ctx.IL.Add(CilOpCodes.Conv_I8);
+            else if (Expr.KindOf(target) == ValueKind.I4 && size == 8) ctx.IL.Add(CilOpCodes.Conv_I4);
+            return true;
+        }
         if (FieldsOf(td, sourceType).Where(x => !x.IsStatic).ToList() is [{ Offset: 0 } onlyField]
             && FieldType(onlyField, sourceType) is var fieldType
             && ValueSize(fieldType) == size
@@ -2466,6 +2491,16 @@ public sealed partial class MemoryResolver
             // instance field at offset 0 covers every byte, so storing the
             // primitive into that field is the exact value construction.
             // Multi-field structs decline: one primitive cannot name them.
+            if (Expr.KindOf(ft) == ValueKind.Struct && IsEnumType(ft)
+                && value.Kind is ValueKind.I4 or ValueKind.I8
+                && size == ValueSize(ft))
+            {
+                Diagnostics.ShapeCounters.Hit($"enum-field-store:size{size}:value={value.Kind}");
+                baseExpr.Emit(ctx);
+                Expr.EmitAs(ctx, value, ft);
+                ctx.IL.Add(CilOpCodes.Stfld, fr);
+                return true;
+            }
             if (Expr.KindOf(ft) == ValueKind.Struct && value.Kind is ValueKind.I4 or ValueKind.I8
                     or ValueKind.R4 or ValueKind.R8
                 && size == ValueSize(ft) && TypeDefOf(ft) is var ftd and >= 0

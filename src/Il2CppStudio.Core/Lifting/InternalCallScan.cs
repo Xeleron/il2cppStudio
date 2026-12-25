@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Binary;
+using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
 
 namespace Il2CppStudio.Core.Lifting;
@@ -194,13 +195,24 @@ internal sealed class InternalCallScan
                 continue;
 
             var signatureAddress = FindSignatureAddress(instructions, callIndex, pointerSize);
-            if (signatureAddress == 0) continue;
+            if (signatureAddress == 0)
+            {
+                ShapeCounters.Hit("icall-scan-decline:no-signature-address");
+                continue;
+            }
             var signature = reader.ReadCString(signatureAddress);
             if (string.IsNullOrWhiteSpace(signature) || !signature.Contains("::", StringComparison.Ordinal)
                 || !signature.All(c => c is >= ' ' and <= '~'))
+            {
+                ShapeCounters.Hit("icall-scan-decline:signature-shape");
                 continue;
+            }
             var methodIndex = resolveSignature(signature);
-            if (methodIndex < 0) continue;
+            if (methodIndex < 0)
+            {
+                ShapeCounters.Hit("icall-scan-decline:signature-unresolved");
+                continue;
+            }
 
             if (FindCacheStore(instructions, callIndex, pointerSize, out var storeIndex, out var cacheGlobal))
             {
@@ -222,8 +234,11 @@ internal sealed class InternalCallScan
                         added |= result.PreElided.Add(k);
                     // A second resolver sequence for the same cache does not double-count its guard.
                     if (added) result.ElidedGuards++;
+                    else ShapeCounters.Hit("icall-scan-decline:guard-already-elided");
                 }
+                else ShapeCounters.Hit("icall-scan-decline:no-cold-guard");
             }
+            else ShapeCounters.Hit("icall-scan-decline:no-cache-store");
         }
         return result;
     }

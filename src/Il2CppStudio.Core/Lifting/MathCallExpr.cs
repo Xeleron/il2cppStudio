@@ -64,3 +64,34 @@ public sealed class BitOperationExpr(string name, TypeSignature operandType, Typ
         ctx.IL.Add(CilOpCodes.Call, new MemberReference(type, name, sig));
     }
 }
+
+/// <summary>
+/// High half of a full 64x64 multiply (<c>mul</c>/<c>imul</c> one-operand form,
+/// RDX result), emitted as <c>Math.BigMul(a, b, out _)</c>: exact for both
+/// signed and unsigned operands, where a wrapping 64-bit multiply would
+/// silently drop the high bits the native instruction computed.
+/// </summary>
+public sealed class MulHiExpr(Expr left, Expr right, bool signed, TypeSignature type) : Expr
+{
+    public Expr Left => left;
+    public Expr Right => right;
+    public bool Signed => signed;
+    public override TypeSignature Type => type;
+    public override ValueKind Kind => ValueKind.I8;
+    public override string Describe() => $"mulhi({left.Describe()}, {right.Describe()})";
+
+    public override void Emit(EmitContext ctx)
+    {
+        var module = ctx.Module;
+        var f = module.CorLibTypeFactory;
+        EmitAs(ctx, left, type, numeric: true);
+        EmitAs(ctx, right, type, numeric: true);
+        var low = ctx.NewLocal?.Invoke(type)
+            ?? throw new InvalidOperationException("MulHiExpr emission needs a local allocator");
+        ctx.IL.Add(CilOpCodes.Ldloca, low);
+        var math = new TypeReference(module, f.CorLibScope, "System", "Math");
+        var sig = MethodSignature.CreateStatic(type,
+            [type, type, new ByReferenceTypeSignature(type)]);
+        ctx.IL.Add(CilOpCodes.Call, new MemberReference(math, "BigMul", sig));
+    }
+}

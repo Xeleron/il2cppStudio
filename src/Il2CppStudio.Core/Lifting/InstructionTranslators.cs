@@ -50,12 +50,35 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             case Mnemonic.Add: return Binary(ctx, ins, CilOpCodes.Add);
             case Mnemonic.Sub: return Binary(ctx, ins, CilOpCodes.Sub);
             case Mnemonic.Imul or Mnemonic.Mul when ins.OpCount == 1:
+            {
+                // One-operand multiply: EDX:EAX (32-bit) or RDX:RAX (64-bit)
+                // receives the full product. The 64-bit high half is exact
+                // Math.BigMul, never a truncated 32-bit form; 8/16-bit forms
+                // decline to residue rather than guess the accumulator split.
+                var mulWidth = ins.Op0Kind == OpKind.Register
+                    ? ins.Op0Register.GetSize() : ins.MemorySize.GetSize();
+                if (mulWidth is not (4 or 8))
+                {
+                    ShapeCounters.Hit($"mulhi-decline:width{mulWidth * 8}");
+                    return false;
+                }
                 var mulRhs = ops.Read(ins, 0);
+                ShapeCounters.Hit(
+                    $"mulhi:width{mulWidth * 8}:{(m == Mnemonic.Imul ? "signed" : "unsigned")}"
+                    + $":const{(mulRhs is ConstExpr || regs.Get(mulWidth == 8 ? Register.RAX : Register.EAX) is ConstExpr ? "yes" : "no")}");
+                if (mulWidth == 8)
+                {
+                    var lhs64 = regs.Get(Register.RAX);
+                    regs.Set(Register.RAX, new BinaryExpr(CilOpCodes.Mul, lhs64, mulRhs, ValueKind.I8));
+                    regs.Set(Register.RDX, new MulHiExpr(lhs64, mulRhs, signed: m == Mnemonic.Imul, m == Mnemonic.Imul ? f.Int64 : f.UInt64));
+                    return true;
+                }
                 var mulLhs = regs.Get(Register.EAX);
                 regs.Set(Register.EAX, new BinaryExpr(CilOpCodes.Mul, mulLhs, mulRhs, ValueKind.I4));
                 var wideProd = new BinaryExpr(CilOpCodes.Mul, new ConvExpr(mulLhs, f.Int64), new ConvExpr(mulRhs, f.Int64), ValueKind.I8);
                 regs.Set(Register.EDX, new ConvExpr(new BinaryExpr(m == Mnemonic.Imul ? CilOpCodes.Shr : CilOpCodes.Shr_Un, wideProd, new ConstExpr(32, ValueKind.I4), ValueKind.I8), f.Int32));
                 return true;
+            }
             case Mnemonic.Imul when ins.OpCount == 2: return Binary(ctx, ins, CilOpCodes.Mul);
             case Mnemonic.Imul when ins.OpCount == 3:
                 Write(ctx, ins, LastResult = new BinaryExpr(CilOpCodes.Mul, ops.Read(ins, 1), ops.Read(ins, 2), IntKind(ins))); return true;

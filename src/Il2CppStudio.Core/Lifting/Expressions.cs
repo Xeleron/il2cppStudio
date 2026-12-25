@@ -291,6 +291,10 @@ public abstract class Expr
             EmitBitReinterpret(ctx, sk, tk);
             return;
         }
+        if (tk == ValueKind.Ref && sk != ValueKind.Ref)
+            Diagnostics.ShapeCounters.Hit(
+                $"emit-as-ref:expr={e.GetType().Name}/{sk}:typed={(e.Type is null ? "no" : "yes")}"
+                + $":target={target.ElementType}");
         e.Emit(ctx);
         Convert(ctx, sk, tk, target, e.Type);
     }
@@ -338,7 +342,8 @@ public abstract class Expr
         }
     }
 
-    public static void Convert(EmitContext ctx, ValueKind from, ValueKind to, TypeSignature target, TypeSignature? sourceType = null)
+    public static void Convert(EmitContext ctx, ValueKind from, ValueKind to, TypeSignature target,
+        TypeSignature? sourceType = null, bool exactBox = true)
     {
         var il = ctx.IL;
         var src = sourceType is ByReferenceTypeSignature sbr ? sbr.BaseType : sourceType;
@@ -410,6 +415,18 @@ public abstract class Expr
             case ValueKind.Ref or ValueKind.Struct when from is not (ValueKind.Ref or ValueKind.Struct):
             case ValueKind.Struct when from == ValueKind.Ref:
             case ValueKind.Ref when from == ValueKind.Struct:
+                // A typed value flowing into an object (or ValueType/Enum, or a
+                // proven implemented interface) slot is exactly a boxing
+                // conversion: box the source type itself, no reinterpretation.
+                // The stack kind must match the source type's kind (an enum's
+                // underlying kind counts), so the boxed bytes are the value's
+                // own; untyped bits, kind mismatches and nullable values
+                // decline to residue. Equality-compare operands opt out: a
+                // native pointer compared against a small integer is not a
+                // boxing conversion.
+                if (exactBox && to == ValueKind.Ref && from != ValueKind.Ref
+                    && TryEmitExactBox(ctx, from, src, reinterpTarget))
+                    return;
                 if (from == ValueKind.Struct)
                     il.Add(CilOpCodes.Box, src is { IsValueType: true } ? src.ToTypeDefOrRef() : ctx.Module.CorLibTypeFactory.Object.Type);
                 else if (from is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8 or ValueKind.Native)
@@ -423,6 +440,178 @@ public abstract class Expr
                 return;
         }
     }
+
+    private static bool TryEmitExactBox(EmitContext ctx, ValueKind from, TypeSignature? src, TypeSignature target)
+    {
+        string? decline = null;
+        if (src is null) decline = "untyped";
+        else if (!src.IsValueType) decline = "not-value-type";
+        else if (KindOf(src) != from) decline = "kind-mismatch";
+        else if (src is GenericInstanceTypeSignature { GenericType.FullName: "System.Nullable`1" })
+            decline = "nullable";
+        if (decline is not null)
+        {
+            Diagnostics.ShapeCounters.Hit($"exact-box-decline:{decline}:from={from}");
+            return false;
+        }
+        var isEnum = EnumRegistry.TryGetUnderlying(src!, out _);
+        var plainBox = target.ElementType == E.Object
+            || target.FullName == "System.ValueType"
+            || (target.FullName == "System.Enum" && isEnum);
+        var interfaceBox = !plainBox && ImplementsInterface(src!, target);
+        if (!plainBox && !interfaceBox)
+        {
+            Diagnostics.ShapeCounters.Hit(
+                $"exact-box-decline:target:from={from}:target={target.ElementType}");
+            return false;
+        }
+        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_EXACT_BOX") == "1") return false;
+        Diagnostics.ShapeCounters.Hit(
+            $"exact-box:from={from}:target={(interfaceBox ? "interface" : target.ElementType.ToString())}");
+        ctx.IL.Add(CilOpCodes.Box, TypeToken(src!));
+        if (interfaceBox) ctx.IL.Add(CilOpCodes.Castclass, TypeToken(target));
+        return true;
+    }
+
+    /// <summary>
+    /// True only when both definitions resolve in-module and the source type's
+    /// interface closure (direct and inherited interfaces) contains the target
+    /// interface by exact full name. Unresolvable or generic-argument-mismatched
+    /// pairs decline; nothing is assumed from the flow alone.
+    /// </summary>
+    private static bool ImplementsInterface(TypeSignature src, TypeSignature target)
+    {
+        if (ResolveDefinition(target) is { } targetDef && !targetDef.IsInterface)
+        {
+            Diagnostics.ShapeCounters.Hit("exact-box-interface-decline:target-not-interface");
+            return false;
+        }
+        if (ResolveDefinition(src) is not { } srcDef)
+        {
+            // Primitive and enum sources have no in-module definition, but
+            // their BCL interface sets are fixed: an exact full-name match
+            // against that set is the proof, nothing is inferred from flow.
+            if (PrimitiveImplementsInterface(src, target.FullName)) return true;
+            // Source-side provenance: the metadata interface closure of the
+            // external definition, carried across modules by the registry,
+            // is the same declaration its own stub module emits. An exact
+            // closure match proves the box; anything else still declines.
+            if (InterfaceRegistry.Implements(src, target.FullName))
+            {
+                Diagnostics.ShapeCounters.Hit("exact-box-interface:registry");
+                return true;
+            }
+            Diagnostics.ShapeCounters.Hit(
+                $"exact-box-interface-decline:src-unresolved:targetresolved{(ResolveDefinition(target) is null ? "no" : "yes")}");
+            return false;
+        }
+        // An external generic interface target has no in-module definition,
+        // but the source definition's interface list is itself the proof:
+        // a match there names an implemented interface with exact generic
+        // arguments (substituting the source instance's arguments for its
+        // type parameters), so no target resolution is needed. A class
+        // target can never match through the interface list.
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var queue = new Queue<TypeDefinition>();
+        queue.Enqueue(srcDef);
+        while (queue.Count > 0)
+        {
+            var def = queue.Dequeue();
+            foreach (var implementation in def.Interfaces)
+            {
+                var iface = implementation.Interface;
+                if (iface is null) continue;
+                var ifaceSig = iface is TypeSpecification spec ? spec.Signature : null;
+                var substituted = ifaceSig is null ? null : SubstituteSourceArgs(ifaceSig, src);
+                if (iface.FullName == target.FullName
+                    || substituted is not null && substituted.FullName == target.FullName)
+                {
+                    Diagnostics.ShapeCounters.Hit(
+                        $"exact-box-interface:generic{(target is GenericInstanceTypeSignature ? "yes" : "no")}");
+                    return true;
+                }
+                if (seen.Add(iface.FullName)
+                    && (iface as TypeDefinition ?? (ifaceSig is null ? null : ResolveDefinition(ifaceSig))) is { } ifaceDef)
+                    queue.Enqueue(ifaceDef);
+            }
+            if (def.BaseType is TypeDefinition baseDef && seen.Add("base:" + baseDef.FullName))
+                queue.Enqueue(baseDef);
+        }
+        // The in-module walk cannot follow inheritance through an external
+        // interface definition; the metadata closure can, with the same
+        // exact-name proof.
+        if (InterfaceRegistry.Implements(src, target.FullName))
+        {
+            Diagnostics.ShapeCounters.Hit("exact-box-interface:registry-closure");
+            return true;
+        }
+        Diagnostics.ShapeCounters.Hit(
+            $"exact-box-interface-decline:not-implemented:ifaces{Math.Min(seen.Count, 8)}");
+        return false;
+    }
+
+    /// <summary>
+    /// Substitutes a generic source instance's type arguments for the type
+    /// parameters in an implemented-interface signature, so
+    /// <c>Pair&lt;int&gt; : IEquatable&lt;Pair&lt;T&gt;&gt;</c> compares as
+    /// <c>IEquatable&lt;Pair&lt;int&gt;&gt;</c>. Non-generic sources and
+    /// signatures without type parameters return unchanged.
+    /// </summary>
+    internal static TypeSignature SubstituteSourceArgs(TypeSignature sig, TypeSignature src)
+    {
+        if (src is not GenericInstanceTypeSignature instance) return sig;
+        return sig switch
+        {
+            GenericParameterSignature { ParameterType: GenericParameterType.Type, Index: var index }
+                when index >= 0 && index < instance.TypeArguments.Count =>
+                instance.TypeArguments[index],
+            GenericInstanceTypeSignature generic => new GenericInstanceTypeSignature(
+                generic.GenericType, generic.IsValueType,
+                generic.TypeArguments.Select(a => SubstituteSourceArgs(a, src)).ToArray()),
+            SzArrayTypeSignature array => new SzArrayTypeSignature(
+                SubstituteSourceArgs(array.BaseType, src)),
+            _ => sig,
+        };
+    }
+
+    /// <summary>
+    /// Fixed BCL interface sets for primitive and enum values (the
+    /// netstandard2.1 surface): comparable/convertible/formattable plus the
+    /// generic comparable/equatable of the type itself. IntPtr/UIntPtr only
+    /// claim equatable, whose presence is profile-stable.
+    /// </summary>
+    private static bool PrimitiveImplementsInterface(TypeSignature src, string targetFullName)
+    {
+        if (EnumRegistry.TryGetUnderlying(src, out _))
+            return targetFullName is "System.IComparable" or "System.IFormattable" or "System.IConvertible";
+        var self = src.FullName;
+        return self switch
+        {
+            "System.Boolean" or "System.Char" =>
+                targetFullName is "System.IComparable" or "System.IConvertible"
+                || targetFullName == $"System.IComparable`1<{self}>"
+                || targetFullName == $"System.IEquatable`1<{self}>",
+            "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16"
+                or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64"
+                or "System.Single" or "System.Double" =>
+                targetFullName is "System.IComparable" or "System.IFormattable" or "System.IConvertible"
+                || targetFullName == $"System.IComparable`1<{self}>"
+                || targetFullName == $"System.IEquatable`1<{self}>",
+            "System.IntPtr" or "System.UIntPtr" =>
+                targetFullName == $"System.IEquatable`1<{self}>",
+            _ => false,
+        };
+    }
+
+    // Definition-backed types only: resolving an external reference here
+    // would search assemblies on a hot emission path and prove nothing the
+    // in-module stub definitions do not already state.
+    private static TypeDefinition? ResolveDefinition(TypeSignature type) => type switch
+    {
+        TypeDefOrRefSignature { Type: TypeDefinition def } => def,
+        GenericInstanceTypeSignature { GenericType: TypeDefinition def } => def,
+        _ => null,
+    };
 
     private static ITypeDefOrRef BoxType(ModuleDefinition m, ValueKind k) => k switch
     {
@@ -793,7 +982,7 @@ public sealed class CompareExpr(Condition cond, Expr left, Expr right) : Expr
     }
 
     private static void EmitAsObject(EmitContext ctx, ValueKind from, TypeSignature? sourceType) =>
-        Convert(ctx, from, ValueKind.Ref, ctx.Module.CorLibTypeFactory.Object, sourceType);
+        Convert(ctx, from, ValueKind.Ref, ctx.Module.CorLibTypeFactory.Object, sourceType, exactBox: false);
 }
 
 /// <summary>
@@ -816,9 +1005,23 @@ public sealed class NativeExpr(string text, ValueKind kind = ValueKind.I8) : Exp
 {
     public string Text => text;
     internal string? AsmText { get; init; }
+
+    /// <summary>
+    /// Generic category of the creation site that produced this residue
+    /// (global-read, unknown-register, stack-slot, deref, ...), for the
+    /// opt-in shape counters only. The payload text alone does not identify
+    /// its producer: a bare identifier with a digit, for example, is the
+    /// templated form of several unrelated producers, so near-flip shapes
+    /// cannot be ranked or proven without this tag. Never emitted.
+    /// </summary>
+    internal string? Producer { get; init; }
+
     public override ValueKind Kind => kind == ValueKind.I8 ? ValueKind.I8 : kind;
     public override void Emit(EmitContext ctx)
     {
+        if (Diagnostics.ShapeCounters.Enabled)
+            Diagnostics.ShapeCounters.Hit(
+                $"native-producer:{Producer ?? "untagged"}:kind={kind}:text={TextClass(AsmText ?? text)}");
         ctx.Native(AsmText ?? text);
         if (kind is ValueKind.I4) ctx.IL.Add(CilOpCodes.Conv_I4);
         else if (kind is ValueKind.Native) ctx.IL.Add(CilOpCodes.Conv_I);
@@ -827,6 +1030,20 @@ public sealed class NativeExpr(string text, ValueKind kind = ValueKind.I8) : Exp
     }
     public override string Describe() => text;
     internal override string DescribeAddress() => AsmText ?? text;
+
+    /// <summary>Generic payload class for counters; carries no identifier from the payload.</summary>
+    internal static string TextClass(string payload) =>
+        payload.StartsWith("global_", StringComparison.Ordinal) ? "global"
+        : payload.StartsWith("*(", StringComparison.Ordinal) ? "deref"
+        : payload.StartsWith("stack[", StringComparison.Ordinal)
+            || payload.StartsWith("&stack[", StringComparison.Ordinal) ? "stack"
+        : payload.StartsWith("stack_arg", StringComparison.Ordinal) ? "stack-arg"
+        : payload.StartsWith("arg", StringComparison.Ordinal)
+            && payload.Length > 3 && payload[3..].All(char.IsDigit) ? "arg"
+        : payload.Contains(' ') ? "instruction"
+        : payload.Contains('(') ? "call-shape"
+        : payload.Length <= 5 && payload.Any(char.IsDigit) ? "register-like"
+        : "bare-id";
 }
 
 /// <summary>Address-only runtime values (Il2CppClass*, static field base, MethodInfo*, vtable slot) used for pattern matching.</summary>

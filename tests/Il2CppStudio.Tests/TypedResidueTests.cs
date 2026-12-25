@@ -368,6 +368,177 @@ public sealed class TypedResidueTests
         Assert.False(CallDispatcher.CanForwardDelegateArgument(length, corlib.String, null!));
     }
 
+    [Fact]
+    public void ExactBox_TypedValueToObject_BoxesSourceTypeOnly()
+    {
+        var (ctx, il, module) = NewEmitContext();
+        var corlib = module.CorLibTypeFactory;
+        var flag = new LocalExpr(new CilLocalVariable(corlib.Boolean));
+
+        Expr.EmitAs(ctx, flag, corlib.Object);
+
+        // The boxed type is the source type (bool), not the stack kind's
+        // default (int), and no reinterpretation follows the box.
+        Assert.Contains(il, i => i.OpCode.Code == CilCode.Box
+            && i.Operand is ITypeDefOrRef { FullName: "System.Boolean" });
+        Assert.DoesNotContain(il, i => i.OpCode.Code == CilCode.Call);
+    }
+
+    [Fact]
+    public void ExactBox_StructToProvenInterface_BoxesAndCasts()
+    {
+        var (ctx, il, module) = NewEmitContext();
+        var corlib = module.CorLibTypeFactory;
+        var iface = new TypeDefinition("Synthetic", "ISynthetic",
+            TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract, null);
+        var valueType = new TypeReference(module, corlib.CorLibScope, "System", "ValueType");
+        var structType = new TypeDefinition("Synthetic", "SyntheticValue",
+            TypeAttributes.Public | TypeAttributes.Sealed, valueType);
+        structType.Interfaces.Add(new InterfaceImplementation(iface));
+        module.TopLevelTypes.Add(iface);
+        module.TopLevelTypes.Add(structType);
+        var value = new LocalExpr(new CilLocalVariable(structType.ToTypeSignature(true)));
+
+        Expr.EmitAs(ctx, value, iface.ToTypeSignature(false));
+
+        Assert.Contains(il, i => i.OpCode.Code == CilCode.Box);
+        Assert.Contains(il, i => i.OpCode.Code == CilCode.Castclass);
+        Assert.DoesNotContain(il, i => i.OpCode.Code == CilCode.Call);
+    }
+
+    [Fact]
+    public void ExactBox_StructToExternalGenericInterface_BoxesAndCasts()
+    {
+        var (ctx, il, module) = NewEmitContext();
+        var corlib = module.CorLibTypeFactory;
+        var valueType = new TypeReference(module, corlib.CorLibScope, "System", "ValueType");
+        var structType = new TypeDefinition("Synthetic", "SyntheticValue",
+            TypeAttributes.Public | TypeAttributes.Sealed, valueType);
+        var equatable = new TypeReference(module, corlib.CorLibScope, "System", "IEquatable`1");
+        var target = new GenericInstanceTypeSignature(equatable, false,
+            [structType.ToTypeSignature(true)]);
+        // The implemented interface is a type specification naming the
+        // external generic interface with exact arguments; the source
+        // definition's interface list is the proof, no target definition
+        // needs to resolve in-module.
+        structType.Interfaces.Add(new InterfaceImplementation(
+            new TypeSpecification(target)));
+        module.TopLevelTypes.Add(structType);
+        var value = new LocalExpr(new CilLocalVariable(structType.ToTypeSignature(true)));
+
+        Expr.EmitAs(ctx, value, target);
+
+        Assert.Contains(il, i => i.OpCode.Code == CilCode.Box);
+        Assert.Contains(il, i => i.OpCode.Code == CilCode.Castclass);
+        Assert.DoesNotContain(il, i => i.OpCode.Code == CilCode.Call);
+    }
+
+    [Fact]
+    public void ExactBox_UnprovenTargets_DeclineToReinterpret()
+    {
+        var corlibModule = NewEmitContext();
+        var corlib = corlibModule.Module.CorLibTypeFactory;
+
+        // A struct flowing into a string slot is not a boxing conversion.
+        var structType = new TypeReference(corlibModule.Module, corlib.CorLibScope, "System", "DateTime")
+            .ToTypeSignature(isValueType: true);
+        Expr.EmitAs(corlibModule.Ctx, new LocalExpr(new CilLocalVariable(structType)), corlib.String);
+        Assert.Contains(corlibModule.Il, i => i.OpCode.Code == CilCode.Call);
+
+        // Untyped 64-bit bits into an object slot may be a pointer; boxing
+        // them as a long would invent the value's type.
+        var untyped = NewEmitContext();
+        Expr.EmitAs(untyped.Ctx, new ConstExpr(0x1234, ValueKind.I8),
+            untyped.Module.CorLibTypeFactory.Object);
+        Assert.Contains(untyped.Il, i => i.OpCode.Code == CilCode.Call);
+
+        // A long value truncated to the 32-bit stack kind cannot box as a
+        // long from the narrower stack slot.
+        var mismatch = NewEmitContext();
+        Expr.Convert(mismatch.Ctx, ValueKind.I4, ValueKind.Ref,
+            mismatch.Module.CorLibTypeFactory.Object,
+            mismatch.Module.CorLibTypeFactory.Int64);
+        Assert.Contains(mismatch.Il, i => i.OpCode.Code == CilCode.Call);
+    }
+
+    [Fact]
+    public void MulHi_EmitsBigMulWithOutLow()
+    {
+        var (ctx, il, module) = NewEmitContext();
+        var corlib = module.CorLibTypeFactory;
+        ctx.NewLocal = t => new CilLocalVariable(t);
+        var a = new LocalExpr(new CilLocalVariable(corlib.Int64));
+        var b = new LocalExpr(new CilLocalVariable(corlib.Int64));
+
+        new MulHiExpr(a, b, signed: true, corlib.Int64).Emit(ctx);
+
+        Assert.Contains(il, i => i.OpCode.Code == CilCode.Call
+            && i.Operand is MemberReference { Name.Value: "BigMul" });
+        Assert.Contains(il, i => i.OpCode.Code == CilCode.Ldloca);
+    }
+
+    [Fact]
+    public void ExactBox_PrimitiveToKnownInterface_BoxesAndCasts()
+    {
+        var (ctx, il, module) = NewEmitContext();
+        var corlib = module.CorLibTypeFactory;
+        var comparable = new TypeReference(module, corlib.CorLibScope, "System", "IComparable`1");
+        var target = new GenericInstanceTypeSignature(comparable, false, [corlib.Int32]);
+        var value = new LocalExpr(new CilLocalVariable(corlib.Int32));
+
+        Expr.EmitAs(ctx, value, target);
+
+        Assert.Contains(il, i => i.OpCode.Code == CilCode.Box);
+        Assert.Contains(il, i => i.OpCode.Code == CilCode.Castclass);
+        Assert.DoesNotContain(il, i => i.OpCode.Code == CilCode.Call);
+
+        // An interface the primitive does not implement still declines.
+        var other = NewEmitContext();
+        var disposable = new TypeReference(other.Module,
+            other.Module.CorLibTypeFactory.CorLibScope, "System", "IDisposable")
+            .ToTypeSignature(false);
+        Expr.EmitAs(other.Ctx,
+            new LocalExpr(new CilLocalVariable(other.Module.CorLibTypeFactory.Int32)), disposable);
+        Assert.Contains(other.Il, i => i.OpCode.Code == CilCode.Call);
+    }
+
+    [Fact]
+    public void ExactBox_ExternalStructWithRegisteredInterfaces_BoxesAndCasts()
+    {
+        var (ctx, il, module) = NewEmitContext();
+        var corlib = module.CorLibTypeFactory;
+        // The source definition lives in another image: only a bare type
+        // reference reaches the consumer, and the metadata interface list
+        // arrives through the registry with the definition's type parameter
+        // as a placeholder.
+        var sourceRef = new TypeReference(module, corlib.CorLibScope, "Synthetic", "RegisteredValue`1");
+        var source = new GenericInstanceTypeSignature(sourceRef, true, [corlib.Int32]);
+        var equatable = new TypeReference(module, corlib.CorLibScope, "System", "IEquatable`1");
+        var template = new GenericInstanceTypeSignature(equatable, false,
+            [new GenericInstanceTypeSignature(sourceRef, true,
+                [new GenericParameterSignature(GenericParameterType.Type, 0)])]);
+        InterfaceRegistry.Register("Synthetic.RegisteredValue`1", [template]);
+        try
+        {
+            var target = new GenericInstanceTypeSignature(equatable, false, [source]);
+            Expr.EmitAs(ctx, new LocalExpr(new CilLocalVariable(source)), target);
+            Assert.Contains(il, i => i.OpCode.Code == CilCode.Box);
+            Assert.Contains(il, i => i.OpCode.Code == CilCode.Castclass);
+            Assert.DoesNotContain(il, i => i.OpCode.Code == CilCode.Call);
+
+            // A different generic argument is not the registered interface.
+            var other = NewEmitContext();
+            var wrong = new GenericInstanceTypeSignature(equatable, false,
+                [other.Module.CorLibTypeFactory.Int64]);
+            Expr.EmitAs(other.Ctx, new LocalExpr(new CilLocalVariable(source)), wrong);
+            Assert.Contains(other.Il, i => i.OpCode.Code == CilCode.Call);
+        }
+        finally
+        {
+            InterfaceRegistry.Reset();
+        }
+    }
+
     private sealed class TestImage : IBinaryImage
     {
         public string Path => "empty.dll";

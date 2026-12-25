@@ -329,7 +329,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 return HelperOutcome.Handled;
             case RuntimeHelperKind.ExceptionFactory:
                 regs.ClobberVolatiles(CallEmitter.Volatile);
-                regs.Set(Register.RAX, new NativeExpr("runtime_exception"));
+                regs.Set(Register.RAX, new NativeExpr("runtime_exception") { Producer = "runtime-exception" });
                 return HelperOutcome.Handled;
             case RuntimeHelperKind.Raise or RuntimeHelperKind.ThrowHelper:
                 if (kind == RuntimeHelperKind.Raise && rcx.Kind == ValueKind.Ref)
@@ -733,7 +733,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
     {
         AddressExpr a => a.Target,
         StackAddrPlaceholder p when Expr.KindOf(t) == ValueKind.Struct => binder.BindValue(ctx, p, t),
-        StackAddrPlaceholder p => regs.GetSlot(p.Key) ?? new NativeExpr($"stack[0x{p.Key:X}]"),
-        _ => new NativeExpr($"*({pointer.Describe()})"),
+        StackAddrPlaceholder p => regs.GetSlot(p.Key) ?? new NativeExpr($"stack[0x{p.Key:X}]") { Producer = "stack-slot" },
+        _ => new NativeExpr($"*({pointer.Describe()})") { Producer = "deref" },
     };
 }

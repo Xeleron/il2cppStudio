@@ -2,6 +2,7 @@ using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
 using Il2CppStudio.Core.Binary;
+using Il2CppStudio.Core.Diagnostics;
 
 namespace Il2CppStudio.Core.Lifting;
 
@@ -10,7 +11,7 @@ namespace Il2CppStudio.Core.Lifting;
 /// <list type="bullet">
 /// <item><c>cdq/cqo</c> → RDX = sign(EAX); <c>sub eax,edx; sar eax,1</c> → <c>x / 2</c> (signed division by two).</item>
 /// <item><c>cvtps2pd/cvtpd2ps</c> → float↔double conversion of lane 0.</item>
-/// <item><c>sqrtss/sqrtsd</c> → <c>Math.Sqrt</c>; <c>maxss/minss</c> → <c>Math.Max/Min</c>;
+/// <item><c>sqrtss/sqrtsd</c> → <c>Math.Sqrt</c>; <c>maxss/minss</c> → NaN-exact ternary (not <c>Math.Max/Min</c>);
 /// <c>andps x, [0x7FFFFFFF mask]</c> → <c>Math.Abs</c>.</item>
 /// </list>
 /// </summary>
@@ -194,7 +195,7 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                         return true;
                     }
                     case NativeExpr ne when shift is > 0 and < 16:
-                        regs.Set(ins.Op0Register, new NativeExpr($"({ne.Text} >> {shift * 8})", ValueKind.I4));
+                        regs.Set(ins.Op0Register, new NativeExpr($"({ne.Text} >> {shift * 8})", ValueKind.I4) { Producer = "native-shift" });
                         return true;
                     default:
                         return false;
@@ -384,9 +385,34 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                 return false;
             }
             case Mnemonic.Maxss or Mnemonic.Minss or Mnemonic.Maxsd or Mnemonic.Minsd:
+            {
+                // Bare maxss/minss is not Math.Max/Min: on NaN or an equal
+                // signed-zero pair the hardware returns the second operand,
+                // while Math.Max/Min propagate NaN. The exact form is the
+                // ternary a > b ? a : b (max) / a < b ? a : b (min), whose
+                // comparison is false on NaN and on equality, selecting the
+                // second operand in both cases. Operands materialize first
+                // so each evaluates exactly once, and packed upper lanes of
+                // the destination survive (only lane 0 is written).
                 var t = ins.Mnemonic is Mnemonic.Maxss or Mnemonic.Minss ? f.Single : f.Double;
-                var name = ins.Mnemonic is Mnemonic.Maxss or Mnemonic.Maxsd ? "Max" : "Min";
-                writer.Write(ctx, ins, new MathCallExpr(name, t, ops.Read(ins, 0), ops.Read(ins, 1))); return true;
+                var isMax = ins.Mnemonic is Mnemonic.Maxss or Mnemonic.Maxsd;
+                var dst = ops.Read(ins, 0);
+                var a = MaterializeScalar(ctx, Lane0(dst), t);
+                var b = MaterializeScalar(ctx, Lane0(ops.Read(ins, 1)), t);
+                Expr lane0 = new CondSelectExpr(
+                    new CompareExpr(isMax ? Condition.Gt : Condition.Lt, a, b), a, b, t);
+                Expr result = dst switch
+                {
+                    PackedFloat4Expr pf4 when t == f.Single =>
+                        new PackedFloat4Expr(lane0, pf4.Lane1, pf4.Lane2, pf4.Lane3, f.Single),
+                    PackedFloatsExpr pf when t == f.Single =>
+                        new PackedFloatsExpr(lane0, pf.Lane1, f.Single),
+                    _ => lane0,
+                };
+                Diagnostics.ShapeCounters.Hit($"minmax-nan-exact:{(isMax ? "max" : "min")}");
+                writer.Write(ctx, ins, result);
+                return true;
+            }
             case Mnemonic.Andps or Mnemonic.Andpd when TryMatchAbsMaskOperand(ins, out var isDoubleAbs, out var valOp):
             {
                 var src = ops.Read(ins, valOp);
@@ -417,6 +443,17 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
             default:
                 return false;
         }
+    }
+
+    /// <summary>Materializes a non-trivial scalar operand into a local so a
+    /// multi-use form (the min/max ternary) evaluates it exactly once.</summary>
+    private Expr MaterializeScalar(EmitContext ctx, Expr e, TypeSignature type)
+    {
+        if (e is LocalExpr or ArgExpr or ConstExpr or FloatExpr) return e;
+        var tmp = regs.NewLocal(type);
+        Expr.EmitAs(ctx, e, type);
+        ctx.IL.Add(CilOpCodes.Stloc, tmp);
+        return new LocalExpr(tmp);
     }
 
     /// <summary>
@@ -483,7 +520,9 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
         return true;
     }
 
-    private static Expr Lane0(Expr e) => e is PackedFloatsExpr p ? p.Lane0 : e is VectorConstExpr vc && vc.Lanes.Count > 0 ? vc.Lane(0) : e;
+    private static Expr Lane0(Expr e) => e is PackedFloatsExpr p ? p.Lane0
+        : e is PackedFloat4Expr p4 ? p4.Lane0
+        : e is VectorConstExpr vc && vc.Lanes.Count > 0 ? vc.Lane(0) : e;
 
     private Expr? SelectLane(Expr e, int lane, bool allowNativeFallback = false)
     {
@@ -495,14 +534,14 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
         0 => e is StructChunkExpr ch0 && ch0.Size >= 4 ? ResolveFieldAt(ch0.Source, ch0.Offset, 4) ?? Lane0(e)
             : StructFieldAt(e, 0) ?? Lane0(e),
         1 => StructFieldAt(e, 4)
-            ?? (e is FieldExpr fe1 && mem.FindFieldOffset(fe1) is >= 0 and var fOff1 ? mem.Load(fe1.Instance, null, 1, fOff1 + 4, 4) : null)
+            ?? LaneField(e, 1)
             ?? Split2(e).Item2,
         2 or 3 => e switch
         {
             VectorConstExpr vc when lane < vc.Lanes.Count => vc.Lane(lane),
             StructChunkExpr ch when lane * 4 + 4 <= ch.Size => ResolveFieldAt(ch.Source, ch.Offset + lane * 4, 4),
             { Kind: ValueKind.Struct, Type: not null } when lane * 4 + 4 <= mem.ValueSize(e.Type) => ResolveFieldAt(e, lane * 4, 4),
-            FieldExpr fe when mem.FindFieldOffset(fe) is >= 0 and var fOff => mem.Load(fe.Instance, null, 1, fOff + lane * 4, 4),
+            FieldExpr => LaneField(e, lane),
             _ => null,
         },
         _ => null,
@@ -516,9 +555,31 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
             Diagnostics.ShapeCounters.Hit(
                 $"lane-decline-origin:lane{lane}:expr={e.GetType().Name}"
                 + $":origin={origin?.GetType().Name ?? "none"}/{origin?.Kind}:origintype={mem.TypeCategory(origin?.Type)}");
-            return lane == 0 ? e : new NativeExpr($"{e.Describe()}[{lane}]", ValueKind.R4);
+            return lane == 0 ? e : new NativeExpr($"{e.Describe()}[{lane}]", ValueKind.R4) { Producer = "lane" };
         }
         return null;
+    }
+
+
+    /// <summary>
+    /// Lane bytes of a float field are the containing value's field at the
+    /// lane offset, when that field exists and is itself a float: for a
+    /// struct instance the field is resolved on the struct value directly
+    /// (a reference-style load cannot address it), for a reference instance
+    /// through the ordinary field load. A non-float or missing next field
+    /// declines; its bits are never reinterpreted by assumption.
+    /// </summary>
+    private Expr? LaneField(Expr e, int lane)
+    {
+        if (e is not FieldExpr fe || mem.FindFieldOffset(fe) is not (>= 0 and var fieldOffset))
+            return null;
+        var instance = fe.Instance is AddressExpr address ? address.Target : fe.Instance;
+        var resolved = instance is { Kind: ValueKind.Struct, Type: not null }
+            ? ResolveFieldAt(instance, fieldOffset + lane * 4, 4)
+            : mem.Load(fe.Instance, null, 1, fieldOffset + lane * 4, 4);
+        if (resolved is not { Kind: ValueKind.R4 }) return null;
+        Diagnostics.ShapeCounters.Hit($"lane-field-recovered:lane{lane}");
+        return resolved;
     }
 
     private int ResolveFieldOffset(Expr source) =>

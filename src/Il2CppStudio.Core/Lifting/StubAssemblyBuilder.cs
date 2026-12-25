@@ -87,6 +87,7 @@ public sealed class StubAssemblyBuilder
         _fieldDefs = new FieldDefinition?[md.Fields.Length];
         _modules = new StubModule?[md.Images.Length];
         RegisterEnums();
+        RegisterInterfaces();
     }
 
     private DefaultValueReader? _defaults;
@@ -177,6 +178,35 @@ public sealed class StubAssemblyBuilder
             var wide = valueField is not null && _reg is not null && _reg.TryGetType(valueField.TypeIndex, out var vt)
                        && vt.Type is Il2CppTypeEnum.I8 or Il2CppTypeEnum.U8;
             EnumRegistry.Register(t.FullName.Replace('+', '/'), wide ? ValueKind.I8 : ValueKind.I4);
+        }
+    }
+
+    /// <summary>
+    /// Carries every value type's and interface's metadata interface list into
+    /// <see cref="InterfaceRegistry"/>, so a struct value from another image
+    /// keeps its implemented-interface proof at conversion consumers that only
+    /// see a bare type reference. Templates are built against a scratch module
+    /// and compared by full name only; unresolvable entries (object) are
+    /// dropped rather than registered as evidence.
+    /// </summary>
+    private void RegisterInterfaces()
+    {
+        InterfaceRegistry.Reset();
+        var scratch = new ModuleDefinition("InterfaceRegistry", MakeAssemblyRef(_corlibAsm, _corlibName));
+        foreach (var t in _model.Types)
+        {
+            var def = t.Raw;
+            if (def.InterfacesCount == 0 || !def.IsValueType && !def.IsInterface) continue;
+            var templates = new List<TypeSignature>();
+            for (var i = 0; i < def.InterfacesCount; i++)
+            {
+                var sig = ToSig(scratch, _md.Interfaces[def.InterfacesStart + i]);
+                if (sig.ElementType != ElementType.Object) templates.Add(sig);
+            }
+            if (templates.Count < def.InterfacesCount)
+                Diagnostics.ShapeCounters.Hit(
+                    $"interface-registry-dropped:{def.InterfacesCount - templates.Count}of{def.InterfacesCount}");
+            InterfaceRegistry.Register(t.FullName, templates);
         }
     }
 

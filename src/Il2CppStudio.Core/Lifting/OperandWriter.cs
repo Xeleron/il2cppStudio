@@ -89,7 +89,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                 WriteAt(ctx, ins, 0, size, lanes.Parts[0].Value);
                 return;
             }
-            WriteAt(ctx, ins, 0, size, new NativeExpr(lanes.Describe(), size <= 4 ? ValueKind.I4 : ValueKind.I8));
+            WriteAt(ctx, ins, 0, size, new NativeExpr(lanes.Describe(), size <= 4 ? ValueKind.I4 : ValueKind.I8) { Producer = "packed-lane" });
             return;
         }
         WriteAt(ctx, ins, 0, size, value is PackedFloatsExpr p && size == 4 ? p.Lane0 : value);
@@ -115,7 +115,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
         {
             ClearEarlierOverlaps(k, value);
             if (size != ArgumentLocations.PointerSize && RegisterTracker.IsPointerSlotValue(value))
-                value = new NativeExpr($"{size}-byte store of {value.Describe()}", size <= 4 ? ValueKind.I4 : ValueKind.I8);
+                value = new NativeExpr($"{size}-byte store of {value.Describe()}", size <= 4 ? ValueKind.I4 : ValueKind.I8) { Producer = "store" };
             if (value is not StructChunkExpr
                 && slots.TryFind(k, out var existingLocal, out var fieldOffset, out var isMutableLvalue)
                 && isMutableLvalue

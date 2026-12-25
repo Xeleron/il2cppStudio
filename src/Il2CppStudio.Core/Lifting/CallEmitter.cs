@@ -294,7 +294,7 @@ public sealed class CallEmitter(
         }
         if (value is ConstExpr { Value: 0 }) { ctx.IL.Add(CilOpCodes.Ldnull); return; }
         value.Emit(ctx);
-        if (value.Kind != ValueKind.Ref) Expr.Convert(ctx, value.Kind, ValueKind.Ref, declSig);
+        if (value.Kind != ValueKind.Ref) Expr.Convert(ctx, value.Kind, ValueKind.Ref, declSig, value.Type);
     }
 
     private void EmitParameter(EmitContext ctx, TypeSignature type, int position, Expr? forwardedArgument = null, bool exactRgctxSignature = false)
@@ -573,7 +573,7 @@ public sealed class CallEmitter(
         var s0 = regs.GetSlot(regs.SlotKey(0));
         if (s0 is StackAddrPlaceholder or AddressExpr or null && regs.GetSlot(regs.SlotKey(4)) is { } s1)
             return s1;
-        return s0 ?? new NativeExpr("win32_this");
+        return s0 ?? new NativeExpr("win32_this") { Producer = "win32-this" };
     }
 
     /// <summary>

@@ -232,7 +232,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     {
         var n = BlockGraph.Normalize(r);
         if (_regs.TryGetValue(n, out var e)) return Narrow(r, e);
-        return Narrow(r, new NativeExpr(n.ToString().ToLowerInvariant()));
+        Diagnostics.ShapeCounters.Hit($"unknown-register:{n.ToString().ToLowerInvariant()}");
+        return Narrow(r, new NativeExpr(n.ToString().ToLowerInvariant()) { Producer = "unknown-register" });
     }
 
     public bool TryGet(Register r, out Expr e) => _regs.TryGetValue(BlockGraph.Normalize(r), out e!);

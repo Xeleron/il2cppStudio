@@ -1,5 +1,6 @@
 using AsmResolver.DotNet.Signatures;
 using Iced.Intel;
+using Il2CppStudio.Core.Diagnostics;
 
 namespace Il2CppStudio.Core.Lifting;
 
@@ -68,7 +69,7 @@ public static class ArgumentLocations
 
     /// <summary>Reads helper argument <paramref name="index"/> (from register on 64-bit, or [esp+4*index] on Win32).</summary>
     public static Expr ReadHelperArg(RegisterTracker regs, int index) => _abi == NativeAbi.Win32
-        ? regs.GetSlot(regs.SlotKey(4L * index)) ?? new NativeExpr($"arg{index}")
+        ? regs.GetSlot(regs.SlotKey(4L * index)) ?? new NativeExpr($"arg{index}") { Producer = "arg-slot" }
         : regs.Get(IntArg(index));
 
     public static bool TryReadHelperArg(RegisterTracker regs, int index, out Expr value)
@@ -139,10 +140,22 @@ public static class ArgumentLocations
         if (_abi == NativeAbi.Win32)
         {
             var wkey = regs.SlotKey(4L * stackIndex);
-            return regs.GetSlot(wkey) ?? new NativeExpr($"stack_arg{position}");
+            return regs.GetSlot(wkey) ?? new NativeExpr($"stack_arg{position}") { Producer = "stack-arg" };
         }
         var key = regs.SlotKey((_abi == NativeAbi.Win64 ? 0x20 : 0) + 8L * stackIndex);
-        return regs.GetSlot(key) ?? new NativeExpr($"stack_arg{position}");
+        if (regs.GetSlot(key) is { } slotValue) return slotValue;
+        Diagnostics.ShapeCounters.Hit(
+            $"stack-arg-decline:pos{Math.Min(position, 12)}:rspdelta{(regs.RspDelta == 0 ? "zero" : "nonzero")}"
+            + $":below{(regs.GetSlot(key - 8) is null ? "no" : "yes")}:above{(regs.GetSlot(key + 8) is null ? "no" : "yes")}");
+        // Producer proof obligation: is the argument in a neighbouring slot
+        // (a frame-depth accounting gap) or nowhere tracked (written on a
+        // path the slot merge dropped)? Relative presence only.
+        var neighbours = string.Concat(new[] { -16, -8, 8, 16, 24 }
+            .Select(d => regs.GetSlot(key + d) is null ? "." : "x"));
+        Diagnostics.ShapeCounters.Hit(
+            $"stack-arg-neighbours:pos{Math.Min(position, 12)}:{neighbours}"
+            + $":above-kind{(regs.GetSlot(key + 8) is { } above ? above.GetType().Name + "/" + above.Kind : "none")}");
+        return new NativeExpr($"stack_arg{position}") { Producer = "stack-arg" };
     }
 
     /// <summary>Binds incoming argument <paramref name="position"/> at function entry (register or stack slot).</summary>

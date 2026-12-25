@@ -57,7 +57,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 {
                     var laneWidth = ins.Mnemonic == Mnemonic.Movd ? 4 : 8;
                     if (v is PackedLanesExpr packed)
-                        return packed.TryReadLane0(laneWidth, corlib) ?? new NativeExpr(ins.ToString(), laneWidth == 4 ? ValueKind.I4 : ValueKind.I8);
+                        return packed.TryReadLane0(laneWidth, corlib) ?? new NativeExpr(ins.ToString(), laneWidth == 4 ? ValueKind.I4 : ValueKind.I8) { Producer = "packed-lane" };
                     if (laneWidth == 8 && (v.Kind == ValueKind.Struct || v is StructChunkExpr)
                         && mem.TryProjectPackedDwordLanes(v) is { } dwords)
                         return dwords;
@@ -95,7 +95,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             case OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate64
                 or OpKind.Immediate8to16 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32to64:
                 return Immediate(ins, operand);
-            default: return new NativeExpr(ins.ToString());
+            default: return new NativeExpr(ins.ToString()) { Producer = "operand" };
         }
     }
 
@@ -125,6 +125,11 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         var baseExpr = regs.Get(ins.MemoryBase);
         if (baseExpr is StackAddrPlaceholder p && ins.MemoryIndex == Register.None) return ReadStack(p.Key + disp, size, scalarFloat, floatMemKind);
         var index = ins.MemoryIndex == Register.None ? null : regs.Get(ins.MemoryIndex);
+        if (ins.MemoryBase == Register.None && index is not null)
+            ShapeCounters.Hit(
+                $"base-none-indexed-load:size{size}:scale{ins.MemoryIndexScale}"
+                + $":dispmapped{(sym.Registration.Reader.IsMapped(unchecked((ulong)disp)) ? "yes" : "no")}"
+                + $":index={index.GetType().Name}/{index.Kind}");
         if (index is null && disp == 0 && _gotValues.Contains(baseExpr)) return baseExpr;   // [GOT value] = the metadata item
         if (index is null && disp == 0 && _slotUsage.TryGetValue(baseExpr, out var slotUsage)) return UsageValue(slotUsage);   // lea r,[usage]; mov x,[r]
         var receiver = mem.SingleReferenceField(baseExpr)
@@ -193,6 +198,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                ?? new NativeExpr($"*({baseExpr.Describe()} + 0x{disp:X})", fallbackKind)
                {
                    AsmText = $"*({baseExpr.DescribeAddress()} + 0x{disp:X})",
+                   Producer = "deref",
                };
     }
 
@@ -207,9 +213,20 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
     {
         if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_POINTER_LOAD") == "1") return null;
         if (ArgumentLocations.PointerSize != 8) return null;
-        if (baseExpr.Kind is not (ValueKind.I8 or ValueKind.Native)) return null;
-        if (!IsCleanAddress(baseExpr) || index is not null && !IsCleanAddress(index)) return null;
-        if (index is not null && index.Kind is not (ValueKind.I4 or ValueKind.I8 or ValueKind.Native)) return null;
+        if (baseExpr.Kind is not (ValueKind.I8 or ValueKind.Native)
+            || !IsCleanAddress(baseExpr) || index is not null && !IsCleanAddress(index)
+            || index is not null && index.Kind is not (ValueKind.I4 or ValueKind.I8 or ValueKind.Native))
+        {
+            // Constraint-provenance ceiling: which side of the producer /
+            // consumer pair blocks the exact pointer form, by generic shape.
+            ShapeCounters.Hit(
+                $"pointer-load-decline:base={baseExpr.GetType().Name}/{baseExpr.Kind}"
+                + $":basetype={mem.TypeCategory(baseExpr.Type)}:cleanbase{(IsCleanAddress(baseExpr) ? "yes" : "no")}"
+                + $":index={(index is null ? "none" : index.GetType().Name + "/" + index.Kind)}"
+                + $":cleanindex{(index is null || IsCleanAddress(index) ? "yes" : "no")}"
+                + $":disp{(disp == 0 ? "0" : disp is > 0 and <= 0x80 ? disp.ToString("X") : "other")}:size{size}");
+            return null;
+        }
         var type = floatKind switch
         {
             ValueKind.R4 => corlib.Single,
@@ -321,7 +338,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         }
         ShapeCounters.Hit($"stack-read-decline:size{size}:key{(key < 0 ? "neg" : key < 0x20 ? "low" : key < 0x100 ? "frame" : "high")}:rspdelta{(regs.RspDelta < 0 ? "neg" : "zero")}");
         ShapeCounters.Hit($"stack-read-decline-detail:size{size}:key{(key is >= -0x100 and <= 0x200 ? key.ToString("X") : "far")}");
-        return new NativeExpr($"stack[0x{key:X}]", floatFallbackKind ?? (size == 4 ? ValueKind.I4 : ValueKind.I8));
+        return new NativeExpr($"stack[0x{key:X}]", floatFallbackKind ?? (size == 4 ? ValueKind.I4 : ValueKind.I8)) { Producer = "stack-slot" };
     }
 
     /// <summary>Address computed by <c>lea</c>.</summary>
@@ -546,8 +563,15 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             // form distinguish a few hot runtime cells from a broad pool.
             ShapeCounters.Hit($"global-read-decline-detail:size{size.GetSize()}:value={valueClass}:access={access}"
                 + $":rva{(va >= reader.ImageBase ? (va - reader.ImageBase).ToString("X") : "below-base")}");
+            // Producer proof obligation: is this cell a metadata-usage slot
+            // the scan dropped (adjacent to recovered slots), or runtime
+            // state far from every slot with no metadata identity to prove?
+            var nearest = sym.NearestUsageDistance(va);
+            ShapeCounters.Hit($"global-relation:size{size.GetSize()}:access={access}:value={valueClass}"
+                + $":nearest-usage={(nearest is null ? "none" : nearest <= 8 ? "slot" : nearest <= 64 ? "near" : nearest <= 4096 ? "page" : "far")}"
+                + $":align{(va % 8 == 0 ? "8" : va % 4 == 0 ? "4" : "other")}");
         }
-        return new NativeExpr($"global_{va - reader.ImageBase:X}", size.GetSize() == 4 ? ValueKind.I4 : ValueKind.I8);
+        return new NativeExpr($"global_{va - reader.ImageBase:X}", size.GetSize() == 4 ? ValueKind.I4 : ValueKind.I8) { Producer = "global-read" };
     }
 
     /// <summary>Values read through a GOT slot; dereferencing them (<c>[reg+0]</c>) yields the same metadata item.</summary>

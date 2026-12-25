@@ -77,6 +77,7 @@ public sealed class BlockGraph
         }
         FindMetadataInitGuards(reg);
         CountInitFlagStores(reg);
+        if (Diagnostics.ShapeCounters.Enabled) CountGlobalConsumerShapes(reg);
         ElideInlineClassInitGuards();
         FindInterfaceOffsetLoops(reg.Ptr);
         FindJumpTables(reg);
@@ -350,6 +351,63 @@ public sealed class BlockGraph
                 + $":dist{(branchIndex < 0 ? "none" : i - branchIndex <= 16 ? "near" : i - branchIndex <= 64 ? "mid" : "far")}"
                 + $":initcall{(initCall ? "yes" : "no")}"
                 + $":usagelea{(usageLea ? "yes" : "no")}:managedcall{(managedCall ? "yes" : "no")}");
+        }
+    }
+
+    /// <summary>
+    /// Consumer shapes of declined global cells (writable, not a recovered
+    /// metadata-usage slot): what the surrounding code does with the cell.
+    /// A guard compare feeding a branch and an init call is boilerplate with
+    /// a proof path; a value flowing into arithmetic or a call argument is
+    /// runtime state with no managed identity and declines. Generic
+    /// categories only; no cell address leaves this method.
+    /// </summary>
+    private void CountGlobalConsumerShapes(Il2CppRegistration reg)
+    {
+        var cells = new Dictionary<ulong, HashSet<int>>();
+        for (var i = 0; i < Instructions.Count; i++)
+        {
+            if (Elided.Contains(i)) continue;
+            var ins = Instructions[i];
+            var va = DirectGlobalAddr(ins);
+            if (va == 0 || reg.MetadataUsages.ContainsKey(va)) continue;
+            var reader = reg.Reader;
+            if (!reader.IsWritableData(va) || reader.IsMapped(va)) continue;
+            var size = ins.MemorySize.GetSize();
+            if (size is not (4 or 8)) continue;
+            if (!cells.TryGetValue(va, out var sizes)) cells[va] = sizes = [];
+            sizes.Add(size);
+
+            var other = ins.OpCount < 2 ? "none"
+                : ins.GetOpKind(0) == OpKind.Memory && ins.GetOpKind(1) == OpKind.Register ? "store-reg"
+                : ins.GetOpKind(1) is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32
+                    or OpKind.Immediate32to64 or OpKind.Immediate64
+                    ? ins.GetImmediate(1) == 0 ? "imm0" : "imm"
+                : ins.GetOpKind(0) == OpKind.Register ? "load-reg"
+                : "other";
+            var next = i + 1 < Instructions.Count ? Instructions[i + 1].Mnemonic.ToString() : "end";
+            var windowCall = "none";
+            var windowBranch = "none";
+            for (var j = i + 1; j < Instructions.Count && j <= i + 8; j++)
+            {
+                var x = Instructions[j];
+                if (windowBranch == "none" && x.FlowControl == FlowControl.ConditionalBranch)
+                    windowBranch = x.Mnemonic.ToString();
+                if (windowCall == "none" && x.FlowControl == FlowControl.Call)
+                    windowCall = x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+                        ? _isManagedCall(x.NearBranchTarget) ? "managed" : CallKind(x).ToString()
+                        : "indirect";
+                if (x.FlowControl is FlowControl.Return or FlowControl.UnconditionalBranch) break;
+            }
+            Diagnostics.ShapeCounters.Hit(
+                $"global-consumer:{ins.Mnemonic}:size{size}:other={other}:next={next}"
+                + $":call={windowCall}:branch={windowBranch}");
+        }
+        if (cells.Count > 0)
+        {
+            var sizeSet = string.Join("+", cells.Values.SelectMany(s => s).Distinct().Order());
+            Diagnostics.ShapeCounters.Hit(
+                $"global-method:cells{Math.Min(cells.Count, 4)}:sizes{sizeSet}");
         }
     }
 

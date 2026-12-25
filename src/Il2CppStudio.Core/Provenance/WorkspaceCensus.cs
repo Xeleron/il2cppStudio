@@ -176,6 +176,17 @@ public static class WorkspaceCensus
                 Diagnostics.ShapeCounters.Hit(
                     $"eh-region:try{Math.Min(eh.TryBlocks.Count, 4)}:ranges{Math.Min(ranges, 4)}"
                     + $":continuations{Math.Min(continuations, 4)}:{classified.Category}");
+                // Emission-readiness shape: the narrowest region form (one
+                // try, one catch, one continuation, one protected range) is
+                // the only slice whose proof obligations are currently
+                // dischargeable; everything wider declines by shape, and a
+                // filter can never be flattened into a plain catch.
+                var catchTotal = eh.TryBlocks.Sum(t => t.Catches.Count);
+                Diagnostics.ShapeCounters.Hit(
+                    $"eh-emission-shape:try{Math.Min(eh.TryBlocks.Count, 4)}:catch{Math.Min(catchTotal, 4)}"
+                    + $":ranges{Math.Min(ranges, 4)}:continuations{Math.Min(continuations, 4)}"
+                    + $":intrinsics{(intrinsicCounts.Values.Sum() == 0 ? "0" : intrinsicCounts.Values.Sum() == 1 ? "1" : "many")}"
+                    + $":{classified.Category}");
                 // Handler-funclet attribution ceiling: where each catch funclet
                 // and continuation sits relative to the owning method, and
                 // whether catch typing evidence (type descriptor, catch-object
@@ -195,20 +206,59 @@ public static class WorkspaceCensus
                         Diagnostics.ShapeCounters.Hit(
                             $"eh-continuation:{(delta < 0 ? "before" : delta <= 0x1000 ? "near-after" : "far-after")}:{classified.Category}");
                     }
+                    // Catch typing lives in the funclet dispatch code, not
+                    // the metadata: scan the handler for the assignable-test
+                    // sequence and count the proof outcome by generic shape.
+                    if (clause.HandlerRva != 0 && ws.Disassembler is { } disassembler
+                        && ws.Symbolizer is { } symbolizer)
+                    {
+                        try
+                        {
+                            var funclet = disassembler.Disassemble(
+                                pe.ImageBase + clause.HandlerRva, maxBytes: 0x2000);
+                            ExceptionDispatchRecovery.Analyze(
+                                funclet.Instructions, clause,
+                                va => symbolizer.TryGetUsage(va, out var usage) ? usage : null,
+                                va => ws.RuntimeHelpers?.KindOf(va)
+                                    ?? Lifting.Runtime.RuntimeHelperKind.Unknown,
+                                pe.ImageBase);
+                        }
+                        catch (Exception)
+                        {
+                            Diagnostics.ShapeCounters.Hit("eh-dispatch:decline=disassembly");
+                        }
+                    }
                 }
             }
             // Near-flip shape instrument: partials one intrinsic from complete,
             // by intrinsic kind, reason set, and handler-metadata presence.
             // Generic labels only; converts the exactly-one pool from a count
             // into recurring last-blocker shapes.
-            if (classified.Category == CensusCategory.Partial
-                && intrinsicCounts.Values.Sum() == 1)
+            var intrinsicTotal = intrinsicCounts.Values.Sum();
+            if (classified.Category == CensusCategory.Partial && intrinsicTotal == 1)
             {
                 var kind = intrinsicCounts.First(pair => pair.Value == 1).Key;
                 var reasons = string.Join("+", classified.ReasonCodes.OrderBy(r => r, StringComparer.Ordinal));
                 Diagnostics.ShapeCounters.Hit(
                     $"exactly-one:kind={kind}:reasons={reasons}:eh={(eh is { TryBlocks.Count: > 0 } ? "try" : eh is not null ? "handler" : "none")}");
                 Diagnostics.ShapeCounters.Hit($"exactly-one-shape:{ExactlyOneShape(significant)}");
+            }
+            // Two/three-intrinsic partials are the next flip pool: a shape
+            // recurring there flips methods when paired with its pool-mates,
+            // so count each shape by pool size and each two-shape pair.
+            if (classified.Category == CensusCategory.Partial && intrinsicTotal is 2 or 3)
+            {
+                var shapes = new List<string>();
+                for (var i = 0; i < significant.Count; i++)
+                    if (CilFeatures.IsIntrinsicCall(significant[i]))
+                        shapes.Add(IntrinsicShape(significant, i));
+                foreach (var shape in shapes)
+                    Diagnostics.ShapeCounters.Hit($"near-flip-shape:pool{intrinsicTotal}:{shape}");
+                if (intrinsicTotal == 2 && shapes.Count == 2)
+                {
+                    shapes.Sort(StringComparer.Ordinal);
+                    Diagnostics.ShapeCounters.Hit($"near-flip-pair:{shapes[0]} + {shapes[1]}");
+                }
             }
         }
         return classified;
@@ -222,10 +272,14 @@ public static class WorkspaceCensus
     /// </summary>
     private static string ExactlyOneShape(IReadOnlyList<AsmResolver.PE.DotNet.Cil.CilInstruction> significant)
     {
-        var index = -1;
         for (var i = 0; i < significant.Count; i++)
-            if (CilFeatures.IsIntrinsicCall(significant[i])) { index = i; break; }
-        if (index < 0) return "none";
+            if (CilFeatures.IsIntrinsicCall(significant[i])) return IntrinsicShape(significant, i);
+        return "none";
+    }
+
+    private static string IntrinsicShape(
+        IReadOnlyList<AsmResolver.PE.DotNet.Cil.CilInstruction> significant, int index)
+    {
         var call = significant[index];
         var kind = (call.Operand switch
         {
@@ -275,6 +329,8 @@ public static class WorkspaceCensus
         "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13",
         "r14", "r15", "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "al", "bl", "cl", "dl",
         "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "klass", "vtable", "method", "indirect",
+        "edi", "esi", "ebp", "esp", "dil", "sil", "bpl", "spl", "win32_this", "none", "rip",
+        "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
         "struct_chunk", "pack", "global", "stack", "init_flag", "true", "false", "null",
     };
 
@@ -290,7 +346,37 @@ public static class WorkspaceCensus
                 var start = i;
                 while (i < payload.Length && (char.IsLetterOrDigit(payload[i]) || payload[i] == '_')) i++;
                 var word = payload[start..i];
-                builder.Append(TemplateVocabulary.Contains(word) ? word : "Id");
+                // Argument/register placeholders keep their generic prefix:
+                // argN, stack_argN, xmmN and ymmN name no sample identifier.
+                var prefix = word.StartsWith("V_", StringComparison.Ordinal) ? "V_"
+                    // Address placeholders minted by the lifter itself: the
+                    // suffix is a hex RVA/index, not a sample identifier, and
+                    // collapsing them to Id(digit) hid which producer minted
+                    // the residue (a global load read as a bare identifier).
+                    : word.StartsWith("global_", StringComparison.Ordinal) ? "global_"
+                    : word.StartsWith("init_flag_", StringComparison.Ordinal) ? "init_flag_"
+                    : word.StartsWith("icall_", StringComparison.Ordinal) ? "icall_"
+                    : word.StartsWith("sub_", StringComparison.Ordinal) ? "sub_"
+                    : word.StartsWith("stack_arg", StringComparison.Ordinal) ? "stack_arg"
+                    : word.StartsWith("arg", StringComparison.Ordinal) ? "arg"
+                    : word.StartsWith("xmm", StringComparison.Ordinal) ? "xmm"
+                    : word.StartsWith("ymm", StringComparison.Ordinal) ? "ymm"
+                    : word.StartsWith("zmm", StringComparison.Ordinal) ? "zmm" : null;
+                builder.Append(prefix is not null
+                    && word.Length > prefix.Length
+                    && word[prefix.Length..].All(c => char.IsDigit(c)
+                        || prefix.EndsWith('_') && c is >= 'A' and <= 'F')
+                    ? prefix + "N"
+                    : word.Length is >= 3 and <= 5 && word[0] == 'r'
+                        && word[1..].TrimEnd('b', 'w', 'd').All(char.IsDigit)
+                        && word[1..].TrimEnd('b', 'w', 'd').Length > 0
+                        ? "regN"
+                    : TemplateVocabulary.Contains(word) ? word
+                    : "Id(" + (word.Any(char.IsDigit) ? "digit"
+                        : word.Contains('_') ? "snake"
+                        : word.All(c => !char.IsLetter(c) || char.IsUpper(c)) ? "upper"
+                        : char.IsUpper(word[0]) ? "Pascal"
+                        : word.Any(char.IsUpper) ? "camel" : "lower") + ")");
             }
             else if (char.IsDigit(c))
             {
