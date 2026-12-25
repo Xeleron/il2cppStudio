@@ -363,6 +363,19 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
 
     public bool Lift(EmitContext ctx, NativeBlock block, NativeBlock? next, int depth = 0)
     {
+        // Proven interface dispatch entry: both arms of the join (fast stub
+        // arithmetic and the slow lookup helper) produce the same vtable
+        // entry, but the merge at the join drops that provenance. Restore
+        // the marker so the entry loads and the tail transfer through it
+        // resolve as the interface call they are. Declines when the receiver
+        // expression is not a proven reference.
+        if (graph.InterfaceEntryJoins.TryGetValue(block.Start, out var entryJoin) && entryJoin.InterfaceType >= 0
+            && regs.Get(entryJoin.ReceiverRegister) is { Kind: ValueKind.Ref } receiver
+            && receiver is not (MarkerExpr or NativeExpr or ConstExpr)
+            && regs.Get(entryJoin.EntryRegister) is not MarkerExpr { Marker: MarkerKind.VTableEntry })
+            regs.Set(entryJoin.EntryRegister, new MarkerExpr(MarkerKind.VTableEntry, entryJoin.InterfaceType,
+                $"iface_vtable[{entryJoin.Slot}]", receiver,
+                new MetadataUsage(0, MetadataUsageKind.MethodDef, entryJoin.Slot)));
         for (var i = block.Start; i < block.End; i++)
         {
             ctx.CheckBudget();
@@ -553,6 +566,18 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
                 continue;
             }
             if (ins.Mnemonic is Mnemonic.Nop or Mnemonic.Int3 or Mnemonic.Prefetchw or Mnemonic.Prefetcht0) continue;
+            if (ins.FlowControl == FlowControl.IndirectBranch && ins.Op0Kind == OpKind.Register)
+            {
+                var target = regs.Get(ins.Op0Register);
+                var marker = regs.ProvenanceMarker(target);
+                var prev = i > 0 ? graph.Instructions[i - 1].Mnemonic.ToString() : "none";
+                var prev2 = i > 1 ? graph.Instructions[i - 2].Mnemonic.ToString() : "none";
+                Diagnostics.ShapeCounters.Hit(
+                    $"jmp-reg-decline:expr={target?.GetType().Name ?? "null"}/{target?.Kind}:marker={(marker is null ? "none" : marker.Marker.ToString())}"
+                    + $":marker-base={(marker?.Base is null ? "null" : marker.Base.GetType().Name)}:usage={(marker?.Usage is null ? "none" : marker.Usage.Value.Kind.ToString())}"
+                    + $":tail-candidate={(graph.IsRegisterTailCandidate(i) ? 1 : 0)}:rsp-delta={regs.RspDelta}:prev={prev2},{prev}"
+                    + $":field={(target is FieldExpr tf ? (tf.Field.Name == "method_code" || tf.Field.Name == "invoke_impl" || tf.Field.Name == "method" ? tf.Field.Name.ToString() : "other-field") : "none")}");
+            }
             Unsupported++;
             UnsupportedIndices.Add(i);
             ConversionLog.Record(ctx, $"unsupported instruction at 0x{ins.IP:X}: {ins}");

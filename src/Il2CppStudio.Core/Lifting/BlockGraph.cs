@@ -31,6 +31,17 @@ public sealed class NativeBlock
 public sealed record X64JumpTable(Register IndexRegister, ulong[] Targets, ulong DefaultTargetVa);
 
 /// <summary>
+/// A proven interface dispatch entry at a join: the fast-path stub computes
+/// <c>klass + vtable + (interface offset + slot) * entry size</c> while the
+/// slow path returns the same entry from the interface lookup helper, so the
+/// entry register holds the vtable entry for <paramref name="Slot"/> of
+/// interface type <paramref name="InterfaceType"/> on the receiver in
+/// <paramref name="ReceiverRegister"/> on both arms. Without this, provenance
+/// is lost at the join and a tail jump through the entry declines.
+/// </summary>
+public sealed record InterfaceEntryJoin(Register EntryRegister, Register ReceiverRegister, int InterfaceType, int Slot);
+
+/// <summary>
 /// Control-flow graph of one native function: leaders, blocks, IL2CPP runtime plumbing detection and
 /// backward register liveness (used to decide which registers must be spilled to locals at block ends).
 /// </summary>
@@ -43,6 +54,8 @@ public sealed class BlockGraph
     public Dictionary<int, TypeTestBranch> TypeTestBranches { get; } = [];
     public Dictionary<int, TypeTestResult> TypeTestResults { get; } = [];
     public Dictionary<int, Register> TypeTestCaptures { get; } = [];
+    /// <summary>Proven interface dispatch entries keyed by the join instruction index.</summary>
+    public Dictionary<int, InterfaceEntryJoin> InterfaceEntryJoins { get; } = [];
     public int ElidedGuards { get; private set; }
     internal bool HasUnresolvedIndirectBranch { get; private set; }
     internal IReadOnlyList<Register> ReturnRegs => _returnRegs;
@@ -50,6 +63,7 @@ public sealed class BlockGraph
     private readonly Dictionary<ulong, NativeBlock> _blockAt = [];
     private readonly HashSet<int> _elidedColdStarts = [];
     private readonly Func<ulong, Runtime.RuntimeHelperKind> _helperKind;
+    private readonly Func<ulong, bool>? _isInterfaceLookup;
     private readonly Func<ulong, bool> _isManagedCall;
     private readonly bool _elideColdGuards;
     private readonly Register[] _returnRegs;
@@ -63,7 +77,8 @@ public sealed class BlockGraph
         Func<ulong, MetadataUsage?>? tryGetUsage = null,
         ulong typeHierarchyOffset = InlinedTypeTestRecovery.DefaultTypeHierarchyOffset,
         ulong typeHierarchyDepthOffset = InlinedTypeTestRecovery.DefaultTypeHierarchyDepthOffset,
-        IReadOnlyCollection<ulong>? extraLeaderVas = null)
+        IReadOnlyCollection<ulong>? extraLeaderVas = null,
+        Func<ulong, bool>? isInterfaceLookup = null)
     {
         Instructions = instructions;
         _helperKind = helperKind ?? (_ => Runtime.RuntimeHelperKind.Unknown);
@@ -72,6 +87,7 @@ public sealed class BlockGraph
         _returnRegs = returnRegs ?? (returnReg == Register.None ? [] : [returnReg]);
         _callReads = callReads ?? (_ => CallArgs);
         _extraLeaderVas = extraLeaderVas;
+        _isInterfaceLookup = isInterfaceLookup;
         for (var i = 0; i < instructions.Count; i++) _indexOfVa[instructions[i].IP] = i;
         if (preElided is { Count: > 0 })
         {
@@ -82,7 +98,7 @@ public sealed class BlockGraph
         CountInitFlagStores(reg);
         if (Diagnostics.ShapeCounters.Enabled) CountGlobalConsumerShapes(reg);
         ElideInlineClassInitGuards();
-        FindInterfaceOffsetLoops(reg.Ptr);
+        FindInterfaceOffsetLoops(reg, tryGetUsage);
         FindJumpTables(reg);
         if (tryGetUsage is not null && InlinedTypeTestRecovery.Recover(this, tryGetUsage, typeHierarchyOffset, typeHierarchyDepthOffset) is > 0 and var typeTests)
             ElidedGuards += typeTests;
@@ -753,9 +769,9 @@ public sealed class BlockGraph
     /// Elides inlined <c>InterfaceFuncInvoker</c> interface-offset table loops (<c>movzx reg, word ptr [klass+12Eh] … jb</c>)
     /// that precede <c>GetInterfaceInvokeDataFromVTableSlowPath</c>, plus their out-of-line fast-path index stubs.
     /// </summary>
-    private void FindInterfaceOffsetLoops(int ptrSize)
+    private void FindInterfaceOffsetLoops(Il2CppRegistration reg, Func<ulong, MetadataUsage?>? tryGetUsage)
     {
-        var ifaceCountOff = ptrSize == 4 ? 0xB6 : 0x12E;
+        var ifaceCountOff = reg.Ptr == 4 ? 0xB6 : 0x12E;
         for (var i = 0; i < Instructions.Count; i++)
         {
             var ins = Instructions[i];
@@ -763,19 +779,178 @@ public sealed class BlockGraph
             for (var j = i + 1; j < Math.Min(Instructions.Count, i + 20); j++)
             {
                 if (Instructions[j].Mnemonic != Mnemonic.Jb) continue;
+                var fastStart = -1;
                 for (var k = i; k <= j; k++)
                 {
                     if (Instructions[k].Mnemonic == Mnemonic.Je && _indexOfVa.TryGetValue(Instructions[k].NearBranchTarget, out var fast))
+                    {
+                        fastStart = fast;
                         for (var f = fast; f < Math.Min(Instructions.Count, fast + 10); f++)
                         {
                             Elided.Add(f);
                             if (Instructions[f].FlowControl == FlowControl.UnconditionalBranch) break;
                         }
+                    }
                     Elided.Add(k);
                 }
                 ElidedGuards++;
+                if (reg.Ptr == 8 && tryGetUsage is not null && fastStart >= 0)
+                    TryProveInterfaceEntryJoin(reg, tryGetUsage, i, j, fastStart);
                 break;
             }
+        }
+    }
+
+    /// <summary>
+    /// Proves the dispatch entry at the join after an interface offset loop.
+    /// Every leg must agree, otherwise nothing is recorded and the transfer
+    /// declines as before: the loop compares the interface klass global
+    /// against the receiver klass's interface table; the fast stub forms
+    /// <c>klass + vtable offset + slot * 16 + interface offset * 16</c>; the
+    /// slow path calls the identified interface lookup helper with the same
+    /// receiver, interface and slot and falls through to the stub's join.
+    /// </summary>
+    private void TryProveInterfaceEntryJoin(Il2CppRegistration reg, Func<ulong, MetadataUsage?> tryGetUsage,
+        int loopStart, int loopEnd, int fastStart)
+    {
+        Diagnostics.ShapeCounters.Hit("iface-entry-join:attempt");
+        var countLoad = Instructions[loopStart];
+        var klassReg = Normalize(countLoad.MemoryBase);
+        if (!klassReg.IsGPR64()) return;
+
+        // Loop body: mov Rifaces, [Rklass+0xB0]; cmp Riface, [Rifaces+Ridx*8]; je stub.
+        var ifacesReg = Register.None;
+        var ifaceReg = Register.None;
+        var indexReg = Register.None;
+        for (var k = loopStart; k <= loopEnd; k++)
+        {
+            var x = Instructions[k];
+            if (x is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+                && Normalize(x.MemoryBase) == klassReg && (long)x.MemoryDisplacement64 == 0xB0 && x.MemoryIndex == Register.None)
+                ifacesReg = Normalize(x.Op0Register);
+            if (x is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+                && x.MemoryIndexScale == 8 && (long)x.MemoryDisplacement64 == 0)
+            {
+                ifaceReg = Normalize(x.Op0Register);
+                indexReg = Normalize(x.MemoryIndex);
+                if (Normalize(x.MemoryBase) != ifacesReg) return;
+            }
+        }
+        if (ifacesReg == Register.None || ifaceReg == Register.None || indexReg == Register.None) return;
+
+        // Before the loop: mov Riface, [rip+global] naming a TypeInfo usage.
+        var ifaceType = -1;
+        for (var k = loopStart - 1; k >= Math.Max(0, loopStart - 8); k--)
+        {
+            var x = Instructions[k];
+            if (x is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+                && Normalize(x.Op0Register) == ifaceReg && x.IsIPRelativeMemoryOperand)
+            {
+                if (tryGetUsage(x.IPRelativeMemoryAddress) is not { Kind: MetadataUsageKind.TypeInfo } usage)
+                    return;
+                // Resolve the interface definition when registration data is
+                // available; an unresolved type declines at emission.
+                if (reg.TryGetType(usage.Index, out var type))
+                {
+                    if (type.Type is not (Il2CppTypeEnum.Class or Il2CppTypeEnum.ValueType)) return;
+                    ifaceType = reg.TypeDefIndexOf(type);
+                }
+                else ifaceType = -2;
+                break;
+            }
+            if (x.Op0Kind == OpKind.Register && Normalize(x.Op0Register) == ifaceReg) return;
+        }
+        if (ifaceType == -1) return;
+
+        // Fast stub: add Ridx,Ridx; movsxd Rentry,[Rifaces+Ridx*8+8]; shl Rentry,4;
+        // add Rentry, vtableOffset + slot*16; add Rentry,Rklass; jmp join.
+        var stub = new List<Instruction>();
+        var joinIndex = -1;
+        for (var f = fastStart; f < Math.Min(Instructions.Count, fastStart + 10); f++)
+        {
+            var x = Instructions[f];
+            if (x.Mnemonic == Mnemonic.Nop) continue;
+            if (x.FlowControl == FlowControl.UnconditionalBranch && x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32)
+            {
+                if (!_indexOfVa.TryGetValue(x.NearBranchTarget, out joinIndex)) return;
+                break;
+            }
+            stub.Add(x);
+        }
+        if (joinIndex < 0 || stub.Count != 5) return;
+        var entryReg = Normalize(stub[1].Op0Register);
+        var stubIndexReg = Normalize(stub[0].Op0Register);
+        // The stub index and the loop compare index are copies of the same
+        // loop counter (movzx Rstub, Rcounter; mov Rcmp, Rstub, or the
+        // reverse copy order); without that link the stub offset does not
+        // provably belong to the matched interface.
+        var indexLinked = stubIndexReg == indexReg;
+        for (var k = loopStart; k <= loopEnd && !indexLinked; k++)
+        {
+            var x = Instructions[k];
+            if (x is not { Mnemonic: Mnemonic.Mov or Mnemonic.Movzx, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register })
+                continue;
+            var dst = Normalize(x.Op0Register);
+            var src = Normalize(x.Op1Register);
+            if (dst == indexReg && src == stubIndexReg) indexLinked = true;
+            if (dst == stubIndexReg)
+                for (var m = loopStart; m <= loopEnd; m++)
+                {
+                    var y = Instructions[m];
+                    if (y is { Mnemonic: Mnemonic.Mov or Mnemonic.Movzx, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                        && Normalize(y.Op0Register) == indexReg && Normalize(y.Op1Register) == src)
+                        indexLinked = true;
+                }
+        }
+        if (!indexLinked
+            || stub[0] is not { Mnemonic: Mnemonic.Add, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+            || Normalize(stub[0].Op1Register) != stubIndexReg
+            || stub[1] is not { Mnemonic: Mnemonic.Movsxd, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+            || Normalize(stub[1].MemoryBase) != ifacesReg || Normalize(stub[1].MemoryIndex) != stubIndexReg
+            || stub[1].MemoryIndexScale != 8 || (long)stub[1].MemoryDisplacement64 != 8
+            || stub[2] is not { Mnemonic: Mnemonic.Shl, Op0Kind: OpKind.Register }
+            || Normalize(stub[2].Op0Register) != entryReg || stub[2].GetImmediate(1) != 4
+            || stub[3] is not { Mnemonic: Mnemonic.Add, Op0Kind: OpKind.Register }
+            || Normalize(stub[3].Op0Register) != entryReg
+            || stub[3].Op1Kind is not (OpKind.Immediate8to32 or OpKind.Immediate32 or OpKind.Immediate8to64 or OpKind.Immediate32to64)
+            || stub[4] is not { Mnemonic: Mnemonic.Add, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+            || Normalize(stub[4].Op0Register) != entryReg || Normalize(stub[4].Op1Register) != klassReg)
+            return;
+        var stubDisp = unchecked((long)stub[3].GetImmediate(1));
+        var slot = (stubDisp - 0x138) % 16 == 0 ? (stubDisp - 0x138) / 16
+            : (stubDisp - 0x130) % 16 == 0 ? (stubDisp - 0x130) / 16 : -1;
+        if (slot is < 0 or > ushort.MaxValue) return;
+
+        // Slow path after the loop: mov r8d,slot (xor for 0); mov rdx,Riface;
+        // mov rcx,Rreceiver; call interface-lookup; fall through to the join.
+        var receiverReg = Register.None;
+        var slowSlot = -1L;
+        var sawIfaceArg = false;
+        for (var k = loopEnd + 1; k < Math.Min(Instructions.Count, loopEnd + 8); k++)
+        {
+            var x = Instructions[k];
+            if (x.FlowControl == FlowControl.Call)
+            {
+                if (k + 1 != joinIndex || receiverReg == Register.None || !sawIfaceArg || slowSlot != slot
+                    || x.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)
+                    || _helperKind(x.NearBranchTarget) != Runtime.RuntimeHelperKind.InterfaceLookup
+                    && _isInterfaceLookup?.Invoke(x.NearBranchTarget) != true)
+                    return;
+                Diagnostics.ShapeCounters.Hit("iface-entry-join:proven");
+                InterfaceEntryJoins[joinIndex] = new InterfaceEntryJoin(entryReg, receiverReg, ifaceType, (int)slot);
+                return;
+            }
+            if (x.FlowControl != FlowControl.Next) return;
+            if (x is { Mnemonic: Mnemonic.Mov, Op0Register: Register.R8D, Op1Kind: OpKind.Immediate8to32 or OpKind.Immediate32 })
+                slowSlot = unchecked((long)x.GetImmediate(1));
+            else if (x is { Mnemonic: Mnemonic.Xor, Op0Register: Register.R8D, Op1Register: Register.R8D })
+                slowSlot = 0;
+            else if (x is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                     && Normalize(x.Op0Register) == Register.RDX && Normalize(x.Op1Register) == ifaceReg)
+                sawIfaceArg = true;
+            else if (x is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                     && Normalize(x.Op0Register) == Register.RCX)
+                receiverReg = Normalize(x.Op1Register);
         }
     }
 
@@ -838,6 +1013,30 @@ public sealed class BlockGraph
             }
             if (loadIdx < 0 || !indexReg.IsGPR64()) continue;
 
+            // Two-level table: movsxd Ridx, Rorig; movzx Ridx, byte [Rbase+Ridx+byteDisp];
+            // mov Rtarget, [Rbase+Ridx*4+tableDisp]. The switch index is the
+            // original register, preserved across the remap; each case reads
+            // its entry through the byte table.
+            var byteIdx = -1;
+            var extendIdx = -1;
+            var byteDisp = 0L;
+            var switchIndexReg = indexReg;
+            if (loadIdx >= 2
+                && Instructions[loadIdx - 1] is { Mnemonic: Mnemonic.Movzx, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory } byteLoad
+                && Normalize(byteLoad.Op0Register) == indexReg && Normalize(byteLoad.MemoryBase) == baseReg
+                && Normalize(byteLoad.MemoryIndex) == indexReg && byteLoad.MemoryIndexScale == 1
+                && byteLoad.MemorySize.GetSize() == 1
+                && Instructions[loadIdx - 2] is { Mnemonic: Mnemonic.Movsxd or Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register } extend
+                && Normalize(extend.Op0Register) == indexReg
+                && Normalize(extend.Op1Register) is var origReg
+                && origReg != indexReg && origReg != baseReg && origReg != targetReg && origReg.IsGPR64())
+            {
+                byteIdx = loadIdx - 1;
+                extendIdx = loadIdx - 2;
+                byteDisp = unchecked((long)byteLoad.MemoryDisplacement64);
+                switchIndexReg = origReg;
+            }
+
             var leaIdx = -1;
             var baseVa = 0UL;
             for (var j = loadIdx - 1; j >= 0 && loadIdx - j <= 12; j--)
@@ -856,10 +1055,34 @@ public sealed class BlockGraph
                 if (x.Op0Kind == OpKind.Register && Normalize(x.Op0Register) == baseReg && x.FlowControl == FlowControl.Next)
                     break;
             }
+            var hoistedLea = false;
+            if (leaIdx < 0)
+            {
+                // Hoisted base: a callee-saved register loaded once with the
+                // image base and reused by later tables. Proven only when
+                // every path to the load passes through that lea with no
+                // redefinition of the base register in between.
+                if (baseReg is not (Register.RBX or Register.RBP or Register.RSI or Register.RDI
+                        or >= Register.R12 and <= Register.R15))
+                    continue;
+                for (var j = loadIdx - 1; j >= 0 && leaIdx < 0; j--)
+                {
+                    var x = Instructions[j];
+                    if (x.Mnemonic == Mnemonic.Lea && x.Op0Kind == OpKind.Register
+                        && Normalize(x.Op0Register) == baseReg && x.IsIPRelativeMemoryOperand
+                        && BaseLeaDominatesLoad(j, loadIdx, baseReg, i))
+                    {
+                        leaIdx = j;
+                        baseVa = x.IPRelativeMemoryAddress;
+                        hoistedLea = true;
+                    }
+                }
+            }
             if (leaIdx < 0 || baseVa == 0) continue;
 
             var defaultVa = 0UL;
             var count = 0;
+            var guardIdx = -1;
             for (var j = loadIdx - 1; j >= 0 && loadIdx - j <= 16; j--)
             {
                 if (Elided.Contains(j) || j == leaIdx) continue;
@@ -869,12 +1092,29 @@ public sealed class BlockGraph
                 if (x.Mnemonic is Mnemonic.Ja or Mnemonic.Jae && j > 0 && Instructions[j - 1].Mnemonic == Mnemonic.Cmp
                     && Instructions[j - 1].Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32 or OpKind.Immediate8to64)
                 {
+                    // The bound must compare the switch index itself or the
+                    // register the table index is extended/copied from;
+                    // an unrelated compare bounds nothing here.
+                    var cmpReg = Instructions[j - 1].Op0Kind == OpKind.Register
+                        ? Normalize(Instructions[j - 1].Op0Register) : Register.None;
+                    var related = cmpReg == indexReg || cmpReg == switchIndexReg;
+                    for (var k = j + 1; !related && k < loadIdx; k++)
+                    {
+                        var y = Instructions[k];
+                        related = y.Mnemonic is Mnemonic.Movsxd or Mnemonic.Mov or Mnemonic.Lea
+                            && y.Op0Kind == OpKind.Register && Normalize(y.Op0Register) == indexReg
+                            && (y.Op1Kind == OpKind.Register && Normalize(y.Op1Register) == cmpReg
+                                || y.Op1Kind == OpKind.Memory && Normalize(y.MemoryBase) == cmpReg
+                                    && y.MemoryIndex == Register.None);
+                    }
+                    if (!related && (hoistedLea || byteIdx >= 0)) continue;
                     var bound = unchecked((long)Instructions[j - 1].GetImmediate(1));
                     var c = x.Mnemonic == Mnemonic.Ja ? bound + 1 : bound;
                     if (c is >= 2 and <= 512)
                     {
                         count = (int)c;
                         defaultVa = x.NearBranchTarget;
+                        guardIdx = j;
                     }
                     break;
                 }
@@ -882,11 +1122,20 @@ public sealed class BlockGraph
             if (count == 0) continue;
 
             var tableVa = unchecked((ulong)((long)baseVa + tableDisp));
+            var byteTableVa = unchecked((ulong)((long)baseVa + byteDisp));
             var targets = new ulong[count];
             var ok = true;
             for (var k = 0; k < count; k++)
             {
-                var entryAddr = tableVa + (ulong)(k * 4);
+                var entryIndex = k;
+                if (byteIdx >= 0)
+                {
+                    var byteAddr = byteTableVa + (ulong)k;
+                    var slice = reg.Reader.Slice(byteAddr, 1);
+                    if (slice.Length == 0) { ok = false; break; }
+                    entryIndex = slice[0];
+                }
+                var entryAddr = tableVa + (ulong)(entryIndex * 4);
                 if (!reg.Reader.IsMapped(entryAddr)) { ok = false; break; }
                 var targetVa = signExtendEntries
                     ? unchecked((ulong)((long)baseVa + reg.Reader.ReadI32(entryAddr)))
@@ -895,10 +1144,28 @@ public sealed class BlockGraph
                 targets[k] = targetVa;
             }
             if (!ok) continue;
+            if (hoistedLea || byteIdx >= 0)
+            {
+                // New-proof tables additionally require the bound guard to
+                // dominate the load (no bypass path with an unbounded
+                // index), no case entering the elided setup, and the
+                // target register/flags dead at every case.
+                if (guardIdx < 0 || !GuardDominatesLoad(guardIdx, loadIdx, i)
+                    || targets.Any(va => _indexOfVa[va] >= guardIdx && _indexOfVa[va] <= i)
+                    || !HoistedJumpTableRecovery.TemporariesAreDead(Instructions, _indexOfVa, targets,
+                        targetReg, Instructions[addIdx].RflagsModified, _callReads,
+                        ins => CallKind(ins), _returnRegs, new InstructionInfoFactory()))
+                    continue;
+            }
 
-            JumpTables[i] = new X64JumpTable(indexReg, targets, defaultVa);
+            JumpTables[i] = new X64JumpTable(switchIndexReg, targets, defaultVa);
             Elided.Add(loadIdx);
             Elided.Add(addIdx);
+            if (byteIdx >= 0)
+            {
+                Elided.Add(byteIdx);
+                Elided.Add(extendIdx);
+            }
             var baseUsedBetween = false;
             for (var k = leaIdx + 1; k < loadIdx; k++)
             {
@@ -931,7 +1198,9 @@ public sealed class BlockGraph
                     }
                 }
             }
-            if (!baseUsedElsewhere) Elided.Add(leaIdx);
+            // A hoisted base may serve later tables or a loop back-edge the
+            // forward scan cannot see; keep its lea visible.
+            if (!baseUsedElsewhere && !hoistedLea) Elided.Add(leaIdx);
         }
         if (JumpTables.Count == 0 && singleIndirectJump >= 0
             && HoistedJumpTableRecovery.Match(Instructions, _indexOfVa, Elided, reg.Reader, singleIndirectJump,
@@ -941,6 +1210,82 @@ public sealed class BlockGraph
             Elided.Add(singleIndirectJump - 2);
             Elided.Add(singleIndirectJump - 1);
         }
+    }
+
+    /// <summary>
+    /// Whether every path from function entry to <paramref name="loadIdx"/>
+    /// passes through the lea at <paramref name="leaIdx"/> without writing
+    /// <paramref name="baseReg"/> afterwards, so the base register provably
+    /// still holds the lea value at the table load. Any other indirect
+    /// branch (whose targets are unknown) or an internal call edge declines.
+    /// </summary>
+    private bool BaseLeaDominatesLoad(int leaIdx, int loadIdx, Register baseReg, int jmpIdx) =>
+        DominatesLoad(leaIdx, loadIdx, jmpIdx, baseReg);
+
+    /// <summary>Whether every path to the load passes through the bound guard branch.</summary>
+    private bool GuardDominatesLoad(int guardIdx, int loadIdx, int jmpIdx) =>
+        DominatesLoad(guardIdx, loadIdx, jmpIdx, Register.None);
+
+    private bool DominatesLoad(int stopIdx, int loadIdx, int jmpIdx, Register protectedReg)
+    {
+        for (var k = 0; k < Instructions.Count; k++)
+        {
+            if (k == jmpIdx || JumpTables.ContainsKey(k)) continue;
+            if (Instructions[k].FlowControl == FlowControl.IndirectBranch) return false;
+        }
+        var predecessors = new Dictionary<int, List<int>>();
+        for (var k = 0; k < Instructions.Count; k++)
+        {
+            var x = Instructions[k];
+            if (x.FlowControl is not (FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
+                    or FlowControl.Call)
+                || x.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)
+                || !_indexOfVa.TryGetValue(x.NearBranchTarget, out var destination))
+                continue;
+            if (!predecessors.TryGetValue(destination, out var list))
+                predecessors[destination] = list = [];
+            list.Add(k);
+        }
+        var info = new InstructionInfoFactory();
+        var visited = new HashSet<int>();
+        var work = new Stack<int>();
+        work.Push(loadIdx);
+        while (work.TryPop(out var index))
+        {
+            if (index == stopIdx) continue;
+            if (index == 0) return false;   // function entry reaches here without the stop instruction
+            if (!visited.Add(index)) continue;
+            if (visited.Count > 8192) return false;
+            var ins = Instructions[index];
+            if (index != loadIdx && protectedReg != Register.None)
+            {
+                foreach (var use in info.GetInfo(ins).GetUsedRegisters())
+                    if (Normalize(use.Register) == protectedReg
+                        && use.Access is OpAccess.Write or OpAccess.ReadWrite
+                            or OpAccess.CondWrite or OpAccess.ReadCondWrite)
+                        return false;
+            }
+            var hasPredecessor = false;
+            if (index > 0)
+            {
+                var previous = Instructions[index - 1];
+                if (previous.NextIP == ins.IP && previous.FlowControl is FlowControl.Next
+                        or FlowControl.ConditionalBranch or FlowControl.Call or FlowControl.IndirectCall)
+                {
+                    work.Push(index - 1);
+                    hasPredecessor = true;
+                }
+            }
+            if (predecessors.TryGetValue(index, out var explicitPredecessors))
+                foreach (var predecessor in explicitPredecessors)
+                {
+                    if (Instructions[predecessor].FlowControl == FlowControl.Call) return false;
+                    work.Push(predecessor);
+                    hasPredecessor = true;
+                }
+            if (!hasPredecessor) return false;
+        }
+        return true;
     }
 
     private void TryFindWin32JumpTable(Il2CppRegistration reg, int jmpIdx, in Instruction ins)

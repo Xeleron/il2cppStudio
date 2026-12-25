@@ -124,7 +124,7 @@ internal static class HoistedJumpTableRecovery
         }
     }
 
-    private static bool TemporariesAreDead(IReadOnlyList<Instruction> instructions, IReadOnlyDictionary<ulong, int> indexOfVa,
+    internal static bool TemporariesAreDead(IReadOnlyList<Instruction> instructions, IReadOnlyDictionary<ulong, int> indexOfVa,
         ulong[] targets, Register target, RflagsBits flags,
         Func<Instruction, Register[]> callReads, Func<Instruction, RuntimeHelperKind> callKind, Register[] returnRegisters,
         InstructionInfoFactory info)

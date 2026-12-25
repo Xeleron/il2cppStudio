@@ -1560,6 +1560,90 @@ public sealed class SharedIrPassesTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BlockGraph_ByteIndexJumpTable_RemapsCasesOrDeclines(bool validEntry)
+    {
+        // cmp ecx,2; ja default; lea r8,[imageBase]; movsxd rax,ecx;
+        // movzx eax,byte [r8+rax+0x40]; mov edx,[r8+rax*4+0x48];
+        // add rdx,r8; jmp rdx; case0: ret; case1: nop; ret; default: ret;
+        // byte table [1,0,1] at +0x40, offset table [case0,case1] at +0x48.
+        const ulong imageBase = 0x1000;
+        var code = Convert.FromHexString(
+            "83F902771D4C8D05F4FFFFFF4863C1410FB6440040418B5480484C01C2FFE2C390C3C3"
+            + "000000000000000000000000000000000000000000000000000000000001000100000000001F00000020000000");
+        if (!validEntry) code[0x40] = 9;   // entry beyond the offset table
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < imageBase + 35) instructions.Add(decoder.Decode());
+        using var image = new TestCodeBinaryImage(imageBase, code);
+        var registration = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(image));
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, registration, returnReg: Register.None);
+            if (!validEntry)
+            {
+                Assert.Empty(graph.JumpTables);
+                return;
+            }
+            var table = Assert.Single(graph.JumpTables).Value;
+            Assert.Equal(Register.RCX, table.IndexRegister);
+            Assert.Equal(new[] { imageBase + 32, imageBase + 31, imageBase + 32 }, table.Targets);
+            Assert.Equal(imageBase + 34, table.DefaultTargetVa);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    public void BlockGraph_InterfaceEntryJoin_RequiresStubAndSlowSlotAgreement(int slowSlot, bool expected)
+    {
+        // Interface offset loop with fast stub (slot 1) and slow lookup call
+        // joining at the entry loads before a tail jump through the entry.
+        const ulong imageBase = 0x1000;
+        var code = Convert.FromHexString(
+            "4C8B1B31C94C8B1500010000450FB7832E010000664139C8731E4D8B8BB0000000"
+            + "0FB7D189D04801C04D3B14C1742766FFC1664139C872E941B8010000004C89D24889D9"
+            + "E8240000004C8B004889D9488B500841FFE04801D2496344D10848C1E0044805480100004C01D8EBDCC3");
+        code[0x3A] = (byte)slowSlot;
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < imageBase + (ulong)code.Length) instructions.Add(decoder.Decode());
+        using var image = new TestCodeBinaryImage(imageBase, code);
+        var registration = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(image));
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, registration,
+                helperKind: va => va == imageBase + 0x6D
+                    ? RuntimeHelperKind.InterfaceLookup : RuntimeHelperKind.Unknown,
+                tryGetUsage: va => va == imageBase + 0x10C
+                    ? new MetadataUsage(va, MetadataUsageKind.TypeInfo, 3) : null);
+            if (!expected)
+            {
+                Assert.Empty(graph.InterfaceEntryJoins);
+                return;
+            }
+            var join = Assert.Single(graph.InterfaceEntryJoins);
+            Assert.Equal(imageBase + 0x49, instructions[join.Key].IP);
+            Assert.Equal(Register.RAX, join.Value.EntryRegister);
+            Assert.Equal(Register.RBX, join.Value.ReceiverRegister);
+            Assert.Equal(1, join.Value.Slot);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
     [Fact]
     public void LiftedBodyRepair_AnchorsEveryDanglingLabelInstance()
     {
