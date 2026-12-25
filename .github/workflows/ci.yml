@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, ubuntu-24.04, macos-26]  # win-x64, linux-x64, macos-arm64 (pinned for reproducibility)
+        os: [windows-2025, ubuntu-26.04, macos-26]  # win-x64, linux-x64, macos-arm64 (pinned for reproducibility)
 
     steps:
       - name: Checkout

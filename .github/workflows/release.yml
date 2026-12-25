@@ -33,7 +33,7 @@ env:
 jobs:
   prepare:
     name: Prepare release metadata
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
@@ -93,10 +93,10 @@ jobs:
       matrix:
         include:
           - rid: win-x64
-            os: windows-2022
+            os: windows-2025
             archive: zip
           - rid: linux-x64
-            os: ubuntu-24.04
+            os: ubuntu-26.04
             archive: tar.gz
           - rid: osx-arm64
             os: macos-26
@@ -217,7 +217,7 @@ jobs:
   build-android:
     name: Build Android APK (android-arm64)
     needs: prepare
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
 
     steps:
       - name: Checkout
@@ -333,7 +333,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [prepare, build, build-android]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
 
