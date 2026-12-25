@@ -2,7 +2,7 @@ name: Nightly
 
 # Nightly build: runs on every push to main/master, on a daily schedule,
 # and on demand. Build and tests must pass on all three desktop OSes;
-# CLI artifacts are uploaded unsigned with checksums.
+# Portable self-contained CLI archives (no installer) are uploaded unsigned with checksums.
 
 on:
   push:
@@ -31,11 +31,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - os: windows-2022
             rid: win-x64
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             rid: linux-x64
-          - os: macos-latest
+          - os: macos-14
             rid: osx-arm64
     steps:
       - uses: actions/checkout@v4
@@ -74,18 +74,18 @@ jobs:
           dotnet src/Il2CppStudio.Cli/bin/Debug/net11.0/il2cppstudio.dll census-gate > census-gate-2.log
           diff census-gate-1.log census-gate-2.log
 
-      - name: Publish CLI nightly (${{ matrix.rid }}, unsigned)
+      - name: Publish CLI nightly (${{ matrix.rid }}, portable, self-contained, unsigned)
         shell: bash
         run: |
           set -euo pipefail
           dotnet publish src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj \
             -c Release -r ${{ matrix.rid }} --self-contained \
-            -o "dist/il2cppstudio-nightly-${{ matrix.rid }}-unsigned"
+            -o "dist/il2cppstudio-nightly-${{ matrix.rid }}-portable-unsigned"
           cd dist
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            7z a "il2cppstudio-nightly-${{ matrix.rid }}-unsigned.zip" "il2cppstudio-nightly-${{ matrix.rid }}-unsigned" >/dev/null
+          if [ "${{ matrix.rid }}" = "win-x64" ]; then
+            7z a "il2cppstudio-nightly-${{ matrix.rid }}-portable-unsigned.zip" "il2cppstudio-nightly-${{ matrix.rid }}-portable-unsigned" >/dev/null
           else
-            tar -czf "il2cppstudio-nightly-${{ matrix.rid }}-unsigned.tar.gz" "il2cppstudio-nightly-${{ matrix.rid }}-unsigned"
+            tar -czf "il2cppstudio-nightly-${{ matrix.rid }}-portable-unsigned.tar.gz" "il2cppstudio-nightly-${{ matrix.rid }}-portable-unsigned"
           fi
           ls il2cppstudio-nightly-*.* | while read -r f; do
             if command -v sha256sum >/dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi
@@ -97,6 +97,6 @@ jobs:
         with:
           name: nightly-${{ matrix.rid }}
           path: |
-            dist/il2cppstudio-nightly-${{ matrix.rid }}-unsigned.*
+            dist/il2cppstudio-nightly-${{ matrix.rid }}-portable-unsigned.*
             dist/SHA256SUMS-nightly-${{ matrix.rid }}.txt
           if-no-files-found: error
