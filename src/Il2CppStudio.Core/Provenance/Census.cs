@@ -235,7 +235,23 @@ public static class CensusClassifier
         }
         else if (!input.HasBody || input.IsTrivialBody)
         {
-            if (trivialNative)
+            // A trivial body is legitimately empty when the native body was
+            // trivial, or when the whole native body is accounted for without
+            // residue: every instruction was proven boilerplate (metadata /
+            // class-init plumbing around an empty or default-returning body)
+            // or reconstructed into the trivial body itself, whose CIL size
+            // (plus prologue/epilogue/return) bounds how much native code it
+            // can honestly represent. A large
+            // "reconstructed" count behind a bare return, any unresolved or
+            // unaccounted instruction, or any intrinsic stays empty-silent:
+            // that is silent loss, not a trivial body.
+            var accountedTrivial = input.HasBody && input.LiftSucceeded
+                && intrinsicTotal == 0
+                && input.Ledger.CountOf(LedgerDisposition.Unresolved) == 0
+                && input.Ledger.Unaccounted == 0
+                && input.Ledger.CountOf(LedgerDisposition.Reconstructed)
+                    <= input.CilInstructions + 2;
+            if (trivialNative || accountedTrivial)
             {
                 category = CensusCategory.LegitEmpty;
                 reasons.Add(CensusReasonCodes.TrivialNativeBody);

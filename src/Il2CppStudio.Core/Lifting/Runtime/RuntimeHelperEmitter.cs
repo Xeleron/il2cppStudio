@@ -79,7 +79,25 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.ClobberVolatiles(CallEmitter.Volatile);
                 // Some init helpers return the initialized metadata (lea rcx,[usage]; call; mov rcx,rax): RAX = that value.
                 if (kind is RuntimeHelperKind.MetadataInit or RuntimeHelperKind.ClassInit && rcx is MarkerExpr or StringExpr) regs.Set(Register.RAX, rcx);
+                else if (kind is RuntimeHelperKind.ClassInit && map.ClassInitReturnsKlass(target)) regs.Set(Register.RAX, rcx);
                 return HelperOutcome.Handled;
+            case RuntimeHelperKind.StructCopy:
+            {
+                // Bounded memcpy(dst, src, size): an assignment only when both sides prove the
+                // same struct type of exactly the copied size. Any other shape stays named
+                // residue; copying bytes into an unproven destination would hide the field
+                // semantics the census is meant to keep visible.
+                var size = ArgumentLocations.ReadHelperArg(regs, 2);
+                if (size is not ConstExpr { Value: > 0 and <= 15 } constSize || mem is null || slots is null
+                    || !TryStructCopy(ctx, rcx, rdx, (int)constSize.Value))
+                {
+                    Handled--;
+                    return HelperOutcome.NotHandled;
+                }
+                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.Set(Register.RAX, rcx);
+                return HelperOutcome.Handled;
+            }
             case RuntimeHelperKind.ArrayElementAddress when rcx is not null && rdx is not null
                 && (rcx.Type is SzArrayTypeSignature || rcx.Kind == ValueKind.Ref || rcx is MarkerExpr or NativeExpr)
                 && rdx.Kind is ValueKind.I4 or ValueKind.I8:
@@ -104,7 +122,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 Handled--;
                 return HelperOutcome.NotHandled;
             case RuntimeHelperKind.Array2DElementLoad
-                when rcx?.Type is ArrayTypeSignature { Rank: 2 } loadArr && Expr.KindOf(loadArr.BaseType) == ValueKind.Ref
+                when rcx?.Type is ArrayTypeSignature { Rank: 2 } loadArr
                     && rdx?.Kind is ValueKind.I4 or ValueKind.I8
                     && ArgumentLocations.ReadHelperArg(regs, 2) is { Kind: ValueKind.I4 or ValueKind.I8 } loadIdx2:
             {
@@ -116,7 +134,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 return Result(ctx, loadArr.BaseType);
             }
             case RuntimeHelperKind.Array2DElementStore
-                when rcx?.Type is ArrayTypeSignature { Rank: 2 } storeArr && Expr.KindOf(storeArr.BaseType) == ValueKind.Ref
+                when rcx?.Type is ArrayTypeSignature { Rank: 2 } storeArr
                     && rdx?.Kind is ValueKind.I4 or ValueKind.I8
                     && ArgumentLocations.ReadHelperArg(regs, 2) is { Kind: ValueKind.I4 or ValueKind.I8 } storeIdx2
                     && ArgumentLocations.ReadHelperArg(regs, 3) is { } storeVal:
@@ -268,6 +286,15 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.ClobberVolatiles(CallEmitter.Volatile);
                 regs.Set(Register.RAX, rcx);
                 return HelperOutcome.Handled;
+            case RuntimeHelperKind.IsInst when ElementTypeOf(rdx) is { } elemType
+                && Expr.KindOf(elemType) == ValueKind.Ref && rcx is { Kind: ValueKind.Ref }:
+                // IsInst against an array's element_class where the array type is
+                // proven: the element type is exact, so isinst is the semantics.
+                // (The stelem-proven case above elides instead, because the store
+                // rechecks; here the result itself is the value.)
+                CompareExpr.EmitOperand(ctx, rcx, ValueKind.Ref);
+                ctx.IL.Add(CilOpCodes.Isinst, Expr.TypeToken(elemType));
+                return Result(ctx, elemType);
             case RuntimeHelperKind.Cast when rdx is MarkerExpr { Marker: MarkerKind.ElementClass }:
                 // `if (v && !IsInst(v, arr->klass->element_class)) throw ArrayTypeMismatch` - part of stelem.ref in CIL.
                 regs.ClobberVolatiles(CallEmitter.Volatile);
@@ -421,8 +448,50 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 Result(ctx, typeRef.ToTypeSignature(false));
                 return true;
             default:
+                Il2CppStudio.Core.Diagnostics.ShapeCounters.Hit(
+                    $"typeobject-byval-decline:inner={inner?.GetType().Name ?? "null"}/{inner?.Kind}" +
+                    $":marker={(inner is MarkerExpr im ? im.Marker.ToString() : "-")}" +
+                    $":origin={(rcx is BinaryExpr { Left: LocalExpr ll } ? regs.GetSpillOrigin(ll.Local)?.GetType().Name ?? "none" : "-")}");
                 return false;
         }
+    }
+
+    private bool TryStructCopy(EmitContext ctx, Expr dst, Expr src, int size)
+    {
+        // Destination local: a stack struct slot at offset 0 or the address of a struct local.
+        AsmResolver.DotNet.Code.Cil.CilLocalVariable? dstLocal = null;
+        TypeSignature? dstType = null;
+        if (dst is StackAddrPlaceholder sp && slots!.TryFind(sp.Key, out var stackLocal, out var off)
+            && off == 0 && Expr.KindOf(stackLocal.VariableType) == ValueKind.Struct)
+        {
+            dstLocal = stackLocal;
+            dstType = stackLocal.VariableType;
+        }
+        else if (dst is AddressExpr { Target: LocalExpr local }
+                 && Expr.KindOf(local.Local.VariableType) == ValueKind.Struct)
+        {
+            dstLocal = local.Local;
+            dstType = local.Local.VariableType;
+        }
+        if (dstLocal is null || dstType is null || mem!.ValueSize(dstType) != size) return false;
+
+        // Source value of exactly the destination type: a struct local/field/element, its
+        // address, or a stack slot the binder can materialise as that type.
+        Expr? srcValue = src switch
+        {
+            AddressExpr { Target: var target } when target.Type is { } t
+                && SignatureComparer.Default.Equals(t, dstType) => target,
+            _ when src.Type is { } t && SignatureComparer.Default.Equals(t, dstType)
+                && Expr.KindOf(t) == ValueKind.Struct => src,
+            StackAddrPlaceholder => binder.BindValue(ctx, src, dstType),
+            _ => null,
+        };
+        if (srcValue is null) return false;
+        if (dst is StackAddrPlaceholder dstSlot)
+            for (var k = dstSlot.Key; k < dstSlot.Key + size; k++) regs.ClearSlot(k);
+        srcValue.Emit(ctx);
+        ctx.IL.Add(CilOpCodes.Stloc, dstLocal);
+        return true;
     }
 
     internal static bool TryEmitByteArrayStore(EmitContext ctx, Expr array, Expr index, Expr value)
@@ -594,12 +663,31 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
         || expr is not (MarkerExpr or NativeExpr) && expr.Type is not ByReferenceTypeSignature && expr.Kind == ValueKind.Ref;
 
     /// <summary>Exact type of a TypeInfo marker, from its runtime-metadata usage (Il2CppType index).</summary>
-    private TypeSignature? TypeOf(Expr e) =>
-        e is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } u } marker
+    private TypeSignature? TypeOf(Expr e)
+    {
+        // A TypeInfo marker spilled through a long local keeps its identity in
+        // provenance; recovering it here proves cast/isinst/object-new sites
+        // whose type argument arrived through the spill.
+        if (regs.ProvenanceMarker(e) is { } proven) e = proven;
+        return e is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } u } marker
             ? marker.ResolvedType ?? stubs.ToSig(module, u.Index)
             : null;
+    }
 
     private TypeDefinition? TypeDefOf(Expr e) => e is MarkerExpr { Marker: MarkerKind.TypeInfo } m ? stubs.GetTypeDef(m.Index) : null;
+
+    /// <summary>Element type of an element_class marker whose array type is proven, else null.</summary>
+    private TypeSignature? ElementTypeOf(Expr e)
+    {
+        if (regs.ProvenanceMarker(e) is { } proven) e = proven;
+        if (e is not MarkerExpr { Marker: MarkerKind.ElementClass } marker) return null;
+        if (marker.Usage is { Kind: MetadataUsageKind.TypeInfo } usage
+            && stubs.ToSig(module, usage.Index) is SzArrayTypeSignature usageArray)
+            return usageArray.BaseType;
+        if (marker.Base?.Type is SzArrayTypeSignature baseArray)
+            return baseArray.BaseType;
+        return null;
+    }
 
     internal static bool CanNameAllocation(TypeDefinition? type, ModuleDefinition module) =>
         type?.DeclaringModule == module

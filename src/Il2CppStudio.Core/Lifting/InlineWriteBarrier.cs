@@ -1,5 +1,6 @@
 using Iced.Intel;
 using Il2CppStudio.Core.Binary;
+using Il2CppStudio.Core.Diagnostics;
 
 namespace Il2CppStudio.Core.Lifting;
 
@@ -33,7 +34,10 @@ internal static class InlineWriteBarrier
             var setup = graph.BlockAt(instructions[setupIndex].IP);
             var join = graph.BlockAt(instructions[branchIndex].NearBranchTarget);
             if (setup is null || join is null || !OnlyPredecessors(setup, guard))
+            {
+                ShapeCounters.Hit("write-barrier-decline:setup-join");
                 continue;
+            }
 
             // Walk setup allowing at most one interleaved `lea tableBase, [rip+...]` anywhere
             // before `prefetchw`, collecting the store-address load and 6-step card-table bit/word computation.
@@ -72,6 +76,7 @@ internal static class InlineWriteBarrier
 
             Register bit = Register.None;
             Register tempInSetup = Register.None;
+            var genericTemps = new List<Register>();
             TryConsumeInterleavedTableBase();
             if (cursor >= setup.End) continue;
             var address = instructions[cursor];
@@ -85,7 +90,11 @@ internal static class InlineWriteBarrier
                 bit = address.Op0Register;
                 cursor++;
             }
-            else if (sharedStore) continue;
+            else if (sharedStore)
+            {
+                ShapeCounters.Hit($"write-barrier-decline:shared-store-address:{address.Mnemonic}");
+                continue;
+            }
             else if (address is { Mnemonic: Mnemonic.Add or Mnemonic.Sub, Op0Kind: OpKind.Register,
                     Op1Kind: OpKind.Immediate8to64 or OpKind.Immediate32to64 } adjust
                 && adjust.Op0Register.IsGPR64()
@@ -129,8 +138,15 @@ internal static class InlineWriteBarrier
                 bit = sfBit;
                 tempInSetup = sfTmp;
             }
+            else if (!sharedStore && TryMatchGenericAddress(graph, guard, instructions, setup.End, guard.Start, cmpIndex, branchIndex,
+                ref cursor, TryConsumeInterleavedTableBase, out var genericBit, out var matchedTemps))
+            {
+                bit = genericBit;
+                genericTemps = matchedTemps;
+            }
             else
             {
+                ShapeCounters.Hit($"write-barrier-decline:address-shape:{address.Mnemonic}");
                 continue;
             }
 
@@ -171,18 +187,33 @@ internal static class InlineWriteBarrier
             }
 
             TryConsumeInterleavedTableBase();
-            if (cursor >= setup.End || !Immediate(instructions[cursor++], Mnemonic.Shr, bit, 12)) continue;
+            if (cursor >= setup.End || !Immediate(instructions[cursor++], Mnemonic.Shr, bit, 12))
+            {
+                ShapeCounters.Hit("write-barrier-decline:shr12");
+                continue;
+            }
             TryConsumeInterleavedTableBase();
-            if (cursor >= setup.End || !Immediate(instructions[cursor++], Mnemonic.And, Low32(bit), 0x1FFFFF)) continue;
+            if (cursor >= setup.End || !Immediate(instructions[cursor++], Mnemonic.And, Low32(bit), 0x1FFFFF))
+            {
+                ShapeCounters.Hit("write-barrier-decline:and-mask");
+                continue;
+            }
             TryConsumeInterleavedTableBase();
             if (cursor >= setup.End) continue;
             var wordCopy = instructions[cursor++];
             var word = wordCopy.Op0Register.GetFullRegister();
             if (!Registers(wordCopy, Mnemonic.Mov, Low32(word), Low32(bit))
                 || !WordScratch(word) || word == bit || word == tableBaseInSetup)
+            {
+                ShapeCounters.Hit($"write-barrier-decline:word-copy:{wordCopy.Mnemonic}");
                 continue;
+            }
             TryConsumeInterleavedTableBase();
-            if (cursor >= setup.End || !Immediate(instructions[cursor++], Mnemonic.Shr, word, 6)) continue;
+            if (cursor >= setup.End || !Immediate(instructions[cursor++], Mnemonic.Shr, word, 6))
+            {
+                ShapeCounters.Hit("write-barrier-decline:shr6");
+                continue;
+            }
             TryConsumeInterleavedTableBase();
             var bitMasked = cursor < setup.End && Immediate(instructions[cursor], Mnemonic.And, Low32(bit), 63);
             if (bitMasked)
@@ -256,16 +287,24 @@ internal static class InlineWriteBarrier
             }
             else
             {
+                ShapeCounters.Hit($"write-barrier-decline:prefetch-shape:{(cursor < setup.End ? instructions[cursor].Mnemonic.ToString() : "end")}:masked{(bitMasked ? "yes" : "no")}");
                 continue;
             }
 
             if (tableBaseInSetup != Register.None && (tableBaseInSetup == bit || tableBaseInSetup == word))
                 continue;
 
-            if (!reader.IsWritableData(cardTableAddr)) continue;
+            if (!reader.IsWritableData(cardTableAddr))
+            {
+                ShapeCounters.Hit("write-barrier-decline:card-table-not-writable");
+                continue;
+            }
             while (retryIndex < setup.End && instructions[retryIndex].Mnemonic == Mnemonic.Nop) retryIndex++;
             if (retryIndex != setup.End || retryIndex + 5 >= instructions.Count)
+            {
+                ShapeCounters.Hit("write-barrier-decline:retry-position");
                 continue;
+            }
 
             var load = instructions[retryIndex];
             var copy = instructions[retryIndex + 1];
@@ -274,7 +313,10 @@ internal static class InlineWriteBarrier
             var retryBranch = instructions[retryIndex + 4];
             var retry = graph.BlockAt(load.IP);
             if (retry is null || !OnlyPredecessors(retry, setup, retry) || retry.End != retryIndex + 5)
+            {
+                ShapeCounters.Hit("write-barrier-decline:retry-block");
                 continue;
+            }
 
             var elideEnd = retry.End;
             var reloadedGuardReg = Register.None;
@@ -351,10 +393,62 @@ internal static class InlineWriteBarrier
                 || (tempInSetup != Register.None && tempInSetup != bit && tempInSetup != word && tempInSetup != update
                     && tempInSetup != ptrReg && tempInSetup != tableBaseInSetup && tempInSetup != Register.RAX
                     && LiveScratch(tempInSetup))
+                || genericTemps.Any(t => t != bit && t != word && t != update && t != ptrReg
+                    && t != tableBaseInSetup && t != Register.RAX && LiveScratch(t))
                 || !FlagsDieAtEntry(graph, join)
                 || graph.Elided.Contains(cmpIndex) || graph.Elided.Contains(branchIndex)
                 || Enumerable.Range(setup.Start, elideEnd - setup.Start).Any(graph.Elided.Contains))
+            {
+                var shapeOk = load is { Mnemonic: Mnemonic.Mov, Op0Register: Register.RAX, Op1Kind: OpKind.Memory }
+                    && SameAddress(prefetch, load) && Registers(copy, Mnemonic.Mov, update, Register.RAX)
+                    && VolatileScratch(update) && update != bit && (ptrReg != Register.None || update != word)
+                    && update != ptrReg
+                    && Registers(instructions[retryIndex + 2], Mnemonic.Bts, update, bit)
+                    && exchange is { Mnemonic: Mnemonic.Cmpxchg, HasLockPrefix: true, Op0Kind: OpKind.Memory,
+                        MemorySize: MemorySize.UInt64, Op1Kind: OpKind.Register }
+                    && exchange.Op1Register == update && SameAddress(prefetch, exchange)
+                    && retryBranch.Mnemonic == Mnemonic.Jne && retryBranch.NearBranchTarget == load.IP;
+                var liveOk = !LiveScratch(bit) && !LiveScratch(word) && !LiveScratch(update)
+                    && !LiveScratch(Register.RAX)
+                    && (ptrReg == Register.None || !LiveScratch(ptrReg))
+                    && (tableBaseInSetup == Register.None || !LiveScratch(tableBaseInSetup));
+                if (shapeOk && !liveOk)
+                {
+                    if (LiveScratch(bit)) ShapeCounters.Hit("write-barrier-retry-live:bit");
+                    if (LiveScratch(word)) ShapeCounters.Hit("write-barrier-retry-live:word");
+                    if (LiveScratch(update)) ShapeCounters.Hit("write-barrier-retry-live:update");
+                    if (LiveScratch(Register.RAX)) ShapeCounters.Hit("write-barrier-retry-live:rax");
+                    if (ptrReg != Register.None && LiveScratch(ptrReg)) ShapeCounters.Hit("write-barrier-retry-live:ptr");
+                    if (tableBaseInSetup != Register.None && LiveScratch(tableBaseInSetup))
+                        ShapeCounters.Hit("write-barrier-retry-live:table");
+                    foreach (var (label, register) in new[] { ("bit", bit), ("word", word), ("update", update) })
+                    {
+                        if (!LiveScratch(register)) continue;
+                        var use = "none-in-join";
+                        for (var i = join.Start; i < join.End; i++)
+                        {
+                            var candidate = instructions[i];
+                            if (candidate.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                            {
+                                use = "call";
+                                break;
+                            }
+                            var info = new InstructionInfoFactory().GetInfo(candidate);
+                            if (info.GetUsedRegisters().Any(u => u.Register.GetFullRegister() == register))
+                            {
+                                use = candidate.Mnemonic.ToString();
+                                break;
+                            }
+                        }
+                        ShapeCounters.Hit($"write-barrier-retry-live-use:{label}:{use}");
+                    }
+                }
+                ShapeCounters.Hit(!shapeOk ? "write-barrier-decline:retry-shape"
+                    : !liveOk ? "write-barrier-decline:retry-live-scratch"
+                    : !FlagsDieAtEntry(graph, join) ? "write-barrier-decline:retry-flags-live"
+                    : "write-barrier-decline:retry-elided-overlap");
                 continue;
+            }
 
             graph.Elided.Add(cmpIndex);
             graph.Elided.Add(branchIndex);
@@ -368,6 +462,7 @@ internal static class InlineWriteBarrier
                     elidedTableBases.Add(resolvedBase);
                 elidedTableBases.Add(cardTableAddr);
             }
+            ShapeCounters.Hit("write-barrier-elided");
             count++;
         }
         return count;
@@ -562,6 +657,16 @@ internal static class InlineWriteBarrier
     /// </summary>
     private static bool OnlyBarrierGuardTestUse(BlockGraph graph, NativeBlock join, Register register)
     {
+        var result = OnlyBarrierGuardTestUseCore(graph, join, register, out var reason);
+        if (!result)
+            ShapeCounters.Hit($"write-barrier-plumbing-decline:{(VolatileScratch(register) ? "volatile" : register == Register.RAX ? "rax" : "nonvolatile")}:{reason}");
+        return result;
+    }
+
+    private static bool OnlyBarrierGuardTestUseCore(BlockGraph graph, NativeBlock join, Register register,
+        out string reason)
+    {
+        reason = "none";
         var factory = new InstructionInfoFactory();
         var visited = new HashSet<NativeBlock>();
         var pending = new Stack<NativeBlock>();
@@ -569,7 +674,7 @@ internal static class InlineWriteBarrier
         while (pending.TryPop(out var block))
         {
             if (!visited.Add(block)) continue;
-            if (visited.Count > 128) return false;
+            if (visited.Count > 128) { reason = "budget"; return false; }
             var redefined = false;
             for (var i = block.Start; i < block.End && !redefined; i++)
             {
@@ -594,7 +699,7 @@ internal static class InlineWriteBarrier
                     // can flow through it to that call. A signature-proven read still
                     // declines.
                     var reads = graph.CallReads(ins);
-                    if (reads.Length < 8 && reads.Contains(register)) { return false; }
+                    if (reads.Length < 8 && reads.Contains(register)) { reason = "call-read"; return false; }
                     // A call that does not read the register clobbers volatile scratch;
                     // a nonvolatile register survives and the scan continues after it.
                     if (VolatileScratch(register) || register == Register.RAX) { redefined = true; break; }
@@ -606,7 +711,7 @@ internal static class InlineWriteBarrier
                     // void / return-buffer / float shapes); flag scratch in RAX is
                     // dead at a void return even though liveness kept it for the
                     // guard test.
-                    if (graph.ReturnRegs.Contains(register)) return false;
+                    if (graph.ReturnRegs.Contains(register)) { reason = "return-reg"; return false; }
                     redefined = true;
                     break;
                 }
@@ -614,7 +719,7 @@ internal static class InlineWriteBarrier
                 {
                     if (use.Register.GetFullRegister() != register) continue;
                     if (use.Access is OpAccess.Read or OpAccess.ReadWrite or OpAccess.CondRead or OpAccess.ReadCondWrite)
-                        { return false; }
+                        { reason = $"read:{ins.Mnemonic}"; return false; }
                     if (use.Access is OpAccess.Write
                         && ins.FlowControl == FlowControl.Next
                         && !ins.Mnemonic.ToString().StartsWith("Cmov", StringComparison.Ordinal))
@@ -981,6 +1086,596 @@ internal static class InlineWriteBarrier
                 return false;
         }
         return stage == 3;
+    }
+
+
+    /// <summary>Affine address form: register coefficients plus a displacement.</summary>
+    private sealed class AddressForm
+    {
+        // Coefficient keys are register names, or load atoms
+        // "load[<address form>]" for a value loaded from a proven cell
+        // (for example a static-fields pointer loaded from klass+0xB8).
+        public Dictionary<string, long> Coefficients { get; } = [];
+        public long Displacement { get; set; }
+
+        public static AddressForm RegisterValue(Register register)
+        {
+            var form = new AddressForm();
+            form.Coefficients[register.GetFullRegister().ToString()] = 1;
+            return form;
+        }
+
+        public static AddressForm LoadValue(AddressForm cell)
+        {
+            var form = new AddressForm();
+            form.Coefficients[$"load[{cell.Key()}]"] = 1;
+            return form;
+        }
+
+        public string Key() =>
+            string.Join("+", Coefficients.OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                .Select(pair => $"{pair.Key}*{pair.Value}")) + $"|{Displacement}";
+
+        public bool Mentions(Register register) =>
+            Coefficients.Keys.Any(key => key == register.ToString()
+                || key.Contains($" {register} ", StringComparison.Ordinal)
+                || key.Contains($"[{register} ", StringComparison.Ordinal)
+                || key.Contains($" {register}*", StringComparison.Ordinal)
+                || key.Contains($"[{register}*", StringComparison.Ordinal)
+                || key.Contains($"+{register}*", StringComparison.Ordinal));
+
+        public AddressForm Clone()
+        {
+            var form = new AddressForm { Displacement = Displacement };
+            foreach (var (register, coefficient) in Coefficients) form.Coefficients[register] = coefficient;
+            return form;
+        }
+
+        public void Add(AddressForm other, long scale)
+        {
+            Displacement += other.Displacement * scale;
+            foreach (var (register, coefficient) in other.Coefficients)
+            {
+                var total = Coefficients.GetValueOrDefault(register) + coefficient * scale;
+                if (total == 0) Coefficients.Remove(register);
+                else Coefficients[register] = total;
+            }
+        }
+
+        public void Scale(long factor)
+        {
+            Displacement *= factor;
+            foreach (var register in Coefficients.Keys.ToList())
+                Coefficients[register] *= factor;
+        }
+
+        public bool EqualsForm(AddressForm other) =>
+            Displacement == other.Displacement
+            && Coefficients.Count == other.Coefficients.Count
+            && Coefficients.All(pair => other.Coefficients.GetValueOrDefault(pair.Key) == pair.Value);
+    }
+
+    /// <summary>
+    /// Generic barrier address proof: the setup computes the stored-to address
+    /// through a short affine sequence (lea/mov/movsxd/movzx/add/sub/shl/inc/dec,
+    /// card-table base lea interleaved), and the last store in the guard block
+    /// has exactly the same coefficient map and displacement. No coefficient
+    /// register may be written, and no call may intervene, between that store
+    /// and the guard branch; setup writes only the bit register and named
+    /// temporaries, which the caller live-checks at the join. A memory load in
+    /// the sequence, a different store address, or a shared (predecessor) store
+    /// declines to the existing named variants' residue.
+    /// </summary>
+
+    /// <summary>
+    /// Affine forms of registers as written inside the guard block, plus the
+    /// expanded address form of each store in it. A form is invalidated when
+    /// any register it mentions is written or a call intervenes, so a recorded
+    /// form is exact at its point in the block.
+    /// </summary>
+    private static (Dictionary<Register, AddressForm> Forms, Dictionary<int, AddressForm> StoreForms)
+        ComputeGuardForms(BlockGraph graph, NativeBlock guardBlock,
+            IReadOnlyList<Instruction> instructions, int guardStart, int branchIndex)
+    {
+        // Address registers are often computed in a single-predecessor chain
+        // before the guard block; forms along that exact path are as proven
+        // as forms inside the guard. Store forms are recorded only for the
+        // guard block itself.
+        var sequence = new List<int>();
+        var chain = new List<NativeBlock>();
+        var current = guardBlock;
+        while (current.Predecessors.Count == 1 && chain.Count < 4)
+        {
+            current = current.Predecessors[0];
+            if (chain.Contains(current) || current == guardBlock) break;
+            chain.Add(current);
+        }
+        chain.Reverse();
+        foreach (var block in chain)
+            for (var i = block.Start; i < block.End; i++) sequence.Add(i);
+        for (var i = guardStart; i < branchIndex; i++) sequence.Add(i);
+        var forms = new Dictionary<Register, AddressForm>();
+        var storeForms = new Dictionary<int, AddressForm>();
+        var factory = new InstructionInfoFactory();
+        AddressForm FormOf(Register register) =>
+            forms.TryGetValue(register.GetFullRegister(), out var form)
+                ? form.Clone()
+                : AddressForm.RegisterValue(register);
+        void Invalidate(Register written)
+        {
+            forms.Remove(written);
+            foreach (var stale in forms.Where(pair => pair.Value.Mentions(written))
+                         .Select(pair => pair.Key).ToList())
+                forms.Remove(stale);
+        }
+
+        foreach (var i in sequence)
+        {
+            var ins = instructions[i];
+            if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                forms.Clear();
+                continue;
+            }
+            if (ins.Op0Kind == OpKind.Memory && ins.SegmentPrefix == Register.None
+                && ins.Mnemonic is Mnemonic.Mov or Mnemonic.Cmpxchg or Mnemonic.Movups
+                    or Mnemonic.Movaps or Mnemonic.Movdqu)
+            {
+                var storeForm = new AddressForm();
+                if (ins.IsIPRelativeMemoryOperand)
+                {
+                    storeForm.Displacement = unchecked((long)ins.IPRelativeMemoryAddress);
+                }
+                else
+                {
+                    if (ins.MemoryBase != Register.None) storeForm.Add(FormOf(ins.MemoryBase), 1);
+                    if (ins.MemoryIndex != Register.None) storeForm.Add(FormOf(ins.MemoryIndex), ins.MemoryIndexScale);
+                    storeForm.Displacement += unchecked((long)ins.MemoryDisplacement64);
+                }
+                if (i >= guardStart) storeForms[i] = storeForm;
+                if (ins.Mnemonic == Mnemonic.Cmpxchg) Invalidate(Register.RAX);
+                continue;
+            }
+            AddressForm? form = null;
+            Register dst = Register.None;
+            if (ins.Op0Kind == OpKind.Register && ins.Op0Register.IsGPR64())
+            {
+                dst = ins.Op0Register;
+                switch (ins.Mnemonic)
+                {
+                    case Mnemonic.Lea when ins.Op1Kind == OpKind.Memory && ins.SegmentPrefix == Register.None:
+                        form = new AddressForm();
+                        if (ins.IsIPRelativeMemoryOperand)
+                            form.Displacement = unchecked((long)ins.IPRelativeMemoryAddress);
+                        else
+                        {
+                            if (ins.MemoryBase != Register.None) form.Add(FormOf(ins.MemoryBase), 1);
+                            if (ins.MemoryIndex != Register.None) form.Add(FormOf(ins.MemoryIndex), ins.MemoryIndexScale);
+                            form.Displacement += unchecked((long)ins.MemoryDisplacement64);
+                        }
+                        break;
+                    case Mnemonic.Mov when ins.Op1Kind == OpKind.Register && ins.Op1Register.IsGPR64():
+                        form = FormOf(ins.Op1Register);
+                        break;
+                    case Mnemonic.Mov when ins.Op1Kind == OpKind.Memory && ins.SegmentPrefix == Register.None
+                        && ins.MemorySize == MemorySize.UInt64:
+                    {
+                        var cell = new AddressForm();
+                        if (ins.IsIPRelativeMemoryOperand)
+                            cell.Displacement = unchecked((long)ins.IPRelativeMemoryAddress);
+                        else
+                        {
+                            if (ins.MemoryBase != Register.None) cell.Add(FormOf(ins.MemoryBase), 1);
+                            if (ins.MemoryIndex != Register.None) cell.Add(FormOf(ins.MemoryIndex), ins.MemoryIndexScale);
+                            cell.Displacement += unchecked((long)ins.MemoryDisplacement64);
+                        }
+                        form = AddressForm.LoadValue(cell);
+                        break;
+                    }
+                    case Mnemonic.Mov when ins.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64:
+                        form = new AddressForm { Displacement = unchecked((long)ins.GetImmediate(1)) };
+                        break;
+                    case Mnemonic.Movsxd or Mnemonic.Movzx when ins.Op1Kind == OpKind.Register:
+                        form = AddressForm.RegisterValue(ins.Op1Register);
+                        break;
+                    case Mnemonic.Add or Mnemonic.Sub when ins.Op1Kind == OpKind.Register && ins.Op1Register.IsGPR64():
+                        form = FormOf(dst);
+                        form.Add(FormOf(ins.Op1Register), ins.Mnemonic == Mnemonic.Add ? 1 : -1);
+                        break;
+                    case Mnemonic.Add or Mnemonic.Sub
+                        when ins.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64:
+                        form = FormOf(dst);
+                        form.Displacement += (ins.Mnemonic == Mnemonic.Add ? 1 : -1)
+                            * unchecked((long)ins.GetImmediate(1));
+                        break;
+                    case Mnemonic.Shl when ins.Op1Kind == OpKind.Immediate8 && ins.GetImmediate(1) <= 4:
+                        form = FormOf(dst);
+                        form.Scale(1L << (int)ins.GetImmediate(1));
+                        break;
+                    case Mnemonic.Inc:
+                        form = FormOf(dst);
+                        form.Displacement++;
+                        break;
+                    case Mnemonic.Dec:
+                        form = FormOf(dst);
+                        form.Displacement--;
+                        break;
+                }
+            }
+            foreach (var use in factory.GetInfo(ins).GetUsedRegisters())
+            {
+                if (use.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite
+                    or OpAccess.ReadCondWrite)
+                    Invalidate(use.Register.GetFullRegister());
+            }
+            if (form is not null && form.Coefficients.Count <= 3 && dst != Register.None)
+                forms[dst] = form;
+        }
+        return (forms, storeForms);
+    }
+
+
+    /// <summary>
+    /// Expands register coefficients through their unique affine definitions
+    /// (copy, lea, add, widen, load) resolved backwards across predecessors.
+    /// Every predecessor path must agree on the same form; a call clobbering
+    /// a volatile register, an unknown definition, or disagreeing paths keep
+    /// the register as its own coefficient. Bounded depth and block budget.
+    /// </summary>
+    private static AddressForm ExpandForm(BlockGraph graph, NativeBlock block, int limit, AddressForm form)
+    {
+        var expanded = new AddressForm { Displacement = form.Displacement };
+        foreach (var (key, coefficient) in form.Coefficients)
+        {
+            if (Enum.TryParse<Register>(key, out var register)
+                && ResolveRegisterForm(graph, block, limit, register, depth: 0,
+                    new Dictionary<(NativeBlock, int, Register), AddressForm?>()) is { } resolved
+                && resolved.Key() != form.Key())
+                expanded.Add(resolved, coefficient);
+            else
+                expanded.Coefficients[key] = expanded.Coefficients.GetValueOrDefault(key) + coefficient;
+        }
+        return expanded;
+    }
+
+    private static AddressForm? ResolveRegisterForm(BlockGraph graph, NativeBlock block, int limit,
+        Register register, int depth,
+        Dictionary<(NativeBlock, int, Register), AddressForm?> cache)
+    {
+        if (depth > 2 || register is Register.RSP or Register.RBP) return null;
+        var cacheKey = (block, limit, register);
+        if (cache.TryGetValue(cacheKey, out var cached)) return cached;
+        cache[cacheKey] = null;
+        var factory = new InstructionInfoFactory();
+        AddressForm? result = null;
+        var end = Math.Min(limit, block.End);
+        for (var i = end - 1; i >= block.Start; i--)
+        {
+            var ins = graph.Instructions[i];
+            if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                if (VolatileScratch(register) || register == Register.RAX) break;
+                continue;
+            }
+            if (!WritesRegister(factory, ins, register)) continue;
+            result = AffineDefinitionForm(graph, block, i, ins, register, depth, cache);
+            cache[cacheKey] = result;
+            return result;
+        }
+        if (block.Predecessors.Count == 0 || depth >= 2) return null;
+        AddressForm? agreed = null;
+        foreach (var predecessor in block.Predecessors)
+        {
+            var form = ResolveRegisterForm(graph, predecessor, predecessor.End, register, depth + 1, cache);
+            if (form is null) return null;
+            if (agreed is null) agreed = form;
+            else if (agreed.Key() != form.Key()) return null;
+        }
+        cache[cacheKey] = agreed;
+        return agreed;
+    }
+
+    private static AddressForm? AffineDefinitionForm(BlockGraph graph, NativeBlock block, int index,
+        Instruction ins, Register register, int depth,
+        Dictionary<(NativeBlock, int, Register), AddressForm?> cache)
+    {
+        if (ins.Op0Kind != OpKind.Register || ins.Op0Register.GetFullRegister() != register
+            || !ins.Op0Register.IsGPR64())
+            return null;
+        AddressForm FormOf(Register source) =>
+            ResolveRegisterForm(graph, block, index, source.GetFullRegister(), depth + 1, cache)
+            ?? AddressForm.RegisterValue(source);
+        switch (ins.Mnemonic)
+        {
+            case Mnemonic.Lea when ins.Op1Kind == OpKind.Memory && ins.SegmentPrefix == Register.None:
+            {
+                var form = new AddressForm();
+                if (ins.IsIPRelativeMemoryOperand)
+                    form.Displacement = unchecked((long)ins.IPRelativeMemoryAddress);
+                else
+                {
+                    if (ins.MemoryBase != Register.None) form.Add(FormOf(ins.MemoryBase), 1);
+                    if (ins.MemoryIndex != Register.None) form.Add(FormOf(ins.MemoryIndex), ins.MemoryIndexScale);
+                    form.Displacement += unchecked((long)ins.MemoryDisplacement64);
+                }
+                return form.Coefficients.Count <= 3 ? form : null;
+            }
+            case Mnemonic.Mov when ins.Op1Kind == OpKind.Register && ins.Op1Register.IsGPR64():
+                return FormOf(ins.Op1Register);
+            case Mnemonic.Mov when ins.Op1Kind == OpKind.Memory && ins.SegmentPrefix == Register.None
+                && ins.MemorySize == MemorySize.UInt64:
+            {
+                var cell = new AddressForm();
+                if (ins.IsIPRelativeMemoryOperand)
+                    cell.Displacement = unchecked((long)ins.IPRelativeMemoryAddress);
+                else
+                {
+                    if (ins.MemoryBase != Register.None) cell.Add(FormOf(ins.MemoryBase), 1);
+                    if (ins.MemoryIndex != Register.None) cell.Add(FormOf(ins.MemoryIndex), ins.MemoryIndexScale);
+                    cell.Displacement += unchecked((long)ins.MemoryDisplacement64);
+                }
+                return AddressForm.LoadValue(cell);
+            }
+            case Mnemonic.Mov when ins.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64:
+                return new AddressForm { Displacement = unchecked((long)ins.GetImmediate(1)) };
+            case Mnemonic.Movsxd or Mnemonic.Movzx when ins.Op1Kind == OpKind.Register:
+                return AddressForm.RegisterValue(ins.Op1Register);
+            case Mnemonic.Add or Mnemonic.Sub when ins.Op1Kind == OpKind.Register && ins.Op1Register.IsGPR64():
+            {
+                var form = FormOf(register);
+                form.Add(FormOf(ins.Op1Register), ins.Mnemonic == Mnemonic.Add ? 1 : -1);
+                return form;
+            }
+            case Mnemonic.Add or Mnemonic.Sub
+                when ins.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64:
+            {
+                var form = FormOf(register);
+                form.Displacement += (ins.Mnemonic == Mnemonic.Add ? 1 : -1)
+                    * unchecked((long)ins.GetImmediate(1));
+                return form;
+            }
+            case Mnemonic.Shl when ins.Op1Kind == OpKind.Immediate8 && ins.GetImmediate(1) <= 4:
+            {
+                var form = FormOf(register);
+                form.Scale(1L << (int)ins.GetImmediate(1));
+                return form;
+            }
+            case Mnemonic.Inc:
+            {
+                var form = FormOf(register);
+                form.Displacement++;
+                return form;
+            }
+            case Mnemonic.Dec:
+            {
+                var form = FormOf(register);
+                form.Displacement--;
+                return form;
+            }
+            default:
+                return null;
+        }
+    }
+
+    private static bool TryMatchGenericAddress(
+        BlockGraph graph, NativeBlock guardBlock,
+        IReadOnlyList<Instruction> instructions, int setupEnd, int guardStart, int cmpIndex, int branchIndex,
+        ref int cursor, Func<bool> tryConsumeTableBase, out Register bit, out List<Register> temps)
+    {
+        bit = Register.None;
+        temps = [];
+        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_BARRIER_GENERIC_ADDRESS") == "1") return false;
+        var saved = cursor;
+        var forms = new Dictionary<Register, AddressForm>();
+        var (guardForms, storeForms) = ComputeGuardForms(graph, guardBlock, instructions, guardStart, branchIndex);
+        AddressForm FormOf(Register register) =>
+            forms.TryGetValue(register.GetFullRegister(), out var form)
+                ? form.Clone()
+                : guardForms.TryGetValue(register.GetFullRegister(), out var guardForm)
+                    ? guardForm.Clone()
+                    : AddressForm.RegisterValue(register);
+
+        var steps = 0;
+        var setupSequence = new List<string>();
+        while (cursor < setupEnd && steps++ < 8)
+        {
+            var ins = instructions[cursor];
+            if (ins is { Mnemonic: Mnemonic.Shr, Op0Kind: OpKind.Register, Op1Kind: OpKind.Immediate8 }
+                && ins.GetImmediate(1) == 12 && ins.Op0Register.IsGPR64()
+                && ins.Op0Register is not (Register.RSP or Register.RBP))
+            {
+                bit = ins.Op0Register;
+                break;
+            }
+            if (ins is { Mnemonic: Mnemonic.Lea, Op0Kind: OpKind.Register, IsIPRelativeMemoryOperand: true })
+            {
+                var beforeTable = cursor;
+                if (tryConsumeTableBase()) continue;
+                cursor = beforeTable;
+            }
+            if (ins.Op0Kind != OpKind.Register || !ins.Op0Register.IsGPR64()
+                || ins.Op0Register is Register.RSP or Register.RBP)
+            {
+                ShapeCounters.Hit($"write-barrier-generic-decline:setup-shape:{ins.Mnemonic}");
+                cursor = saved;
+                return false;
+            }
+            var dst = ins.Op0Register;
+            AddressForm? form = null;
+            switch (ins.Mnemonic)
+            {
+                case Mnemonic.Lea when ins.Op1Kind == OpKind.Memory && ins.SegmentPrefix == Register.None:
+                {
+                    form = new AddressForm();
+                    if (ins.IsIPRelativeMemoryOperand)
+                    {
+                        form.Displacement = unchecked((long)ins.IPRelativeMemoryAddress);
+                    }
+                    else
+                    {
+                        if (ins.MemoryBase != Register.None) form.Add(FormOf(ins.MemoryBase), 1);
+                        if (ins.MemoryIndex != Register.None) form.Add(FormOf(ins.MemoryIndex), ins.MemoryIndexScale);
+                        form.Displacement += unchecked((long)ins.MemoryDisplacement64);
+                    }
+                    break;
+                }
+                case Mnemonic.Mov when ins.Op1Kind == OpKind.Register && ins.Op1Register.IsGPR64():
+                    form = FormOf(ins.Op1Register);
+                    break;
+                case Mnemonic.Mov when ins.Op1Kind == OpKind.Memory && ins.SegmentPrefix == Register.None
+                    && ins.MemorySize == MemorySize.UInt64:
+                {
+                    var cell = new AddressForm();
+                    if (ins.IsIPRelativeMemoryOperand)
+                        cell.Displacement = unchecked((long)ins.IPRelativeMemoryAddress);
+                    else
+                    {
+                        if (ins.MemoryBase != Register.None) cell.Add(FormOf(ins.MemoryBase), 1);
+                        if (ins.MemoryIndex != Register.None) cell.Add(FormOf(ins.MemoryIndex), ins.MemoryIndexScale);
+                        cell.Displacement += unchecked((long)ins.MemoryDisplacement64);
+                    }
+                    form = AddressForm.LoadValue(cell);
+                    break;
+                }
+                case Mnemonic.Mov when ins.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64:
+                    form = new AddressForm { Displacement = unchecked((long)ins.GetImmediate(1)) };
+                    break;
+                case Mnemonic.Movsxd or Mnemonic.Movzx when ins.Op1Kind == OpKind.Register:
+                    form = AddressForm.RegisterValue(ins.Op1Register);
+                    break;
+                case Mnemonic.Add or Mnemonic.Sub when ins.Op1Kind == OpKind.Register && ins.Op1Register.IsGPR64():
+                    form = FormOf(dst);
+                    form.Add(FormOf(ins.Op1Register), ins.Mnemonic == Mnemonic.Add ? 1 : -1);
+                    break;
+                case Mnemonic.Add or Mnemonic.Sub
+                    when ins.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64:
+                    form = FormOf(dst);
+                    form.Displacement += (ins.Mnemonic == Mnemonic.Add ? 1 : -1)
+                        * unchecked((long)ins.GetImmediate(1));
+                    break;
+                case Mnemonic.Shl when ins.Op1Kind == OpKind.Immediate8 && ins.GetImmediate(1) <= 4:
+                    form = FormOf(dst);
+                    form.Scale(1L << (int)ins.GetImmediate(1));
+                    break;
+                case Mnemonic.Inc:
+                    form = FormOf(dst);
+                    form.Displacement++;
+                    break;
+                case Mnemonic.Dec:
+                    form = FormOf(dst);
+                    form.Displacement--;
+                    break;
+            }
+            if (form is null || form.Coefficients.Count > 3)
+            {
+                ShapeCounters.Hit($"write-barrier-generic-decline:setup-shape:{ins.Mnemonic}:{ins.Op1Kind}");
+                if (ins is { Mnemonic: Mnemonic.Mov, Op1Kind: OpKind.Memory })
+                    ShapeCounters.Hit(ins.IsIPRelativeMemoryOperand
+                        ? "write-barrier-generic-load:rip"
+                        : $"write-barrier-generic-load:base{(ins.MemoryBase != Register.None ? "yes" : "no")}:index{(ins.MemoryIndex != Register.None ? "yes" : "no")}:disp{(ins.MemoryDisplacement64 is >= 0 and <= 256 ? ins.MemoryDisplacement64.ToString() : "other")}");
+                cursor = saved;
+                return false;
+            }
+            setupSequence.Add(ins.Mnemonic.ToString());
+            forms[dst] = form;
+            foreach (var stale in guardForms.Where(pair => pair.Value.Mentions(dst))
+                         .Select(pair => pair.Key).ToList())
+                guardForms.Remove(stale);
+            if (!temps.Contains(dst)) temps.Add(dst);
+            cursor++;
+            tryConsumeTableBase();
+        }
+        if (bit == Register.None)
+        {
+            ShapeCounters.Hit("write-barrier-generic-decline:no-shr12");
+            cursor = saved;
+            return false;
+        }
+        var bitForm = ExpandForm(graph, guardBlock, branchIndex, FormOf(bit));
+        if (bitForm.Coefficients.Count == 0)
+        {
+            ShapeCounters.Hit("write-barrier-generic-decline:constant-address");
+            cursor = saved;
+            return false;
+        }
+
+        // The last store in the guard block must be the barriered reference
+        // store at exactly the computed address.
+        var factory = new InstructionInfoFactory();
+        for (var i = branchIndex - 1; i >= guardStart; i--)
+        {
+            if (i == cmpIndex) continue;
+            var ins = instructions[i];
+            if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                ShapeCounters.Hit("write-barrier-generic-decline:call-after-store");
+                cursor = saved;
+                return false;
+            }
+            var isStore = ins.Op0Kind == OpKind.Memory && ins.SegmentPrefix == Register.None
+                && (ins is { Mnemonic: Mnemonic.Mov, MemorySize: MemorySize.UInt64 }
+                    || ins is { Mnemonic: Mnemonic.Cmpxchg, HasLockPrefix: true, MemorySize: MemorySize.UInt64 }
+                    || ins is { Mnemonic: Mnemonic.Movups or Mnemonic.Movaps or Mnemonic.Movdqu,
+                        MemorySize: MemorySize.UInt128 });
+            if (!isStore)
+            {
+                if (bitForm.Coefficients.Keys.Any(key =>
+                        Enum.TryParse<Register>(key, out var register)
+                        && WritesRegister(factory, ins, register)))
+                {
+                    ShapeCounters.Hit("write-barrier-generic-decline:coefficient-written");
+                    cursor = saved;
+                    return false;
+                }
+                continue;
+            }
+            var storeForm = ExpandForm(graph, guardBlock, i, storeForms.TryGetValue(i, out var recorded)
+                ? recorded
+                : new AddressForm { Displacement = unchecked((long)ins.IPRelativeMemoryAddress) });
+            var matches = bitForm.EqualsForm(storeForm)
+                || ins.MemorySize == MemorySize.UInt128
+                    && bitForm.Coefficients.Count == storeForm.Coefficients.Count
+                    && bitForm.Coefficients.All(pair =>
+                        storeForm.Coefficients.GetValueOrDefault(pair.Key) == pair.Value)
+                    && bitForm.Displacement - storeForm.Displacement is 0 or 8;
+            if (!matches)
+            {
+                var sameCoefficients = bitForm.Coefficients.Count == storeForm.Coefficients.Count
+                    && bitForm.Coefficients.All(pair =>
+                        storeForm.Coefficients.GetValueOrDefault(pair.Key) == pair.Value);
+                var delta = bitForm.Displacement - storeForm.Displacement;
+                ShapeCounters.Hit(sameCoefficients
+                    ? $"write-barrier-generic-mismatch:disp-delta:{(delta is >= -256 and <= 256 ? delta.ToString() : "far")}"
+                    : $"write-barrier-generic-mismatch:coefficients:bit{bitForm.Coefficients.Count}:store{storeForm.Coefficients.Count}");
+                if (!sameCoefficients)
+                {
+                    var shared = bitForm.Coefficients.Keys.Count(storeForm.Coefficients.ContainsKey);
+                    var sharedEqual = bitForm.Coefficients.Count(pair =>
+                        storeForm.Coefficients.GetValueOrDefault(pair.Key) == pair.Value);
+                    ShapeCounters.Hit($"write-barrier-generic-mismatch:shared{shared}:shared-equal{sharedEqual}:disp-delta:{(delta is >= -256 and <= 256 ? delta.ToString() : "far")}");
+                    var bitCoeffs = string.Join(",", bitForm.Coefficients.Values.OrderBy(v => v));
+                    var storeCoeffs = string.Join(",", storeForm.Coefficients.Values.OrderBy(v => v));
+                    ShapeCounters.Hit($"write-barrier-generic-mismatch-shape:setup={string.Join("-", setupSequence)}:bitcoeff={bitCoeffs}:storecoeff={storeCoeffs}:bitdisp={bitForm.Displacement}:storedisp={storeForm.Displacement}");
+                }
+                cursor = saved;
+                return false;
+            }
+            if (bitForm.Coefficients.Keys.Any(key => key.StartsWith("load[", StringComparison.Ordinal)
+                    && key[5..^1] == storeForm.Key()))
+            {
+                ShapeCounters.Hit("write-barrier-generic-decline:load-cell-store");
+                cursor = saved;
+                return false;
+            }
+            ShapeCounters.Hit(bitForm.Coefficients.Keys.Any(key =>
+                    key.StartsWith("load[", StringComparison.Ordinal))
+                ? "write-barrier-generic-address:matched-load"
+                : "write-barrier-generic-address:matched");
+            return true;
+        }
+        ShapeCounters.Hit("write-barrier-generic-decline:no-guard-store");
+        cursor = saved;
+        return false;
     }
 
     private static bool HasMatchingGuardStore(IReadOnlyList<Instruction> instructions, int blockStart, int cmpIndex, int branchIndex, Instruction address)

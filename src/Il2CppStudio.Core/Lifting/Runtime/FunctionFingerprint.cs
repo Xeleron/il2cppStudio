@@ -58,7 +58,7 @@ public static class FunctionFingerprint
     /// <summary>Whether a byte-sized absolute memory operand can only be an initialization guard flag:
     /// it is read (load/test/compare) or written with the constant 0 or 1. Any other access (register store,
     /// read-modify-write, wider operand) names a real field and must match exactly.</summary>
-    private static bool IsGuardFlagShape(in Instruction i)
+    internal static bool IsGuardFlagShape(in Instruction i)
     {
         if (i.MemorySize != MemorySize.UInt8) return false;
         return i.Mnemonic switch

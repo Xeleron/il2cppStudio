@@ -4,8 +4,15 @@ using Il2CppStudio.Core.Decompilation.Transforms;
 namespace Il2CppStudio.Core.Decompilation.Coroutines;
 
 /// <summary>
-/// Inlines single-use temporary locals with side-effect-free initializers across intervening pure declarations
-/// into their sole use site (e.g. <c>Vector3 p = player.position; if (Vector3.Distance(p, …) &lt; 10f)</c>).
+/// Inlines single-use temporary locals into their sole use site. A side-effect-free initializer may move
+/// across intervening pure declarations (e.g. <c>Vector3 p = player.position; if (Vector3.Distance(p, …) &lt; 10f)</c>).
+/// An initializer with effects may move only into the immediately following statement, and only when
+/// everything that statement evaluates before the use is a plain local/parameter/literal read, so the
+/// initializer still runs at the same program point, exactly once, in the same order. The declared type
+/// is preserved with a cast when the declaration is not <c>var</c>, so overload resolution and implicit
+/// conversions at the use site see the same type the local had. Uses under a short-circuit operator,
+/// conditional, lambda, loop, or nested block decline: there the initializer would become conditional,
+/// deferred, or repeated.
 /// </summary>
 public static class TempInliner
 {
@@ -54,7 +61,8 @@ public static class TempInliner
                     && da.Right == use && (da.Left is IdentifierExpression || da.Left is MemberReferenceExpression { Target: ThisReferenceExpression or IdentifierExpression });
                 var directIf = decl.NextSibling is IfElseStatement ifs
                     && (ifs.Condition == use || ifs.Condition is UnaryOperatorExpression { Operator: UnaryOperatorType.Not } u && u.Expression == use);
-                if (!directAssign && !directIf && !IsPure(v.Initializer)) continue;
+                var adjacent = !directAssign && !directIf && IsAdjacentUse(decl, use, v.Initializer);
+                if (!directAssign && !directIf && !adjacent && !IsPure(v.Initializer)) continue;
 
                 var names = Names(v.Initializer);
                 var readsMemory = ReadsNonLocalMemory(v.Initializer, localAndParamNames);
@@ -66,7 +74,14 @@ public static class TempInliner
                 }
                 if (cursor is null || WritesBefore(ScopeOfUse(cursor, use), use, names, readsMemory)) continue;
                 var replacement = v.Initializer.Detach();
-                if (replacement is BinaryOperatorExpression && use.Parent is BinaryOperatorExpression or UnaryOperatorExpression or MemberReferenceExpression)
+                var alreadyTyped = replacement is CastExpression existingCast
+                    && existingCast.Type.ToString() == decl.Type.ToString();
+                if (adjacent && !alreadyTyped && decl.Type is not SimpleType { Identifier: "var" })
+                    replacement = new CastExpression(decl.Type.Clone(), replacement);
+                if (replacement is BinaryOperatorExpression or CastExpression or ConditionalExpression
+                    && (use.Parent is BinaryOperatorExpression or UnaryOperatorExpression or MemberReferenceExpression
+                        or IndexerExpression
+                        || use.Parent is InvocationExpression invocation && invocation.Target == use))
                     replacement = new ParenthesizedExpression(replacement);
                 use.ReplaceWith(replacement);
                 decl.Remove();
@@ -75,6 +90,111 @@ public static class TempInliner
             }
         } while (changed);
         return everChanged;
+    }
+
+    /// <summary>
+    /// Whether the sole use sits in the statement immediately after the declaration, in a position
+    /// evaluated exactly once and unconditionally, with only plain local/parameter/literal reads
+    /// evaluated before it. Then moving even an effectful initializer to the use site preserves
+    /// program order: nothing observable ran between the declaration and the use, and nothing
+    /// observable runs before the use inside its statement either.
+    /// </summary>
+    private static bool IsAdjacentUse(VariableDeclarationStatement decl, IdentifierExpression use, Expression initializer)
+    {
+        if (decl.Type is ComposedType { HasRefSpecifier: true }) return false;
+        if (decl.NextSibling is not Statement next || !IsAncestor(use, next)) return false;
+        // The use must be in the statement's own expression, not a nested statement or branch.
+        var scope = next switch
+        {
+            ExpressionStatement es => (AstNode)es.Expression,
+            ReturnStatement rs => rs.Expression,
+            ThrowStatement ts => ts.Expression,
+            VariableDeclarationStatement { Variables.Count: 1 } vd => vd.Variables.Single().Initializer,
+            IfElseStatement ifs => ifs.Condition,
+            SwitchStatement sw => sw.Expression,
+            _ => null,
+        };
+        if (scope is null || !IsAncestor(use, scope)) return false;
+        if (!InitializerMayMove(initializer)) return false;
+
+        // Ancestors of the use inside the scope must not make evaluation conditional, deferred,
+        // or repeated.
+        for (AstNode? a = use.Parent; a is not null && a != scope.Parent; a = a.Parent)
+        {
+            switch (a)
+            {
+                case ConditionalExpression:
+                case LambdaExpression:
+                case AnonymousMethodExpression:
+                case QueryExpression:
+                // A compound assignment reads its target before the right-hand side, and an
+                // object/collection initializer runs after the constructor: in both, moving
+                // the initializer to the use would cross an observable read or call.
+                case AssignmentExpression { Operator: not AssignmentOperatorType.Assign }:
+                case ArrayInitializerExpression:
+                case BinaryOperatorExpression { Operator: BinaryOperatorType.ConditionalAnd
+                    or BinaryOperatorType.ConditionalOr or BinaryOperatorType.NullCoalescing }:
+                    return false;
+            }
+            if (a == scope) break;
+        }
+
+        // Pre-order walk of the scope up to the use: every node evaluated before the use that is
+        // not an ancestor of it must be a plain read with no observable effect. A member or
+        // indexer read, a call, or an allocation before the use could observe (or be observed
+        // by) the initializer, so those decline.
+        var stack = new Stack<AstNode>(16);
+        stack.Push(scope);
+        while (stack.Count > 0)
+        {
+            var n = stack.Pop();
+            if (n == use) return true;
+            if (!IsAncestor(use, n) && !IsPlainRead(n)) return false;
+            var ch = n.LastChild;
+            while (ch is not null) { stack.Push(ch); ch = ch.PrevSibling; }
+        }
+        return false;
+    }
+
+    private static bool IsPlainRead(AstNode n) => n switch
+    {
+        IdentifierExpression or ThisReferenceExpression or BaseReferenceExpression
+            or PrimitiveExpression or NullReferenceExpression or TypeReferenceExpression
+            or ParenthesizedExpression => true,
+        CastExpression c => IsPlainRead(c.Expression),
+        UnaryOperatorExpression { Operator: UnaryOperatorType.Not or UnaryOperatorType.Minus
+            or UnaryOperatorType.Plus or UnaryOperatorType.BitNot } => true,
+        BinaryOperatorExpression { Operator: not (BinaryOperatorType.ConditionalAnd
+            or BinaryOperatorType.ConditionalOr or BinaryOperatorType.NullCoalescing) } => true,
+        // Type and identifier-token nodes are not evaluated.
+        AstType or Identifier => true,
+        _ => false,
+    };
+
+    /// <summary>Initializers that must stay where they are even for an adjacent use.</summary>
+    private static bool InitializerMayMove(Expression initializer)
+    {
+        var stack = new Stack<AstNode>(16);
+        stack.Push(initializer);
+        while (stack.Count > 0)
+        {
+            var n = stack.Pop();
+            switch (n)
+            {
+                case DirectionExpression:
+                case AssignmentExpression:
+                case LambdaExpression:
+                case AnonymousMethodExpression:
+                case QueryExpression:
+                case UnaryOperatorExpression { Operator: UnaryOperatorType.Increment
+                    or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement
+                    or UnaryOperatorType.PostDecrement or UnaryOperatorType.Await }:
+                    return false;
+            }
+            var ch = n.LastChild;
+            while (ch is not null) { stack.Push(ch); ch = ch.PrevSibling; }
+        }
+        return true;
     }
 
     private static bool IsAncestor(AstNode node, AstNode potentialAncestor)

@@ -150,6 +150,37 @@ public abstract class Expr
     /// <param name="numeric">True only for explicit conversions (cvt*): int?float is then a value conversion, not a bit move.</param>
     public static void EmitAs(EmitContext ctx, Expr e, TypeSignature target, bool numeric = false)
     {
+        // Full-coverage struct chunk: the chunk provably is the whole struct value or
+        // exactly one field, so a consumer asking for that exact type gets the proven
+        // value, not native residue. Any other target type declines to the chunk's
+        // honest native form. Kill-switch ablates the rule for measurement.
+        if (e is StructChunkExpr chunk)
+        {
+            var proven = chunk.ProvenValue;
+            var match = proven?.Type is { } provenType
+                && SignatureComparer.Default.Equals(provenType, target);
+            Diagnostics.ShapeCounters.Hit(
+                $"struct-chunk-emitas:coverage={chunk.Coverage}:target={KindOf(target)}:match={(match ? "yes" : "no")}");
+            if (match && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_STRUCT_FULL_COVERAGE") != "1")
+            {
+                proven!.Emit(ctx);
+                return;
+            }
+            // Field-wise packed bits: a numeric/float consumer asking for the
+            // chunk's register bits gets the exact reconstruction. A typed
+            // struct or reference consumer still declines to native residue.
+            if (!match && chunk.PackedValue is { } packed
+                && KindOf(target) is ValueKind.I4 or ValueKind.I8 or ValueKind.Native
+                    or ValueKind.R4 or ValueKind.R8
+                && target is not ByReferenceTypeSignature
+                && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_STRUCT_PACKED_CHUNK") != "1")
+            {
+                Diagnostics.ShapeCounters.Hit(
+                    $"struct-chunk-packed-emitas:target={KindOf(target)}:coverage={chunk.Coverage}");
+                EmitAs(ctx, packed, target, numeric);
+                return;
+            }
+        }
         var tk = KindOf(target);
         // A ref-like struct flowing into a numeric slot is passed by its native address,
         // never boxed: emit the address of the lvalue instead of the value. This must be

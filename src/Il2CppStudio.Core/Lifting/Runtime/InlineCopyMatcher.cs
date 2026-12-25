@@ -65,6 +65,9 @@ public static class InlineCopyMatcher
             result.AddRange(AdjustorThunkMatcher.Match(sym, disasm, stillUnmatched));
             stillUnmatched = stillUnmatched.Except(result.Select(m => m.Va)).ToList();
             result.AddRange(MatchForwardingWrappers(sym, disasm, stillUnmatched));
+            stillUnmatched = stillUnmatched.Except(result.Select(m => m.Va)).ToList();
+            result.AddRange(GenericSpecCopyMatcher.Match(sym, disasm, map, stillUnmatched,
+                extraCallers: result.Select(m => m.Va).ToList()));
         }
         result.Sort((a, b) => a.Va.CompareTo(b.Va));
         var imageBase = sym.Registration.Reader.ImageBase;

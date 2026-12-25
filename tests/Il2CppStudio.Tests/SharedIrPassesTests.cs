@@ -2259,7 +2259,7 @@ public sealed class SharedIrPassesTests
     [InlineData("sub-negative-ok", true)]
     [InlineData("sub-negative-wrong-store", false)]
     [InlineData("sub-positive", false)]
-    [InlineData("sub-zero", false)]
+    [InlineData("sub-zero", true)] // exact affine form: bit address equals store address
     [InlineData("add-negative", false)]
     [InlineData("sub-negative-mismatch", false)]
     public void BlockGraph_InlineWriteBarrier_SignedAddressAdjustment(string shape, bool elides)

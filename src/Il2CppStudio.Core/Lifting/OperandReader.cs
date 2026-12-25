@@ -114,9 +114,9 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
     public Expr ReadMemory(in Instruction ins)
     {
         var size = Math.Max(1, ins.MemorySize.GetSize());
-        if (ins.IsIPRelativeMemoryOperand) return ReadGlobal(ins.IPRelativeMemoryAddress, ins.MemorySize);
+        if (ins.IsIPRelativeMemoryOperand) return ReadGlobal(ins.IPRelativeMemoryAddress, ins.MemorySize, ins.Mnemonic.ToString());
         if (ins.MemoryBase == Register.None && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 != 0)
-            return ReadGlobal(ArgumentLocations.PointerSize == 4 ? ins.MemoryDisplacement32 : ins.MemoryDisplacement64, ins.MemorySize);
+            return ReadGlobal(ArgumentLocations.PointerSize == 4 ? ins.MemoryDisplacement32 : ins.MemoryDisplacement64, ins.MemorySize, ins.Mnemonic.ToString());
         var disp = unchecked((long)ins.MemoryDisplacement64);
         if (ArgumentLocations.PointerSize == 4 && disp > int.MaxValue) disp = unchecked((int)ins.MemoryDisplacement32);
         ValueKind? floatMemKind = FloatMemoryKind(ins);
@@ -141,8 +141,22 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         var fallbackKind = floatMemKind ?? (size == 4 || ArgumentLocations.PointerSize == 4 && size != 8 ? ValueKind.I4 : ValueKind.I8);
         var loaded = mem.Load(receiver, index, ins.MemoryIndexScale, disp, size, floatMemKind);
         if (loaded is null)
+        {
             ShapeCounters.Hit($"deref-decline:base={baseExpr.GetType().Name}/{baseExpr.Kind}:receiver={receiver.GetType().Name}"
                 + $":disp{(disp == 0 ? "0" : disp == 8 ? "8" : disp == 16 ? "16" : disp < 0 ? "neg" : "other")}:size{size}:idx{(index is null ? "no" : "yes")}");
+            // Ceiling detail: which descriptor/native shape and exact small
+            // displacement declined, so recovery targets a measured form.
+            var baseDetail = baseExpr switch
+            {
+                MarkerExpr marker => $"marker:{marker.Marker}",
+                NativeExpr native => $"native:{NativeClass(native.Describe())}",
+                LocalExpr local => $"local-prov:{regs.GetLocalProvenance(local.Local).Kind}",
+                _ => baseExpr.GetType().Name,
+            };
+            var dispDetail = disp is >= -0x80 and <= 0x400 ? disp.ToString("X") : disp < 0 ? "neg-large" : "large";
+            ShapeCounters.Hit($"deref-decline-detail:{baseDetail}:disp{dispDetail}:size{size}:idx{(index is null ? "no" : "yes")}"
+                + $":mnemonic={ins.Mnemonic}");
+        }
         return loaded
                ?? TryPointerLoad(baseExpr, index, ins.MemoryIndexScale, disp, size, floatMemKind)
                ?? new NativeExpr($"*({baseExpr.Describe()} + 0x{disp:X})", fallbackKind)
@@ -232,7 +246,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             if (mem.TypeDefOf(local.VariableType) is var td and >= 0 && mem.StructField(holder, td, offset, desiredSize: size) is { } field
                 && mem.FitsSingleField(td, offset, size, field))
                 return field;
-            return new StructChunkExpr(holder, (int)offset, size);
+            return mem.MakeChunk(holder, local.VariableType, (int)offset, size);
         }
         if (size == 16 && !scalarFloat && TryReadPackedLanes(key, size) is { } packedLanes)
             return packedLanes;
@@ -265,16 +279,17 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             {
                 var td = mem.TypeDefOf(ch.Source.Type);
                 if (td >= 0 && mem.StructField(ch.Source, td, ch.Offset + d) is { } sf) return sf;
-                return new StructChunkExpr(ch.Source, ch.Offset + d, Math.Min(size, ch.Size - d));
+                return mem.MakeChunk(ch.Source, ch.Source.Type, ch.Offset + d, Math.Min(size, ch.Size - d));
             }
             if (regs.GetSlot(key - d) is { Kind: ValueKind.Struct, Type: not null } sv && d < mem.ValueSize(sv.Type))
             {
                 var td = mem.TypeDefOf(sv.Type);
                 if (td >= 0 && mem.StructField(sv, td, d, desiredSize: size) is { } sf) return sf;
-                return new StructChunkExpr(sv, d, Math.Min(size, mem.ValueSize(sv.Type) - d));
+                return mem.MakeChunk(sv, sv.Type, d, Math.Min(size, mem.ValueSize(sv.Type) - d));
             }
         }
-        ShapeCounters.Hit($"stack-read-decline:size{size}");
+        ShapeCounters.Hit($"stack-read-decline:size{size}:key{(key < 0 ? "neg" : key < 0x20 ? "low" : key < 0x100 ? "frame" : "high")}:rspdelta{(regs.RspDelta < 0 ? "neg" : "zero")}");
+        ShapeCounters.Hit($"stack-read-decline-detail:size{size}:key{(key is >= -0x100 and <= 0x200 ? key.ToString("X") : "far")}");
         return new NativeExpr($"stack[0x{key:X}]", floatFallbackKind ?? (size == 4 ? ValueKind.I4 : ValueKind.I8));
     }
 
@@ -442,8 +457,16 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         return null;
     }
 
+    /// <summary>Shape class of a native base text, without carrying any identifier from it.</summary>
+    internal static string NativeClass(string text) =>
+        text.StartsWith("global_", StringComparison.Ordinal) ? "global"
+        : text.StartsWith("*(", StringComparison.Ordinal) ? "deref"
+        : text.StartsWith("stack[", StringComparison.Ordinal) ? "stack"
+        : text.Length <= 4 ? "register"
+        : "other";
+
     /// <summary>Runtime metadata global (string literal, TypeInfo, MethodInfo…) or a constant from read-only data.</summary>
-    public Expr ReadGlobal(ulong va, MemorySize size)
+    public Expr ReadGlobal(ulong va, MemorySize size, string access = "read")
     {
         var fullPointer = size.GetSize() == ArgumentLocations.PointerSize;
         if (fullPointer && InternalCallCache is { } icallCache && icallCache.TryGetValue(va, out var icallMethod))
@@ -473,7 +496,26 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             // s_Il2CppMethodInitialized-style guard bytes (set to 1 after the metadata-init helper ran): runtime state.
             return new MarkerExpr(MarkerKind.InitFlag, -1, $"init_flag_{va - reader.ImageBase:X}");
         }
-        ShapeCounters.Hit($"global-read-decline:size{size.GetSize()}:writable{(reader.IsWritableData(va) ? "yes" : "no")}");
+        {
+            // Writable but not file-mapped is BSS: zero in the image, runtime
+            // state at run time, never a recoverable constant.
+            var valueClass = reader.IsWritableData(va) ? "bss" : "unmapped";
+            if (reader.IsMapped(va))
+            {
+                var v = size.GetSize() >= 8 ? reader.ReadU64(va) : reader.ReadU32(va);
+                valueClass = v == 0 ? "zero"
+                    : sym.TryGetUsage(v, out _) ? "usage-ptr"
+                    : reader.IsExecutable(v) ? "code-ptr"
+                    : reader.IsWritableData(v) ? "data-ptr"
+                    : reader.IsMapped(v) ? "rodata-ptr"
+                    : v < 0x100000 ? "small" : "other";
+            }
+            ShapeCounters.Hit($"global-read-decline:size{size.GetSize()}:writable{(reader.IsWritableData(va) ? "yes" : "no")}:value={valueClass}");
+            // Ceiling detail: distinct-global identity (RVA only) and access
+            // form distinguish a few hot runtime cells from a broad pool.
+            ShapeCounters.Hit($"global-read-decline-detail:size{size.GetSize()}:value={valueClass}:access={access}"
+                + $":rva{(va >= reader.ImageBase ? (va - reader.ImageBase).ToString("X") : "below-base")}");
+        }
         return new NativeExpr($"global_{va - reader.ImageBase:X}", size.GetSize() == 4 ? ValueKind.I4 : ValueKind.I8);
     }
 
@@ -491,7 +533,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             _slotUsage[slot] = u;
             return slot;
         }
-        var value = ReadGlobal(va, size);
+        var value = ReadGlobal(va, size, "lea");
         if (value is ConstExpr constant && !sym.Registration.Reader.IsExecutable(va))
             constant.DataAddress = va;
         return value;

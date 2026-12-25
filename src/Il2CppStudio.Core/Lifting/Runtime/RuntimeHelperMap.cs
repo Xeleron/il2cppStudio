@@ -22,6 +22,7 @@ public sealed class RuntimeHelperMap
     private readonly Dictionary<ulong, RuntimeHelperInfo> _byVa = [];
     private readonly Dictionary<ulong, int> _interfaceTailArities = [];
     private readonly Dictionary<ulong, int> _fixedVirtSlots = [];
+    private readonly HashSet<ulong> _classInitReturnsKlass = [];
     private readonly HashSet<ulong> _interfaceInvokeDataLookups = [];
     private readonly HashSet<ulong> _provenObjectAllocators = [];
     private readonly Dictionary<ulong, Register[]?> _provenIncomingArgs = [];
@@ -62,6 +63,9 @@ public sealed class RuntimeHelperMap
 
     /// <summary>Baked-in vtable slot for a fixed-slot <see cref="RuntimeHelperKind.VirtSlotTailCall"/>, or -1.</summary>
     internal int FixedVirtSlot(ulong va) => _fixedVirtSlots.GetValueOrDefault(va, -1);
+
+    /// <summary>Whether this ClassInit helper provably returns its klass argument in RAX.</summary>
+    internal bool ClassInitReturnsKlass(ulong va) => _classInitReturnsKlass.Contains(va);
 
     internal bool IsInterfaceInvokeDataLookup(ulong va) => _interfaceInvokeDataLookups.Contains(va);
 
@@ -339,6 +343,24 @@ public sealed class RuntimeHelperMap
             else if (abi == NativeAbi.SysV && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsSysVClassInit(disasm, va, initExcOff))
                 map.Add(va, RuntimeHelperKind.ClassInit,
                     $"SysV ClassInit helper (checks [klass+0x{initExcOff:X}] initializationExceptionGCHandle and returns klass)", s.Sites);
+            else if (abi == Lifting.NativeAbi.Win64 && s.Sites >= 2
+                     && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CAST_DEPTH") != "1"
+                     && IsCastClassWithDepthInstructions(disasm.Disassemble(va, 0x200).Instructions))
+                map.Add(va, RuntimeHelperKind.Cast,
+                    "castclass(obj, klass, depth) body: reads [obj] klass, zero-extends r8w depth, assignability call, slow-path flag/cached-pointer gate, throw tail, no null return, no non-frame stores", s.Sites);
+            else if (abi == Lifting.NativeAbi.Win64 && s.Sites >= 2
+                     && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CLASSINIT_RETURNS") != "1"
+                     && IsClassInitReturnsKlassInstructions(disasm.Disassemble(va, 0x100).Instructions))
+            {
+                map.Add(va, RuntimeHelperKind.ClassInit,
+                    "class-init body returns the saved klass after the initialiser call, throwing only when the cctor-exception slot is set; no non-frame stores", s.Sites);
+                map._classInitReturnsKlass.Add(va);
+            }
+            else if (abi == Lifting.NativeAbi.Win64 && s.Sites >= 2
+                     && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_STRUCT_COPY") != "1"
+                     && IsStructCopyBySizeInstructions(disasm.Disassemble(va, 0xA00).Instructions))
+                map.Add(va, RuntimeHelperKind.StructCopy,
+                    "bounded struct copy by size (memcpy shape): dst returned in rax, size dispatched at 15 through a jump table, scalar accesses in [src/dst+0..15], large-size path only through vector registers on dst/src cursors, no calls", s.Sites);
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && IsWin32CastClass(disasm, va))
                 map.Add(va, RuntimeHelperKind.Cast,
                     $"Win32 castclass helper (null-checked typeHierarchyDepth/typeHierarchy walk; {s.RdxFromTypeInfo}/{s.Sites} TypeInfo)", s.Sites);
@@ -990,6 +1012,187 @@ public sealed class RuntimeHelperMap
             if (ins.Mnemonic is Mnemonic.Call or Mnemonic.Int3) callsOrTraps = true;
         }
         return readsArg0 && readsArg1 && testsArg0 && readsDepth && checksHierarchy && returns && callsOrTraps;
+    }
+
+/// <summary>Whether every memory store in the body targets the frame (stack slots), so the
+    /// helper cannot mutate managed state. Pushes are frame stores by construction.</summary>
+    private static bool StoresOnlyToFrame(IReadOnlyList<Instruction> fn)
+    {
+        foreach (var ins in fn)
+        {
+            // Only actual stores count: cmp/test read their memory operand.
+            if (ins.Op0Kind != OpKind.Memory) continue;
+            if (ins.Mnemonic is not (Mnemonic.Mov or Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movsd
+                    or Mnemonic.Movss or Mnemonic.Movdqa or Mnemonic.Movdqu or Mnemonic.Inc or Mnemonic.Dec
+                    or Mnemonic.Add or Mnemonic.Sub or Mnemonic.And or Mnemonic.Or or Mnemonic.Xor
+                    or Mnemonic.Xchg or Mnemonic.Cmpxchg or Mnemonic.Xadd))
+                continue;
+            if (ins.MemoryIndex != Register.None) return false;
+            if (BlockGraph.Normalize(ins.MemoryBase) is not (Register.RSP or Register.RBP)) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Win64 castclass with hierarchy depth: <c>castclass(obj, klass, depth)</c>. The body reads
+    /// <c>[obj]</c> for the object's klass, zero-extends the depth argument in <c>r8w</c>, calls the
+    /// assignability routine, and on failure either takes a slow path or reaches a call+int3 throw
+    /// tail; it never returns null for a failed cast (that is the IsInst shape) and writes nothing
+    /// outside the frame. The byte test at a klass flag offset and the cached-pointer comparison at
+    /// <c>[obj+0x10]</c> are the slow-path gate. Argument shape alone (a TypeInfo in rdx) is not
+    /// treated as proof; this body shape is.
+    /// </summary>
+    internal static bool IsCastClassWithDepthInstructions(IReadOnlyList<Instruction> fn)
+    {
+        if (fn.Count is < 20 or > 90) return false;
+        var readsObjectClass = false;
+        var readsDepth = false;
+        var calls = 0;
+        var testsResult = false;
+        var flagGate = false;
+        var cachedPtrCompare = false;
+        var throwTail = false;
+        var returns = false;
+        var returnsNull = false;
+        for (var i = 0; i < fn.Count; i++)
+        {
+            var ins = fn[i];
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory
+                && ins.MemoryBase == Register.RCX && ins.MemoryIndex == Register.None
+                && ins.MemoryDisplacement64 == 0)
+                readsObjectClass = true;
+            if (ins.Mnemonic == Mnemonic.Movzx && ins.Op1Kind == OpKind.Register
+                && ins.Op1Register == Register.R8W)
+                readsDepth = true;
+            if (ins.Mnemonic == Mnemonic.Call) calls++;
+            if (ins.Mnemonic == Mnemonic.Test && ins.Op0Register == Register.RAX
+                && ins.Op1Register == Register.RAX)
+                testsResult = true;
+            if (ins.Mnemonic == Mnemonic.Test && ins.Op0Kind == OpKind.Memory
+                && ins.MemorySize == MemorySize.UInt8 && ins.MemoryIndex == Register.None
+                && (long)ins.MemoryDisplacement64 is >= 0x120 and <= 0x150
+                && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32
+                && ins.GetImmediate(1) == 0x10)
+                flagGate = true;
+            if (ins.Mnemonic == Mnemonic.Cmp && ins.Op0Kind == OpKind.Memory
+                && ins.MemoryIndex == Register.None && (long)ins.MemoryDisplacement64 == 0x10)
+                cachedPtrCompare = true;
+            if (ins.Mnemonic == Mnemonic.Int3 && i > 0 && fn[i - 1].Mnemonic == Mnemonic.Call)
+                throwTail = true;
+            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Retf) returns = true;
+            if (ins.Mnemonic == Mnemonic.Xor && ins.Op0Register == Register.EAX
+                && ins.Op1Register == Register.EAX)
+                returnsNull = true;
+        }
+        return readsObjectClass && readsDepth && calls >= 3 && testsResult && flagGate
+            && cachedPtrCompare && throwTail && returns && !returnsNull && StoresOnlyToFrame(fn);
+    }
+
+    /// <summary>
+    /// Class-initialisation helper that returns the klass: saves <c>rcx</c>, calls the runtime
+    /// initialiser, throws through a call+int3 tail when the stored cctor-exception slot at
+    /// <c>[klass+0xD8]</c> is set, otherwise returns the saved klass unchanged and writes nothing
+    /// outside the frame. Eliding it is the ClassInit contract; the result is the argument.
+    /// </summary>
+    internal static bool IsClassInitReturnsKlassInstructions(IReadOnlyList<Instruction> fn)
+    {
+        if (fn.Count is < 10 or > 45) return false;
+        Register saved = Register.None;
+        var calls = 0;
+        var exceptionSlotCheck = false;
+        var returnsSaved = false;
+        var throwTail = false;
+        var returns = false;
+        for (var i = 0; i < fn.Count; i++)
+        {
+            var ins = fn[i];
+            if (saved == Register.None && ins.Mnemonic == Mnemonic.Mov
+                && ins.Op0Kind == OpKind.Register && ins.Op1Register == Register.RCX
+                && BlockGraph.Normalize(ins.Op0Register) is Register.RBX or Register.RBP
+                    or Register.RSI or Register.RDI or >= Register.R12 and <= Register.R15)
+                saved = BlockGraph.Normalize(ins.Op0Register);
+            if (ins.Mnemonic == Mnemonic.Call) calls++;
+            if (saved != Register.None && ins.Mnemonic == Mnemonic.Cmp
+                && ins.Op0Kind == OpKind.Memory && BlockGraph.Normalize(ins.MemoryBase) == saved
+                && ins.MemoryIndex == Register.None && (long)ins.MemoryDisplacement64 == 0xD8
+                && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate8to64
+                && ins.GetImmediate(1) == 0)
+                exceptionSlotCheck = true;
+            if (saved != Register.None && ins.Mnemonic == Mnemonic.Mov
+                && ins.Op0Register == Register.RAX && ins.Op1Kind == OpKind.Register
+                && BlockGraph.Normalize(ins.Op1Register) == saved)
+                returnsSaved = true;
+            if (ins.Mnemonic == Mnemonic.Int3 && i > 0 && fn[i - 1].Mnemonic == Mnemonic.Call)
+                throwTail = true;
+            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Retf) returns = true;
+        }
+        return saved != Register.None && calls >= 2 && exceptionSlotCheck && returnsSaved
+            && throwTail && returns && StoresOnlyToFrame(fn);
+    }
+
+    /// <summary>
+    /// Bounded struct copy by size (the CRT memcpy shape): <c>dst</c> in rcx (also returned in
+    /// rax), <c>src</c> in rdx, byte size in r8 dispatched at 15 through a jump table for the
+    /// small cases. Scalar loads/stores stay in the <c>[src/dst+0..15]</c> window, the large-size
+    /// path copies only through vector registers on dst/src-derived cursors, and there are no
+    /// calls. The emitter still only reconstructs a copy whose constant size and exact struct
+    /// type are proven on both sides; anything else declines to named residue.
+    /// </summary>
+    internal static bool IsStructCopyBySizeInstructions(IReadOnlyList<Instruction> fn)
+    {
+        if (fn.Count is < 15 or > 560) return false;
+        var returnsDst = false;
+        var boundsSize = false;
+        var tableJump = false;
+        var copies = 0;
+        var rets = 0;
+        foreach (var ins in fn)
+        {
+            if (ins.Mnemonic == Mnemonic.Call) return false;
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Register == Register.RAX
+                && ins.Op1Register == Register.RCX)
+                returnsDst = true;
+            if (ins.Mnemonic == Mnemonic.Cmp && ins.Op0Register == Register.R8
+                && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate8to64
+                && ins.GetImmediate(1) == 0xF)
+                boundsSize = true;
+            if (ins.Mnemonic == Mnemonic.Jmp && ins.Op0Kind == OpKind.Register)
+                tableJump = true;
+            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Retf) rets++;
+            if (ins.Mnemonic == Mnemonic.Nop) continue; // multi-byte nop carries a dummy memory operand
+            for (var op = 0; op < ins.OpCount; op++)
+            {
+                if (ins.GetOpKind(op) != OpKind.Memory || ins.IsIPRelativeMemoryOperand) continue;
+                // Every access is through a dst/src/size-derived register: rcx/rax (dst),
+                // rdx (src), r8 (size), r9-r11 (cursors and jump-table bases). A global or
+                // frame access other than the frame itself declines.
+                var baseReg = BlockGraph.Normalize(ins.MemoryBase);
+                var index = BlockGraph.Normalize(ins.MemoryIndex);
+                if (baseReg is Register.RSP or Register.RBP) continue;
+                if (baseReg is not (Register.RCX or Register.RDX or Register.RAX
+                        or Register.R8 or Register.R9 or Register.R10 or Register.R11))
+                    return false;
+                if (index is not (Register.None or Register.RCX or Register.RDX
+                        or Register.R8 or Register.R9 or Register.R11))
+                    return false;
+                var disp = (long)ins.MemoryDisplacement64;
+                var vector = ins.Mnemonic is Mnemonic.Movups or Mnemonic.Movaps
+                    or Mnemonic.Movdqu or Mnemonic.Movdqa or Mnemonic.Vmovdqu or Mnemonic.Vmovdqa
+                    or Mnemonic.Vmovups or Mnemonic.Vmovaps or Mnemonic.Vmovntdq or Mnemonic.Movntdq;
+                if (ins.Mnemonic == Mnemonic.Lea) continue;
+                if (index != Register.None)
+                {
+                    // Jump-table loads and cursor+size tail copies.
+                    if ((disp is < -0x100 or > 0x70) && ins.MemoryIndexScale != 4) return false;
+                    continue;
+                }
+                // Scalar accesses are the bounded small-size cases (window 0..15); the
+                // large-size path copies through vector registers at wider displacements.
+                if (vector ? disp is < -0x20 or > 0xE0 : disp is < 0 or > 15) return false;
+                if (op == 0) copies++;
+            }
+        }
+        return returnsDst && boundsSize && tableJump && copies >= 2 && rets >= 3;
     }
 
     internal static bool IsWin32CompareExchange(X64Disassembler disasm, ulong va)

@@ -91,6 +91,35 @@ public sealed class CensusTests
     }
 
     [Fact]
+    public void LegitEmptyWhenTrivialBodyFullyAccountedByElidedBoilerplate()
+    {
+        // Empty/default-returning body whose native form is metadata/class-init
+        // plumbing: 38 of 40 native instructions proven boilerplate, the rest
+        // reconstructed into the trivial body. Not silent loss.
+        var accounted = CensusClassifier.Classify(Input(native: 40, elided: 38,
+            trivial: true, cil: 2, nonMarker: 0));
+        Assert.Equal(CensusCategory.LegitEmpty, accounted.Category);
+        Assert.Contains(CensusReasonCodes.TrivialNativeBody, accounted.ReasonCodes);
+
+        // Bare return: 9 elided plumbing + 3 reconstructed (prologue/epilogue/
+        // return) behind one CIL instruction is accounted, not silent.
+        var bareReturn = CensusClassifier.Classify(Input(native: 12, elided: 9,
+            trivial: true, cil: 1, nonMarker: 0));
+        Assert.Equal(CensusCategory.LegitEmpty, bareReturn.Category);
+
+        // Same trivial body but the ledger claims 40 reconstructed behind a
+        // bare return: contradictory, stays empty-silent.
+        var silent = CensusClassifier.Classify(Input(native: 40, elided: 0,
+            trivial: true, cil: 1, nonMarker: 0));
+        Assert.Equal(CensusCategory.EmptySilent, silent.Category);
+
+        // Unresolved residue behind a trivial body stays empty-silent.
+        var unresolved = CensusClassifier.Classify(Input(native: 40, elided: 37,
+            unresolved: 1, trivial: true, cil: 2, nonMarker: 0));
+        Assert.Equal(CensusCategory.EmptySilent, unresolved.Category);
+    }
+
+    [Fact]
     public void LegitEmptyForDeclarationsSubstitutedAndTrivialNative()
     {
         var declaration = CensusClassifier.Classify(Input(declarationOnly: true, hasBody: false,

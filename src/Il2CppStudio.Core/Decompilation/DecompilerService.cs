@@ -257,11 +257,7 @@ public sealed class DecompilerService : IDisposable
                 if (Transforms.PassSwitch.IsEnabled("LocalDeclarationCleaner.PruneUnreachable")) Transforms.LocalDeclarationCleaner.PruneUnreachable(tree);
                 if (Transforms.InlinedCallReconstructor.Apply(tree, templateProvider, declaringTypeFullName))
                 {
-                    Transforms.AstWalk.Visit<ICSharpCode.Decompiler.CSharp.Syntax.MethodDeclaration>(tree, static m =>
-                    {
-                        if (m.Body is not null)
-                            Coroutines.TempInliner.Run(m.Body);
-                    });
+                    InlineSingleUseTemps(tree);
                     if (Transforms.PassSwitch.IsEnabled("LocalDeclarationCleaner.PruneDeadWriteOnlyLocals")) Transforms.LocalDeclarationCleaner.PruneDeadWriteOnlyLocals(tree);
                     flags = Transforms.AstWalk.ScanFlags(tree);
                 }
@@ -406,6 +402,24 @@ public sealed class DecompilerService : IDisposable
     }
 
 
+    /// <summary>Single-use temp inlining over every body kind, not only methods: constructors,
+    /// accessors, operators, destructors and local functions carry the same lifted temps.</summary>
+    private static bool InlineSingleUseTemps(ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree tree)
+    {
+        var changed = false;
+        Transforms.AstWalk.Visit<ICSharpCode.Decompiler.CSharp.Syntax.BlockStatement>(tree, body =>
+        {
+            if (body.Parent is ICSharpCode.Decompiler.CSharp.Syntax.MethodDeclaration
+                or ICSharpCode.Decompiler.CSharp.Syntax.ConstructorDeclaration
+                or ICSharpCode.Decompiler.CSharp.Syntax.Accessor
+                or ICSharpCode.Decompiler.CSharp.Syntax.OperatorDeclaration
+                or ICSharpCode.Decompiler.CSharp.Syntax.DestructorDeclaration
+                or ICSharpCode.Decompiler.CSharp.Syntax.LocalFunctionDeclarationStatement)
+                changed |= Coroutines.TempInliner.Run(body);
+        });
+        return changed;
+    }
+
     private void ApplyCoreAndLoopTransforms(
         ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree tree,
         int image,
@@ -449,11 +463,7 @@ public sealed class DecompilerService : IDisposable
 
         var tLoop = ExportProfiler.Start();
         var changedAfterInline = false;
-        Transforms.AstWalk.Visit<ICSharpCode.Decompiler.CSharp.Syntax.MethodDeclaration>(tree, m =>
-        {
-            if (m.Body is not null)
-                changedAfterInline |= Coroutines.TempInliner.Run(m.Body);
-        });
+        changedAfterInline |= InlineSingleUseTemps(tree);
         changedAfterInline |= Transforms.WhileConditionRestorer.Apply(tree);
         if (changedAfterInline)
         {

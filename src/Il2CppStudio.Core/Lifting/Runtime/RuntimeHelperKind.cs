@@ -108,6 +108,10 @@ public enum RuntimeHelperKind
     MonitorEnter,
     /// <summary>Releases a monitor on a managed object (<c>Monitor.Exit</c>).</summary>
     MonitorExit,
+    /// <summary>Bounded struct copy by byte size: <c>memcpy(dst, src, size)</c> for size at most 15,
+    /// dispatched through a size jump table; returns <c>dst</c>. Emitted as a struct assignment only
+    /// when both sides prove the same struct type of exactly that size.</summary>
+    StructCopy,
 }
 
 /// <summary>Classification of one helper address with the evidence used (logged for verification).</summary>

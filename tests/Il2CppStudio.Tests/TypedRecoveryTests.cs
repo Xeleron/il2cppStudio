@@ -211,7 +211,7 @@ public sealed class TypedRecoveryTests
 
     [Theory]
     [InlineData(true, true, true)]    // proven stelem over a reference array: elides
-    [InlineData(false, true, false)]  // no stelem proof: element type unknown, declines
+    [InlineData(false, true, true)]   // no stelem proof but proven array type: emits isinst of the element type
     [InlineData(true, false, false)]  // base is not an array: declines even when claimed proven
     public void IsInstElementClass_OnlyElidesWithStelemProof(bool stelemProven, bool arrayBase, bool handled)
     {
@@ -236,10 +236,15 @@ public sealed class TypedRecoveryTests
             var ctx = new EmitContext(body.Instructions, module, StubAssemblyBuilder.CreateIntrinsics(module));
             var outcome = emitter.Emit(ctx, helper, resultNullTested: true, stelemProven: stelemProven);
             Assert.Equal(handled ? HelperOutcome.Handled : HelperOutcome.NotHandled, outcome);
-            if (handled)
+            if (handled && stelemProven)
             {
                 Assert.Same(value, regs.Get(Register.RAX));
                 Assert.Empty(body.Instructions);
+            }
+            if (handled && !stelemProven)
+            {
+                // Not elided: a real isinst of the proven element type is emitted.
+                Assert.Contains(body.Instructions, i => i.OpCode.Code == CilCode.Isinst);
             }
         }
         finally

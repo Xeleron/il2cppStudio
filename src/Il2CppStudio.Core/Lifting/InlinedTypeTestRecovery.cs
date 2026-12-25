@@ -1,4 +1,5 @@
 using Iced.Intel;
+using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Core.Lifting;
@@ -42,20 +43,38 @@ internal static class InlinedTypeTestRecovery
             if (!TryMatchCore(instructions, graph.Elided, incomingBranches, i0,
                     typeHierarchyOffset, typeHierarchyDepthOffset,
                     out var targetReg, out var klassReg, out var depthReg, out var idxReg, out var hierReg, out var failTarget))
+            {
+                // Ceiling detail: a depth-byte compare is a type-test candidate
+                // even when the surrounding core shape differs.
+                if (instructions[i0] is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, MemorySize: MemorySize.UInt8,
+                        MemoryDisplacement64: TypeHierarchyDepthOffset })
+                    ShapeCounters.Hit("type-test-decline:core-shape");
                 continue;
+            }
+            ShapeCounters.Hit("type-test-core-matched");
 
             var i2 = i0 + 2;
             var i5 = i0 + 5;
             if (!TryResolveSources(instructions, graph.Elided, incomingBranches, factory, tryGetUsage, i0,
                     targetReg, klassReg, out var klassLoadIdx, out var objReg, out var usage))
+            {
+                ShapeCounters.Hit("type-test-decline:sources");
                 continue;
+            }
 
             // Reject if objReg is overwritten between klass load and the hierarchy core.
             if (WritesBetween(instructions, graph.Elided, factory, klassLoadIdx + 1, i0, objReg))
+            {
+                ShapeCounters.Hit("type-test-decline:obj-overwritten");
                 continue;
+            }
 
             var i6 = i0 + 6;
-            if (graph.Elided.Contains(i6) || HasIncomingBranch(incomingBranches, i6)) continue;
+            if (graph.Elided.Contains(i6) || HasIncomingBranch(incomingBranches, i6))
+            {
+                ShapeCounters.Hit("type-test-decline:next-elided-or-target");
+                continue;
+            }
             var next6 = instructions[i6];
 
             // Shape A: direct-fail `jne failTarget` matching `jb failTarget`.
@@ -66,6 +85,8 @@ internal static class InlinedTypeTestRecovery
                 var captureIdx = WritesBetween(instructions, graph.Elided, factory, i0, i6, objReg) ? klassLoadIdx : -1;
                 if (captureIdx >= 0) graph.TypeTestCaptures[captureIdx] = objReg;
                 graph.Elided.Add(i2);
+                ElideCoreIfScratchDead(graph, instructions, indexOfVa, factory, i0,
+                    [depthReg, idxReg, hierReg], [i6 + 1, indexOfVa[failTarget]]);
                 graph.TypeTestBranches[i6] = new TypeTestBranch(objReg, captureIdx, usage, BranchOnSuccess: false);
                 recovered++;
                 i0 = i6;
@@ -90,9 +111,17 @@ internal static class InlinedTypeTestRecovery
             }
 
             var jeIns = instructions[jeIdx];
-            if (jeIns.Mnemonic != Mnemonic.Je) continue;
+            if (jeIns.Mnemonic != Mnemonic.Je)
+            {
+                ShapeCounters.Hit($"type-test-decline:next-shape:{jeIns.Mnemonic}:flag{(hasFlagSet ? "yes" : "no")}");
+                continue;
+            }
             var failIdx = jeIdx + 1;
-            if (failIdx >= instructions.Count || instructions[failIdx].IP != failTarget) continue;
+            if (failIdx >= instructions.Count || instructions[failIdx].IP != failTarget)
+            {
+                ShapeCounters.Hit("type-test-decline:fail-not-fallthrough");
+                continue;
+            }
             var successTarget = jeIns.NearBranchTarget;
 
             // Try Shape B2: cmov diamond fold when explicit `mov flag, 1` is present.
@@ -117,6 +146,10 @@ internal static class InlinedTypeTestRecovery
             var branchCaptureIdx = WritesBetween(instructions, graph.Elided, factory, i0, jeIdx, objReg) ? klassLoadIdx : -1;
             if (branchCaptureIdx >= 0) graph.TypeTestCaptures[branchCaptureIdx] = objReg;
             graph.Elided.Add(i2);
+            if (indexOfVa.TryGetValue(successTarget, out var successIdx))
+                ElideCoreIfScratchDead(graph, instructions, indexOfVa, factory, i0,
+                    [depthReg, idxReg, hierReg], [failIdx, successIdx],
+                    overwrittenAfterCore: hasFlagSet ? flagReg : Register.None);
             graph.TypeTestBranches[jeIdx] = new TypeTestBranch(objReg, branchCaptureIdx, usage, BranchOnSuccess: true);
             recovered++;
             i0 = jeIdx;
@@ -355,9 +388,40 @@ internal static class InlinedTypeTestRecovery
         return true;
     }
 
+    /// <summary>
+    /// Elides the whole hierarchy core (depth load/compare, index widening,
+    /// hierarchy load/compare) when every register it writes is dead at both
+    /// branch successors. Without this the recovered branch still spills the
+    /// depth/hierarchy scratch values as native residue at the block exit.
+    /// A scratch register read, conditionally written, or returned on any
+    /// successor path keeps the core visible. Kill-switch
+    /// <c>IL2CPPSTUDIO_NO_TYPETEST_CORE_ELIDE=1</c> ablates the elision.
+    /// </summary>
+    private static void ElideCoreIfScratchDead(
+        BlockGraph graph, IReadOnlyList<Instruction> instructions, Dictionary<ulong, int> indexOfVa,
+        InstructionInfoFactory factory, int i0, Register[] scratch, int[] successorStarts,
+        Register overwrittenAfterCore = Register.None)
+    {
+        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_TYPETEST_CORE_ELIDE") == "1") return;
+        foreach (var reg in scratch.Distinct())
+        {
+            if (reg == overwrittenAfterCore) continue;
+            foreach (var start in successorStarts)
+                if (!IsDeadAfter(instructions, graph.Elided, indexOfVa, factory, start, reg,
+                        callKillsVolatile: true, maxSteps: 256))
+                {
+                    ShapeCounters.Hit("type-test-core-elide-decline:scratch-live");
+                    return;
+                }
+        }
+        for (var k = i0; k <= i0 + 5; k++) graph.Elided.Add(k);
+        ShapeCounters.Hit("type-test-core-elided");
+    }
+
     private static bool IsDeadAfter(
         IReadOnlyList<Instruction> instructions, HashSet<int> elided, Dictionary<ulong, int> indexOfVa,
-        InstructionInfoFactory factory, int startIdx, Register reg)
+        InstructionInfoFactory factory, int startIdx, Register reg,
+        bool callKillsVolatile = false, int maxSteps = 64)
     {
         var visited = new HashSet<int>();
         var work = new Stack<int>();
@@ -366,7 +430,7 @@ internal static class InlinedTypeTestRecovery
         while (work.TryPop(out var idx))
         {
             if (idx < 0 || idx >= instructions.Count || !visited.Add(idx)) continue;
-            if (++steps > 64) return false;
+            if (++steps > maxSteps) return false;
             if (elided.Contains(idx))
             {
                 work.Push(idx + 1);
@@ -375,12 +439,28 @@ internal static class InlinedTypeTestRecovery
             var ins = instructions[idx];
             var info = factory.GetInfo(ins);
             if (ReadsRegister(info, reg)) return false;
+            // A conditional write may leave the scratch value in place, so a
+            // later read could still observe it: decline rather than guess.
+            if (info.GetUsedRegisters().Any(u => u.Register.GetFullRegister() == reg
+                    && u.Access is OpAccess.CondWrite or OpAccess.ReadCondWrite))
+                return false;
             if (WritesRegister(info, reg)) continue;
             if (ins.FlowControl == FlowControl.Return)
                 return reg != Register.RAX;
             if (ins.FlowControl == FlowControl.Interrupt) continue;
             if (ins.FlowControl == FlowControl.Call || ins.FlowControl == FlowControl.IndirectCall)
+            {
+                // A volatile scratch register is clobbered by the call, so no
+                // later read can observe the core's value on this path. A
+                // nonvolatile register survives and must be scanned past.
+                if (callKillsVolatile && IsVolatileScratch(reg)) continue;
+                if (callKillsVolatile)
+                {
+                    work.Push(idx + 1);
+                    continue;
+                }
                 return false;
+            }
             if (ins.FlowControl == FlowControl.UnconditionalBranch)
             {
                 if (indexOfVa.TryGetValue(ins.NearBranchTarget, out var t)) work.Push(t);
@@ -399,6 +479,10 @@ internal static class InlinedTypeTestRecovery
         }
         return true;
     }
+
+    private static bool IsVolatileScratch(Register reg) =>
+        reg is Register.RAX or Register.RCX or Register.RDX
+            or >= Register.R8 and <= Register.R11;
 
     private static bool IsXorSelf(Instruction ins, Register fullReg) =>
         ins is { Mnemonic: Mnemonic.Xor, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }

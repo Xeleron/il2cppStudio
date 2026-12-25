@@ -2,6 +2,7 @@ using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
+using Il2CppStudio.Core.Diagnostics;
 using ElementType = AsmResolver.PE.DotNet.Metadata.Tables.ElementType;
 
 namespace Il2CppStudio.Core.Lifting;
@@ -288,7 +289,19 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     public void ClobberVolatiles(IEnumerable<Register> regs)
     {
         foreach (var r in regs) _regs.Remove(r);
+        // A call boundary: stack slots written before it may hold a previous
+        // call's outgoing arguments, so freshness proofs must not cross it.
+        _callEpoch++;
     }
+
+    private int _callEpoch;
+    private readonly Dictionary<long, int> _slotWriteEpoch = [];
+
+    /// <summary>True when the slot's tracked value was written after the most recent call boundary
+    /// in this block's linear lift. Slots restored/merged across block boundaries have no recorded
+    /// write epoch and are never fresh: their write may predate an intervening call.</summary>
+    internal bool IsSlotFresh(long key) =>
+        _slotWriteEpoch.TryGetValue(key, out var epoch) && epoch == _callEpoch;
 
     /// <summary>Applies sub-register semantics: reading a 32-bit register of a 64-bit integer yields an int32 view.</summary>
     private Expr Narrow(Register r, Expr e)
@@ -335,7 +348,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     }
 
     /// <summary>Forgets the value tracked at a stack slot (it was overwritten by a wider store).</summary>
-    public void ClearSlot(long key) { _slots.Remove(key); _slotWidths.Remove(key); _slotLocals.Remove(key); _slotArgs.Remove(key); _slotProvenance.Remove(key); }
+    public void ClearSlot(long key) { _slots.Remove(key); _slotWidths.Remove(key); _slotLocals.Remove(key); _slotArgs.Remove(key); _slotProvenance.Remove(key); _slotWriteEpoch.Remove(key); }
 
     /// <summary>Remembers a prologue `mov [frame+disp], reg` that only saves a callee-saved register.</summary>
     internal void NoteCalleeSave(long key, Register reg) => _calleeSaves.Add((key, reg.GetFullRegister()));
@@ -347,6 +360,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     {
         GuardExprSize(value);
         _slots[key] = value;
+        _slotWriteEpoch[key] = _callEpoch;
         _slotProvenance[key] = ValueProvenance.Of(value, this);
         // Home-slot provenance is only established by an entry-block (prologue)
         // write, which every path executes; later writes can only poison it.
@@ -376,6 +390,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         _currentEntryReachable = isEntry || block.IsEntryReachable;
         _inEntryBlock = isEntry;
         _provenBoxTypes.Clear();
+        // Slot write epochs are linear-lift facts; they do not merge across blocks.
+        _slotWriteEpoch.Clear();
         if (!isEntry)
         {
             _regs.Clear();
@@ -997,6 +1013,16 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
 
         KeepHomeSlots();
         var minKey = -RspDelta;
+        // Ceiling detail: frame slots present on some predecessors only cannot
+        // join; count them by presence fraction and value kind.
+        if (ShapeCounters.Enabled)
+            foreach (var k in records.SelectMany(r => r.Slots.Keys).Distinct().Where(k => k >= minKey))
+            {
+                var present = records.Count(r => r.Slots.ContainsKey(k));
+                if (present < records.Count)
+                    ShapeCounters.Hit(
+                        $"slot-phi-missing:present{present}of{records.Count}:kind{records.First(r => r.Slots.ContainsKey(k)).Slots[k].Kind}");
+            }
         var commonKeys = records[0].Slots.Keys
             .Where(k => k >= minKey && records.All(r => r.Slots.ContainsKey(k)))
             .ToList();
@@ -1054,8 +1080,24 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 && vals.Any(v => v.Kind == ValueKind.Ref)
                 && vals.All(v => v.Kind == ValueKind.Ref || v is ConstExpr { Value: 0 })
                 && refNonNull + (hasNullRefType ? 1 : 0) <= 1;
-            if (ArgumentLocations.Abi != NativeAbi.Win32 && (!allDone || !(scalarUniform || refUniform)))
+            // Differing scalar kinds in one slot (int bits on one arm, double
+            // bits on another) join as an integer bits local of the slot
+            // width: every arm's bits are exact, and a later typed read
+            // reinterprets the same bits. Reference arms never join this way.
+            var scalarBitsWidth = records.All(r => r.SlotWidths.TryGetValue(k, out var w) && w > 0)
+                && records.Select(r => r.SlotWidths[k]).Distinct().ToList() is [var bitsWidth]
+                && vals.All(v => v.Kind is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8)
+                && (bitsWidth == 8 || bitsWidth == 4 && vals.All(v => v.Kind is ValueKind.I4 or ValueKind.R4))
+                ? bitsWidth : 0;
+            if (ArgumentLocations.Abi != NativeAbi.Win32
+                && (!allDone || !(scalarUniform || refUniform || scalarBitsWidth > 0)))
+            {
+                ShapeCounters.Hit(
+                    $"slot-phi-decline:{(!allDone ? "not-all-done" : "kind-mix")}"
+                    + $":kinds{string.Join("+", vals.Select(v => v.Kind.ToString()).Distinct().Order())}"
+                    + $":types{vals.Select(v => v.Type?.FullName).Where(t => t is not null).Distinct().Count()}");
                 continue;
+            }
 
             if (vals.All(v => v is PackedFloatsExpr))
             {
@@ -1108,10 +1150,23 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 continue;
             }
 
+            if (!vals.All(v => IsStorable(v) && v is not NativeExpr))
+                ShapeCounters.Hit(
+                    $"slot-phi-decline:not-storable:kinds{string.Join("+", vals.Select(v => v.Kind.ToString()).Distinct().Order())}"
+                    + $":native{(vals.Any(v => v is NativeExpr) ? "yes" : "no")}");
             if (vals.All(v => IsStorable(v) && v is not NativeExpr))
             {
-                var phiType = ChooseSlotPhiType(vals);
-                if (phiType is null) continue;
+                var phiType = scalarBitsWidth > 0 && !scalarUniform
+                    ? scalarBitsWidth == 8 ? corlib.Int64 : corlib.Int32
+                    : ChooseSlotPhiType(vals);
+                if (scalarBitsWidth > 0 && !scalarUniform && phiType is not null)
+                    ShapeCounters.Hit($"slot-phi-scalar-bits:width{scalarBitsWidth}:kinds{string.Join("+", vals.Select(v => v.Kind.ToString()).Distinct().Order())}");
+                if (phiType is null)
+                {
+                    ShapeCounters.Hit(
+                        $"slot-phi-decline:no-phi-type:kinds{string.Join("+", vals.Select(v => v.Kind.ToString()).Distinct().Order())}");
+                    continue;
+                }
                 var phiLocal = NewLocal(phiType);
                 (_entrySlotLocals.TryGetValue(block, out var em) ? em : _entrySlotLocals[block] = [])[k] = phiLocal;
                 foreach (var rec in records)
@@ -1627,7 +1682,14 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
 
     private static bool IsInteger(TypeSignature t) => t.ElementType is AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I4 or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I8;
 
-    private TypeSignature SpillType(Expr e) => e.Type ?? e.Kind switch
+    private TypeSignature SpillType(Expr e) =>
+        // A chunk proven to be a whole struct spills as that struct, not as
+        // a long: the successor then reads the typed value, and no native
+        // chunk residue is emitted for the spill.
+        e is StructChunkExpr { ProvenValue.Type: { } provenType }
+            && Expr.KindOf(provenType) == ValueKind.Struct
+            ? provenType
+            : e.Type ?? e.Kind switch
     {
         ValueKind.I4 => corlib.Int32,
         ValueKind.R4 => corlib.Single,

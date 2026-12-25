@@ -42,16 +42,52 @@ public sealed class AddressExpr(Expr target) : Expr
     }
 }
 
-/// <summary>An 8/16-byte chunk of a struct moved through a GPR/XMM register (struct copy idiom).</summary>
+/// <summary>
+/// An 8/16-byte chunk of a struct moved through a GPR/XMM register (struct copy idiom).
+/// When the chunk provably covers a whole value — the entire struct at offset 0, or one
+/// field exactly — <see cref="ProvenValue"/> carries that value and a typed consumer
+/// (<see cref="Expr.EmitAs"/>) emits it instead of native residue. A chunk that covers
+/// only part of a value, straddles a field, or whose layout is unproven keeps
+/// <see cref="ProvenValue"/> null and stays visible residue: reconstructing it would
+/// invent the uncovered bytes.
+/// </summary>
 public sealed class StructChunkExpr(Expr source, int offset, int size) : Expr
 {
     public Expr Source => source;
     public int Offset => offset;
     public int Size => size;
+
+    /// <summary>Whole-struct or exact-field value this chunk covers, when proven at creation.</summary>
+    public Expr? ProvenValue { get; init; }
+
+    /// <summary>
+    /// Exact packed bits when every chunk byte is covered by a proven scalar
+    /// field; a numeric consumer emits this instead of native residue.
+    /// </summary>
+    public Expr? PackedValue { get; init; }
+
+    /// <summary>Generic coverage class for shape counters: whole/field/fields/partial/unknown.</summary>
+    public string Coverage { get; init; } = "unknown";
+
     public override ValueKind Kind => ValueKind.I8;
     public override void Emit(EmitContext ctx)
     {
-        ShapeCounters.Hit($"struct-chunk-emit:source={source.GetType().Name}/{source.Kind}:offset{offset}:size{size}");
+        ShapeCounters.Hit($"struct-chunk-emit:source={source.GetType().Name}/{source.Kind}:offset{offset}:size{size}:coverage={Coverage}");
+        if (ShapeCounters.Enabled && Coverage is "whole" or "field")
+        {
+            // Ceiling instrument: which typed consumer shape still emits a
+            // full-coverage chunk bare (our own method names only).
+            var frames = new System.Diagnostics.StackTrace(1, false).GetFrames()
+                .Select(f => f.GetMethod()?.Name ?? "?").Take(4);
+            ShapeCounters.Hit($"struct-chunk-emit-caller:coverage={Coverage}:{string.Join(">", frames)}");
+        }
+        if (PackedValue is not null
+            && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_STRUCT_PACKED_CHUNK") != "1")
+        {
+            ShapeCounters.Hit($"struct-chunk-packed-emit:size{size}:coverage={Coverage}");
+            PackedValue.Emit(ctx);
+            return;
+        }
         ctx.Native($"struct_chunk({source.Describe()}+0x{offset:X}, {size})");
     }
 }
@@ -1017,7 +1053,7 @@ public sealed partial class MemoryResolver
                 }
                 return field;
             }
-            return new StructChunkExpr(addrTarget, (int)disp, size);
+            return MakeChunk(addrTarget, addrTarget.Type, (int)disp, size);
         }
         if (baseExpr.Type is ByReferenceTypeSignature brDirect && index is null)
         {
@@ -1033,7 +1069,7 @@ public sealed partial class MemoryResolver
                 if (TryLoadPackedWordPair(indStruct, btd, disp, size, desiredKind) is { } wordPair) return wordPair;
                 var field = StructField(indStruct, btd, disp, desiredSize: size, desiredKind: desiredKind);
                 if (field is not null && FitsSingleField(btd, disp, size, field)) return field;
-                return new StructChunkExpr(indStruct, (int)disp, size);
+                return MakeChunk(indStruct, indStruct.Type, (int)disp, size);
             }
         }
         if (baseExpr is IndirectStructExpr indirect && index is null && TypeDefOf(indirect.Type) is var itd and >= 0)
@@ -1041,7 +1077,7 @@ public sealed partial class MemoryResolver
             if (TryLoadPackedWordPair(indirect, itd, disp, size, desiredKind) is { } wordPair) return wordPair;
             var field = StructField(indirect, itd, disp, desiredSize: size, desiredKind: desiredKind);
             if (field is not null && FitsSingleField(itd, disp, size, field)) return field;
-            return new StructChunkExpr(indirect, (int)disp, size);
+            return MakeChunk(indirect, indirect.Type, (int)disp, size);
         }
 
         if (baseExpr is MarkerExpr m)
@@ -1233,7 +1269,141 @@ public sealed partial class MemoryResolver
         var td = TypeDefOf(structType);
         if (TryLoadPackedWordPair(structValue, td, offset, size, null) is { } wordPair) return wordPair;
         if (td >= 0 && StructField(structValue, td, offset, desiredSize: size) is { } f && FitsSingleField(td, offset, size, f)) return f;
-        return new StructChunkExpr(structValue, offset, size);
+        return MakeChunk(structValue, structType, offset, size);
+    }
+
+    /// <summary>
+    /// Creates a struct chunk with its full-coverage proof attached when one exists:
+    /// offset 0 covering at least the whole struct value, or exactly one field (possibly
+    /// nested) of the chunk's size. Multi-field exact tiling is classified for the
+    /// copy path but carries no single proven value. Anything else is partial/unknown
+    /// and must stay residue at typed consumers.
+    /// </summary>
+    internal StructChunkExpr MakeChunk(Expr source, TypeSignature? structType, int offset, int size)
+    {
+        var coverage = "unknown";
+        Expr? proven = null;
+        if (structType is { IsValueType: true } && offset >= 0 && size > 0)
+        {
+            var td = TypeDefOf(structType);
+            if (offset == 0 && size >= ValueSize(structType)
+                && source.Type is { } sourceType && SignatureComparer.Default.Equals(sourceType, structType))
+            {
+                coverage = "whole";
+                proven = source;
+            }
+            else if (td >= 0 && StructField(source, td, offset, desiredSize: size, stopAtExactField: true)
+                     is { Type: { } fieldType } field && ValueSize(fieldType) == size)
+            {
+                coverage = "field";
+                proven = field;
+            }
+            else if (td >= 0)
+                coverage = FieldsTileExactly(td, structType, offset, size) ? "fields" : "partial";
+        }
+        ShapeCounters.Hit($"struct-chunk-create:source={source.GetType().Name}:offset{(offset == 0 ? "0" : "other")}:size{size}:coverage={coverage}");
+        var packed = TryBuildPackedChunk(source, structType, offset, size);
+        return new StructChunkExpr(source, offset, size)
+        {
+            ProvenValue = proven,
+            PackedValue = packed,
+            Coverage = coverage,
+        };
+    }
+
+    /// <summary>
+    /// Field-wise packed-bits proof for a chunk of at most eight bytes: every
+    /// byte in [offset, offset+size) must be covered exactly once by a scalar
+    /// field (integral/enum/bool/char/float, nested structs recursed), with no
+    /// padding gap, overlap, edge straddle of a scalar field, reference or
+    /// pointer lane, or byte beyond the struct's native size. Anything else
+    /// declines with a counted reason and the chunk stays native residue.
+    /// </summary>
+    internal Expr? TryBuildPackedChunk(Expr source, TypeSignature? structType, int offset, int size)
+    {
+        string? decline = null;
+        Expr? result = null;
+        if (size is < 1 or > 8 || offset < 0)
+            decline = "size";
+        else if (structType is not { IsValueType: true } || source.Type is not { } sourceType
+                 || !SignatureComparer.Default.Equals(sourceType, structType))
+            decline = "source-type";
+        else if (offset + size > ValueSize(structType))
+            decline = "beyond-size";
+        else if (TypeDefOf(structType) is not (var td and >= 0))
+            decline = "unknown-type";
+        else
+        {
+            var lanes = new List<PackedLane>();
+            var cursor = offset;
+            decline = CollectPackedLanes(source, td, structType, 0, offset, offset + size, offset, lanes, ref cursor, 0);
+            if (decline is null && cursor != offset + size) decline = "gap";
+            if (decline is null) result = new PackedChunkExpr(lanes, size);
+        }
+        ShapeCounters.Hit(result is not null
+            ? $"struct-chunk-packed:size{size}"
+            : $"struct-chunk-packed-decline:{decline}:size{size}");
+        return result;
+    }
+
+    private string? CollectPackedLanes(
+        Expr source, int typeDef, TypeSignature owner, int absoluteBase,
+        int rangeStart, int rangeEnd, int chunkStart, List<PackedLane> lanes, ref int cursor, int depth)
+    {
+        if (depth > 6) return "depth";
+        foreach (var f in FieldsOf(typeDef, owner).Where(f => !f.IsStatic).OrderBy(f => f.Offset))
+        {
+            var fieldType = FieldType(f, owner);
+            var fieldSize = Math.Max(1, ValueSize(fieldType));
+            var fieldStart = absoluteBase + f.Offset;
+            var fieldEnd = fieldStart + fieldSize;
+            if (fieldEnd <= rangeStart || fieldStart >= rangeEnd) continue;
+            var innerDef = TypeDefOf(fieldType);
+            var isNestedStruct = Expr.KindOf(fieldType) == ValueKind.Struct && innerDef >= 0
+                && !_md.TypeDefinitions[innerDef].IsEnum;
+            if (!isNestedStruct && (fieldStart < rangeStart || fieldEnd > rangeEnd))
+                return "straddle";
+            if (Math.Max(fieldStart, rangeStart) != cursor)
+                return Math.Max(fieldStart, rangeStart) < cursor ? "overlap" : "gap";
+            if (StructField(source, typeDef, f.Offset, stopAtExactField: true) is not FieldExpr field
+                || field.Type is null || !SignatureComparer.Default.Equals(field.Type, fieldType))
+                return "unresolved-field";
+            if (isNestedStruct)
+            {
+                var subStart = Math.Max(fieldStart, rangeStart);
+                var subEnd = Math.Min(fieldEnd, rangeEnd);
+                var decline = CollectPackedLanes(field, innerDef, fieldType, fieldStart,
+                    subStart, subEnd, chunkStart, lanes, ref cursor, depth + 1);
+                if (decline is not null) return decline;
+                continue;
+            }
+            if (Expr.KindOf(fieldType) is not (ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8))
+                return Expr.KindOf(fieldType) == ValueKind.Ref ? "ref-lane" : "native-lane";
+            if (fieldSize > 8) return "lane-size";
+            lanes.Add(new PackedLane(fieldStart - chunkStart, fieldSize, field));
+            cursor = fieldEnd;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// True when instance fields tile [offset, offset+size) with no field straddling
+    /// either edge and no overlap. Padding gaps are allowed (unobservable in managed
+    /// form); a straddling field is not, because a field-wise copy would write bytes
+    /// outside the native chunk.
+    /// </summary>
+    internal bool FieldsTileExactly(int typeDef, TypeSignature owner, int offset, int size)
+    {
+        var end = offset + size;
+        var cursor = offset;
+        foreach (var f in FieldsOf(typeDef, owner).Where(f => !f.IsStatic).OrderBy(f => f.Offset))
+        {
+            var fSize = Math.Max(1, ValueSize(FieldType(f, owner)));
+            if (f.Offset + fSize <= offset || f.Offset >= end) continue;
+            if (f.Offset < offset || f.Offset + fSize > end || f.Offset < cursor) return false;
+            cursor = f.Offset + fSize;
+        }
+        return cursor > offset;
     }
 
     private BinaryExpr? TryLoadPackedWordPair(Expr instance, int typeDef, long offset, int size, ValueKind? desiredKind)
@@ -2397,23 +2567,90 @@ public sealed partial class MemoryResolver
         return any;
     }
 
-    /// <summary>Struct copy through registers: copies every field overlapping [offset, offset+size) from source to target.</summary>
+    /// <summary>
+    /// Struct copy through registers: copies the fields tiling [offset, offset+size)
+    /// from source to target. Full coverage is required on both sides — a field
+    /// straddling either edge, an unresolvable field, or a size mismatch declines
+    /// the whole copy to visible residue instead of silently copying part of the
+    /// chunk or writing bytes outside it.
+    /// </summary>
     private bool CopyChunk(EmitContext ctx, StructChunkExpr chunk, Expr target, int targetTypeDef, int offset, int size)
     {
         var srcTd = TypeDefOf(chunk.Source.Type);
-        if (srcTd < 0) return false;
-        var copied = false;
+        if (srcTd < 0 || target.Type is not { } targetType || chunk.Source.Type is not { } sourceType)
+            return false;
+        // Same exact type on both sides: field-wise copy reads source fields directly,
+        // so chunk boundaries do not change the resulting struct value. Different
+        // layouts must tile exactly or the copy declines.
+        var sameType = SignatureComparer.Default.Equals(sourceType, targetType);
+        var strict = !sameType
+            && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_STRUCT_FULL_COVERAGE") != "1";
+        if (strict && (!FieldsTileExactly(targetTypeDef, targetType, offset, size)
+                       || !FieldsTileExactly(srcTd, sourceType, chunk.Offset, size)))
+        {
+            ShapeCounters.Hit($"struct-copychunk-decline:coverage={chunk.Coverage}:size{size}");
+            return false;
+        }
+        // Resolve every field before emitting any store, so a decline emits nothing.
+        var plan = new List<(Expr Src, FieldExpr Dst)>();
         foreach (var f in FieldsOf(targetTypeDef, target.Type).Where(f => !f.IsStatic && f.Offset >= offset && f.Offset < offset + size))
         {
             var srcField = StructField(chunk.Source, srcTd, chunk.Offset + (f.Offset - offset));
             var dstField = StructField(target, targetTypeDef, f.Offset);
-            if (srcField is null || dstField is not FieldExpr dfe) continue;
+            if (srcField is null || dstField is not FieldExpr dfe)
+            {
+                if (strict)
+                {
+                    ShapeCounters.Hit($"struct-copychunk-decline:unresolved-field:size{size}");
+                    return false;
+                }
+                continue;
+            }
+            if (strict && srcField.Type is { } srcType && dfe.Type is { } dstType
+                && ValueSize(srcType) != ValueSize(dstType))
+            {
+                ShapeCounters.Hit($"struct-copychunk-decline:field-size:size{size}");
+                return false;
+            }
+            plan.Add((srcField, dfe));
+        }
+        if (plan.Count == 0) return false;
+        ShapeCounters.Hit($"struct-copychunk:coverage={chunk.Coverage}:size{size}:fields{plan.Count}:sametype{(sameType ? "yes" : "no")}");
+        foreach (var (srcField, dfe) in plan)
+        {
             new AddressExpr(dfe.Instance).Emit(ctx);
             Expr.EmitAs(ctx, srcField, dfe.Type!);
             ctx.IL.Add(CilOpCodes.Stfld, dfe.Field);
-            copied = true;
         }
-        return copied;
+        return true;
+    }
+
+    /// <summary>
+    /// Whether a value type definition is a strict subclass of, or implements
+    /// (directly or through a base class), the target type definition. Used
+    /// where a recovered value forwards to a parameter of interface type: the
+    /// metadata interface list is the evidence, not the consumer shape.
+    /// </summary>
+    public bool IsDerivedFromOrImplements(int valueDef, int targetDef)
+    {
+        if (IsStrictDerivedFrom(valueDef, targetDef)) return true;
+        if (_reg is null) return false;
+        var seen = new HashSet<int>();
+        var current = valueDef;
+        while ((uint)current < (uint)_md.TypeDefinitions.Length && seen.Add(current))
+        {
+            var definition = _md.TypeDefinitions[current];
+            for (var i = 0; i < definition.InterfacesCount; i++)
+            {
+                var typeIndex = _md.Interfaces[definition.InterfacesStart + i];
+                if (!_reg.TryGetType(typeIndex, out var iface)) continue;
+                if (_names.ResolveTypeDefIndex(iface) == targetDef) return true;
+            }
+            if (definition.ParentIndex < 0 || !_reg.TryGetType(definition.ParentIndex, out var parent))
+                return false;
+            current = _names.ResolveTypeDefIndex(parent);
+        }
+        return false;
     }
 
     /// <summary>True when <paramref name="derivedTd"/> strictly inherits from <paramref name="baseTd"/>.</summary>

@@ -261,21 +261,12 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     internal bool TryEmitDelegateInvocation(EmitContext ctx, in Instruction ins, Func<Register, long, Expr?> memoryBase,
         bool resultUsed = false, TypeSignature? tailReturnType = null)
     {
-        if (IsIteratorMoveNext || ArgumentLocations.Abi != NativeAbi.Win64
-            || regs.Get(Register.RCX) is not FieldExpr methodCode || !IsDelegateField(methodCode, "method_code")
-            || methodCode.Instance is not ((ArgExpr or LocalExpr or FieldExpr) and { Type: { } receiverType })
-            || !HasScopedDelegateArguments(receiverType))
-            return false;
-
-        var receiver = methodCode.Instance;
-        var target = ins.Op0Kind switch
+        if (IsIteratorMoveNext || ArgumentLocations.Abi != NativeAbi.Win64) return false;
+        bool Decline(string stage)
         {
-            OpKind.Register => regs.Get(ins.Op0Register),
-            OpKind.Memory when !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None
-                && memoryBase(ins.MemoryBase, (long)ins.MemoryDisplacement64) is { } instance =>
-                emitter.Mem.Load(instance, null, 1, (long)ins.MemoryDisplacement64, sizeof(long)),
-            _ => null,
-        };
+            Diagnostics.ShapeCounters.Hit($"delegate-decline:{stage}");
+            return false;
+        }
         bool SameDelegateReceiver(Expr a, Expr b)
         {
             if (RegisterTracker.AreStructurallyEqual(a, b)) return true;
@@ -284,46 +275,135 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             return false;
         }
         Expr? UnwrapSpillOrigin(Expr? expr) => expr is LocalExpr le && regs.GetSpillOrigin(le.Local) is { } origin ? origin : expr;
-        if (UnwrapSpillOrigin(target) is not FieldExpr invokePointer || !IsDelegateField(invokePointer, "invoke_impl")
-            || !SameDelegateReceiver(invokePointer.Instance, receiver))
+
+        var target = ins.Op0Kind switch
+        {
+            OpKind.Register => regs.Get(ins.Op0Register),
+            OpKind.Memory when !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None
+                && memoryBase(ins.MemoryBase, (long)ins.MemoryDisplacement64) is { } instance =>
+                emitter.Mem.Load(instance, null, 1, (long)ins.MemoryDisplacement64, sizeof(long)),
+            _ => null,
+        };
+        // Receiver provenance: the invoke_impl field's instance is the delegate
+        // receiver; RCX normally carries its method_code field. Either field of
+        // the same receiver proves the pair, so a receiver arriving through a
+        // field/static/array element, or RCX holding another field of the same
+        // delegate, still proves dispatch. The method field check below is the
+        // third leg; all three must name the same receiver.
+        var invokePointer = UnwrapSpillOrigin(target) as FieldExpr;
+        var methodCode = regs.Get(Register.RCX) as FieldExpr;
+        Expr? receiver = null;
+        if (invokePointer is not null && IsDelegateField(invokePointer, "invoke_impl"))
+            receiver = invokePointer.Instance;
+        else if (methodCode is not null && IsDelegateField(methodCode, "method_code"))
+            receiver = methodCode.Instance;
+        if (receiver is null)
+        {
+            if (invokePointer is not null && IsDelegateField(invokePointer, "invoke_impl")
+                || methodCode is not null && IsDelegateField(methodCode, "method_code"))
+                return Decline($"receiver-provenance:rcx={regs.Get(Register.RCX)?.GetType().Name ?? "null"}/{regs.Get(Register.RCX)?.Kind}:target={UnwrapSpillOrigin(target)?.GetType().Name ?? "null"}");
             return false;
+        }
+        if (invokePointer is null || !IsDelegateField(invokePointer, "invoke_impl")
+            || !SameDelegateReceiver(invokePointer.Instance, receiver))
+            return Decline($"invoke-impl:target={UnwrapSpillOrigin(target)?.GetType().Name ?? "null"}");
+        if (methodCode is not null && !SameDelegateReceiver(methodCode.Instance, receiver))
+            return Decline("receiver-mismatch");
+        if (receiver.Kind != ValueKind.Ref || receiver.Type is not { } receiverType
+            || receiver is MarkerExpr or NativeExpr or ConstExpr
+            || !HasScopedDelegateArguments(receiverType))
+            return Decline($"receiver-shape:instance={receiver.GetType().Name}/{receiver.Kind}"
+                + $":scoped{(receiver.Type is { } scopedType && HasScopedDelegateArguments(scopedType) ? "yes" : "no")}"
+                + $":generic{(receiver.Type is GenericInstanceTypeSignature ? "instance" : ContainsGenericParameter(receiver.Type) ? "open" : "closed")}");
 
         var methodIndex = DelegateInvokeMethod(receiverType);
-        if (methodIndex < 0) return false;
+        if (methodIndex < 0) return Decline("no-invoke-method");
         var generic = receiverType as GenericInstanceTypeSignature;
         var definition = sym.Metadata.Methods[methodIndex];
         var container = sym.Metadata.TypeDefinitions[definition.DeclaringType].GenericContainerIndex;
-        var stackArguments = definition.ParameterCount == 4 && tailReturnType is null;
-        if (definition.GenericContainerIndex >= 0 || definition.ParameterCount > 2 && !stackArguments
+        // Positions: receiver 0, parameters 1..n, method field at n+1. Three
+        // parameters put the method field in the first stack slot; four put the
+        // last parameter there too. Stack slots are outgoing-call slots, so a
+        // tail call (whose stack is the caller's incoming frame) declines.
+        var stackArguments = definition.ParameterCount >= 3 && tailReturnType is null;
+        if (definition.GenericContainerIndex >= 0 || definition.ParameterCount > 4
+            || definition.ParameterCount >= 3 && !stackArguments
             || container >= 0 && (generic is null || (uint)container >= (uint)sym.Metadata.GenericContainers.Length
                 || generic.TypeArguments.Count != sym.Metadata.GenericContainers[container].TypeArgc))
-            return false;
+            return Decline($"arity:params{definition.ParameterCount}:generic{(definition.GenericContainerIndex >= 0 ? "method" : container >= 0 ? "container" : "none")}");
         var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
             methodIndex, -1, classArgsOverride: generic?.TypeArguments.ToArray());
         var returnKind = Expr.KindOf(shape.ReturnType);
-        if (shape.HasReturnBuffer || shape.ReturnType is ByReferenceTypeSignature
-            || returnKind is not (ValueKind.Void or ValueKind.Ref or ValueKind.I4 or ValueKind.I8)
+        var methodPosition = shape.FirstParameterPosition + shape.Parameters.Count;
+        var methodValue = methodPosition >= 4
+            ? ReadDelegateStackArgument(regs, methodPosition, sizeof(long))
+            : ArgumentLocations.ReadHelperArg(regs, methodPosition);
+        if ((shape.HasReturnBuffer
+                && (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_DELEGATE_RETURN_BUFFER") == "1"
+                    || shape.FirstParameterPosition != 2))
+            || shape.ReturnType is ByReferenceTypeSignature
+            || returnKind is not (ValueKind.Void or ValueKind.Ref or ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8)
+                && !(shape.HasReturnBuffer && returnKind == ValueKind.Struct)
             || resultUsed && returnKind == ValueKind.Void
             || tailReturnType is not null && !SignatureComparer.Default.Equals(tailReturnType, shape.ReturnType)
-            || stackArguments && (shape.FirstParameterPosition != 1 || shape.Parameters.Any(type => type.ElementType != ElementType.I4))
-            || UnwrapSpillOrigin(stackArguments ? ReadDelegateStackArgument(regs, 5)
-                : ArgumentLocations.ReadHelperArg(regs, shape.FirstParameterPosition + shape.Parameters.Count)) is not FieldExpr methodInfo
+            || shape.FirstParameterPosition != (shape.HasReturnBuffer ? 2 : 1)
+            || UnwrapSpillOrigin(methodValue) is not FieldExpr methodInfo
             || !IsDelegateField(methodInfo, "method")
             || !SameDelegateReceiver(methodInfo.Instance, receiver))
-            return false;
+        {
+            var methodField = UnwrapSpillOrigin(methodValue) as FieldExpr;
+            var sub = shape.HasReturnBuffer ? "return-buffer"
+                : shape.ReturnType is ByReferenceTypeSignature ? "byref-return"
+                : returnKind is not (ValueKind.Void or ValueKind.Ref or ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8)
+                    && !(shape.HasReturnBuffer && returnKind == ValueKind.Struct) ? "return-kind"
+                : resultUsed && returnKind == ValueKind.Void ? "void-result-used"
+                : tailReturnType is not null && !SignatureComparer.Default.Equals(tailReturnType, shape.ReturnType) ? "tail-return-mismatch"
+                : shape.FirstParameterPosition != (shape.HasReturnBuffer ? 2 : 1) ? $"first-pos{shape.FirstParameterPosition}"
+                : methodField is null ? $"method-value-{methodValue?.GetType().Name ?? "null"}"
+                : !IsDelegateField(methodField, "method") ? "method-field-name"
+                : "receiver-mismatch";
+            return Decline($"shape:{sub}:return={returnKind}:params{shape.Parameters.Count}");
+        }
 
         var args = new Expr[shape.Parameters.Count];
         for (var i = 0; i < args.Length; i++)
         {
             var parameter = shape.Parameters[i];
+            var paramKind = Expr.KindOf(parameter);
             if (parameter is ByReferenceTypeSignature
-                || Expr.KindOf(parameter) is not (ValueKind.Ref or ValueKind.I4 or ValueKind.I8))
-                return false;
+                || paramKind is not (ValueKind.Ref or ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8 or ValueKind.Struct))
+                return Decline($"param-kind:{paramKind}:byref{(parameter is ByReferenceTypeSignature ? "yes" : "no")}");
             var position = shape.FirstParameterPosition + i;
-            var value = stackArguments && position == 4 ? ReadDelegateStackArgument(regs, position)
-                : ArgumentLocations.ReadHelperArg(regs, position);
-            if (stackArguments && value is PackedIntsExpr packed) value = packed.Lo;
-            if (value is null || !CanForwardDelegateArgument(value, parameter)) return false;
+            var value = position >= 4
+                ? ReadDelegateStackArgument(regs, position, paramKind is ValueKind.I4 or ValueKind.R4 ? sizeof(int) : sizeof(long))
+                : paramKind is ValueKind.R4 or ValueKind.R8
+                    ? ArgumentLocations.Read(regs, position, isFloat: true)
+                    : ArgumentLocations.ReadHelperArg(regs, position);
+            if (value is PackedIntsExpr packed && paramKind == ValueKind.I4) value = packed.Lo;
+            if (paramKind == ValueKind.Struct)
+            {
+                // Struct parameter: by-pointer shapes bind through the struct
+                // binder at emission; packed/chunk/exact-type values forward as-is.
+                // Anything else is unproven and declines.
+                if (value is not (StackAddrPlaceholder or AddressExpr or StructChunkExpr
+                        or PackedIntsExpr or PackedFloatsExpr)
+                    && !(value?.Type is { } vt && SignatureComparer.Default.Equals(vt, parameter)))
+                    return Decline($"arg-forward:value={value?.GetType().Name ?? "null"}/{value?.Kind}:param={paramKind}");
+                args[i] = value!;
+                continue;
+            }
+            if (value is null || !CanForwardDelegateArgument(value, parameter, emitter.Mem))
+            {
+                var paramClass = parameter is GenericParameterSignature ? "generic-param"
+                    : parameter is GenericInstanceTypeSignature ? "generic-instance"
+                    : parameter.ElementType == ElementType.Object ? "object"
+                    : parameter.ElementType.ToString();
+                var valueClass = value?.Type is null ? "untyped"
+                    : value.Type is GenericParameterSignature ? "generic-param"
+                    : value.Type is GenericInstanceTypeSignature ? "generic-instance"
+                    : value.Type.ElementType.ToString();
+                return Decline($"arg-forward:value={value?.GetType().Name ?? "null"}/{value?.Kind}/{valueClass}:param={paramKind}/{paramClass}");
+            }
             args[i] = value;
         }
 
@@ -333,12 +413,45 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             field.Field.Name == name && field.Field.DeclaringType?.FullName == "System.Delegate";
     }
 
-    internal static Expr? ReadDelegateStackArgument(RegisterTracker regs, int position)
+    internal static Expr? ReadDelegateStackArgument(RegisterTracker regs, int position) =>
+        ReadDelegateStackArgument(regs, position, position == 4 ? sizeof(int) : sizeof(long));
+
+    internal static Expr? ReadDelegateStackArgument(RegisterTracker regs, int position, int width)
     {
         if (ArgumentLocations.Abi != NativeAbi.Win64 || position is not (4 or 5)) return null;
         var key = regs.SlotKey(8L * position);
-        return regs.GetSlotWidth(key) == (position == 4 ? sizeof(int) : sizeof(long)) ? regs.GetSlot(key) : null;
+        return regs.GetSlotWidth(key) == width ? regs.GetSlot(key) : null;
     }
+
+    internal static bool CanForwardDelegateArgument(Expr value, TypeSignature parameter, MemoryResolver mem) =>
+        CanForwardDelegateArgument(value, parameter)
+        || value is ConstExpr { Value: 0 } && Expr.KindOf(parameter) == ValueKind.Ref
+        || value.Kind == ValueKind.Ref && parameter.ElementType == ElementType.Object
+        || value.Type is { } valueType && Expr.KindOf(parameter) == ValueKind.Ref
+            && mem.TypeDefOf(valueType) is var valueDef and >= 0
+            && mem.TypeDefOf(parameter) is var paramDef and >= 0
+            && mem.IsDerivedFromOrImplements(valueDef, paramDef)
+        // A scalar value whose recovered kind exactly matches a primitive
+        // parameter kind forwards without a type identity: the parameter
+        // declares the type, and the value's bits are already that kind
+        // (string length, a conversion, a field read). Native/marker values
+        // never forward this way.
+        // An object-typed reference (array element, field) forwarding to a
+        // class-typed delegate parameter emits a checked castclass: the
+        // parameter type is the evidence for the expected runtime type.
+        || Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_DELEGATE_CAST_FORWARD") != "1"
+            && value.Kind == ValueKind.Ref
+            && value.Type?.ElementType == ElementType.Object
+            && Expr.KindOf(parameter) == ValueKind.Ref
+            && parameter.ElementType == ElementType.Class
+        || Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_DELEGATE_SCALAR_FORWARD") != "1"
+            && value is not (NativeExpr or MarkerExpr or ConstExpr)
+            && value.Kind is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8
+            && value.Kind == Expr.KindOf(parameter)
+            && parameter.ElementType is ElementType.Boolean or ElementType.Char
+                or ElementType.I1 or ElementType.U1 or ElementType.I2 or ElementType.U2
+                or ElementType.I4 or ElementType.U4 or ElementType.I8 or ElementType.U8
+                or ElementType.R4 or ElementType.R8;
 
     internal static bool CanForwardDelegateArgument(Expr value, TypeSignature parameter) =>
         SignatureComparer.Default.Equals(value.Type, parameter)
@@ -360,7 +473,9 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             if (!ContainsGenericParameter(argument)) continue;
             if (argument is not GenericParameterSignature parameter) return false;
             var scope = parameter.ParameterType == GenericParameterType.Type ? caller.DeclaringType?.GenericParameters : caller.GenericParameters;
-            if (scope is null || (uint)parameter.Index >= (uint)scope.Count || !scope[parameter.Index].HasReferenceTypeConstraint)
+            if (scope is null || (uint)parameter.Index >= (uint)scope.Count
+                || (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_DELEGATE_GENERIC_SCOPE") == "1"
+                    && !scope[parameter.Index].HasReferenceTypeConstraint))
                 return false;
         }
         return true;
@@ -591,7 +706,14 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             var targetExpr = regs.Get(ins.Op0Register);
             var prov = targetExpr is LocalExpr tl ? regs.GetLocalProvenance(tl.Local).Kind.ToString() : "-";
             var origin = targetExpr is LocalExpr lo ? regs.GetSpillOrigin(lo.Local)?.GetType().Name ?? "none" : "-";
-            Diagnostics.ShapeCounters.Hit($"dispatch-decline:register:expr={targetExpr.GetType().Name}/{targetExpr.Kind}:provenance={prov}:origin={origin}");
+            var fieldCategory = targetExpr is FieldExpr tf
+                ? tf.Field.Name == "method_code" || tf.Field.Name == "invoke_impl" || tf.Field.Name == "method"
+                    ? tf.Field.Name.ToString() : "other-field"
+                : "none";
+            var rcx = regs.Get(Register.RCX);
+            var markerKind = targetExpr is MarkerExpr tm
+                ? $"{tm.Marker}:base={tm.Base?.GetType().Name ?? "null"}/{tm.Base?.Kind}" : "-";
+            Diagnostics.ShapeCounters.Hit($"dispatch-decline:register:expr={targetExpr.GetType().Name}/{targetExpr.Kind}:marker={markerKind}:field={fieldCategory}:rcx={rcx?.GetType().Name ?? "null"}/{rcx?.Kind}:provenance={prov}:origin={origin}");
             Report(DiagnosticCodes.UnresolvedVTableCall, $"Indirect call through register {ins.Op0Register}.", ins.IP);
         }
 
@@ -789,6 +911,53 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                         && sym.Metadata.Methods[tailDef.MethodStart + tailSlot] is { ParameterCount: 0 }
                         && tailReceiver is not (ConstExpr or FloatExpr)
                         && emitter.Emit(ctx, tailDef.MethodStart + tailSlot, -1, tailReceiver)) return false;
+                    // One-parameter member whose helper body did not prove its arity:
+                    // the call site itself must prove the layout — slot, interface and
+                    // receiver as above, the argument in the fourth register with the
+                    // parameter's exact type, and a receiver proven to implement the
+                    // interface. Anything weaker stays identity-only residue.
+                    if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_IFACE_TAIL_PARAM1") != "1"
+                        && helperMap.InterfaceTailArity(target) is -1 or 1
+                        && (tailDef.Flags & (uint)System.Reflection.TypeAttributes.Interface) != 0
+                        && (uint)tailSlot < (uint)tailDef.MethodCount
+                        && sym.Metadata.Methods[tailDef.MethodStart + tailSlot] is { ParameterCount: 1, GenericContainerIndex: < 0 }
+                        && tailReceiver is not (ConstExpr or FloatExpr or MarkerExpr or NativeExpr)
+                        && tailReceiver.Kind == ValueKind.Ref
+                        && ArgumentLocations.TryReadHelperArg(regs, 3, out var tailArg)
+                        && tailArg is not (MarkerExpr or NativeExpr))
+                    {
+                        var tailMethod = tailDef.MethodStart + tailSlot;
+                        var tailIfaceType = tailIface.Usage is { Kind: Registration.MetadataUsageKind.TypeInfo } tailUsage
+                            ? emitter.Stubs.ToSig(emitter.Module, tailUsage.Index) as GenericInstanceTypeSignature
+                            : null;
+                        var tailShape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem,
+                            emitter.Module, tailMethod, -1, classArgsOverride: tailIfaceType?.TypeArguments.ToArray());
+                        var dispatchType = (TypeSignature?)tailIfaceType
+                            ?? emitter.Stubs.TypeRefFor(emitter.Module, tailIface.Index)?.ToTypeSignature(false);
+                        if (!tailShape.IsStatic && !tailShape.HasReturnBuffer
+                            && tailShape.Parameters.Count == 1
+                            && tailShape.Parameters[0] is not ByReferenceTypeSignature
+                            && !ContainsGenericParameter(tailShape.Parameters[0])
+                            && !ContainsGenericParameter(tailShape.ReturnType)
+                            && SignatureComparer.Default.Equals(tailArg.Type, tailShape.Parameters[0])
+                            && dispatchType is not null && tailReceiver.Type is { } tailReceiverType
+                            && (SignatureComparer.Default.Equals(tailReceiverType, dispatchType)
+                                || InterfaceInvokePair.HasRegisteredSlot(sym, emitter, tailReceiverType, dispatchType, tailSlot)))
+                        {
+                            var emitReceiver = SignatureComparer.Default.Equals(tailReceiverType, dispatchType)
+                                ? tailReceiver
+                                : new InterfaceCastExpr(tailReceiver, dispatchType);
+                            if (emitter.Emit(ctx, tailMethod, -1, emitReceiver, tailIfaceType, [tailArg]))
+                            {
+                                Diagnostics.ShapeCounters.Hit("iface-tail-param1:emitted");
+                                return false;
+                            }
+                        }
+                    }
+                    Diagnostics.ShapeCounters.Hit(
+                        $"iface-tail-decline:slot{((uint)tailSlot < (uint)tailDef.MethodCount ? "in" : "out")}" +
+                        $":params{((uint)tailSlot < (uint)tailDef.MethodCount ? sym.Metadata.Methods[tailDef.MethodStart + tailSlot].ParameterCount : -1)}" +
+                        $":receiver={tailReceiver?.GetType().Name ?? "null"}/{tailReceiver?.Kind}:arity{helperMap?.InterfaceTailArity(target)}");
                 }
             }
             if (hk == Runtime.RuntimeHelperKind.VirtSlotTailCall && ArgumentLocations.Abi is NativeAbi.Win64 or NativeAbi.SysV)
@@ -942,6 +1111,14 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             // named role with a reason code, and the result carries the role's proven type.
             // Nothing is elided and no semantics are fabricated.
             var roleName = helperKind == Runtime.RuntimeHelperKind.MemZeroThunk ? "memzero" : helperKind.ToString();
+            {
+                var rcxArg = ArgumentLocations.ReadHelperArg(regs, 0);
+                var rdxArg = ArgumentLocations.ReadHelperArg(regs, 1);
+                string Shape(Expr? e) => e is MarkerExpr m ? $"Marker:{m.Marker}"
+                    : e is BinaryExpr b ? $"Binary:{b.Op.Code}:{b.Left.GetType().Name}/{b.Left.Kind}+{b.Right.GetType().Name}/{b.Right.Kind}:off{(b.Right is ConstExpr bc ? bc.Value : -1)}:ltype{(b.Left.Type is null ? "null" : b.Left.Type.ElementType.ToString())}"
+                    : $"{e?.GetType().Name ?? "null"}/{e?.Kind}";
+                Diagnostics.ShapeCounters.Hit($"helper-identity-only:role={helperKind}:rcx={Shape(rcxArg)}:rdx={Shape(rdxArg)}");
+            }
             var argumentMissing = helperKind is Runtime.RuntimeHelperKind.StringNew
                 or Runtime.RuntimeHelperKind.StringNewLength or Runtime.RuntimeHelperKind.StringNewUtf16
                 or Runtime.RuntimeHelperKind.StringIntern or Runtime.RuntimeHelperKind.TypeObject
@@ -960,6 +1137,18 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         }
         name ??= $"sub_{target - sym.Registration.Reader.ImageBase:X}";
         var discovery = helperMap?.DiscoveryOf(target);
+        {
+            var best = discovery is { Candidates.Count: > 0 } ? discovery.Candidates[0] : null;
+            var rcxArg = ArgumentLocations.ReadHelperArg(regs, 0);
+            var rdxArg = ArgumentLocations.ReadHelperArg(regs, 1);
+            var r8Arg = ArgumentLocations.ReadHelperArg(regs, 2);
+            string Shape(Expr? e) => e is MarkerExpr m ? $"Marker:{m.Marker}" : $"{e?.GetType().Name ?? "null"}/{e?.Kind}";
+            Diagnostics.ShapeCounters.Hit(
+                $"helper-decline:status={discovery?.Status.ToString() ?? "none"}:best={best?.Role.ToString() ?? "none"}" +
+                $":score{(best is null ? "none" : best.Score >= 50 ? "50+" : best.Score >= 35 ? "35-49" : "<35")}" +
+                $":sites{(discovery is null ? "none" : discovery.CallSites >= 10 ? "10+" : discovery.CallSites >= 2 ? "2-9" : "1")}" +
+                $":rcx={Shape(rcxArg)}:rdx={Shape(rdxArg)}:r8={Shape(r8Arg)}");
+        }
         Report(DiagnosticCodes.UnresolvedCall, $"Call to {name} (no metadata method; runtime helper or inlined-function thunk).", ip,
             discovery?.ReasonCode,
             discovery is null
@@ -1226,6 +1415,27 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                 break;
             }
         }
+        // Methods with enough parameters put the hidden MethodInfo in an outgoing
+        // stack slot (position >= 4). Accept it only from a width-8 slot written
+        // after the most recent call boundary: a stale slot could still hold a
+        // previous call's marker for a different target. The shape check in the
+        // caller still requires the position to match receiver+parameters exactly.
+        if (markerPos < 0 && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_RGCTX_STACK_MARKER") != "1")
+        {
+            for (var i = 4; i < 8; i++)
+            {
+                var key = regs.SlotKey(8L * i);
+                if (regs.GetSlotWidth(key) == sizeof(long) && regs.IsSlotFresh(key)
+                    && regs.GetSlot(key) is MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { } stackFound }
+                    && stackFound.Kind is Registration.MetadataUsageKind.MethodDef or Registration.MetadataUsageKind.MethodRef)
+                {
+                    usage = stackFound;
+                    markerPos = i;
+                    Diagnostics.ShapeCounters.Hit($"rgctx-stack-marker:pos{i}");
+                    break;
+                }
+            }
+        }
         if (markerPos < 0 && targetKind == Runtime.RuntimeHelperKind.IfaceSlotTailCall
             && ArgumentLocations.TryReadHelperArg(regs, 1, out var mappedArg)
             && mappedArg is MarkerExpr { Marker: MarkerKind.TypeInfo, Origin: MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { } originUsage } }
@@ -1254,8 +1464,64 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     /// </summary>
     internal bool TryEmitLabeledRgctxCall(EmitContext ctx, ulong target)
     {
-        if (!TryFindLabeledMarker(regs, helperMap, target, out var usage, out var markerPos, out var interfaceMarker, out var interfaceTailLayout))
+        bool Decline(string stage)
+        {
+            Diagnostics.ShapeCounters.Hit($"rgctx-decline:{stage}");
             return false;
+        }
+        if (!TryFindLabeledMarker(regs, helperMap, target, out var usage, out var markerPos, out var interfaceMarker, out var interfaceTailLayout))
+        {
+            // Ceiling instrumentation for the no-marker pool: where did the
+            // MethodInfo go, if anywhere provable?
+            var sub = "none";
+            for (var i = 4; i < 8 && sub == "none"; i++)
+                if (regs.GetSlot(regs.SlotKey(8L * i)) is MarkerExpr { Marker: MarkerKind.MethodInfo })
+                    sub = $"stack-stale:pos{i}";
+            if (sub == "none" && regs.Registers.Any(kv => kv.Value is MarkerExpr { Marker: MarkerKind.MethodInfo }))
+                sub = "other-register";
+            if (sub == "none" && Enumerable.Range(0, 4).Any(i =>
+                    ArgumentLocations.TryReadHelperArg(regs, i, out var a) && a is MarkerExpr { Origin: MarkerExpr { Marker: MarkerKind.MethodInfo } }))
+                sub = "marker-origin";
+            Diagnostics.ShapeCounters.Hit($"rgctx-no-marker:{sub}");
+            // Ceiling detail for entry-marker provenance: is the caller's own
+            // hidden MethodInfo (or a marker derived from it) still tracked
+            // anywhere at the decline, and is the caller itself generic?
+            if (Diagnostics.ShapeCounters.Enabled)
+            {
+                var entryInRegister = regs.Registers.Any(kv =>
+                    kv.Value is MarkerExpr { IsEntryMethodInfo: true }
+                    || kv.Value is MarkerExpr { Origin: { IsEntryMethodInfo: true } });
+                var entryInSlot = Enumerable.Range(0, 16).Any(i =>
+                    regs.GetSlot(regs.SlotKey(8L * i)) is MarkerExpr { IsEntryMethodInfo: true });
+                var callerGeneric = (uint)CurrentMethodIndex < (uint)sym.Metadata.Methods.Length
+                    && (sym.Metadata.Methods[CurrentMethodIndex].GenericContainerIndex >= 0
+                        || sym.Metadata.TypeDefinitions[sym.Metadata.Methods[CurrentMethodIndex].DeclaringType].GenericContainerIndex >= 0);
+                Diagnostics.ShapeCounters.Hit(
+                    $"rgctx-no-marker-entry:register{(entryInRegister ? "yes" : "no")}:slot{(entryInSlot ? "yes" : "no")}"
+                    + $":caller-generic{(callerGeneric ? "yes" : "no")}");
+            }
+            // Ceiling detail: what actually occupies each argument position, so the
+            // next marker-location proof targets a measured shape, not a guess.
+            if (Diagnostics.ShapeCounters.Enabled)
+            {
+                Diagnostics.ShapeCounters.Hit(
+                    $"rgctx-no-marker-target:{helperMap?.KindOf(target) ?? Runtime.RuntimeHelperKind.Unknown}");
+                for (var i = 0; i < 8; i++)
+                {
+                    Expr? arg = null;
+                    if (i < 4) ArgumentLocations.TryReadHelperArg(regs, i, out arg);
+                    else arg = regs.GetSlot(regs.SlotKey(8L * i));
+                    var argShape = arg switch
+                    {
+                        null => "none",
+                        MarkerExpr m => $"Marker:{m.Marker}",
+                        _ => $"{arg.GetType().Name}/{arg.Kind}",
+                    };
+                    Diagnostics.ShapeCounters.Hit($"rgctx-no-marker-arg:pos{i}:{argShape}");
+                }
+            }
+            return Decline("no-marker");
+        }
         int methodIndex, specIndex;
         if (usage.Kind == Registration.MetadataUsageKind.MethodDef)
         {
@@ -1268,19 +1534,19 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             if ((uint)specIndex >= (uint)sym.Registration.MethodSpecs.Count) return false;
             methodIndex = sym.Registration.MethodSpecs[specIndex].MethodDefinitionIndex;
         }
-        if ((uint)methodIndex >= (uint)sym.Metadata.Methods.Length) return false;
-        if (specIndex < 0 && sym.Metadata.Methods[methodIndex].GenericContainerIndex >= 0) return false;
+        if ((uint)methodIndex >= (uint)sym.Metadata.Methods.Length) return Decline("bad-method");
+        if (specIndex < 0 && sym.Metadata.Methods[methodIndex].GenericContainerIndex >= 0) return Decline("open-definition");
         var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
             methodIndex, specIndex);
-        if (shape.HasReturnBuffer) return false;
+        if (shape.HasReturnBuffer) return Decline("return-buffer");
         // An open instantiation (type argument is an enclosing generic parameter) cannot be bound
         // by inference at the emitted call site; keep the opaque native call there.
-        if (ContainsGenericParameter(shape.ReturnType) || shape.Parameters.Any(ContainsGenericParameter)) return false;
+        if (ContainsGenericParameter(shape.ReturnType) || shape.Parameters.Any(ContainsGenericParameter)) return Decline("generic-parameter");
         // The generic interface-dispatch helper takes the MethodInfo marker first, the interface TypeInfo
         // second and the receiver third; the helper itself has no parameter registers to forward.
         var interfaceDispatchLayout = interfaceTailLayout && !shape.IsStatic && shape.Parameters.Count == 0;
-        if (!interfaceDispatchLayout && markerPos != (shape.IsStatic ? 0 : 1) + shape.Parameters.Count) return false;
-        if (shape.Parameters.Any(p => Expr.KindOf(p) is ValueKind.R4 or ValueKind.R8)) return false;
+        if (!interfaceDispatchLayout && markerPos != (shape.IsStatic ? 0 : 1) + shape.Parameters.Count) return Decline($"marker-position:pos{markerPos}:params{shape.Parameters.Count}:static{(shape.IsStatic ? 1 : 0)}");
+        if (shape.Parameters.Any(p => Expr.KindOf(p) is ValueKind.R4 or ValueKind.R8)) return Decline("float-parameter");
         Expr? receiver = null;
         GenericInstanceTypeSignature? emitInterface = null;
         if (!shape.IsStatic)

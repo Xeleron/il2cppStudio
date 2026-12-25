@@ -113,6 +113,23 @@ public static class WorkspaceCensus
                     result.UnresolvedCalls, 0));
         ledger = EnrichEvidence(ws, method, body, ledger);
 
+        // Ceiling instrument for the whole-game empty-silent class: a trivial-shaped
+        // body from a successful lift of a non-trivial native body, by generic body
+        // shape and ledger state only (no names). This separates genuine trivial
+        // reconstruction (ledger fully reconstructed/elided) from silent loss
+        // (unresolved instructions behind an empty body).
+        if (isTrivial && !isPlaceholder && result is { Success: true }
+            && ledger.TotalNativeInstructions > 2 && !declarationOnly && !substituted)
+        {
+            var shape = string.Join("+", significant.Select(ins => ins.OpCode.Code.ToString()));
+            var nativeBucket = ledger.TotalNativeInstructions <= 8 ? "3-8"
+                : ledger.TotalNativeInstructions <= 32 ? "9-32" : "33+";
+            Diagnostics.ShapeCounters.Hit(
+                $"empty-silent-shape:cil={shape}:native={nativeBucket}" +
+                $":unresolved={(ledger.CountOf(LedgerDisposition.Unresolved) > 0 ? "yes" : "no")}" +
+                $":intrinsics={(intrinsicCounts.Values.Sum() > 0 ? "yes" : "no")}");
+        }
+
         var extraReasons = new List<string>();
         if (result is not null)
             foreach (var note in result.Notes)
