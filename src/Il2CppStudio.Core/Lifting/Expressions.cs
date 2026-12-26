@@ -579,6 +579,9 @@ public abstract class Expr
             CountBoxSourceShape(producer, src, target, "target");
             if (Diagnostics.ShapeCounters.Enabled && producerExpr is not null && ctx.BoxProducerShape is { } shapeOf)
                 Diagnostics.ShapeCounters.Hit($"exact-box-upstream:{shapeOf(producerExpr, target)}");
+            else if (Diagnostics.ShapeCounters.Enabled && producerExpr is LocalExpr localProducer)
+                Diagnostics.ShapeCounters.Hit(
+                    $"exact-box-local-assign:{LocalAssignmentShape(ctx, localProducer.Local, target)}");
             return false;
         }
         if (EnvSwitches.IsOn(EnvSwitches.NoExactBox)) return false;
@@ -587,6 +590,109 @@ public abstract class Expr
         ctx.IL.Add(CilOpCodes.Box, TypeToken(src!));
         if (interfaceBox) ctx.IL.Add(CilOpCodes.Castclass, TypeToken(target));
         return true;
+    }
+
+    // Assignment shape of a declined local producer from the
+    // already-emitted instruction prefix, for lifters without a
+    // register tracker (ARM64): what stored into the local and how
+    // that relates to the target slot. Generic forms only; framework
+    // definition names are fixed vocabulary, other names stay
+    // anonymous. Counters only, gated by ShapeCounters.Enabled at
+    // the call site.
+    private static string LocalAssignmentShape(EmitContext ctx, CilLocalVariable local, TypeSignature target)
+    {
+        static string Form(TypeSignature? t)
+        {
+            if (t is not null)
+            {
+                var def = t is GenericInstanceTypeSignature g ? g.GenericType.FullName : t.FullName;
+                if (def.StartsWith("System.", StringComparison.Ordinal)) return def;
+            }
+            return t switch
+            {
+                null => "untyped",
+                GenericInstanceTypeSignature => "generic-instance",
+                SzArrayTypeSignature => "array",
+                _ when t.IsValueType => "struct",
+                _ => "class",
+            };
+        }
+        string Relation(TypeSignature? t) => t is null ? "none"
+            : SignatureComparer.Default.Equals(t, target) ? "target"
+            : t is GenericInstanceTypeSignature g && target is GenericInstanceTypeSignature tg
+                && g.GenericType.FullName == tg.GenericType.FullName ? "same-definition"
+            : !t.IsValueType && !target.IsValueType ? "ref-other" : "unrelated";
+        string Describe(CilInstruction? ins) => ins?.OpCode.Code switch
+        {
+            null => "none",
+            CilCode.Call or CilCode.Callvirt =>
+                (ins.Operand as IMethodDescriptor)?.DeclaringType?.FullName == Accuracy.CilFeatures.IntrinsicTypeFullName
+                    ? $"intrinsic-{(ins.Operand as IMethodDescriptor)?.Name}"
+                    : $"call-{Form((ins.Operand as IMethodDescriptor)?.Signature?.ReturnType)}"
+                      + $"-{Relation((ins.Operand as IMethodDescriptor)?.Signature?.ReturnType)}",
+            CilCode.Ldfld or CilCode.Ldsfld =>
+                $"field-{Form((ins.Operand as IFieldDescriptor)?.Signature?.FieldType)}"
+                + $"-{Relation((ins.Operand as IFieldDescriptor)?.Signature?.FieldType)}",
+            CilCode.Ldloc or CilCode.Ldloc_S or CilCode.Ldloc_0 or CilCode.Ldloc_1
+                or CilCode.Ldloc_2 or CilCode.Ldloc_3 =>
+                $"ldloc-{Form((ins.Operand as CilLocalVariable)?.VariableType)}"
+                + $"-{Relation((ins.Operand as CilLocalVariable)?.VariableType)}",
+            CilCode.Ldarg or CilCode.Ldarg_0 or CilCode.Ldarg_1 or CilCode.Ldarg_2
+                or CilCode.Ldarg_3 or CilCode.Ldarg_S => "ldarg",
+            CilCode.Newobj => "newobj",
+            CilCode.Box => "box",
+            CilCode.Castclass => (ins.Operand as ITypeDefOrRef)?.FullName is { } castName
+                && castName.StartsWith("System.", StringComparison.Ordinal)
+                ? $"castclass-{castName.Split('<')[0]}" : "castclass-class",
+            CilCode.Ldc_I8 => ins.Operand is long cv
+                ? $"ldc_i8-{(cv == 0 ? "zero" : cv is > 0 and < 0x100000 ? "small" : cv < 0 ? "negative" : "large")}"
+                : "ldc_i8",
+            CilCode.Ldnull => "ldnull",
+            CilCode.Ldstr => "ldstr",
+            _ => ins!.OpCode.Code.ToString().ToLowerInvariant(),
+        };
+        var forms = new SortedSet<string>();
+        var stores = 0;
+        var il = ctx.IL;
+        for (var i = 0; i < il.Count; i++)
+        {
+            var ins = il[i];
+            var isStore = ins.OpCode.Code switch
+            {
+                CilCode.Stloc or CilCode.Stloc_S => ReferenceEquals(ins.Operand, local),
+                CilCode.Stloc_0 => local.Index == 0,
+                CilCode.Stloc_1 => local.Index == 1,
+                CilCode.Stloc_2 => local.Index == 2,
+                CilCode.Stloc_3 => local.Index == 3,
+                _ => false,
+            };
+            if (!isStore) continue;
+            stores++;
+            var form = Describe(i > 0 ? il[i - 1] : null);
+            if (form.StartsWith("intrinsic-CallNative", StringComparison.Ordinal))
+            {
+                var nameClass = "noname";
+                for (var j = i - 1; j >= Math.Max(0, i - 60); j--)
+                {
+                    if (il[j].OpCode.Code != CilCode.Ldstr) continue;
+                    var s = il[j].Operand as string ?? "";
+                    nameClass = s.StartsWith("sub_", StringComparison.Ordinal) ? "sub"
+                        : s.StartsWith("arm64_indirect", StringComparison.Ordinal) ? "indirect"
+                        : s.StartsWith("arm64_tail", StringComparison.Ordinal) ? "tail"
+                        : s.StartsWith("il2cpp_string", StringComparison.Ordinal) ? "runtime-string"
+                        : s.StartsWith("il2cpp_type", StringComparison.Ordinal) ? "runtime-type"
+                        : s.StartsWith("il2cpp_class", StringComparison.Ordinal) ? "runtime-class"
+                        : s.StartsWith("il2cpp_object", StringComparison.Ordinal) ? "runtime-object"
+                        : s.StartsWith("il2cpp_", StringComparison.Ordinal) ? "runtime-other"
+                        : "export-name";
+                    break;
+                }
+                form += $":{nameClass}";
+            }
+            forms.Add(form);
+        }
+        return $"stores{Math.Min(stores, 8)}:{(forms.Count == 0 ? "none" : string.Join("+", forms.Take(5)))}"
+            + $":local={Form(local.VariableType)}:target={Form(target)}";
     }
 
     /// <summary>
