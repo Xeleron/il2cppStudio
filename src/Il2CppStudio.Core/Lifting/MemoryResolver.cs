@@ -1171,6 +1171,9 @@ public sealed partial class MemoryResolver
             return null;
         }
 
+        if (type.FullName == "System.Array" && index is null && disp == ArrayLengthOffset && size == 4)
+            return new SystemArrayLengthExpr(baseExpr, type);
+
         if (type.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.String && index is null && disp == StringLengthOffset)
             return new StringLengthExpr(baseExpr);
 
@@ -2420,5 +2423,17 @@ public sealed class StringLengthExpr(Expr str) : Expr
         str.Emit(ctx);
         var f = ctx.Module.CorLibTypeFactory;
         ctx.IL.Add(CilOpCodes.Callvirt, new MemberReference((IMemberRefParent)f.String.Type, "get_Length", MethodSignature.CreateInstance(f.Int32)));
+    }
+}
+
+public sealed class SystemArrayLengthExpr(Expr array, TypeSignature arrayType) : Expr
+{
+    public Expr Array => array;
+    public override ValueKind Kind => ValueKind.I4;
+    public override void Emit(EmitContext ctx)
+    {
+        array.Emit(ctx);
+        var f = ctx.Module.CorLibTypeFactory;
+        ctx.IL.Add(CilOpCodes.Callvirt, new MemberReference(arrayType.ToTypeDefOrRef(), "get_Length", MethodSignature.CreateInstance(f.Int32)));
     }
 }

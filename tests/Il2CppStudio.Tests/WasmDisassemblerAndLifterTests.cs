@@ -813,4 +813,106 @@ public sealed class WasmDisassemblerAndLifterTests
         Assert.DoesNotContain("default(UnityEngine.Transform)", doorCs, StringComparison.Ordinal);
         Assert.DoesNotContain("ICanvasElement", doorCs, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Unity6000_7_WebGl_Pass3_CrtMath_LeafClones_And_CleanScripts()
+    {
+        var dir = RequireWebGlTarget("6000700f1");
+        using var ws = Il2CppWorkspace.Load(dir, NullDiagnosticSink.Instance, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        WorkspaceSetup.Attach(ws);
+
+        var wasm = Assert.IsType<WasmBinaryImage>(ws.Binary);
+        var lifter = new WasmLifter(ws.Symbolizer!, ws.Stubs!, wasm, NullDiagnosticSink.Instance);
+
+        // Positive + negative metadata-init helper (func 2624).
+        Assert.True(lifter.IsMetadataInitHelper(2624));
+        Assert.False(lifter.IsMetadataInitHelper(73727));
+        Assert.False(lifter.IsMetadataInitHelper(79992));
+
+        // Raise helper limit (func 2630 > 40 insns).
+        Assert.True(lifter.IsRaiseHelper(2630));
+        Assert.False(lifter.IsRaiseHelper(73727));
+
+        // Structural musl f32 CRT math recognition (positive + negative).
+        Assert.True(lifter.TryRecognizeCrtMath(7168, out var sinM));
+        Assert.Equal("Sin", sinM.MathName);
+        Assert.True(sinM.IsSingle);
+        Assert.False(sinM.IsModulus);
+
+        Assert.True(lifter.TryRecognizeCrtMath(8666, out var cosM));
+        Assert.Equal("Cos", cosM.MathName);
+        Assert.True(cosM.IsSingle);
+
+        Assert.True(lifter.TryRecognizeCrtMath(8668, out var atan2M));
+        Assert.Equal("Atan2", atan2M.MathName);
+        Assert.True(atan2M.IsSingle);
+
+        Assert.True(lifter.TryRecognizeCrtMath(8669, out var acosM));
+        Assert.Equal("Acos", acosM.MathName);
+        Assert.True(acosM.IsSingle);
+
+        Assert.True(lifter.TryRecognizeCrtMath(36532, out var fmodM));
+        Assert.True(fmodM.IsModulus);
+        Assert.True(fmodM.IsSingle);
+
+        Assert.False(lifter.TryRecognizeCrtMath(73727, out _));
+        Assert.False(lifter.TryRecognizeCrtMath(2624, out _));
+
+        // DAE-cloned leaf method fingerprinting (Vector3.Distance = func 73727).
+        Assert.True(lifter.TryMatchLeafClone(73727, out var distSym));
+        Assert.Contains("Vector3::Distance", distSym.DisplayName, StringComparison.Ordinal);
+        Assert.False(lifter.TryMatchLeafClone(7168, out _));
+
+        // Clean end-to-end scripts from Pass 3 fixes.
+        string Decompile(string fullName)
+        {
+            var td = ws.Model.Types.FirstOrDefault(t => t.FullName == fullName);
+            Assert.NotNull(td);
+            return ws.Decompiler.DecompileType(td!);
+        }
+
+        // SelectExpr address & field-offset folding.
+        var startBtn = Decompile("StartButton");
+        Assert.DoesNotContain("NativeIntrinsics.Asm", startBtn, StringComparison.Ordinal);
+        var playerMove = Decompile("PlayerMovement");
+        Assert.DoesNotContain("NativeIntrinsics.Asm", playerMove, StringComparison.Ordinal);
+
+        // Class-init guard block / br_if elision.
+        Assert.DoesNotContain("initialized", Decompile("BaldiScript"), StringComparison.Ordinal);
+        Assert.DoesNotContain("initialized", Decompile("ExitTriggerScript"), StringComparison.Ordinal);
+        Assert.DoesNotContain("initialized", Decompile("TMPro.TMP_PhoneNumberValidator"), StringComparison.Ordinal);
+
+        // Persistent array-element pointer local (BullyScript.item[num8] = 0).
+        Assert.DoesNotContain("NativeIntrinsics.Stmt", Decompile("BullyScript"), StringComparison.Ordinal);
+
+        // Leaf clone Vector3.Distance + CRT math recovery.
+        Assert.DoesNotContain("wasm_fn_73727", Decompile("PickupScript"), StringComparison.Ordinal);
+        Assert.DoesNotContain("wasm_fn_8668", Decompile("FirstPrizeScript"), StringComparison.Ordinal);
+        Assert.DoesNotContain("wasm_fn_7168", Decompile("TMPro.Examples.ObjectSpin"), StringComparison.Ordinal);
+        Assert.DoesNotContain("wasm_fn_8666", Decompile("TMPro.Examples.ObjectSpin"), StringComparison.Ordinal);
+        Assert.DoesNotContain("wasm_fn_36532", Decompile("TMPro.Examples.SimpleScript"), StringComparison.Ordinal);
+
+        // StructChunkExpr FramePairExpr backing.
+        Assert.DoesNotContain("struct_chunk", Decompile("TMPro.Examples.TMP_ExampleScript_01"), StringComparison.Ordinal);
+        Assert.DoesNotContain("struct_chunk", Decompile("TMPro.Examples.CameraController"), StringComparison.Ordinal);
+
+        // CondSelectExpr indirect call dispatch + trailing MethodInfo* skip.
+        var dpCs = Decompile("MaterialKit.DpCanvasScaler");
+        Assert.DoesNotContain("wasm_indirect", dpCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("vtable[19].method", dpCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("vtable[20].method", dpCs, StringComparison.Ordinal);
+
+        // Flattened array-byte-offset load/store + StructArray this-address recovery.
+        Assert.DoesNotContain("NativeIntrinsics.Stmt", Decompile("TMPro.Examples.VertexJitter"), StringComparison.Ordinal);
+        Assert.DoesNotContain("NativeIntrinsics.Asm", Decompile("TMPro.Examples.VertexJitter"), StringComparison.Ordinal);
+        Assert.DoesNotContain("&BinaryExpr", Decompile("TMPro.Examples.VertexZoom"), StringComparison.Ordinal);
+
+        // System.Array.Length + obj->klass == TypeInfo.
+        Assert.DoesNotContain("Font_TypeInfo", Decompile("TMPro.Examples.Benchmark01"), StringComparison.Ordinal);
+        Assert.DoesNotContain("KeyCode[]_TypeInfo", Decompile("ControlsMenu"), StringComparison.Ordinal);
+        Assert.DoesNotContain("NativeIntrinsics.Asm(\"*(LocalExpr+0xC)\")", Decompile("ControlsMenu"), StringComparison.Ordinal);
+
+        // Loop local reuse / br_table isolation in Benchmark02.
+        Assert.DoesNotContain("wasm_indirect", Decompile("TMPro.Examples.Benchmark02"), StringComparison.Ordinal);
+    }
 }

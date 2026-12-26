@@ -206,11 +206,9 @@ public static class YieldRewriter
 
     public static void NormalizeBoolResultReturn(BlockStatement body)
     {
-        foreach (var finalRet in OwnNodes<ReturnStatement>(body).Where(r => r.Expression is BinaryOperatorExpression { Operator: BinaryOperatorType.InEquality, Right: PrimitiveExpression { Value: 0 } }).ToList())
+        foreach (var finalRet in OwnNodes<ReturnStatement>(body).Where(r => ExtractBoolResultId(r.Expression) is not null).ToList())
         {
-            var bin = (BinaryOperatorExpression)finalRet.Expression;
-            var resId = (bin.Left is CastExpression c ? c.Expression : bin.Left) as IdentifierExpression;
-            if (resId is null) continue;
+            var resId = ExtractBoolResultId(finalRet.Expression)!;
             var name = resId.Identifier;
             if (finalRet.PrevSibling is LabelStatement retLbl)
             {
@@ -253,7 +251,15 @@ public static class YieldRewriter
                 retLbl.Remove();
             }
             if (finalRet.PrevSibling is IfElseStatement prevIf)
+            {
+                var fallback = FindPrecedingConstAssign(prevIf, name, out var fallbackAssign, out var fv);
                 RewriteFallthroughResultAssigns(prevIf, name);
+                if (fallback && DispatchLayout.CanFallThrough(prevIf))
+                {
+                    ClearOrRemoveAssign(fallbackAssign);
+                    InsertBeforeStmt(finalRet, new ReturnStatement(new PrimitiveExpression(fv != 0)));
+                }
+            }
             else if (finalRet.PrevSibling is SwitchStatement prevSwitch)
                 RewriteSwitchBreakResultAssigns(prevSwitch, name);
             else if (FindPrecedingConstAssign(finalRet, name, out var directAssign, out var dv))
@@ -413,6 +419,23 @@ public static class YieldRewriter
         }
     }
 
+    private static IdentifierExpression? ExtractBoolResultId(Expression? expr)
+    {
+        if (expr is BinaryOperatorExpression { Operator: BinaryOperatorType.InEquality, Right: PrimitiveExpression { Value: 0 }, Left: var left })
+            return (left is CastExpression c ? c.Expression : left) as IdentifierExpression;
+        if (expr is InvocationExpression
+            {
+                Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } target,
+                Arguments.Count: 1
+            } inv
+            && target.TypeArguments.First() is PrimitiveType { Keyword: "bool" }
+            && inv.Arguments.First() is IdentifierExpression argId)
+        {
+            return argId;
+        }
+        return null;
+    }
+
     public static void InlineSharedStateReturns(BlockStatement body)
     {
         foreach (var ret in OwnNodes<ReturnStatement>(body).ToList())
@@ -422,33 +445,63 @@ public static class YieldRewriter
         }
         foreach (var lbl in OwnNodes<LabelStatement>(body).ToList())
         {
-            if (lbl.NextSibling is not ExpressionStatement s1
+            var gotos = OwnNodes<GotoStatement>(body).Where(g => g.Label == lbl.Label).ToList();
+            // Allow 0..4 pure setup statements (e.g. waitForSeconds = new WaitForSeconds(0f); waitForSeconds.m_Seconds = seconds;)
+            // before `__1__state = stateVar; [__2__current = val;] return true;`.
+            var setup = new List<Statement>();
+            var cur = lbl.NextSibling as Statement;
+            while (cur is not null && setup.Count < 4
+                && cur is ExpressionStatement setupEs
+                && !IsFieldStore(setupEs, StateMachineInfo.StateField, out _)
+                && !IsFieldStore(setupEs, StateMachineInfo.CurrentField, out _)
+                && setupEs.Expression is AssignmentExpression { Operator: AssignmentOperatorType.Assign })
+            {
+                setup.Add(setupEs);
+                cur = cur.NextSibling as Statement;
+            }
+            if (cur is not ExpressionStatement s1
                 || !IsFieldStore(s1, StateMachineInfo.StateField, out var rhs))
                 continue;
-            var gotos = OwnNodes<GotoStatement>(body).Where(g => g.Label == lbl.Label).ToList();
             if (gotos.Count == 0)
             {
-                if (DispatchLayout.CanFallThrough(lbl.PrevSibling as Statement))
+                if (setup.Count == 0 && DispatchLayout.CanFallThrough(lbl.PrevSibling as Statement))
                     lbl.Remove();
                 continue;
             }
-            if (s1.NextSibling is not ReturnStatement { Expression: PrimitiveExpression { Value: true } } ret)
+            ExpressionStatement? sCurrent = null;
+            ReturnStatement? ret;
+            if (s1.NextSibling is ExpressionStatement maybeCur && IsFieldStore(maybeCur, StateMachineInfo.CurrentField, out _))
+            {
+                sCurrent = maybeCur;
+                ret = maybeCur.NextSibling as ReturnStatement;
+            }
+            else
+            {
+                ret = s1.NextSibling as ReturnStatement;
+            }
+            if (ret is not { Expression: PrimitiveExpression { Value: true } })
                 continue;
+            if (setup.Count > 0 && sCurrent is null)
+                continue; // only allow setup prefix on full yield tails
             if (rhs is PrimitiveExpression { Value: int constKv } && constKv >= 0)
             {
                 var fallsInConst = DispatchLayout.CanFallThrough(lbl.PrevSibling as Statement);
                 foreach (var g in gotos)
                 {
+                    foreach (var st in setup) InsertBeforeStmt(g, st.Clone());
                     var stateAssign = new ExpressionStatement(new AssignmentExpression(
                         new IdentifierExpression(StateMachineInfo.StateField),
                         new PrimitiveExpression(constKv)));
                     InsertBeforeStmt(g, stateAssign);
+                    if (sCurrent is not null) InsertBeforeStmt(g, sCurrent.Clone());
                     g.ReplaceWith(new ReturnStatement(new PrimitiveExpression(true)));
                 }
                 lbl.Remove();
                 if (!fallsInConst)
                 {
+                    foreach (var st in setup) st.Remove();
                     s1.Remove();
+                    sCurrent?.Remove();
                     ret.Remove();
                 }
                 continue;
@@ -473,17 +526,21 @@ public static class YieldRewriter
             var fallsIn = DispatchLayout.CanFallThrough(lbl.PrevSibling as Statement);
             foreach (var (assign, g, kv) in pairs)
             {
+                foreach (var st in setup) InsertBeforeStmt(g, st.Clone());
                 var stateAssign = new ExpressionStatement(new AssignmentExpression(
                     new IdentifierExpression(StateMachineInfo.StateField),
                     new PrimitiveExpression(kv)));
                 ClearOrRemoveAssign(assign);
                 InsertBeforeStmt(g, stateAssign);
+                if (sCurrent is not null) InsertBeforeStmt(g, sCurrent.Clone());
                 g.ReplaceWith(new ReturnStatement(new PrimitiveExpression(true)));
             }
             lbl.Remove();
             if (!fallsIn)
             {
+                foreach (var st in setup) st.Remove();
                 s1.Remove();
+                sCurrent?.Remove();
                 ret.Remove();
             }
         }

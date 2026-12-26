@@ -127,12 +127,45 @@ internal sealed partial class WasmMethodEmit
             case WasmMnemonic.I32Div_U: EmitBinary(CilOpCodes.Div_Un, TI32); return;
             case WasmMnemonic.I32Rem_S: EmitBinary(CilOpCodes.Rem, TI32); return;
             case WasmMnemonic.I32Rem_U: EmitBinary(CilOpCodes.Rem_Un, TI32); return;
-            case WasmMnemonic.I32And: EmitBinary(CilOpCodes.And, TI32); return;
+            case WasmMnemonic.I32And:
+            {
+                var r = Pop();
+                var l = Pop();
+                if (l.Expr is FramePairExpr { HalfSize: 1 } fp && r.Expr is ConstExpr { Value: 0xFF })
+                {
+                    Push(fp.Low, WasmOf(fp.Low.Kind));
+                    return;
+                }
+                Push(new BinaryExpr(CilOpCodes.And, As(l, ValueKind.I4), As(r, ValueKind.I4), ValueKind.I4), TI32);
+                return;
+            }
             case WasmMnemonic.I32Or: EmitBinary(CilOpCodes.Or, TI32); return;
             case WasmMnemonic.I32Xor: EmitBinary(CilOpCodes.Xor, TI32); return;
             case WasmMnemonic.I32Shl: EmitBinary(CilOpCodes.Shl, TI32); return;
-            case WasmMnemonic.I32Shr_S: EmitBinary(CilOpCodes.Shr, TI32); return;
-            case WasmMnemonic.I32Shr_U: EmitBinary(CilOpCodes.Shr_Un, TI32); return;
+            case WasmMnemonic.I32Shr_S:
+            {
+                var r = Pop();
+                var l = Pop();
+                if (l.Expr is FramePairExpr { HalfSize: 1 } fp && r.Expr is ConstExpr { Value: 8 })
+                {
+                    Push(fp.High, WasmOf(fp.High.Kind));
+                    return;
+                }
+                Push(new BinaryExpr(CilOpCodes.Shr, As(l, ValueKind.I4), As(r, ValueKind.I4), ValueKind.I4), TI32);
+                return;
+            }
+            case WasmMnemonic.I32Shr_U:
+            {
+                var r = Pop();
+                var l = Pop();
+                if (l.Expr is FramePairExpr { HalfSize: 1 } fp && r.Expr is ConstExpr { Value: 8 })
+                {
+                    Push(fp.High, WasmOf(fp.High.Kind));
+                    return;
+                }
+                Push(new BinaryExpr(CilOpCodes.Shr_Un, As(l, ValueKind.I4), As(r, ValueKind.I4), ValueKind.I4), TI32);
+                return;
+            }
             case WasmMnemonic.I32Clz or WasmMnemonic.I32Ctz or WasmMnemonic.I32PopCnt:
                 EmitBitCount(ins.Mnemonic);
                 return;
@@ -150,8 +183,30 @@ internal sealed partial class WasmMethodEmit
             case WasmMnemonic.I64Or: EmitBinary(CilOpCodes.Or, TI64); return;
             case WasmMnemonic.I64Xor: EmitBinary(CilOpCodes.Xor, TI64); return;
             case WasmMnemonic.I64Shl: EmitBinary(CilOpCodes.Shl, TI64); return;
-            case WasmMnemonic.I64Shr_S: EmitBinary(CilOpCodes.Shr, TI64); return;
-            case WasmMnemonic.I64Shr_U: EmitBinary(CilOpCodes.Shr_Un, TI64); return;
+            case WasmMnemonic.I64Shr_S:
+            {
+                var r = Pop();
+                var l = Pop();
+                if (l.Expr is FramePairExpr { HalfSize: 4 } fp && r.Expr is ConstExpr { Value: 32 })
+                {
+                    Push(new ConvExpr(fp.High, _f.Int64), TI64);
+                    return;
+                }
+                Push(new BinaryExpr(CilOpCodes.Shr, As(l, ValueKind.I8), As(r, ValueKind.I8), ValueKind.I8), TI64);
+                return;
+            }
+            case WasmMnemonic.I64Shr_U:
+            {
+                var r = Pop();
+                var l = Pop();
+                if (l.Expr is FramePairExpr { HalfSize: 4 } fp && r.Expr is ConstExpr { Value: 32 })
+                {
+                    Push(new ConvExpr(fp.High, _f.Int64), TI64);
+                    return;
+                }
+                Push(new BinaryExpr(CilOpCodes.Shr_Un, As(l, ValueKind.I8), As(r, ValueKind.I8), ValueKind.I8), TI64);
+                return;
+            }
             case WasmMnemonic.I64Clz or WasmMnemonic.I64Ctz or WasmMnemonic.I64PopCnt:
                 EmitBitCount(ins.Mnemonic);
                 return;
@@ -190,7 +245,17 @@ internal sealed partial class WasmMethodEmit
             case WasmMnemonic.F64Copysign: EmitCopySign(TF64); return;
 
             // Conversions, sign-extensions, saturating truncations & bit reinterpretations
-            case WasmMnemonic.I32Wrap_I64: Push(new ConvExpr(Pop().Expr, _f.Int32), TI32); return;
+            case WasmMnemonic.I32Wrap_I64:
+            {
+                var wv = Pop();
+                if (wv.Expr is FramePairExpr { HalfSize: 4 } fp)
+                {
+                    Push(fp.Low, WasmOf(fp.Low.Kind));
+                    return;
+                }
+                Push(new ConvExpr(wv.Expr, _f.Int32), TI32);
+                return;
+            }
             case WasmMnemonic.I64Extend_I32_S: Push(new ConvExpr(Pop().Expr, _f.Int64), TI64); return;
             case WasmMnemonic.I64Extend_I32_U: Push(new ConvExpr(Pop().Expr, _f.UInt64), TI64); return;
             case WasmMnemonic.I32Extend8_S: EmitSignExtend(CilOpCodes.Conv_I1, ValueKind.I4, TI32, 8); return;
@@ -288,6 +353,73 @@ internal sealed partial class WasmMethodEmit
         }
     }
 
+    private sealed class SelectExpr(WasmMethodEmit emitter, Expr cond, WValue trueArm, WValue falseArm, byte wasm, int depth) : Expr
+    {
+        public Expr Cond { get; } = cond;
+        public WValue TrueArm { get; } = trueArm;
+        public WValue FalseArm { get; } = falseArm;
+        public byte Wasm { get; } = wasm;
+        public int Depth { get; } = depth;
+
+        public override ValueKind Kind => WasmMethodEmit.KindOf(Wasm);
+        public override TypeSignature? Type =>
+            TrueArm.Disp == 0 && FalseArm.Disp == 0
+            && TrueArm.Expr.Type is { } tt && FalseArm.Expr.Type is { } ft && SignatureComparer.Default.Equals(tt, ft)
+                ? tt
+                : null;
+
+        public override void Emit(EmitContext ctx) => emitter.MaterializeSelectExpr(this).Emit(ctx);
+        public override string Describe() => $"select({TrueArm.Expr.Describe()}, {FalseArm.Expr.Describe()}, {Cond.Describe()})";
+    }
+
+    private static bool IsPureSelectOperand(WValue v) =>
+        v.Expr is ConstExpr or FloatExpr or MarkerExpr or StringExpr or FrameAddrExpr or ThisStructExpr or SelectExpr
+        || (v.Expr is ArgExpr ae && Expr.KindOf(ae.Type) is ValueKind.Ref or ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8)
+        || (v.Expr is LocalExpr le && Expr.KindOf(le.Local.VariableType) is ValueKind.Ref);
+
+    private static int SelectDepth(Expr e) => e is SelectExpr se ? se.Depth : 0;
+
+    private Expr MaterializeSelectExpr(SelectExpr sel)
+    {
+        if (sel.TrueArm.Disp == 0 && sel.FalseArm.Disp == 0)
+        {
+            var tExpr = sel.TrueArm.Expr is SelectExpr ts ? MaterializeSelectExpr(ts) : sel.TrueArm.Expr;
+            var fExpr = sel.FalseArm.Expr is SelectExpr fs ? MaterializeSelectExpr(fs) : sel.FalseArm.Expr;
+            var target = tExpr.Type is { } tt && fExpr.Type is { } ft && SignatureComparer.Default.Equals(tt, ft)
+                ? tt
+                : TypeOf(sel.Wasm);
+            var local = NewLocal(target);
+            var elseLabel = new CilInstructionLabel();
+            var endLabel = new CilInstructionLabel();
+            Expr.EmitAs(ctx, sel.Cond, _f.Int32);
+            ctx.IL.Add(CilOpCodes.Brfalse, elseLabel);
+            Expr.EmitAs(ctx, tExpr, target);
+            ctx.IL.Add(CilOpCodes.Stloc, local);
+            ctx.IL.Add(CilOpCodes.Br, endLabel);
+            elseLabel.Instruction = ctx.IL.Add(CilOpCodes.Nop);
+            Expr.EmitAs(ctx, fExpr, target);
+            ctx.IL.Add(CilOpCodes.Stloc, local);
+            endLabel.Instruction = ctx.IL.Add(CilOpCodes.Nop);
+            return new LocalExpr(local);
+        }
+        var tVal = sel.TrueArm.Expr is SelectExpr ts2 ? MaterializeSelectExpr(ts2) : AddDisp(sel.TrueArm.Expr, sel.TrueArm.Disp);
+        var fVal = sel.FalseArm.Expr is SelectExpr fs2 ? MaterializeSelectExpr(fs2) : AddDisp(sel.FalseArm.Expr, sel.FalseArm.Disp);
+        var resType = TypeOf(sel.Wasm);
+        var resLocal = NewLocal(resType);
+        var el = new CilInstructionLabel();
+        var en = new CilInstructionLabel();
+        Expr.EmitAs(ctx, sel.Cond, _f.Int32);
+        ctx.IL.Add(CilOpCodes.Brfalse, el);
+        Expr.EmitAs(ctx, tVal, resType);
+        ctx.IL.Add(CilOpCodes.Stloc, resLocal);
+        ctx.IL.Add(CilOpCodes.Br, en);
+        el.Instruction = ctx.IL.Add(CilOpCodes.Nop);
+        Expr.EmitAs(ctx, fVal, resType);
+        ctx.IL.Add(CilOpCodes.Stloc, resLocal);
+        en.Instruction = ctx.IL.Add(CilOpCodes.Nop);
+        return new LocalExpr(resLocal);
+    }
+
     private void EmitSelect()
     {
         var c = Pop();
@@ -296,6 +428,13 @@ internal sealed partial class WasmMethodEmit
         if (v1.Expr is WasmV128Expr || v2.Expr is WasmV128Expr || v1.Wasm == TV128 || v2.Wasm == TV128)
         {
             EmitSimdSelect(c.Expr, v1, v2);
+            return;
+        }
+        var depth = Math.Max(SelectDepth(v1.Expr), SelectDepth(v2.Expr)) + 1;
+        if (depth <= 4 && v1.Wasm == TI32 && v2.Wasm == TI32 && IsPureSelectOperand(v1) && IsPureSelectOperand(v2))
+        {
+            var condExpr = SpillIfImpure(c.Expr, _f.Int32);
+            Push(new SelectExpr(this, condExpr, v1, v2, v1.Wasm, depth), v1.Wasm);
             return;
         }
         var t = v1.Expr.Type ?? TypeOf(v1.Wasm);
@@ -314,17 +453,37 @@ internal sealed partial class WasmMethodEmit
         Push(new LocalExpr(local), v1.Wasm);
     }
 
-    private void EmitLoad(WasmInstruction ins, byte resultWasm, int size, bool signed)
+    private bool TryResolveLoad(WValue addr, byte resultWasm, int size, int offset, out Expr? resolved, out byte actualWasm)
     {
-        var offset = (int)Convert.ToUInt32(ins.Operands[1]);
-        var addr = Pop();
+        resolved = null;
+        actualWasm = resultWasm;
+        if (addr.Expr is SelectExpr sel)
+        {
+            if (TryResolveLoad(sel.TrueArm, resultWasm, size, offset + addr.Disp, out var rt, out var wt)
+                && TryResolveLoad(sel.FalseArm, resultWasm, size, offset + addr.Disp, out var rf, out var wf)
+                && rt is not null && rf is not null
+                && rt is not NativeExpr && rf is not NativeExpr)
+            {
+                var sameType = rt.Type is not null && rf.Type is not null && SignatureComparer.Default.Equals(rt.Type, rf.Type);
+                var sameKind = rt.Kind == rf.Kind;
+                if (sameType || sameKind)
+                {
+                    var commonType = sameType ? rt.Type! : (wt == wf ? TypeOf(wt) : TypeOf(resultWasm));
+                    actualWasm = wt == wf ? wt : resultWasm;
+                    resolved = new CondSelectExpr(sel.Cond, rt, rf, commonType);
+                    return true;
+                }
+            }
+            return false;
+        }
         if (addr.Expr is ConstExpr c && owner is not null)
         {
             var targetVa = unchecked((uint)(c.Value + addr.Disp + offset));
             if (owner.Symbolizer.TryGetUsage(targetVa, out var u))
             {
-                Push(UsageExpr(u), TI32);
-                return;
+                resolved = UsageExpr(u);
+                actualWasm = TI32;
+                return true;
             }
             var reader = owner.Symbolizer.Registration.Reader;
             if (size == 4 && resultWasm == TI32 && reader.IsMapped(targetVa))
@@ -333,31 +492,49 @@ internal sealed partial class WasmMethodEmit
                 var typeIdx = owner.Symbolizer.Registration.TypeIndexOfVa(pointed);
                 if (typeIdx >= 0)
                 {
-                    Push(UsageExpr(new MetadataUsage(targetVa, MetadataUsageKind.Il2CppType, typeIdx)), TI32);
-                    return;
+                    resolved = UsageExpr(new MetadataUsage(targetVa, MetadataUsageKind.Il2CppType, typeIdx));
+                    actualWasm = TI32;
+                    return true;
                 }
             }
             if (!reader.IsWritableData(targetVa) && reader.IsMapped(targetVa))
             {
-                if (resultWasm == TF32 && size == 4) { Push(new FloatExpr(BitConverter.Int32BitsToSingle(reader.ReadI32(targetVa)), true), TF32); return; }
-                if (resultWasm == TF64 && size == 8) { Push(new FloatExpr(BitConverter.Int64BitsToDouble((long)reader.ReadU64(targetVa)), false), TF64); return; }
-                if (size == 4) { Push(new ConstExpr(reader.ReadI32(targetVa), ValueKind.I4), resultWasm); return; }
-                if (size == 8) { Push(new ConstExpr((long)reader.ReadU64(targetVa), ValueKind.I8), resultWasm); return; }
+                if (resultWasm == TF32 && size == 4) { resolved = new FloatExpr(BitConverter.Int32BitsToSingle(reader.ReadI32(targetVa)), true); actualWasm = TF32; return true; }
+                if (resultWasm == TF64 && size == 8) { resolved = new FloatExpr(BitConverter.Int64BitsToDouble((long)reader.ReadU64(targetVa)), false); actualWasm = TF64; return true; }
+                if (size == 4) { resolved = new ConstExpr(reader.ReadI32(targetVa), ValueKind.I4); actualWasm = resultWasm; return true; }
+                if (size == 8) { resolved = new ConstExpr((long)reader.ReadU64(targetVa), ValueKind.I8); actualWasm = resultWasm; return true; }
             }
             if (size == 1 && (reader.IsWritableData(targetVa) || targetVa is >= 0x400u and < 0x1000_0000u && !reader.IsMapped(targetVa)))
             {
-                Push(new MarkerExpr(MarkerKind.InitFlag, -1, $"wasm_init_{targetVa:X}"), TI32);
-                return;
+                resolved = new MarkerExpr(MarkerKind.InitFlag, -1, $"wasm_init_{targetVa:X}");
+                actualWasm = TI32;
+                return true;
             }
         }
         var loaded = LoadFrom(addr, size, offset);
         if (loaded is not null)
         {
-            var actualWasm = resultWasm;
             if (loaded.Type is { } lt && Expr.KindOf(lt) is ValueKind.R4 or ValueKind.R8 or ValueKind.I8)
                 actualWasm = WasmOf(Expr.KindOf(lt));
-            Push(loaded, actualWasm);
+            resolved = loaded;
+            return true;
+        }
+        return false;
+    }
+
+    private void EmitLoad(WasmInstruction ins, byte resultWasm, int size, bool signed)
+    {
+        var offset = (int)Convert.ToUInt32(ins.Operands[1]);
+        var addr = Pop();
+        if (TryResolveLoad(addr, resultWasm, size, offset, out var resolved, out var actualWasm) && resolved is not null)
+        {
+            Push(resolved, actualWasm);
             return;
+        }
+        if (addr.Expr is SelectExpr sel)
+        {
+            var mat = MaterializeSelectExpr(sel);
+            addr = new WValue(mat, sel.Wasm) { Disp = addr.Disp };
         }
         _ = signed;
         Push(new NativeExpr($"*({addr.Expr.Describe()}+0x{addr.Disp + offset:X})", KindOf(resultWasm)), resultWasm);
@@ -381,8 +558,95 @@ internal sealed partial class WasmMethodEmit
     {
         var r = Pop();
         var l = Pop();
+        if (cond is Condition.Eq or Condition.Ne && owner is not null)
+        {
+            if (TryEmitKlassTypeCheck(cond, l.Expr, r.Expr, out var typeCheck)
+                || TryEmitKlassTypeCheck(cond, r.Expr, l.Expr, out typeCheck))
+            {
+                Push(typeCheck!, TI32);
+                return;
+            }
+        }
         Push(new CompareExpr(cond, l.Expr, r.Expr), TI32);
     }
+
+    private bool TryEmitKlassTypeCheck(Condition cond, Expr klassExpr, Expr typeInfoExpr, out Expr? result)
+    {
+        result = null;
+        if (klassExpr is not MarkerExpr { Marker: MarkerKind.Klass, Base: { Kind: ValueKind.Ref } obj }
+            || typeInfoExpr is not MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } u })
+            return false;
+        if (_stubs.ToSig(_module, u.Index) is not { IsValueType: false } targetSig)
+            return false;
+
+        // Exact check for sealed classes & arrays uses `isinst`; non-sealed classes use `obj != null && obj.GetType() == typeof(T)`.
+        var isExactWithIsInst = targetSig is SzArrayTypeSignature;
+        if (!isExactWithIsInst && _reg.TryGetType(u.Index, out var rawType))
+        {
+            var tdIdx = owner.Symbolizer.Names.ResolveTypeDefIndex(rawType);
+            if ((uint)tdIdx < (uint)_md.TypeDefinitions.Length && (_md.TypeDefinitions[tdIdx].Flags & 0x100) != 0)
+                isExactWithIsInst = true;
+        }
+        var resLocal = NewLocal(_f.Boolean);
+        if (isExactWithIsInst)
+        {
+            Expr.EmitAs(ctx, obj, _f.Object);
+            ctx.IL.Add(CilOpCodes.Isinst, targetSig.ToTypeDefOrRef());
+            ctx.IL.Add(CilOpCodes.Ldnull);
+            ctx.IL.Add(cond == Condition.Eq ? CilOpCodes.Cgt_Un : CilOpCodes.Ceq);
+            ctx.IL.Add(CilOpCodes.Stloc, resLocal);
+        }
+        else
+        {
+            var objLocal = NewLocal(_f.Object);
+            var falseLabel = new CilInstructionLabel();
+            var doneLabel = new CilInstructionLabel();
+            Expr.EmitAs(ctx, obj, _f.Object);
+            ctx.IL.Add(CilOpCodes.Stloc, objLocal);
+            ctx.IL.Add(CilOpCodes.Ldloc, objLocal);
+            ctx.IL.Add(CilOpCodes.Brfalse, falseLabel);
+            ctx.IL.Add(CilOpCodes.Ldloc, objLocal);
+            var getTypeRef = new MemberReference(_f.Object.Type, "GetType", MethodSignature.CreateInstance(new TypeDefOrRefSignature(_module.DefaultImporter.ImportType(typeof(Type)), false)));
+            var getTypeFromHandleRef = new MemberReference(_module.DefaultImporter.ImportType(typeof(Type)), "GetTypeFromHandle",
+                MethodSignature.CreateStatic(new TypeDefOrRefSignature(_module.DefaultImporter.ImportType(typeof(Type)), false),
+                    [new TypeDefOrRefSignature(_module.DefaultImporter.ImportType(typeof(RuntimeTypeHandle)), true)]));
+            ctx.IL.Add(CilOpCodes.Callvirt, getTypeRef);
+            ctx.IL.Add(CilOpCodes.Ldtoken, targetSig.ToTypeDefOrRef());
+            ctx.IL.Add(CilOpCodes.Call, getTypeFromHandleRef);
+            ctx.IL.Add(CilOpCodes.Ceq);
+            if (cond == Condition.Ne) { ctx.IL.Add(CilOpCodes.Ldc_I4_0); ctx.IL.Add(CilOpCodes.Ceq); }
+            ctx.IL.Add(CilOpCodes.Stloc, resLocal);
+            ctx.IL.Add(CilOpCodes.Br, doneLabel);
+            falseLabel.Instruction = ctx.IL.Add(cond == Condition.Eq ? CilOpCodes.Ldc_I4_0 : CilOpCodes.Ldc_I4_1);
+            ctx.IL.Add(CilOpCodes.Stloc, resLocal);
+            doneLabel.Instruction = ctx.IL.Add(CilOpCodes.Nop);
+        }
+        result = new LocalExpr(resLocal);
+        return true;
+    }
+
+    private static WValue CombineAddrWithOffset(WValue addr, long delta, bool subtract)
+    {
+        var signedDelta = subtract ? -delta : delta;
+        if (addr.Expr is FrameAddrExpr fa)
+            return new WValue(new FrameAddrExpr(fa.Offset + unchecked((int)signedDelta)), TI32);
+        return addr.WithDisp(checked((int)signedDelta));
+    }
+
+    private WValue DistributeAddrSelect(WValue addr, SelectExpr sel, bool subtract)
+    {
+        var t = sel.TrueArm.Expr is SelectExpr ts
+            ? DistributeAddrSelect(addr, ts, subtract)
+            : (sel.TrueArm.Expr is ConstExpr tc ? CombineAddrWithOffset(addr, tc.Value + sel.TrueArm.Disp, subtract) : sel.TrueArm);
+        var f = sel.FalseArm.Expr is SelectExpr fs
+            ? DistributeAddrSelect(addr, fs, subtract)
+            : (sel.FalseArm.Expr is ConstExpr fc ? CombineAddrWithOffset(addr, fc.Value + sel.FalseArm.Disp, subtract) : sel.FalseArm);
+        return new WValue(new SelectExpr(this, sel.Cond, t, f, TI32, sel.Depth), TI32);
+    }
+
+    private static bool IsSelectOfConsts(SelectExpr sel) =>
+        (sel.TrueArm.Expr is ConstExpr || (sel.TrueArm.Expr is SelectExpr ts && IsSelectOfConsts(ts)))
+        && (sel.FalseArm.Expr is ConstExpr || (sel.FalseArm.Expr is SelectExpr fs && IsSelectOfConsts(fs)));
 
     private void EmitI32Add()
     {
@@ -403,7 +667,24 @@ internal sealed partial class WasmMethodEmit
             Push(l.WithDisp(checked((int)rc2.Value)));
             return;
         }
-        Push(new BinaryExpr(CilOpCodes.Add, l.Expr, r.Expr, ValueKind.I4), TI32);
+        if (IsAddressLike(l) && r.Expr is SelectExpr rSel && rSel.Depth <= 4 && IsSelectOfConsts(rSel))
+        {
+            Push(DistributeAddrSelect(l, rSel, subtract: false));
+            return;
+        }
+        if (IsAddressLike(r) && l.Expr is SelectExpr lSel && lSel.Depth <= 4 && IsSelectOfConsts(lSel))
+        {
+            Push(DistributeAddrSelect(r, lSel, subtract: false));
+            return;
+        }
+        if (l.Expr is SelectExpr lSel2 && r.Expr is ConstExpr rc3 && lSel2.Depth <= 4)
+        {
+            Push(new WValue(new SelectExpr(this, lSel2.Cond,
+                CombineAddrWithOffset(lSel2.TrueArm, rc3.Value, false),
+                CombineAddrWithOffset(lSel2.FalseArm, rc3.Value, false), TI32, lSel2.Depth), TI32));
+            return;
+        }
+        Push(new WValue(new BinaryExpr(CilOpCodes.Add, l.Expr, r.Expr, ValueKind.I4), TI32) { Disp = l.Disp + r.Disp });
     }
 
     private void EmitI32Sub()
@@ -420,7 +701,19 @@ internal sealed partial class WasmMethodEmit
             Push(l.WithDisp(checked((int)-rc2.Value)));
             return;
         }
-        Push(new BinaryExpr(CilOpCodes.Sub, l.Expr, r.Expr, ValueKind.I4), TI32);
+        if (IsAddressLike(l) && r.Expr is SelectExpr rSel && rSel.Depth <= 4 && IsSelectOfConsts(rSel))
+        {
+            Push(DistributeAddrSelect(l, rSel, subtract: true));
+            return;
+        }
+        if (l.Expr is SelectExpr lSel2 && r.Expr is ConstExpr rc3 && lSel2.Depth <= 4)
+        {
+            Push(new WValue(new SelectExpr(this, lSel2.Cond,
+                CombineAddrWithOffset(lSel2.TrueArm, rc3.Value, true),
+                CombineAddrWithOffset(lSel2.FalseArm, rc3.Value, true), TI32, lSel2.Depth), TI32));
+            return;
+        }
+        Push(new WValue(new BinaryExpr(CilOpCodes.Sub, l.Expr, r.Expr, ValueKind.I4), TI32) { Disp = l.Disp - r.Disp });
     }
 
     private static bool IsAddressLike(WValue v) =>
@@ -481,6 +774,34 @@ internal sealed partial class WasmMethodEmit
             return;
         }
 
+        // DAE-cloned leaf methods from known Unity math/value types (e.g. Vector3.Distance).
+        if (owner.TryMatchLeafClone(funcIdx, out var cloneSym))
+        {
+            EmitManagedCall([cloneSym], args, ft);
+            return;
+        }
+
+        // Proven CRT math helpers (metadata-anchored or structural musl libm f32 recognizers).
+        if (owner.TryRecognizeCrtMath(funcIdx, out var crtMath) && ft.ResultCount == 1)
+        {
+            if (crtMath.IsModulus && args.Length == 2)
+            {
+                var kind = crtMath.IsSingle ? ValueKind.R4 : ValueKind.R8;
+                var type = crtMath.IsSingle ? _f.Single : _f.Double;
+                Expr.EmitAs(ctx, As(args[0], kind), type);
+                Expr.EmitAs(ctx, As(args[1], kind), type);
+                ctx.IL.Add(CilOpCodes.Rem);
+                var remLocal = NewLocal(type);
+                ctx.IL.Add(CilOpCodes.Stloc, remLocal);
+                Push(new LocalExpr(remLocal), ft.Result(0));
+                return;
+            }
+            var dArgs = args.Select(a => (Expr)new ConvExpr(a.Expr, _f.Double)).ToArray();
+            Expr call = new MathCallExpr(crtMath.MathName, _f.Double, dArgs);
+            Push(crtMath.IsSingle ? new ConvExpr(call, _f.Single) : call, ft.Result(0));
+            return;
+        }
+
         if (owner.Image.TryGetImportName(funcIdx, out _, out var importName))
         {
             var shortName = importName.TrimStart('_');
@@ -528,6 +849,14 @@ internal sealed partial class WasmMethodEmit
         if (args.Length == 1 && ft.ResultCount == 0
             && args[0].Expr is MarkerExpr { Marker: MarkerKind.TypeInfo }
             && owner.IsClassInitHelper(funcIdx))
+        {
+            Elided++;
+            return;
+        }
+
+        // Proven metadata-init helper (il2cpp_codegen_initialize_runtime_metadata).
+        if (args.Length == 1 && ft.ResultCount == 0 && ft.Parameters[0] == TI32
+            && owner.IsMetadataInitHelper(funcIdx))
         {
             Elided++;
             return;
@@ -623,6 +952,31 @@ internal sealed partial class WasmMethodEmit
         EmitNativeFallback($"wasm_fn_{funcIdx}", args, ft);
     }
 
+    private bool TryResolveIndirectTarget(Expr expr, WValue[] args, out int methodIndex, out int specIndex)
+    {
+        methodIndex = -1;
+        specIndex = -1;
+        if (UnwrapFastcompIndirectTarget(expr) is not MarkerExpr { Marker: MarkerKind.VTableEntry or MarkerKind.MethodInfo, Base: { } recv } m)
+            return false;
+        if (m.Usage is { Kind: MetadataUsageKind.TypeInfo } iu && _reg.TryGetType(iu.Index, out var ifaceRaw))
+        {
+            var ifaceTd = owner.Symbolizer.Names.ResolveTypeDefIndex(ifaceRaw);
+            if ((uint)ifaceTd < (uint)_md.TypeDefinitions.Length && _md.TypeDefinitions[ifaceTd].IsInterface)
+            {
+                var ifaceMethod = ResolveInterfaceSlotMethod(ifaceTd, m.Index);
+                if (ifaceMethod >= 0) { methodIndex = ifaceMethod; specIndex = -1; return true; }
+            }
+        }
+        var td = _mem.TypeDefOf(recv.Type);
+        if (td >= 0 && VTableResolver.Resolve(_md, td, m.Index) is { } t)
+        {
+            methodIndex = t.MethodIndex;
+            specIndex = ExactInstantiation(t.MethodIndex, t.SpecIndex, args);
+            return true;
+        }
+        return false;
+    }
+
     private void EmitCallIndirect(uint typeIdx)
     {
         var target = Pop();
@@ -630,26 +984,74 @@ internal sealed partial class WasmMethodEmit
             throw new WasmUnsupportedException($"unknown call_indirect type {typeIdx}");
         var args = PopArgs(ft.ParameterCount);
 
-        if (UnwrapFastcompIndirectTarget(target.Expr) is MarkerExpr { Marker: MarkerKind.VTableEntry or MarkerKind.MethodInfo, Base: { } recv } m)
+        if ((target.Expr is SelectExpr sel
+                && TryEmitSelectedIndirectCall(sel.Cond, sel.TrueArm.Expr, sel.FalseArm.Expr, args, ft))
+            || (target.Expr is CondSelectExpr cse
+                && TryEmitSelectedIndirectCall(cse.Cond, cse.TrueVal, cse.FalseVal, args, ft)))
+            return;
+
+        if (TryResolveIndirectTarget(target.Expr, args, out var mi, out var si)
+            && TryEmitDirectManaged(mi, si, args, ft, exactWasmArity: true))
+            return;
+        EmitNativeFallback($"wasm_indirect_{typeIdx}", args, ft);
+    }
+
+    private bool TryEmitSelectedIndirectCall(Expr cond, Expr trueTarget, Expr falseTarget, WValue[] args, WasmFuncType ft)
+    {
+        if (ft.ResultCount != 0
+            || !TryResolveIndirectTarget(trueTarget, args, out var tMethod, out var tSpec)
+            || !TryResolveIndirectTarget(falseTarget, args, out var fMethod, out var fSpec)
+            || !CanEmitDirectManaged(tMethod, tSpec, args, exactWasmArity: true)
+            || !CanEmitDirectManaged(fMethod, fSpec, args, exactWasmArity: true))
+            return false;
+
+        var spilledArgs = new WValue[args.Length];
+        for (var ai = 0; ai < args.Length; ai++)
         {
-            if (m.Usage is { Kind: MetadataUsageKind.TypeInfo } iu && _reg.TryGetType(iu.Index, out var ifaceRaw))
+            var ae = args[ai].Expr;
+            if (ai == args.Length - 1 && (ae is MarkerExpr or CondSelectExpr { TrueVal: MarkerExpr, FalseVal: MarkerExpr }))
             {
-                var ifaceTd = owner.Symbolizer.Names.ResolveTypeDefIndex(ifaceRaw);
-                if ((uint)ifaceTd < (uint)_md.TypeDefinitions.Length && _md.TypeDefinitions[ifaceTd].IsInterface)
-                {
-                    var ifaceMethod = ResolveInterfaceSlotMethod(ifaceTd, m.Index);
-                    if (ifaceMethod >= 0 && TryEmitDirectManaged(ifaceMethod, -1, args, ft, exactWasmArity: true))
-                        return;
-                }
+                spilledArgs[ai] = args[ai];
             }
-            var td = _mem.TypeDefOf(recv.Type);
-            if (td >= 0 && VTableResolver.Resolve(_md, td, m.Index) is { } t)
+            else if (ae is ConstExpr or FloatExpr or LocalExpr or ArgExpr or StaticFieldExpr or MarkerExpr or FrameAddrExpr or AddressExpr or StringExpr)
             {
-                var spec = ExactInstantiation(t.MethodIndex, t.SpecIndex, args);
-                if (TryEmitDirectManaged(t.MethodIndex, spec, args, ft, exactWasmArity: true)) return;
+                spilledArgs[ai] = args[ai];
+            }
+            else
+            {
+                var st = ae.Type ?? TypeOf(args[ai].Wasm);
+                var sl = NewLocal(st);
+                Expr.EmitAs(ctx, ae, st);
+                ctx.IL.Add(CilOpCodes.Stloc, sl);
+                spilledArgs[ai] = new WValue(new LocalExpr(sl), args[ai].Wasm) { Pointee = args[ai].Pointee };
             }
         }
-        EmitNativeFallback($"wasm_indirect_{typeIdx}", args, ft);
+        var elseLabel = new CilInstructionLabel();
+        var endLabel = new CilInstructionLabel();
+        Expr.EmitAs(ctx, cond, _f.Int32);
+        ctx.IL.Add(CilOpCodes.Brfalse, elseLabel);
+        _ = TryEmitDirectManaged(tMethod, tSpec, spilledArgs, ft, exactWasmArity: true);
+        ctx.IL.Add(CilOpCodes.Br, endLabel);
+        elseLabel.Instruction = ctx.IL.Add(CilOpCodes.Nop);
+        _ = TryEmitDirectManaged(fMethod, fSpec, spilledArgs, ft, exactWasmArity: true);
+        endLabel.Instruction = ctx.IL.Add(CilOpCodes.Nop);
+        return true;
+    }
+
+    private bool CanEmitDirectManaged(int methodIndex, int specIndex, WValue[] args, bool exactWasmArity)
+    {
+        var target = _stubs.MethodRefFor(_module, methodIndex, specIndex);
+        if (target is null) return false;
+        var callee = MethodShape.Create(_md, _reg, _stubs, _mem, _module, methodIndex, specIndex);
+        var argPos = callee.HasReturnBuffer ? 1 : 0;
+        var requiredArgs = (callee.HasReturnBuffer ? 1 : 0) + (!callee.IsStatic ? 1 : 0) + callee.Parameters.Count;
+        if (args.Length < requiredArgs) return false;
+        if (exactWasmArity && args.Length != requiredArgs && args.Length != requiredArgs + 1) return false;
+        if (!callee.IsStatic && argPos < args.Length)
+            CallEmitter.RebindReceiverGeneric(ref target, ref callee, args[argPos].Expr, _md, _reg, _stubs, _mem, _module, methodIndex, specIndex);
+        return target.Signature is MethodSignature targetSig
+            && targetSig.ParameterTypes.Count == callee.Parameters.Count
+            && targetSig.HasThis == !callee.IsStatic;
     }
 
     private int ResolveInterfaceSlotMethod(int ifaceTd, int slot)
@@ -893,6 +1295,34 @@ internal sealed partial class WasmMethodEmit
             if (thisArg.Expr is ThisStructExpr) { ctx.IL.Add(CilOpCodes.Ldarg_0); return; }
             if (thisArg.Expr is AddressExpr ae) { ae.Emit(ctx); return; }
             if (thisArg.Expr is IndirectStructExpr ise) { ise.Address.Emit(ctx); return; }
+            if (_mem is not null && thisArg.Expr is BinaryExpr
+                && TryDecomposeArrayAddress(thisArg.Expr, thisArg.Disp, out var arrExpr, out var arrIdx, out var arrScale, out var arrDisp)
+                && arrExpr.Type is SzArrayTypeSignature sz && Expr.KindOf(sz.BaseType) == ValueKind.Struct)
+            {
+                var elemSize = _mem.ValueSize(sz.BaseType);
+                if (elemSize > 0 && arrDisp >= _mem.ArrayDataOffset)
+                {
+                    Expr? elemExpr = null;
+                    if (arrIdx is null && (arrDisp - _mem.ArrayDataOffset) % elemSize == 0)
+                        elemExpr = new ArrayElementExpr(arrExpr, new ConstExpr((arrDisp - _mem.ArrayDataOffset) / elemSize, ValueKind.I4), sz.BaseType);
+                    else if (arrIdx is not null && arrScale == elemSize && (arrDisp - _mem.ArrayDataOffset) % elemSize == 0)
+                        elemExpr = new ArrayElementExpr(arrExpr,
+                            (arrDisp - _mem.ArrayDataOffset) == 0 ? arrIdx : new BinaryExpr(CilOpCodes.Add, arrIdx, new ConstExpr((arrDisp - _mem.ArrayDataOffset) / elemSize, ValueKind.I4), ValueKind.I4),
+                            sz.BaseType);
+                    else if (arrIdx is not null && arrScale > 0 && elemSize % arrScale == 0 && (arrDisp - _mem.ArrayDataOffset) % elemSize == 0)
+                    {
+                        var div = elemSize / arrScale;
+                        var scaledIdx = div == 1 ? arrIdx : new BinaryExpr(CilOpCodes.Div, arrIdx, new ConstExpr(div, ValueKind.I4), ValueKind.I4);
+                        var off = (arrDisp - _mem.ArrayDataOffset) / elemSize;
+                        elemExpr = new ArrayElementExpr(arrExpr, off == 0 ? scaledIdx : new BinaryExpr(CilOpCodes.Add, scaledIdx, new ConstExpr(off, ValueKind.I4), ValueKind.I4), sz.BaseType);
+                    }
+                    if (elemExpr is not null)
+                    {
+                        new AddressExpr(elemExpr).Emit(ctx);
+                        return;
+                    }
+                }
+            }
             new AddressExpr(thisArg.Expr).Emit(ctx);
             return;
         }

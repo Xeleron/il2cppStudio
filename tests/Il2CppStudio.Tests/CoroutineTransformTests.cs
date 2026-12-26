@@ -1165,4 +1165,65 @@ public sealed class CoroutineTransformTests
         Assert.Contains("Log (result2);", rendered);
         Assert.Contains("Invoke (result);", rendered);
     }
+
+    [Fact]
+    public void YieldRewriter_NormalizesReinterpretBoolReturn()
+    {
+        var body = new BlockStatement
+        {
+            new VariableDeclarationStatement(new PrimitiveType("int"), "result", new PrimitiveExpression(0)),
+            new IfElseStatement(
+                new IdentifierExpression("flag"),
+                new BlockStatement
+                {
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(1))),
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>2__current"), new NullReferenceExpression())),
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("result"), new PrimitiveExpression(1))),
+                }),
+            new ReturnStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret", new PrimitiveType("bool")),
+                new IdentifierExpression("result"))),
+        };
+
+        YieldRewriter.NormalizeBoolResultReturn(body);
+        var rendered = body.ToString();
+        Assert.DoesNotContain("Reinterpret", rendered);
+        Assert.Contains("return true;", rendered);
+        Assert.Contains("return false;", rendered);
+    }
+
+    [Fact]
+    public void YieldRewriter_InlinesSharedYieldTailWithSetupStatements()
+    {
+        var body = new BlockStatement
+        {
+            new IfElseStatement(
+                new IdentifierExpression("cond"),
+                new BlockStatement
+                {
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("nextState"), new PrimitiveExpression(2))),
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("seconds"), new PrimitiveExpression(0.1f))),
+                    new GotoStatement("IL_yield"),
+                },
+                new BlockStatement
+                {
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("nextState"), new PrimitiveExpression(1))),
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("seconds"), new PrimitiveExpression(1.0f))),
+                    new GotoStatement("IL_yield"),
+                }),
+            new LabelStatement { Label = "IL_yield" },
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("wait"), new ObjectCreateExpression(new SimpleType("WaitForSeconds"), new PrimitiveExpression(0f)))),
+            new ExpressionStatement(new AssignmentExpression(new MemberReferenceExpression(new IdentifierExpression("wait"), "m_Seconds"), new IdentifierExpression("seconds"))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new IdentifierExpression("nextState"))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>2__current"), new IdentifierExpression("wait"))),
+            new ReturnStatement(new PrimitiveExpression(true)),
+        };
+
+        YieldRewriter.InlineSharedStateReturns(body);
+        var rendered = body.ToString();
+        Assert.DoesNotContain("goto IL_yield;", rendered);
+        Assert.Contains("<>1__state = 2;", rendered);
+        Assert.Contains("<>1__state = 1;", rendered);
+        Assert.Equal(2, body.Descendants.OfType<ReturnStatement>().Count(r => r.Expression is PrimitiveExpression { Value: true }));
+    }
 }

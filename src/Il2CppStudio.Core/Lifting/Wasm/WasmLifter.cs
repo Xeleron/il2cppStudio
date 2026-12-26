@@ -30,10 +30,16 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
     private Dictionary<uint, List<ulong>>? _slotsByFunction;
     private readonly ConcurrentDictionary<uint, bool> _raiseHelperCache = new();
     private readonly ConcurrentDictionary<uint, bool> _classInitCache = new();
+    private readonly ConcurrentDictionary<uint, bool> _metadataInitCache = new();
     private readonly ConcurrentDictionary<uint, bool> _isInstCache = new();
     private readonly ConcurrentDictionary<uint, bool> _modfCache = new();
     private readonly ConcurrentDictionary<uint, bool> _ifaceLookupCache = new();
     private readonly ConcurrentDictionary<uint, (string Ns, string Name)?> _exFactoryCache = new();
+    private readonly ConcurrentDictionary<uint, CrtMathMatch?> _crtMathCache = new();
+    private Dictionary<uint, CrtMathMatch>? _anchoredCrtMath;
+    private Dictionary<string, NativeSymbol?>? _leafFingerprints;
+
+    internal readonly record struct CrtMathMatch(string MathName, bool IsSingle, bool IsModulus);
 
     public bool SupportsParallelLifting => true;
 
@@ -251,6 +257,48 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
     }
 
     internal bool IsClassInitHelper(uint funcIdx) => _classInitCache.GetOrAdd(funcIdx, static (fi, self) => self.ComputeIsClassInitHelper(fi, true), this);
+
+    internal bool IsMetadataInitHelper(uint funcIdx) => _metadataInitCache.GetOrAdd(funcIdx, static (fi, self) => self.ComputeIsMetadataInitHelper(fi), this);
+
+    private bool ComputeIsMetadataInitHelper(uint funcIdx)
+    {
+        if (SymbolsFor(funcIdx).Count > 0) return false;
+        if (!wasm.TryGetFunctionType(funcIdx, out var ft)
+            || ft.ParameterCount != 1 || ft.Parameters[0] != 0x7F || ft.ResultCount != 0)
+            return false;
+        var body = wasm.FunctionBody(funcIdx);
+        if (body.IsEmpty || body.Length > 24 || !WasmBinaryImage.TryReadLocals(body, out var locals, out var codeStart) || locals.Count != 0)
+            return false;
+        List<WasmInstruction> insns;
+        try { insns = Disassembler.Disassemble(body[codeStart..].ToArray(), (uint)codeStart); }
+        catch { return false; }
+
+        // Shape: local.get 0; call inner; [drop;] end
+        if (insns.Count is not (4 or 5) || insns[^1].Mnemonic != WasmMnemonic.End) return false;
+        if (insns[0].Mnemonic != WasmMnemonic.LocalGet || insns[0].Operands is not { Length: > 0 } lg || Convert.ToUInt32(lg[0]) != 0)
+            return false;
+        if (insns[1].Mnemonic != WasmMnemonic.Call || insns[1].Operands is not { Length: > 0 } c)
+            return false;
+        if (insns.Count == 5 && insns[2].Mnemonic != WasmMnemonic.Drop) return false;
+        if (insns.Count == 4 && insns[2].Mnemonic != WasmMnemonic.Drop && insns[2].Mnemonic != WasmMnemonic.End) return false;
+
+        var inner = Convert.ToUInt32(c[0]);
+        if (!wasm.TryGetFunctionType(inner, out var ift)
+            || ift.ParameterCount != 1 || ift.Parameters[0] != 0x7F || ift.ResultCount != 1 || ift.Results[0] != 0x7F)
+            return false;
+        var innerBody = wasm.FunctionBody(inner);
+        if (innerBody.IsEmpty || innerBody.Length > 24 || !WasmBinaryImage.TryReadLocals(innerBody, out var innerLocals, out var innerStart) || innerLocals.Count != 0)
+            return false;
+        List<WasmInstruction> innerInsns;
+        try { innerInsns = Disassembler.Disassemble(innerBody[innerStart..].ToArray(), (uint)innerStart); }
+        catch { return false; }
+        // Shape of inner (il2cpp_codegen_initialize_runtime_metadata_inline): local.get 0; i32.const 1; call _; end
+        return innerInsns.Count == 4
+            && innerInsns[0].Mnemonic == WasmMnemonic.LocalGet && innerInsns[0].Operands is { Length: > 0 } ilg && Convert.ToUInt32(ilg[0]) == 0
+            && innerInsns[1].Mnemonic == WasmMnemonic.I32Const && innerInsns[1].Operands is { Length: > 0 } ic && Convert.ToInt64(ic[0]) == 1
+            && innerInsns[2].Mnemonic == WasmMnemonic.Call
+            && innerInsns[3].Mnemonic == WasmMnemonic.End;
+    }
 
     private bool ComputeIsClassInitHelper(uint funcIdx, bool checkSymbols)
     {
@@ -529,7 +577,7 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
         List<WasmInstruction> insns;
         try { insns = Disassembler.Disassemble(body[codeStart..].ToArray(), (uint)codeStart); }
         catch { return false; }
-        var maxInsns = depth == 0 ? 40 : 256;
+        var maxInsns = depth == 0 ? 80 : 256;
         if (insns.Count < 2 || insns.Count > maxInsns) return false;
         if (insns[^1].Mnemonic != WasmMnemonic.End
             || insns[^2].Mnemonic is not (WasmMnemonic.Unreachable or WasmMnemonic.Throw or WasmMnemonic.ThrowRef or WasmMnemonic.Rethrow))
@@ -549,6 +597,392 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
             }
         }
         return callsRaise;
+    }
+
+    private bool IsKnownLeafType(int td)
+    {
+        if ((uint)td >= (uint)sym.Metadata.TypeDefinitions.Length) return false;
+        var t = sym.Metadata.TypeDefinitions[td];
+        var ns = sym.Metadata.GetString(t.NamespaceIndex);
+        if (ns != "UnityEngine") return false;
+        return sym.Metadata.GetString(t.NameIndex) is
+            "Vector2" or "Vector3" or "Vector4" or "Quaternion" or "Color" or "Color32"
+            or "Matrix4x4" or "Rect" or "Bounds" or "Mathf";
+    }
+
+    internal bool TryMatchLeafClone(uint funcIdx, out NativeSymbol symbol)
+    {
+        symbol = default!;
+        var map = Volatile.Read(ref _leafFingerprints);
+        if (map is null)
+        {
+            var built = new Dictionary<string, NativeSymbol?>(StringComparer.Ordinal);
+            foreach (var s in sym.Map.Symbols.Values)
+            {
+                if (s.MethodIndex < 0 || (uint)s.MethodIndex >= (uint)sym.Metadata.Methods.Length) continue;
+                var declTd = sym.Metadata.Methods[s.MethodIndex].DeclaringType;
+                if (!IsKnownLeafType(declTd)) continue;
+                if (wasm.FunctionBody(s.Va, out var fi).IsEmpty) continue;
+                if (!TryComputeLeafFingerprint(fi, out var key)) continue;
+                if (built.TryGetValue(key, out var existing))
+                {
+                    if (existing is not null && existing.MethodIndex != s.MethodIndex)
+                        built[key] = null; // ambiguous
+                }
+                else
+                {
+                    built[key] = s;
+                }
+            }
+            map = Interlocked.CompareExchange(ref _leafFingerprints, built, null) ?? built;
+        }
+        if (!TryComputeLeafFingerprint(funcIdx, out var targetKey)) return false;
+        if (map.TryGetValue(targetKey, out var hit) && hit is not null)
+        {
+            symbol = hit;
+            return true;
+        }
+        return false;
+    }
+
+    private bool TryComputeLeafFingerprint(uint funcIdx, out string fingerprint)
+    {
+        fingerprint = "";
+        if (!wasm.TryGetFunctionType(funcIdx, out var ft)) return false;
+        var body = wasm.FunctionBody(funcIdx);
+        if (body.IsEmpty || body.Length > 512 || !WasmBinaryImage.TryReadLocals(body, out var locals, out var codeStart))
+            return false;
+        List<WasmInstruction> insns;
+        try { insns = Disassembler.Disassemble(body[codeStart..].ToArray(), (uint)codeStart); }
+        catch { return false; }
+        if (insns.Count is < 4 or > 128 || insns[^1].Mnemonic != WasmMnemonic.End) return false;
+
+        var paramCount = ft.ParameterCount;
+        var sb = new System.Text.StringBuilder(256);
+        sb.Append("R:");
+        for (var r = 0; r < ft.ResultCount; r++) sb.Append(ft.Results[r].ToString("X2"));
+        sb.Append('|');
+
+        var localMap = new Dictionary<uint, string>();
+        var localSeq = 0;
+        string NormLocal(uint idx, bool isSet)
+        {
+            if (localMap.TryGetValue(idx, out var name)) return name;
+            // Parameters read before being overwritten map to p{idx}; scratch locals map to L{n}.
+            name = idx < (uint)paramCount && !isSet ? $"p{idx}" : $"L{localSeq++}";
+            localMap[idx] = name;
+            return name;
+        }
+
+        var emitted = 0;
+        for (var i = 0; i < insns.Count - 1; i++)
+        {
+            // Skip metadata-init guard: i32.const flag; i32.load8_u; i32.eqz; if ... store8 1; end
+            if (i + 3 < insns.Count
+                && insns[i].Mnemonic == WasmMnemonic.I32Const
+                && insns[i + 1].Mnemonic == WasmMnemonic.I32Load8_U
+                && insns[i + 2].Mnemonic == WasmMnemonic.I32Eqz
+                && insns[i + 3].Mnemonic == WasmMnemonic.If
+                && TryFindLeafGuardEnd(insns, i + 3, out var initEnd, allowStore8: true))
+            {
+                i = initEnd;
+                continue;
+            }
+            // Skip class-init check: i32.const klass; i32.load; local.tee L; i32.load offset=112; i32.eqz; if; local.get L; call init; end
+            if (i + 5 < insns.Count
+                && insns[i].Mnemonic == WasmMnemonic.I32Const
+                && insns[i + 1].Mnemonic == WasmMnemonic.I32Load
+                && insns[i + 2].Mnemonic == WasmMnemonic.LocalTee
+                && insns[i + 3].Mnemonic == WasmMnemonic.I32Load
+                && insns[i + 3].Operands is { Length: >= 2 } kld && Convert.ToUInt32(kld[1]) is >= 0x50u and <= 0x90u
+                && insns[i + 4].Mnemonic == WasmMnemonic.I32Eqz
+                && insns[i + 5].Mnemonic == WasmMnemonic.If
+                && TryFindLeafGuardEnd(insns, i + 5, out var classEnd, allowStore8: false))
+            {
+                i = classEnd;
+                continue;
+            }
+
+            var ins = insns[i];
+            if (ins.Mnemonic is WasmMnemonic.Call or WasmMnemonic.CallIndirect or WasmMnemonic.ReturnCall or WasmMnemonic.ReturnCallIndirect)
+                return false;
+            if (ins.Mnemonic == WasmMnemonic.Nop) continue;
+
+            sb.Append((int)ins.Mnemonic);
+            if (ins.Mnemonic is WasmMnemonic.LocalGet or WasmMnemonic.LocalSet or WasmMnemonic.LocalTee
+                && ins.Operands is { Length: > 0 } lops)
+            {
+                var li = Convert.ToUInt32(lops[0]);
+                // If a local is overwritten with a new value, allocate a fresh normalized slot only for scratch locals.
+                var isWrite = ins.Mnemonic == WasmMnemonic.LocalSet || ins.Mnemonic == WasmMnemonic.LocalTee;
+                if (isWrite && li < (uint)paramCount)
+                {
+                    localMap[li] = $"L{localSeq++}";
+                    sb.Append(':').Append(localMap[li]);
+                }
+                else
+                {
+                    sb.Append(':').Append(NormLocal(li, isWrite));
+                }
+            }
+            else if (ins.Mnemonic is >= WasmMnemonic.I32Load and <= WasmMnemonic.I64Store32
+                or WasmMnemonic.V128Load or WasmMnemonic.V128Store or WasmMnemonic.V128Load64Zero or WasmMnemonic.V128Load32Zero
+                && ins.Operands is { Length: >= 2 } mops)
+            {
+                sb.Append('@').Append(Convert.ToUInt32(mops[1]));
+            }
+            else if (ins.Mnemonic is WasmMnemonic.I32Const or WasmMnemonic.I64Const
+                && ins.Operands is { Length: > 0 } cops)
+            {
+                sb.Append('=').Append(Convert.ToInt64(cops[0]));
+            }
+            else if (ins.Mnemonic == WasmMnemonic.F32Const && ins.Operands is { Length: > 0 } f32ops)
+            {
+                sb.Append('=').Append(BitConverter.SingleToInt32Bits(Convert.ToSingle(f32ops[0])));
+            }
+            else if (ins.Mnemonic == WasmMnemonic.F64Const && ins.Operands is { Length: > 0 } f64ops)
+            {
+                sb.Append('=').Append(BitConverter.DoubleToInt64Bits(Convert.ToDouble(f64ops[0])));
+            }
+            else if (ins.Operands is { Length: > 0 } ops)
+            {
+                sb.Append(':');
+                foreach (var op in ops)
+                {
+                    if (op is byte[] bytes) sb.Append(Convert.ToHexString(bytes));
+                    else if (op is ulong[] arr) sb.Append(string.Join(',', arr));
+                    else sb.Append(op);
+                    sb.Append(',');
+                }
+            }
+            sb.Append(';');
+            emitted++;
+        }
+        if (emitted < 4) return false;
+        fingerprint = sb.ToString();
+        return true;
+    }
+
+    private bool TryFindLeafGuardEnd(List<WasmInstruction> insns, int ifIdx, out int endIdx, bool allowStore8)
+    {
+        endIdx = -1;
+        var depth = 0;
+        var sawCall = false;
+        for (var j = ifIdx + 1; j < insns.Count; j++)
+        {
+            var m = insns[j].Mnemonic;
+            if (m is WasmMnemonic.Block or WasmMnemonic.Loop or WasmMnemonic.If) depth++;
+            else if (m == WasmMnemonic.Else) { if (depth == 0) return false; }
+            else if (m == WasmMnemonic.End)
+            {
+                if (depth == 0) { endIdx = j; return sawCall; }
+                depth--;
+            }
+            else if (m == WasmMnemonic.Call && insns[j].Operands is { Length: > 0 } c)
+            {
+                var callee = Convert.ToUInt32(c[0]);
+                if (!IsClassInitHelper(callee) && !IsMetadataInitHelper(callee)) return false;
+                sawCall = true;
+            }
+            else if (m == WasmMnemonic.I32Store8)
+            {
+                if (!allowStore8) return false;
+            }
+            else if (m is not (WasmMnemonic.I32Const or WasmMnemonic.LocalGet or WasmMnemonic.Drop or WasmMnemonic.Nop))
+            {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    internal bool TryRecognizeCrtMath(uint funcIdx, out CrtMathMatch match)
+    {
+        var hit = _crtMathCache.GetOrAdd(funcIdx, static (fi, self) => self.ComputeCrtMath(fi), this);
+        if (hit is { } m)
+        {
+            match = m;
+            return true;
+        }
+        match = default;
+        return false;
+    }
+
+    private CrtMathMatch? ComputeCrtMath(uint funcIdx)
+    {
+        var anchored = Volatile.Read(ref _anchoredCrtMath);
+        if (anchored is null)
+        {
+            var built = BuildAnchoredCrtMath();
+            anchored = Interlocked.CompareExchange(ref _anchoredCrtMath, built, null) ?? built;
+        }
+        if (anchored.TryGetValue(funcIdx, out var am)) return am;
+
+        if (SymbolsFor(funcIdx).Count > 0) return null;
+        if (!wasm.TryGetFunctionType(funcIdx, out var ft) || ft.ResultCount != 1) return null;
+        var resType = ft.Results[0];
+        if (resType != 0x7D) return null; // musl f32 recognizers below
+        if (ft.ParameterCount is not (1 or 2) || ft.Parameters[0] != 0x7D || (ft.ParameterCount == 2 && ft.Parameters[1] != 0x7D))
+            return null;
+
+        var body = wasm.FunctionBody(funcIdx);
+        if (body.IsEmpty || body.Length > 2048 || !WasmBinaryImage.TryReadLocals(body, out _, out var codeStart))
+            return null;
+        List<WasmInstruction> insns;
+        try { insns = Disassembler.Disassemble(body[codeStart..].ToArray(), (uint)codeStart); }
+        catch { return null; }
+
+        if (ft.ParameterCount == 1)
+            return RecognizeMuslF32Unary(insns);
+        return RecognizeMuslF32Binary(insns);
+    }
+
+    private Dictionary<uint, CrtMathMatch> BuildAnchoredCrtMath()
+    {
+        var map = new Dictionary<uint, CrtMathMatch>();
+        foreach (var s in sym.Map.Symbols.Values)
+        {
+            if (s.MethodIndex < 0 || (uint)s.MethodIndex >= (uint)sym.Metadata.Methods.Length) continue;
+            var md = sym.Metadata.Methods[s.MethodIndex];
+            var td = sym.Metadata.TypeDefinitions[md.DeclaringType];
+            var ns = sym.Metadata.GetString(td.NamespaceIndex);
+            var tn = sym.Metadata.GetString(td.NameIndex);
+            var isMath = (ns == "UnityEngine" && tn == "Mathf") || (ns == "System" && tn is "Math" or "MathF");
+            if (!isMath) continue;
+
+            var mn = sym.Metadata.GetString(md.NameIndex);
+            string? mathName = mn switch
+            {
+                "Sin" or "Cos" or "Tan" or "Asin" or "Acos" or "Atan" or "Atan2"
+                    or "Pow" or "Exp" or "Log" or "Log10" or "Sqrt" or "Floor" or "Ceiling" or "Ceil"
+                    or "Abs" or "Round" or "Truncate" or "Sinh" or "Cosh" or "Tanh" => mn == "Ceil" ? "Ceiling" : mn,
+                _ => null,
+            };
+            if (mathName is null) continue;
+            if (wasm.FunctionBody(s.Va, out var fi).IsEmpty) continue;
+            if (!wasm.TryGetFunctionType(fi, out var wft) || wft.ResultCount != 1) continue;
+            var retType = wft.Results[0];
+            if (retType is not (0x7D or 0x7C)) continue;
+            var expectedArgs = mathName is "Atan2" or "Pow" ? 2 : 1;
+            if (md.ParameterCount != expectedArgs) continue;
+
+            var body = wasm.FunctionBody(fi);
+            if (body.IsEmpty || !WasmBinaryImage.TryReadLocals(body, out _, out var codeStart)) continue;
+            List<WasmInstruction> insns;
+            try { insns = Disassembler.Disassemble(body[codeStart..].ToArray(), (uint)codeStart); }
+            catch { continue; }
+
+            uint? target = null;
+            var ambiguous = false;
+            foreach (var ins in insns)
+            {
+                if (ins.Mnemonic != WasmMnemonic.Call || ins.Operands is not { Length: > 0 } ops) continue;
+                var callee = Convert.ToUInt32(ops[0]);
+                if (IsClassInitHelper(callee) || IsMetadataInitHelper(callee)) continue;
+                if (target is null) target = callee;
+                else if (target != callee) { ambiguous = true; break; }
+            }
+            if (ambiguous || target is null) continue;
+            if (!wasm.TryGetFunctionType(target.Value, out var cft)
+                || cft.ParameterCount != expectedArgs || cft.ResultCount != 1
+                || cft.Results[0] is not (0x7D or 0x7C)) continue;
+            map.TryAdd(target.Value, new CrtMathMatch(mathName, retType == 0x7D, false));
+        }
+        return map;
+    }
+
+    internal static CrtMathMatch? RecognizeMuslF32Unary(List<WasmInstruction> insns)
+    {
+        bool sawReinterpret = false, sawPi4 = false, sawTiny = false, sawHalfPiD = false, sawOneFBeforeTiny = false;
+        bool sawOneBits = false, sawHalfBits = false, sawAcosTiny = false, sawPiF = false, sawHalfPiF = false, sawSqrt = false;
+        for (var i = 0; i < insns.Count; i++)
+        {
+            var ins = insns[i];
+            switch (ins.Mnemonic)
+            {
+                case WasmMnemonic.I32Reinterpret_F32:
+                    sawReinterpret = true;
+                    break;
+                case WasmMnemonic.I32Const when ins.Operands is { Length: > 0 }:
+                    switch (Convert.ToInt64(ins.Operands[0]))
+                    {
+                        case 1061752794: sawPi4 = true; break;      // ~pi/4 (0x3F490FDA)
+                        case 964689920: sawTiny = true; break;      // 2^-12 (0x39800000)
+                        case 1065353216: sawOneBits = true; break;  // 1.0f (0x3F800000)
+                        case 1056964607: sawHalfBits = true; break; // nextafter(0.5f, 0) (0x3EFFFFFF)
+                        case 847249409: sawAcosTiny = true; break;  // 2^-26-ish threshold
+                    }
+                    break;
+                case WasmMnemonic.F32Const when ins.Operands is { Length: > 0 }:
+                    var fb = BitConverter.SingleToInt32Bits(Convert.ToSingle(ins.Operands[0]));
+                    if (fb == 0x3F800000 && !sawTiny) sawOneFBeforeTiny = true;
+                    if (fb is >= 0x40490FD8 and <= 0x40490FDC) sawPiF = true;
+                    if (fb is >= 0x3FC90FD8 and <= 0x3FC90FDC) sawHalfPiF = true;
+                    break;
+                case WasmMnemonic.F64Const when ins.Operands is { Length: > 0 }:
+                    var dv = Convert.ToDouble(ins.Operands[0]);
+                    if (Math.Abs(dv - Math.PI / 2.0) < 1e-12) sawHalfPiD = true;
+                    break;
+                case WasmMnemonic.F32Sqrt:
+                    sawSqrt = true;
+                    break;
+            }
+        }
+        if (sawReinterpret && sawPi4 && sawTiny && sawHalfPiD)
+            return new CrtMathMatch(sawOneFBeforeTiny ? "Cos" : "Sin", IsSingle: true, IsModulus: false);
+        if (sawReinterpret && sawOneBits && sawHalfBits && sawAcosTiny && sawPiF && sawHalfPiF && sawSqrt)
+            return new CrtMathMatch("Acos", IsSingle: true, IsModulus: false);
+        return null;
+    }
+
+    internal static CrtMathMatch? RecognizeMuslF32Binary(List<WasmInstruction> insns)
+    {
+        bool sawReinterpret = false, sawInfBits = false, sawOneBits = false, sawPiF = false, sawHalfPiF = false, sawCopySign = false;
+        bool sawExpShift = false, sawExpMask = false, sawInfPlus1 = false, sawSubnormShift = false, sawNanDiv = false;
+        for (var i = 0; i < insns.Count; i++)
+        {
+            var ins = insns[i];
+            switch (ins.Mnemonic)
+            {
+                case WasmMnemonic.I32Reinterpret_F32:
+                    sawReinterpret = true;
+                    break;
+                case WasmMnemonic.F32Copysign:
+                    sawCopySign = true;
+                    break;
+                case WasmMnemonic.F32Div:
+                    if (i >= 2 && insns[i - 1].Mnemonic == WasmMnemonic.LocalGet && insns[i - 2].Mnemonic == WasmMnemonic.LocalTee)
+                        sawNanDiv = true;
+                    break;
+                case WasmMnemonic.I32Const when ins.Operands is { Length: > 0 }:
+                    switch (Convert.ToInt64(ins.Operands[0]))
+                    {
+                        case 2139095040: sawInfBits = true; break;   // 0x7F800000
+                        case 2139095041: sawInfPlus1 = true; break;  // 0x7F800001
+                        case 1065353216: sawOneBits = true; break;   // 1.0f
+                        case 23 when i + 1 < insns.Count && insns[i + 1].Mnemonic == WasmMnemonic.I32Shr_U:
+                            sawExpShift = true;
+                            break;
+                        case 255 when i + 1 < insns.Count && insns[i + 1].Mnemonic == WasmMnemonic.I32And:
+                            sawExpMask = true;
+                            break;
+                        case 9 when i + 1 < insns.Count && insns[i + 1].Mnemonic == WasmMnemonic.I32Shl:
+                            sawSubnormShift = true;
+                            break;
+                    }
+                    break;
+                case WasmMnemonic.F32Const when ins.Operands is { Length: > 0 }:
+                    var fb = BitConverter.SingleToInt32Bits(Convert.ToSingle(ins.Operands[0]));
+                    if (fb is >= 0x40490FD8 and <= 0x40490FDC) sawPiF = true;
+                    if (fb is >= 0x3FC90FD8 and <= 0x3FC90FDC) sawHalfPiF = true;
+                    break;
+            }
+        }
+        if (sawReinterpret && sawInfBits && sawOneBits && sawPiF && sawHalfPiF && sawCopySign)
+            return new CrtMathMatch("Atan2", IsSingle: true, IsModulus: false);
+        if (sawReinterpret && sawExpShift && sawExpMask && sawInfPlus1 && sawSubnormShift && sawNanDiv)
+            return new CrtMathMatch("Rem", IsSingle: true, IsModulus: true);
+        return null;
     }
 
     internal NativeSymbolizer Symbolizer => sym;
@@ -588,6 +1022,8 @@ internal sealed class FrameSlotState(int offset)
     public int? BoxedTypeInfo { get; set; }
 }
 
+internal sealed record ArrayPtrLocal(CilLocalVariable ArrayLocal, CilLocalVariable IndexLocal, int ElemScale, int ExtraDisp);
+
 /// <summary>An open wasm structured-control frame.</summary>
 internal sealed class BlockFrame(WasmMnemonic kind, int baseHeight, WasmFuncType sig)
 {
@@ -608,17 +1044,23 @@ internal sealed class BlockFrame(WasmMnemonic kind, int baseHeight, WasmFuncType
     public Dictionary<int, Expr>? SavedSubst { get; set; }
     public Dictionary<int, TypeSignature?>? SavedPointee { get; set; }
     public Dictionary<int, int>? SavedDisp { get; set; }
+    public Dictionary<int, TypeSignature>? SavedKnownType { get; set; }
+    public Dictionary<int, ArrayPtrLocal>? SavedArrayPtr { get; set; }
     public Dictionary<int, CilLocalVariable>? SavedLocals { get; set; }
     public Dictionary<int, Expr>? SavedParamValue { get; set; }
     public Dictionary<int, Expr>? ThenEndSubst { get; set; }
     public Dictionary<int, TypeSignature?>? ThenEndPointee { get; set; }
     public Dictionary<int, int>? ThenEndDisp { get; set; }
+    public Dictionary<int, TypeSignature>? ThenEndKnownType { get; set; }
+    public Dictionary<int, ArrayPtrLocal>? ThenEndArrayPtr { get; set; }
     public Dictionary<int, CilLocalVariable>? ThenEndLocals { get; set; }
     public Dictionary<int, Expr>? ThenEndParamValue { get; set; }
     public bool HasBranchState { get; set; }
     public Dictionary<int, Expr>? BranchSubst { get; set; }
     public Dictionary<int, TypeSignature?>? BranchPointee { get; set; }
     public Dictionary<int, int>? BranchDisp { get; set; }
+    public Dictionary<int, TypeSignature>? BranchKnownType { get; set; }
+    public Dictionary<int, ArrayPtrLocal>? BranchArrayPtr { get; set; }
     public Dictionary<int, Expr>? BranchParamValue { get; set; }
     public int ResultCount => Sig.ResultCount;
     public int ParamCount => Sig.ParameterCount;
