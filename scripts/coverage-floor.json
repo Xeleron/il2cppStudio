@@ -1,0 +1,15 @@
+{
+    "core": {
+        "branch": 35.95,
+        "line": 45.5
+    },
+    "measured": {
+        "coreBranch": 36.46,
+        "coreLine": 46.01,
+        "scope": "Il2CppStudio.Core, Il2CppStudio.Cli and vendor assemblies; clean-clone coverage, fixture-gated tests skipped",
+        "testsSkipped": 180,
+        "testsTotal": 3115,
+        "tool": "dotnet-coverage 18.12.0"
+    },
+    "policy": "Floor is measured minus 0.5 points and ratchets only upward on a re-measure. Never lower it to make a run pass."
+}
