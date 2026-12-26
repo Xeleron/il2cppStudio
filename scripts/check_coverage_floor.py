@@ -49,13 +49,35 @@ def subsystem(rel):
     return area
 
 
+PROJECT_DIRS = {
+    "Il2CppStudio.Core", "Il2CppStudio.Cli", "Il2CppStudio.Ui",
+    "Il2CppStudio.Gui", "Il2CppStudio.Android", "vendor",
+}
+# Cobertura filenames are absolute locally but project-relative in CI
+# (for example "src/Accuracy/File.cs" inside the Core package), so
+# the package name supplies the project segment when it is missing.
+PACKAGE_PREFIX = {
+    "Il2CppStudio.Core": "Il2CppStudio.Core/",
+    "il2cppstudio": "Il2CppStudio.Cli/",
+    "WasmDisassembler": "vendor/WasmDisassembler/",
+}
+
+
 def parse(xml_path):
     # file -> {line: [hits, branch_covered, branch_total]}
     files = defaultdict(dict)
-    for _event, elem in ET.iterparse(xml_path, events=("end",)):
+    cur_pkg = None
+    for event, elem in ET.iterparse(xml_path, events=("start", "end")):
+        if event == "start":
+            if elem.tag == "package":
+                cur_pkg = elem.get("name")
+            continue
         if elem.tag != "class":
             continue
         rel = rel_src_path(elem.get("filename"))
+        if rel is not None and rel.split("/")[0] not in PROJECT_DIRS:
+            prefix = PACKAGE_PREFIX.get(cur_pkg)
+            rel = prefix + rel if prefix else None
         lines_el = elem.find("lines")
         if rel is not None and lines_el is not None:
             d = files[rel]
