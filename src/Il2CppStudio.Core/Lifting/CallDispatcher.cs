@@ -104,7 +104,10 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                     CrossCallerProfile: helperMap?.IcfProfile,
                     NativeArguments: NativeArgumentEvidence(),
                     ReceiverIsFreshAllocation: recv is NewObjExpr { IsMaterialized: false });
-                var s = IcfResolver.Choose(candidates, emitter.ReceiverTypeDef(), sym.Metadata, sym.Registration, sym.Names, ctx.InfoLog,
+                var receiverTypeDef = emitter.ReceiverTypeDef();
+                if (receiverTypeDef < 0 && candidates.Count > 1 && recv is StackAddrPlaceholder slot)
+                    receiverTypeDef = ForwardReceiverTypeDef(slot.Key, candidates);
+                var s = IcfResolver.Choose(candidates, receiverTypeDef, sym.Metadata, sym.Registration, sym.Names, ctx.InfoLog,
                     receiverIsNewObject: recv is NewObjExpr { IsMaterialized: false }
                                          || InConstructor && recv is ArgExpr { Parameter.Index: -1 },
                     receiverType: emitter.ReceiverType(), stubs: emitter.Stubs, module: emitter.Module,

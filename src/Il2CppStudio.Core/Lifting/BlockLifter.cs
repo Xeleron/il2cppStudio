@@ -414,6 +414,10 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
                         continue;
                     }
                     var (retUsed, expRet) = InspectReturnUsage(block, i);
+                    calls.ForwardInstructions = graph.Instructions;
+                    calls.ForwardIndex = i;
+                    calls.ForwardBlockEnd = block.End;
+                    calls.ForwardGraph = graph;
                     if (calls.Handle(ctx, ins, (r, _) => regs.Get(r), NextTestsRax(block, i), retUsed, expRet,
                         stelemProven: IsInstStelemProven(block, i, ins))) return true;   // no-return helper emitted a throw
                     continue;
@@ -670,6 +674,7 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
             if (tail.FlowControl == FlowControl.IndirectBranch
                 && calls.TryEmitDelegateInvocation(ctx, tail, (r, _) => regs.Get(r), tailReturnType: returns.ReturnType))
                 return false;
+            calls.ForwardIndex = -1;   // a tail jump has no same-block later use
             return calls.Handle(ctx, tail, (r, _) => regs.Get(r), tailFloatKind: returns.ScalarFloatKind);
         });
     }
