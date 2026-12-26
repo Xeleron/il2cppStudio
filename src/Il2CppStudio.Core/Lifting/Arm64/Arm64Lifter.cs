@@ -195,6 +195,7 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             if (body.Instructions.Count == 0 || body.Instructions[^1].OpCode.Code is not (CilCode.Ret or CilCode.Throw or CilCode.Br))
                 tr.EmitDefaultReturn(ctx);
 
+            ProvenNullLocals.Apply(body, stub.Intrinsics);
             body.Instructions.OptimizeMacros();
             method.CilMethodBody = body;
             stub.MarkLifted(methodIndex);

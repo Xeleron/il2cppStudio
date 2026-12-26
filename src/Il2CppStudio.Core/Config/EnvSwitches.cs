@@ -97,6 +97,7 @@ public static class EnvSwitches
     public const string NoPointerCas = "IL2CPPSTUDIO_NO_POINTER_CAS";
     public const string NoPointerLoad = "IL2CPPSTUDIO_NO_POINTER_LOAD";
     public const string NoPreparedTrees = "IL2CPPSTUDIO_NO_PREPARED_TREES";
+    public const string NoProvenNullLocal = "IL2CPPSTUDIO_NO_PROVEN_NULL_LOCAL";
     public const string NoRefNullCompare = "IL2CPPSTUDIO_NO_REF_NULL_COMPARE";
     public const string NoRgctxStackMarker = "IL2CPPSTUDIO_NO_RGCTX_STACK_MARKER";
     public const string NoStructCopy = "IL2CPPSTUDIO_NO_STRUCT_COPY";
@@ -164,6 +165,7 @@ public static class EnvSwitches
         new(NoPointerCas, EnvSwitchKind.KillSwitch, "Disable pointer compare-and-swap recovery.", "mechanism enabled", "Instruction translation", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoPointerLoad, EnvSwitchKind.KillSwitch, "Disable pointer-load recovery.", "mechanism enabled", "Operand reading", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoPreparedTrees, EnvSwitchKind.KillSwitch, "Force the lazy syntax-tree path instead of prepared trees.", "mechanism enabled", "Decompilation", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoProvenNullLocal, EnvSwitchKind.KillSwitch, "Disable proven-null spill-local recovery on ARM64.", "mechanism enabled", "ARM64 lifting", "proven-null spill locals", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoRefNullCompare, EnvSwitchKind.KillSwitch, "Disable reference null-compare recovery.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoRgctxStackMarker, EnvSwitchKind.KillSwitch, "Disable rgctx stack-marker recovery.", "mechanism enabled", "Call dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoStructCopy, EnvSwitchKind.KillSwitch, "Disable struct-copy recovery in runtime-helper mapping.", "mechanism enabled", "Runtime helper mapping", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
