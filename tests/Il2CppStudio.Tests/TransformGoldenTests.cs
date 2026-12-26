@@ -450,6 +450,7 @@ public sealed class TransformGoldenTests
     {
         var writer = new StringWriter();
         tree.AcceptVisitor(new CSharpOutputVisitor(writer, FormattingOptionsFactory.CreateAllman()));
-        return writer.ToString();
+        // The output visitor uses Environment.NewLine; goldens are LF on every platform.
+        return writer.ToString().Replace("\r\n", "\n");
     }
 }
