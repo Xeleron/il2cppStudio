@@ -33,7 +33,7 @@ public sealed class Arm64CallSiteStats
 /// <summary>One trait-census candidate: a kind whose trait conjunction a target clears.</summary>
 public sealed record Arm64TraitCandidate(
     ulong Va, RuntimeHelperKind Kind, string Evidence, int Sites, bool Singleton, bool Ambiguous,
-    bool AnchorConflict = false);
+    bool AnchorConflict = false, bool BodyProven = false);
 
 /// <summary>Trait-census outcome for one binary: candidates plus anchor cross-check.</summary>
 public sealed record Arm64TraitCensusResult(
@@ -116,13 +116,23 @@ public static class Arm64TraitCensus
         foreach (var c in raw)
         {
             var anchor = Anchor(c.Va);
-            var conflict = !c.Ambiguous && anchor != RuntimeHelperKind.Unknown && anchor != c.Kind;
-            if (!c.Ambiguous && anchor != RuntimeHelperKind.Unknown)
+            // Second evidence: an ambiguous/family trait candidate is
+            // identified only when its body shape independently proves the
+            // same kind (allocation, noreturn, cast). Trait evidence alone
+            // never seeds; a body that returns or lacks the shape declines,
+            // however strong the call-site conjunction.
+            var proven = (c.Ambiguous || !c.Singleton)
+                && BodyProves(reader, c.Va, c.Kind, symbolNames);
+            var identified = proven
+                ? c with { Ambiguous = false, BodyProven = true, Evidence = c.Evidence + " + body-shape" }
+                : c;
+            var conflict = !identified.Ambiguous && anchor != RuntimeHelperKind.Unknown && anchor != c.Kind;
+            if (!identified.Ambiguous && anchor != RuntimeHelperKind.Unknown)
             {
                 anchorChecked++;
                 if (conflict) wrongRole++;
             }
-            candidates.Add(conflict ? c with { AnchorConflict = true } : c);
+            candidates.Add(conflict ? identified with { AnchorConflict = true } : identified);
         }
         return new Arm64TraitCensusResult(
             ordered, candidates,
@@ -386,17 +396,176 @@ public static class Arm64TraitCensus
         var seeds = new Dictionary<ulong, Arm64HelperKind>();
         foreach (var c in result.Candidates)
         {
-            if (!c.Singleton || c.Ambiguous || c.AnchorConflict) continue;
+            // Singleton margin, or trait conjunction plus independent
+            // body-shape proof. Ambiguous/family trait-only candidates and
+            // anchor conflicts never seed.
+            if ((!c.Singleton && !c.BodyProven) || c.Ambiguous || c.AnchorConflict) continue;
             var kind = c.Kind switch
             {
                 RuntimeHelperKind.WriteBarrier => Arm64HelperKind.WriteBarrier,
                 RuntimeHelperKind.ClassInit => Arm64HelperKind.ClassInit,
+                RuntimeHelperKind.ObjectNew => Arm64HelperKind.ObjectNew,
+                RuntimeHelperKind.ThrowHelper => Arm64HelperKind.NoReturn,
+                // Cast vs isinst: a result the caller guards against null
+                // at most sites is the null-returning form; an unguarded
+                // dereferenced result is the throwing form.
+                RuntimeHelperKind.Cast => result.Stats.TryGetValue(c.Va, out var s)
+                    && s.ResultGuardedAfter * 2 >= s.Sites
+                    ? Arm64HelperKind.IsInst
+                    : Arm64HelperKind.Cast,
                 _ => Arm64HelperKind.Unknown,
             };
             if (kind != Arm64HelperKind.Unknown) seeds[c.Va] = kind;
         }
         return seeds;
     }
+
+    /// <summary>
+    /// Body-shape second evidence for a trait candidate, following plain
+    /// branch thunks. Each proof is a conjunction of body facts; a single
+    /// fact never identifies. Declines on any missing element.
+    /// </summary>
+    internal static bool BodyProves(
+        Binary.VirtualReader reader, ulong va, RuntimeHelperKind kind,
+        IReadOnlyDictionary<ulong, string>? symbolNames = null)
+    {
+        var insns = DecodeBody(reader, va);
+        return kind switch
+        {
+            RuntimeHelperKind.ObjectNew => AllocationShape(insns),
+            RuntimeHelperKind.ThrowHelper => NoreturnShape(insns, symbolNames),
+            RuntimeHelperKind.Cast => CastShape(insns),
+            _ => false,
+        };
+    }
+
+    private static List<Arm64Insn> DecodeBody(Binary.VirtualReader reader, ulong va)
+    {
+        for (var hop = 0; hop < 3; hop++)
+        {
+            var insns = Decode(reader.Slice(va, 512), va);
+            var first = insns.FirstOrDefault(x =>
+                x.Ins.Mnemonic is not (Arm64Mnemonic.BTI or Arm64Mnemonic.PACIASP
+                    or Arm64Mnemonic.HINT or Arm64Mnemonic.NOP));
+            if (first.Ins.Mnemonic == Arm64Mnemonic.B && first.Ins.OperandCount == 1
+                && Arm64Lifter.BranchTarget(first.Address, first.Ins, 0) is var target && target != 0 && target != va)
+            {
+                va = target;
+                continue;
+            }
+            return insns;
+        }
+        return Decode(reader.Slice(va, 512), va);
+    }
+
+    /// <summary>
+    /// Allocation: instance-size load from the descriptor, a call (the
+    /// allocator), and the descriptor stored at offset 0 of the fresh
+    /// object (pair with zero, plain store, or post-increment store past
+    /// the header), then a return or tail branch.
+    /// </summary>
+    internal static bool AllocationShape(IReadOnlyList<Arm64Insn> insns)
+    {
+        bool sizeLoad = false, call = false, klassStore = false, zeroStore = false, returns = false;
+        foreach (var (_, ins) in insns)
+        {
+            switch (ins.Mnemonic)
+            {
+                case Arm64Mnemonic.BL or Arm64Mnemonic.BLR: call = true; break;
+                case Arm64Mnemonic.RET: returns = true; break;
+                case Arm64Mnemonic.B when ins.OperandCount == 1: returns = true; break;
+                case Arm64Mnemonic.LDRSW or Arm64Mnemonic.LDR when Mem(ins, 1) is { } la
+                    && la.BaseRegister.Kind == Arm64RegisterKind.X
+                    && la.Immediate is >= 0x80 and <= 0x140:
+                    sizeLoad = true; break;
+                case Arm64Mnemonic.STP when Mem(ins, 2) is { } pa
+                    && pa.BaseRegister.Kind == Arm64RegisterKind.X && pa.Immediate == 0
+                    && Reg(ins, 0) is { IsZeroRegister: false }:
+                    klassStore = true;
+                    if (Reg(ins, 1) is { IsZeroRegister: true }) zeroStore = true;
+                    break;
+                case Arm64Mnemonic.STR when Mem(ins, 1) is { } sa
+                    && sa.BaseRegister.Kind == Arm64RegisterKind.X:
+                    if (Reg(ins, 0) is { IsZeroRegister: true } && sa.Immediate == 8)
+                        zeroStore = true;
+                    else if (Reg(ins, 0) is { IsZeroRegister: false }
+                        && (sa.Immediate == 0 || ins.OperandCount >= 3))
+                        klassStore = true;
+                    break;
+            }
+        }
+        return call && klassStore && returns && (sizeLoad || zeroStore);
+    }
+
+    /// <summary>
+    /// Noreturn: no return in the scanned body and a trap, or a call/tail
+    /// branch to a symbol whose name proves it never returns. A body with
+    /// a reachable return (guard helpers that return on the fast path)
+    /// declines however throw-like its call sites look.
+    /// </summary>
+    internal static bool NoreturnShape(
+        IReadOnlyList<Arm64Insn> insns, IReadOnlyDictionary<ulong, string>? symbolNames = null)
+    {
+        var trap = false;
+        foreach (var (addr, ins) in insns)
+        {
+            if (ins.Mnemonic == Arm64Mnemonic.RET) return false;
+            if (ins.Mnemonic is Arm64Mnemonic.BRK or Arm64Mnemonic.UDF) trap = true;
+            if (ins.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.B && ins.OperandCount == 1
+                && symbolNames is not null
+                && symbolNames.TryGetValue(Arm64Lifter.BranchTarget(addr, ins, 0), out var name)
+                && (name is "__cxa_throw" or "__cxa_rethrow" or "abort" or "__stack_chk_fail"
+                    || name.Contains("raise_exception", StringComparison.Ordinal)
+                    || name.Contains("il2cpp_codegen_raise_", StringComparison.Ordinal)))
+                trap = true;
+        }
+        return trap && insns.Count > 0;
+    }
+
+    /// <summary>
+    /// Cast/isinst: descriptor load from the object header, hierarchy
+    /// array load or descriptor compare against the target argument, a
+    /// conditional branch on the test, and a return.
+    /// </summary>
+    internal static bool CastShape(IReadOnlyList<Arm64Insn> insns)
+    {
+        bool klassLoad = false, hierarchy = false, compare = false, cond = false, returns = false;
+        var klassRegs = new HashSet<int>();
+        foreach (var (_, ins) in insns)
+        {
+            switch (ins.Mnemonic)
+            {
+                case Arm64Mnemonic.RET: returns = true; break;
+                case Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ:
+                    cond = true; break;
+                case Arm64Mnemonic.B when ins.OperandCount == 2: cond = true; break;
+                case Arm64Mnemonic.LDR when Mem(ins, 1) is { } la
+                    && la.BaseRegister.Kind == Arm64RegisterKind.X:
+                    if (la.BaseRegister.Index == 0 && la.Immediate == 0
+                        && Reg(ins, 0) is { } dst && !dst.IsZeroRegister)
+                    {
+                        klassLoad = true;
+                        klassRegs.Add(dst.Value.Index);
+                    }
+                    else if (klassRegs.Contains(la.BaseRegister.Index) && la.Immediate == 0xC8)
+                        hierarchy = true;
+                    break;
+                case Arm64Mnemonic.CMP or Arm64Mnemonic.SUBS:
+                    compare = true; break;
+            }
+        }
+        return klassLoad && (hierarchy || compare) && cond && returns;
+    }
+
+    private static Arm64MemoryAccessorAny? Mem(in Arm64Instruction ins, int operand) =>
+        ins.OperandCount > operand && ins.GetOperand(operand).Kind == Arm64OperandKind.Memory
+            ? ((Arm64MemoryOperand)ins.GetOperand(operand)).Accessor
+            : null;
+
+    private static Arm64RegisterOperand? Reg(in Arm64Instruction ins, int operand) =>
+        ins.OperandCount > operand && ins.GetOperand(operand).Kind == Arm64OperandKind.Register
+            ? (Arm64RegisterOperand)ins.GetOperand(operand)
+            : null;
 
     private static bool At(int count, Arm64CallSiteStats s) =>
         s.Sites > 0 && count >= Share * s.Sites;

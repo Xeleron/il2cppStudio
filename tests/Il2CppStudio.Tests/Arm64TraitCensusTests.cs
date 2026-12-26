@@ -154,7 +154,63 @@ public sealed class Arm64TraitCensusTests
     }
 
     [Fact]
-    public void ElisionSeedsOnlySingletonBarrierAndClassInit()
+    public void AllocationBodyShapeNeedsSizeCallKlassStoreAndReturn()
+    {
+        // ldr x23, [x0]; ldrsw x21, [x23, #248]; bl +16;
+        // str x23, [x22], #16; ret
+        var insns = Insns(0xF9400017u, 0xB980FAF5u, 0x94000004u, 0xF80106D7u, 0xD65F03C0u);
+        Assert.True(Arm64TraitCensus.AllocationShape(insns));
+        // Without the allocator call the same stores decline.
+        var noCall = Insns(0xF9400017u, 0xB980FAF5u, 0xF80106D7u, 0xD65F03C0u);
+        Assert.False(Arm64TraitCensus.AllocationShape(noCall));
+    }
+
+    [Fact]
+    public void NoreturnBodyShapeDeclinesGuardHelperThatReturns()
+    {
+        // bl +16; brk #0  (no return)
+        Assert.True(Arm64TraitCensus.NoreturnShape(Insns(0x94000004u, 0xD4200000u)));
+        // cbz x0, +8; ret; brk #0 — fast path returns, so not noreturn
+        // however throw-like its guarded call sites look.
+        Assert.False(Arm64TraitCensus.NoreturnShape(
+            Insns(0xB4000040u, 0xD65F03C0u, 0xD4200000u)));
+    }
+
+    [Fact]
+    public void CastBodyShapeNeedsKlassHierarchyCompareAndReturn()
+    {
+        // ldr x8, [x0]; ldr x9, [x8, #200]; cmp x9, x1; b.ne +8; ret
+        var insns = Insns(0xF9400008u, 0xF9406409u, 0xEB01013Fu, 0x54000041u, 0xD65F03C0u);
+        Assert.True(Arm64TraitCensus.CastShape(insns));
+        Assert.False(Arm64TraitCensus.CastShape(Insns(0xF9400008u, 0xD65F03C0u)));
+    }
+
+    [Fact]
+    public void BodyProvenCandidatesSeedButTraitOnlyFamilyDoesNot()
+    {
+        var stats = new Dictionary<ulong, Arm64CallSiteStats>
+        {
+            [0x2000] = Stats(100, s => { s.ResultGuardedAfter = 90; }),
+            [0x3000] = Stats(100, s => { s.ResultGuardedAfter = 10; }),
+        };
+        var result = new Arm64TraitCensusResult(
+            stats,
+            [
+                new(0x2000, RuntimeHelperKind.Cast, "e", 100, false, false, BodyProven: true),
+                new(0x3000, RuntimeHelperKind.Cast, "e", 100, false, false, BodyProven: true),
+                new(0x4000, RuntimeHelperKind.ThrowHelper, "e", 100, false, false),
+                new(0x5000, RuntimeHelperKind.ObjectNew, "e", 100, false, true, BodyProven: true),
+            ],
+            400, 300, 0, 0);
+        var seeds = Arm64TraitCensus.ElisionSeeds(result);
+        Assert.Equal(Arm64HelperKind.IsInst, seeds[0x2000]);
+        Assert.Equal(Arm64HelperKind.Cast, seeds[0x3000]);
+        Assert.False(seeds.ContainsKey(0x4000));
+        Assert.False(seeds.ContainsKey(0x5000));
+    }
+
+    [Fact]
+    public void ElisionSeedsOnlySingletonOrBodyProven()
     {
         var result = new Arm64TraitCensusResult(
             new Dictionary<ulong, Arm64CallSiteStats>(),
@@ -168,8 +224,9 @@ public sealed class Arm64TraitCensusTests
             ],
             600, 200, 0, 0);
         var seeds = Arm64TraitCensus.ElisionSeeds(result);
-        Assert.Equal(2, seeds.Count);
+        Assert.Equal(3, seeds.Count);
         Assert.Equal(Arm64HelperKind.WriteBarrier, seeds[0x2000]);
         Assert.Equal(Arm64HelperKind.ClassInit, seeds[0x3000]);
+        Assert.Equal(Arm64HelperKind.ObjectNew, seeds[0x4000]);
     }
 }

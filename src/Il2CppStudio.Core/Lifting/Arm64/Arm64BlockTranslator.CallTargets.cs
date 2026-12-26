@@ -164,6 +164,40 @@ internal sealed partial class Arm64BlockTranslator
                 return;
             }
         }
+        // Body-proven allocation identity: the type witness is the
+        // descriptor argument; without it the allocation type is unknown
+        // and the call stays residue rather than inventing a type.
+        if (detectedKind == Arm64HelperKind.ObjectNew
+            && GetRegRaw(0) is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } nu } nuExpr
+            && _stubs.ToSig(_module, nu.Index) is { IsValueType: false } newSig
+            && newSig is not SzArrayTypeSignature and not ArrayTypeSignature)
+        {
+            Elided++;
+            ClobberVolatiles();
+            var td = nuExpr.Index >= 0 ? _stubs.GetTypeDef(nuExpr.Index)
+                : (_mem.TypeDefOf(newSig) is >= 0 and var tdi ? _stubs.GetTypeDef(tdi) : null);
+            _regs[0] = new NewObjExpr(newSig, td, new RegisterTracker(_body, _f));
+            Counter("arm64-call:direct:body-proven-object-new");
+            return;
+        }
+        // Body-proven cast identity: throwing vs null-returning form was
+        // decided by caller guard evidence at seed time; the target type
+        // witness is the descriptor argument.
+        if (detectedKind is Arm64HelperKind.Cast or Arm64HelperKind.IsInst
+            && GetRegRaw(1) is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } tu }
+            && _stubs.ToSig(_module, tu.Index) is { IsValueType: false } targetSig)
+        {
+            Elided++;
+            Expr.EmitAs(ctx, GetRegRaw(0), _f.Object);
+            ctx.IL.Add(detectedKind == Arm64HelperKind.Cast ? CilOpCodes.Castclass : CilOpCodes.Isinst,
+                targetSig.ToTypeDefOrRef());
+            var castLoc = NewLocal(targetSig);
+            ctx.IL.Add(CilOpCodes.Stloc, castLoc);
+            ClobberVolatiles();
+            _regs[0] = new LocalExpr(castLoc);
+            Counter($"arm64-call:direct:body-proven-{(detectedKind == Arm64HelperKind.Cast ? "cast" : "isinst")}");
+            return;
+        }
         if (detectedKind is Arm64HelperKind.WriteBarrier or Arm64HelperKind.ClassInit or Arm64HelperKind.ArrayCheck)
         {
             Elided++;

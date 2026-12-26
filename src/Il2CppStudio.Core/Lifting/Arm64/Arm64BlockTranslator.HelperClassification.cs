@@ -164,6 +164,8 @@ internal sealed partial class Arm64BlockTranslator
         var lsrFromArgCount = 0;
         var checksCctorFlag = false;
         var storesKlassPtr = false;
+        var storesKlassPostInc = false;
+        var loadsInstanceSize = false;
         var loadsZeroOffset = false;
         var loadsElemClassToX1 = false;
         var cbzCount = 0;
@@ -290,6 +292,19 @@ internal sealed partial class Arm64BlockTranslator
                 case Arm64Mnemonic.STR when ins.OperandCount >= 2 && ins.GetOperand(1).Kind == Arm64OperandKind.Memory
                     && ((Arm64MemoryOperand)ins.GetOperand(1)).Accessor is { BaseRegister.Index: 0, Immediate: 0 }:
                     storesKlassPtr = true; break;
+                // Allocation variant: descriptor stored at the fresh object
+                // header with post-increment past it (str xKlass, [xObj], #16).
+                case Arm64Mnemonic.STR when ins.OperandCount >= 3 && ins.GetOperand(1).Kind == Arm64OperandKind.Memory
+                    && ((Arm64MemoryOperand)ins.GetOperand(1)).Accessor.BaseRegister.Kind == Arm64RegisterKind.X
+                    && ins.GetOperand(0).Kind == Arm64OperandKind.Register
+                    && !((Arm64RegisterOperand)ins.GetOperand(0)).IsZeroRegister
+                    && ins.GetOperand(2).Kind == Arm64OperandKind.Immediate
+                    && ((Arm64ImmediateOperand)ins.GetOperand(2)).Value == 16:
+                    storesKlassPostInc = true; break;
+                case Arm64Mnemonic.LDRSW when ins.OperandCount >= 2 && ins.GetOperand(1).Kind == Arm64OperandKind.Memory
+                    && ((Arm64MemoryOperand)ins.GetOperand(1)).Accessor is { BaseRegister.Kind: Arm64RegisterKind.X } sizeAcc
+                    && sizeAcc.Immediate is >= 0x80 and <= 0x140:
+                    loadsInstanceSize = true; break;
             }
         }
 
@@ -308,6 +323,8 @@ internal sealed partial class Arm64BlockTranslator
         if (checksCctorFlag && hasAtomicLoad)
             return Arm64HelperKind.ClassInit;
         if (storesKlassPtr && hasCall && !checksCctorFlag)
+            return Arm64HelperKind.ObjectNew;
+        if (storesKlassPostInc && loadsInstanceSize && hasCall && hasRetInBody && !checksCctorFlag)
             return Arm64HelperKind.ObjectNew;
         if (hasRetInBody && !storesKlassPtr && !checksCctorFlag && !hasAtomicLoad && !hasMetadataTagDecode
             && preRetInsns <= 48 && fsubSingle == 3 && fmulSingle + fmaddSingle == 3 && faddSingle + fmaddSingle == 2 && hasFsqrtSingle)
