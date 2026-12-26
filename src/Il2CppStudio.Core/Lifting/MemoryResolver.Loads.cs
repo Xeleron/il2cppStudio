@@ -153,6 +153,8 @@ public sealed partial class MemoryResolver
                         && FindStaticField(strTd, 0) is { } emptyField && FieldRef(emptyField) is { } emptyRef)
                         return new StaticFieldExpr(emptyRef, _module.CorLibTypeFactory.String);
                     var ownerSig = StaticOwnerSignature(m);
+                    if (TryPlaceTypedLoad(null, m.Index, ownerSig, statics: true, disp, size, desiredKind) is { } placeStatic)
+                        return placeStatic;
                     if (FindStaticField(m.Index, disp, ownerSig) is { } sf && FieldRef(sf, ownerSig) is { } sfr)
                     {
                         var ft = FieldType(sf, ownerSig);
@@ -292,6 +294,8 @@ public sealed partial class MemoryResolver
             }
         }
         if (td < 0 || index is not null) return null;
+        if (TryPlaceTypedLoad(baseExpr, td, type, statics: false, disp, size, desiredKind) is { } placeLoad)
+            return placeLoad;
         if (desiredKind is { } wanted
             && StructField(baseExpr, td, disp, desiredSize: size, desiredKind: wanted) is { } unionField)
             return unionField;

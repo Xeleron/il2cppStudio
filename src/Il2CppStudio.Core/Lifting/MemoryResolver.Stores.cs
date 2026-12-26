@@ -33,17 +33,27 @@ public sealed partial class MemoryResolver
             // consumer store it as the enum (a cast in source form).
             var enumFields = FieldsOf(td, target).Where(x => !x.IsStatic).ToList();
             var underlying = enumFields is [{ Offset: 0 } enumField] ? FieldType(enumField, target) : null;
-            if (underlying is null || ValueSize(underlying) != size || size != valueSize)
+            if (underlying is null || ValueSize(underlying) != size
+                || value.Kind is ValueKind.R4 or ValueKind.R8 && size != valueSize)
             {
                 Diagnostics.ShapeCounters.Hit(
                     $"enum-value-decline:size{size}:value={value.Kind}:fields{Math.Min(FieldsOf(td, target).Count(x => !x.IsStatic), 8)}");
                 return false;
             }
+            // Place-typed width change: a narrower integer register write
+            // zero-extends, a wider one truncates to the underlying width.
             Diagnostics.ShapeCounters.Hit($"enum-value:size{size}:value={value.Kind}");
-            Expr.EmitAs(ctx, value, underlying);
+            if (value.Kind is ValueKind.I4 or ValueKind.I8 && size != valueSize)
+                EmitPrimitiveBits(ctx, value, size);
+            else
+                Expr.EmitAs(ctx, value, underlying);
             return true;
         }
-        if (size is not (4 or 8) || size != valueSize) return false;
+        // Place-typed primitive store into a struct place: integer bits
+        // zero-extend (narrow register write) or truncate (wide write) to
+        // the struct width; float bits only move at their exact width.
+        if (size is < 1 or > 8 || value.Kind is ValueKind.R4 or ValueKind.R8 && size != valueSize)
+            return false;
         var temp = ctx.NewLocal(target);
         if (FieldsOf(td, target).Where(x => !x.IsStatic).ToList() is [{ Offset: 0 } onlyField]
             && FieldType(onlyField, target) is var fieldType
@@ -55,7 +65,11 @@ public sealed partial class MemoryResolver
             ctx.IL.Add(CilOpCodes.Ldloca, temp);
             ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(target));
             ctx.IL.Add(CilOpCodes.Ldloca, temp);
-            Expr.EmitAs(ctx, value, fieldType);
+            if (value.Kind is ValueKind.I4 or ValueKind.I8 && size != valueSize
+                && Expr.KindOf(fieldType) is ValueKind.I4 or ValueKind.I8)
+                EmitPrimitiveBits(ctx, value, size);
+            else
+                Expr.EmitAs(ctx, value, fieldType);
             ctx.IL.Add(CilOpCodes.Stfld, fieldRef);
             ctx.IL.Add(CilOpCodes.Ldloc, temp);
             return true;
@@ -71,9 +85,12 @@ public sealed partial class MemoryResolver
             return false;
         Diagnostics.ShapeCounters.Hit(
             $"packed-struct-value:size{size}:lanes{lanes.Count}:value={value.Kind}");
-        var bitsType = size == 4 ? _module.CorLibTypeFactory.Int32 : _module.CorLibTypeFactory.Int64;
+        var bitsType = size <= 4 ? _module.CorLibTypeFactory.Int32 : _module.CorLibTypeFactory.Int64;
         var bits = ctx.NewLocal(bitsType);
-        Expr.EmitAs(ctx, value, bitsType);
+        if (value.Kind is ValueKind.I4 or ValueKind.I8)
+            EmitPrimitiveBits(ctx, value, size <= 4 ? 4 : 8);
+        else
+            Expr.EmitAs(ctx, value, bitsType);
         ctx.IL.Add(CilOpCodes.Stloc, bits);
         ctx.IL.Add(CilOpCodes.Ldloca, temp);
         ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(target));
@@ -112,20 +129,35 @@ public sealed partial class MemoryResolver
             ValueKind.I8 or ValueKind.R8 or ValueKind.Native => _ptr,
             _ => 0,
         };
-        if (size is not (4 or 8) || size != targetSize) return false;
+        if (targetSize == 0 || size is < 1 or > 16) return false;
+        // Place-typed primitive load from a struct place: a wider slot
+        // zero-extends the struct's bytes (narrow register write), a
+        // narrower slot reads exactly the low bytes. Bytes beyond the
+        // struct are never invented and bytes inside it are never dropped
+        // silently: the read width is min(struct, slot).
+        var readSize = Math.Min(size, targetSize);
         if (IsEnumType(sourceType))
         {
+            if (size is not (1 or 2 or 4 or 8)) return false;
             Diagnostics.ShapeCounters.Hit($"enum-field-value:size{size}:target={Expr.KindOf(target)}");
             value.Emit(ctx);
-            if (Expr.KindOf(target) == ValueKind.I8 && size == 4) ctx.IL.Add(CilOpCodes.Conv_I8);
-            else if (Expr.KindOf(target) == ValueKind.I4 && size == 8) ctx.IL.Add(CilOpCodes.Conv_I4);
+            var targetKind = Expr.KindOf(target);
+            if (targetKind is ValueKind.R4 or ValueKind.R8)
+            {
+                if (targetSize == 8 && size <= 4) ctx.IL.Add(CilOpCodes.Conv_U8);
+                else if (targetSize == 4 && size == 8) ctx.IL.Add(CilOpCodes.Conv_I4);
+                Expr.EmitBitReinterpret(ctx,
+                    targetSize == 4 ? ValueKind.I4 : ValueKind.I8, targetKind);
+            }
+            else if (targetSize == 8 && size <= 4) ctx.IL.Add(CilOpCodes.Conv_I8);
+            else if (targetSize == 4 && size == 8) ctx.IL.Add(CilOpCodes.Conv_I4);
             return true;
         }
         if (FieldsOf(td, sourceType).Where(x => !x.IsStatic).ToList() is [{ Offset: 0 } onlyField]
             && FieldType(onlyField, sourceType) is var fieldType
-            && ValueSize(fieldType) == size
+            && ValueSize(fieldType) == readSize
             && Expr.KindOf(fieldType) is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8
-            && StructField(value, td, 0, desiredSize: size) is { } field)
+            && StructField(value, td, 0, desiredSize: readSize) is { } field)
         {
             Diagnostics.ShapeCounters.Hit($"struct-field-value:size{size}:target={Expr.KindOf(target)}");
             Expr.EmitAs(ctx, field, target);
@@ -134,10 +166,11 @@ public sealed partial class MemoryResolver
         // Multi-field struct whose scalar fields tile every byte exactly:
         // the primitive slot holds the packed bits, reconstructed field-wise.
         // Any padding gap, overlap, reference lane or straddle declines.
+        if (readSize != size && !IsPurePlaceBase(value)) return false;
         var lanes = new List<PackedLane>();
         var cursor = 0;
-        var decline = CollectPackedLanes(value, td, sourceType, 0, 0, size, 0, lanes, ref cursor, 0);
-        if (decline is not null || cursor != size || lanes.Count == 0)
+        var decline = CollectPackedLanes(value, td, sourceType, 0, 0, readSize, 0, lanes, ref cursor, 0);
+        if (decline is not null || cursor != readSize || lanes.Count == 0)
         {
             Diagnostics.ShapeCounters.Hit(
                 $"struct-packed-value-decline:{decline ?? "cursor"}:size{size}:fields{Math.Min(FieldsOf(td, sourceType).Count(x => !x.IsStatic), 8)}");
@@ -145,8 +178,21 @@ public sealed partial class MemoryResolver
         }
         Diagnostics.ShapeCounters.Hit(
             $"struct-packed-value:size{size}:lanes{lanes.Count}:target={Expr.KindOf(target)}");
-        Expr.EmitAs(ctx, new PackedChunkExpr(lanes, size), target);
+        Expr.EmitAs(ctx, new PackedChunkExpr(lanes, readSize), target);
         return true;
+    }
+
+    /// <summary>
+    /// Emits an integer value's bits at an exact width: truncation for a
+    /// wider register write, zero-extension for a narrower one (a 32-bit
+    /// register write clears the upper half). Sign extension would invent
+    /// bytes the native store never wrote.
+    /// </summary>
+    private static void EmitPrimitiveBits(EmitContext ctx, Expr value, int width)
+    {
+        value.Emit(ctx);
+        if (width <= 4 && value.Kind == ValueKind.I8) ctx.IL.Add(CilOpCodes.Conv_I4);
+        else if (width == 8 && value.Kind == ValueKind.I4) ctx.IL.Add(CilOpCodes.Conv_U8);
     }
 
     // ------------------------------------------------------------------ stores
@@ -287,7 +333,8 @@ public sealed partial class MemoryResolver
         if (baseExpr is MarkerExpr { Marker: MarkerKind.StaticFields } sm && index is null)
         {
             var ownerSig = StaticOwnerSignature(sm);
-            if (FindStaticField(sm.Index, disp, ownerSig) is { } sf && FieldRef(sf, ownerSig) is { } sfr)
+            if ((PlaceTypedStoreField(sm.Index, ownerSig, statics: true, disp, size, value.Kind)
+                    ?? FindStaticField(sm.Index, disp, ownerSig)) is { } sf && FieldRef(sf, ownerSig) is { } sfr)
             {
                 var st = FieldType(sf, ownerSig);
                 var se = new StaticFieldExpr(sfr, st);
@@ -358,7 +405,8 @@ public sealed partial class MemoryResolver
             return Store(ctx, baseExpr, null, 1, disp, 8, new ConstExpr(unchecked((long)c128Obj.Lo), ValueKind.I8))
                 && Store(ctx, baseExpr, null, 1, disp + 8, 8, new ConstExpr(unchecked((long)c128Obj.Hi), ValueKind.I8));
         }
-        if (FindInstanceField(td, disp, baseExpr.Type) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
+        if ((PlaceTypedStoreField(td, baseExpr.Type, statics: false, disp, size, value.Kind)
+                ?? FindInstanceField(td, disp, baseExpr.Type)) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
         {
             var ft = FieldType(f, baseExpr.Type);
             if (size is 2 or 4 or 8 && ValueSize(ft) < size
@@ -404,6 +452,8 @@ public sealed partial class MemoryResolver
             NotifyStored(value, feObj);
             return true;
         }
+        if (TryPlaceTypedInsideStore(ctx, baseExpr, td, baseExpr.Type, disp, size, value))
+            return true;
         if (FindContainingInstance(td, disp, baseExpr.Type) is { } of && FieldRefForLoadedBase(of, baseExpr.Type) is { } ofr2)
             return Store(ctx, new AddressExpr(new FieldExpr(baseExpr, ofr2, FieldType(of, baseExpr.Type))), null, 1, disp - of.Offset, size, value);
         // Store-decline field-map ceiling: how the displacement sits against
