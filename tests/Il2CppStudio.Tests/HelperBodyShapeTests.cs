@@ -82,6 +82,96 @@ public class HelperBodyShapeTests
     }
 
     [Fact]
+    public void ClassInitReturnsKlassLoadAndTestBodyIsProven()
+    {
+        // The slot is loaded into ecx (the exception handle the throw tail consumes)
+        // and tested in place instead of compared in memory.
+        byte[] code =
+        [
+            0x53,                                     // push rbx
+            0x48, 0x83, 0xEC, 0x20,                   // sub rsp, 0x20
+            0x48, 0x89, 0xCB,                         // mov rbx, rcx
+            0xE8, 0, 0, 0, 0,                         // call initialiser
+            0x8B, 0x8B, 0xD8, 0, 0, 0,                // mov ecx, [rbx+0xD8]
+            0x85, 0xC9,                               // test ecx, ecx
+            0x75, 0x0A,                               // jne throw tail
+            0x48, 0x89, 0xD8,                         // mov rax, rbx
+            0x48, 0x83, 0xC4, 0x20,                   // add rsp, 0x20
+            0x5B,                                     // pop rbx
+            0xC3,                                     // ret
+            0xE8, 0, 0, 0, 0,                         // call throw helper
+            0xCC,                                     // int3
+        ];
+        Assert.True(RuntimeHelperMap.IsClassInitReturnsKlassInstructions(Decode(code)));
+    }
+
+    [Fact]
+    public void ClassInitLoadTestingAnotherRegisterDeclines()
+    {
+        // The loaded slot is never the value tested, so the check proves nothing
+        // about the cctor-exception slot.
+        byte[] code =
+        [
+            0x53, 0x48, 0x83, 0xEC, 0x20,
+            0x48, 0x89, 0xCB,                         // mov rbx, rcx
+            0xE8, 0, 0, 0, 0,                         // call initialiser
+            0x8B, 0x8B, 0xD8, 0, 0, 0,                // mov ecx, [rbx+0xD8]
+            0x85, 0xD2,                               // test edx, edx
+            0x75, 0x0A,
+            0x48, 0x89, 0xD8,
+            0x48, 0x83, 0xC4, 0x20,
+            0x5B, 0xC3,
+            0xE8, 0, 0, 0, 0, 0xCC,
+        ];
+        Assert.False(RuntimeHelperMap.IsClassInitReturnsKlassInstructions(Decode(code)));
+    }
+
+    [Theory]
+    // sub ecx,edx; mov eax,ecx; ret
+    [InlineData("29D189C8C3", 4)]
+    // sub rcx,rdx; mov rax,rcx; ret
+    [InlineData("4829D14889C8C3", 8)]
+    // sub edx,ecx; mov eax,edx; ret — reversed operands decline
+    [InlineData("29CA89D0C3", 0)]
+    // sub ecx,edx; mov rax,rcx; ret — width disagreement declines
+    [InlineData("29D14889C8C3", 0)]
+    public void CheckedSubtractBodyWidths(string hex, int expectedWidth)
+    {
+        var proven = RuntimeHelperMap.IsCheckedSubtractInstructions(
+            Decode(Convert.FromHexString(hex)), Il2CppStudio.Core.Lifting.NativeAbi.Win64, out var width);
+        Assert.Equal(expectedWidth != 0, proven);
+        Assert.Equal(expectedWidth, width);
+    }
+
+    [Theory]
+    // mov eax,r8d; lock cmpxchg [rcx],edx; cmovne r8d,eax; mov eax,r8d; ret
+    [InlineData("418BC0F00FB111440F45C0418BC0C3", "CompareExchange", 4)]
+    // mov rax,r8; lock cmpxchg [rcx],rdx; cmovne r8,rax; mov rax,r8; ret
+    [InlineData("4C89C0F0480FB1114C0F45C04C89C0C3", "CompareExchange", 8)]
+    // xchg edx,[rcx]; mov eax,edx; ret
+    [InlineData("871189D0C3", "Exchange", 4)]
+    // mov eax,edx; lock xadd [rcx],eax; add eax,edx; ret
+    [InlineData("89D0F00FC10101D0C3", "Add", 4)]
+    // mov eax,1; lock xadd [rcx],eax; inc eax; ret
+    [InlineData("B801000000F00FC101FFC0C3", "Increment", 4)]
+    // mov eax,-1; lock xadd [rcx],eax; dec eax; ret
+    [InlineData("B8FFFFFFFFF00FC101FFC8C3", "Decrement", 4)]
+    // xor eax,eax; lock xadd [rcx],rax; ret
+    [InlineData("31C0F0480FC101C3", "Read", 8)]
+    // mov eax,edx; xadd [rcx],eax; add eax,edx; ret — missing lock prefix declines
+    [InlineData("89D00FC10101D0C3", "", 0)]
+    // mov eax,2; lock xadd [rcx],eax; inc eax; ret — wrong step declines
+    [InlineData("B802000000F00FC101FFC0C3", "", 0)]
+    public void InterlockedIntegerBodyShapes(string hex, string expectedOp, int expectedWidth)
+    {
+        var proven = RuntimeHelperMap.IsInterlockedIntegerInstructions(
+            Decode(Convert.FromHexString(hex)), out var op, out var width);
+        Assert.Equal(expectedOp.Length != 0, proven);
+        Assert.Equal(expectedOp, op);
+        Assert.Equal(expectedWidth, width);
+    }
+
+    [Fact]
     public void StructCopyBySizeBodyIsProven()
     {
         byte[] code =

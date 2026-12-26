@@ -23,6 +23,7 @@ public sealed partial class RuntimeHelperMap
     private readonly Dictionary<ulong, int> _interfaceTailArities = [];
     private readonly Dictionary<ulong, int> _fixedVirtSlots = [];
     private readonly HashSet<ulong> _classInitReturnsKlass = [];
+    private readonly Dictionary<ulong, (string Op, int Width)> _interlockedInteger = [];
     private readonly HashSet<ulong> _interfaceInvokeDataLookups = [];
     private readonly HashSet<ulong> _provenObjectAllocators = [];
     private readonly Dictionary<ulong, Register[]?> _provenIncomingArgs = [];
@@ -66,6 +67,11 @@ public sealed partial class RuntimeHelperMap
 
     /// <summary>Whether this ClassInit helper provably returns its klass argument in RAX.</summary>
     internal bool ClassInitReturnsKlass(ulong va) => _classInitReturnsKlass.Contains(va);
+
+    /// <summary>Operation name and operand width of an <see cref="RuntimeHelperKind.InterlockedInteger"/>
+    /// helper, or null when the address is not one.</summary>
+    internal (string Op, int Width)? InterlockedIntegerOp(ulong va) =>
+        _interlockedInteger.TryGetValue(va, out var op) ? op : null;
 
     internal bool IsInterfaceInvokeDataLookup(ulong va) => _interfaceInvokeDataLookups.Contains(va);
 
@@ -400,6 +406,17 @@ public sealed partial class RuntimeHelperMap
                      && IsCheckedAddInstructions(disasm.Disassemble(va, 0x10).Instructions, abi))
                 map.Add(va, RuntimeHelperKind.CheckedAdd,
                     abi == NativeAbi.SysV ? "lea eax,[rdi+rsi]; ret — 32-bit add thunk" : "lea eax,[rcx+rdx]; ret — 32-bit add thunk", s.Sites);
+            else if (abi is NativeAbi.Win64 or NativeAbi.SysV && s.Sites >= 2
+                     && IsCheckedSubtractInstructions(disasm.Disassemble(va, 0x10).Instructions, abi, out var subWidth))
+                map.Add(va, subWidth == 8 ? RuntimeHelperKind.CheckedSubtract64 : RuntimeHelperKind.CheckedSubtract,
+                    $"sub arg0,arg1; mov rax,arg0; ret — {subWidth * 8}-bit subtract thunk", s.Sites);
+            else if (abi == NativeAbi.Win64 && s.Sites >= 2
+                     && IsInterlockedIntegerInstructions(disasm.Disassemble(va, 0x20).Instructions, out var atomicOp, out var atomicWidth))
+            {
+                map.Add(va, RuntimeHelperKind.InterlockedInteger,
+                    $"exact locked body for Interlocked.{atomicOp} on a {atomicWidth * 8}-bit integer", s.Sites);
+                map._interlockedInteger[va] = (atomicOp, atomicWidth);
+            }
             else if (s.Sites >= 2 && s.FollowedByInt3 == 0 && Ratio(s.RaxUsedAfter + s.ResultDerefAfter, s) >= 0.5 && IsArrayElementAddress(disasm, va, arrayLenOff))
                 map.Add(va, RuntimeHelperKind.ArrayElementAddress, $"bounds-checked [reg+0x{arrayLenOff:X}] array element address", s.Sites);
             else if (s.Sites >= 2 && s.FollowedByInt3 == 0 && IsArrayElementCopy(disasm, va, arrayLenOff, arrayDataOff))

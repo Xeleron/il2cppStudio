@@ -38,6 +38,107 @@ public sealed partial class RuntimeHelperMap
             && fn[1].Mnemonic is Mnemonic.Ret or Mnemonic.Retf;
     }
 
+    /// <summary><c>sub arg0,arg1; mov rax,arg0; ret</c> — subtract thunk of the first two integer
+    /// args, at the width both instructions agree on (4 or 8 bytes). Any other width pairing,
+    /// operand order or extra instruction declines.</summary>
+    internal static bool IsCheckedSubtractInstructions(IReadOnlyList<Instruction> fn, NativeAbi abi, out int width)
+    {
+        width = 0;
+        fn = UpToFirstRet(fn);
+        if (fn.Count != 3) return false;
+        var arg0 = abi == NativeAbi.SysV ? Register.RDI : Register.RCX;
+        var arg1 = abi == NativeAbi.SysV ? Register.RSI : Register.RDX;
+        var sub = fn[0];
+        if (sub.Mnemonic != Mnemonic.Sub || sub.Op0Kind != OpKind.Register || sub.Op1Kind != OpKind.Register
+            || sub.Op0Register.GetFullRegister() != arg0 || sub.Op1Register.GetFullRegister() != arg1)
+            return false;
+        var mov = fn[1];
+        if (mov.Mnemonic != Mnemonic.Mov || mov.Op0Kind != OpKind.Register || mov.Op1Kind != OpKind.Register
+            || mov.Op0Register.GetFullRegister() != Register.RAX
+            || mov.Op1Register.GetFullRegister() != arg0
+            || mov.Op0Register.GetSize() != sub.Op0Register.GetSize()
+            || mov.Op1Register.GetSize() != sub.Op0Register.GetSize())
+            return false;
+        width = sub.Op0Register.GetSize();
+        return width is 4 or 8 && fn[2].Mnemonic is Mnemonic.Ret or Mnemonic.Retf;
+    }
+
+    /// <summary>
+    /// Exact Win64 integer <c>Interlocked</c> accessor bodies: the address arrives in rcx, the
+    /// value in rdx and the comparand in r8, and the whole body is the locked operation plus
+    /// its return shuffle — nothing else. Each shape is matched instruction for instruction
+    /// (register, width and lock prefix), so a near-miss body declines instead of borrowing
+    /// the operation's name.
+    /// </summary>
+    internal static bool IsInterlockedIntegerInstructions(IReadOnlyList<Instruction> fn, out string op, out int width)
+    {
+        op = "";
+        width = 0;
+        fn = UpToFirstRet(fn);
+        if (fn.Count is < 3 or > 5 || fn[^1].Mnemonic is not (Mnemonic.Ret or Mnemonic.Retf)) return false;
+        var body = fn.Take(fn.Count - 1).ToList();
+
+        bool Reg(Instruction ins, Mnemonic mnemonic, Register dst, Register src) =>
+            ins.Mnemonic == mnemonic && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+            && ins.Op0Register == dst && ins.Op1Register == src;
+        bool LockedMem(Instruction ins, Mnemonic mnemonic, Register src, bool lockPrefix) =>
+            ins.Mnemonic == mnemonic && ins.HasLockPrefix == lockPrefix
+            && ins.Op0Kind == OpKind.Memory && ins.MemoryBase == Register.RCX
+            && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == 0
+            && ins.MemorySize.GetSize() == src.GetSize()
+            && ins.Op1Kind == OpKind.Register && ins.Op1Register == src;
+        bool Imm(Instruction ins, Register dst, long value) =>
+            ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op0Register == dst
+            && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32
+            && (ins.Op1Kind == OpKind.Immediate32
+                ? (int)ins.GetImmediate(1)
+                : (long)ins.GetImmediate(1)) == value;
+
+        foreach (var (acc, val, cmp, w) in new[]
+        {
+            (Register.EAX, Register.EDX, Register.R8D, 4),
+            (Register.RAX, Register.RDX, Register.R8, 8),
+        })
+        {
+            // CompareExchange: mov eax,r8d; lock cmpxchg [rcx],edx; cmovne r8d,eax; mov eax,r8d
+            if (body.Count == 4 && Reg(body[0], Mnemonic.Mov, acc, cmp)
+                && LockedMem(body[1], Mnemonic.Cmpxchg, val, lockPrefix: true)
+                && Reg(body[2], Mnemonic.Cmovne, cmp, acc)
+                && Reg(body[3], Mnemonic.Mov, acc, cmp))
+            { op = "CompareExchange"; width = w; return true; }
+            // Exchange: xchg [rcx],edx; mov eax,edx (xchg with memory is implicitly locked)
+            if (body.Count == 2 && body[0].Mnemonic == Mnemonic.Xchg && !body[0].HasLockPrefix
+                && body[0].Op0Kind == OpKind.Memory && body[0].MemoryBase == Register.RCX
+                && body[0].MemoryIndex == Register.None && body[0].MemoryDisplacement64 == 0
+                && body[0].MemorySize.GetSize() == w
+                && body[0].Op1Kind == OpKind.Register && body[0].Op1Register == val
+                && Reg(body[1], Mnemonic.Mov, acc, val))
+            { op = "Exchange"; width = w; return true; }
+            // Add: mov eax,edx; lock xadd [rcx],eax; add eax,edx
+            if (body.Count == 3 && Reg(body[0], Mnemonic.Mov, acc, val)
+                && LockedMem(body[1], Mnemonic.Xadd, acc, lockPrefix: true)
+                && Reg(body[2], Mnemonic.Add, acc, val))
+            { op = "Add"; width = w; return true; }
+            // Increment: mov eax,1; lock xadd [rcx],eax; inc eax
+            if (body.Count == 3 && Imm(body[0], acc, 1)
+                && LockedMem(body[1], Mnemonic.Xadd, acc, lockPrefix: true)
+                && body[2].Mnemonic == Mnemonic.Inc && body[2].Op0Kind == OpKind.Register
+                && body[2].Op0Register == acc)
+            { op = "Increment"; width = w; return true; }
+            // Decrement: mov eax,-1; lock xadd [rcx],eax; dec eax
+            if (body.Count == 3 && Imm(body[0], acc, -1)
+                && LockedMem(body[1], Mnemonic.Xadd, acc, lockPrefix: true)
+                && body[2].Mnemonic == Mnemonic.Dec && body[2].Op0Kind == OpKind.Register
+                && body[2].Op0Register == acc)
+            { op = "Decrement"; width = w; return true; }
+            // Read (64-bit only in the managed API): xor eax,eax; lock xadd [rcx],rax
+            if (w == 8 && body.Count == 2 && Reg(body[0], Mnemonic.Xor, Register.EAX, Register.EAX)
+                && LockedMem(body[1], Mnemonic.Xadd, acc, lockPrefix: true))
+            { op = "Read"; width = w; return true; }
+        }
+        return false;
+    }
+
     /// <summary>
     /// Virtual-slot tail thunk, slot passed in arg0 (`rcx` on Win64, `rdi` on SysV), receiver in arg1 (`rdx`/`rsi`).
     /// </summary>

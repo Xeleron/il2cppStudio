@@ -1060,8 +1060,16 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 case Runtime.RuntimeHelperKind.WriteBarrier or Runtime.RuntimeHelperKind.ArrayNew
                     or Runtime.RuntimeHelperKind.Box or Runtime.RuntimeHelperKind.Cast
                     or Runtime.RuntimeHelperKind.IsInst or Runtime.RuntimeHelperKind.ArrayStoreCheck
-                    or Runtime.RuntimeHelperKind.ArrayElementAddress or Runtime.RuntimeHelperKind.MemZeroThunk:
+                    or Runtime.RuntimeHelperKind.ArrayElementAddress or Runtime.RuntimeHelperKind.MemZeroThunk
+                    or Runtime.RuntimeHelperKind.CheckedSubtract or Runtime.RuntimeHelperKind.CheckedSubtract64:
                     return [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1)];
+                case Runtime.RuntimeHelperKind.InterlockedInteger:
+                    return helpers.InterlockedIntegerOp(target)?.Op switch
+                    {
+                        "Increment" or "Decrement" or "Read" => [ArgumentLocations.IntArg(0)],
+                        "CompareExchange" => [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1), ArgumentLocations.IntArg(2)],
+                        _ => [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1)],
+                    };
                 case Runtime.RuntimeHelperKind.Unbox or Runtime.RuntimeHelperKind.InterfaceLookup or Runtime.RuntimeHelperKind.ArrayElementCopy
                     or Runtime.RuntimeHelperKind.ReferenceCompareExchange or Runtime.RuntimeHelperKind.MemZero:
                     return [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1), ArgumentLocations.IntArg(2)];

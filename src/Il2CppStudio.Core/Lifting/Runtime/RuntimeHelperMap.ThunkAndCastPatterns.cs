@@ -338,7 +338,10 @@ public sealed partial class RuntimeHelperMap
     /// Class-initialisation helper that returns the klass: saves <c>rcx</c>, calls the runtime
     /// initialiser, throws through a call+int3 tail when the stored cctor-exception slot at
     /// <c>[klass+0xD8]</c> is set, otherwise returns the saved klass unchanged and writes nothing
-    /// outside the frame. Eliding it is the ClassInit contract; the result is the argument.
+    /// outside the frame. The slot check is either a direct <c>cmp [saved+0xD8],0</c> or the
+    /// load-and-test form (<c>mov ecx,[saved+0xD8]; test ecx,ecx</c>) whose loaded handle feeds
+    /// the throw tail; the test must immediately follow the load so no other value can be the
+    /// one tested. Eliding it is the ClassInit contract; the result is the argument.
     /// </summary>
     internal static bool IsClassInitReturnsKlassInstructions(IReadOnlyList<Instruction> fn)
     {
@@ -363,6 +366,17 @@ public sealed partial class RuntimeHelperMap
                 && ins.MemoryIndex == Register.None && (long)ins.MemoryDisplacement64 == 0xD8
                 && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate8to64
                 && ins.GetImmediate(1) == 0)
+                exceptionSlotCheck = true;
+            if (saved != Register.None && calls >= 1 && i + 1 < fn.Count
+                && ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register
+                && BlockGraph.Normalize(ins.Op0Register) != saved
+                && ins.Op1Kind == OpKind.Memory && BlockGraph.Normalize(ins.MemoryBase) == saved
+                && ins.MemoryIndex == Register.None && (long)ins.MemoryDisplacement64 == 0xD8
+                && ins.MemorySize.GetSize() is 4 or 8
+                && fn[i + 1].Mnemonic == Mnemonic.Test
+                && fn[i + 1].Op0Kind == OpKind.Register && fn[i + 1].Op1Kind == OpKind.Register
+                && BlockGraph.Normalize(fn[i + 1].Op0Register) == BlockGraph.Normalize(ins.Op0Register)
+                && BlockGraph.Normalize(fn[i + 1].Op1Register) == BlockGraph.Normalize(ins.Op0Register))
                 exceptionSlotCheck = true;
             if (saved != Register.None && ins.Mnemonic == Mnemonic.Mov
                 && ins.Op0Register == Register.RAX && ins.Op1Kind == OpKind.Register

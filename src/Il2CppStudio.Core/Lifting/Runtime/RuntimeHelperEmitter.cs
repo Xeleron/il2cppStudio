@@ -83,6 +83,22 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.Set(Register.RAX, sum);
                 return HelperOutcome.Handled;
             }
+            case RuntimeHelperKind.CheckedSubtract or RuntimeHelperKind.CheckedSubtract64
+                when rcx is not null && rdx is not null
+                && rcx.Kind is ValueKind.I4 or ValueKind.I8 && rdx.Kind is ValueKind.I4 or ValueKind.I8:
+            {
+                // sub arg0,arg1; mov rax,arg0; ret — plain subtract in CIL at the proven width.
+                var width = kind == RuntimeHelperKind.CheckedSubtract64 ? ValueKind.I8 : ValueKind.I4;
+                var difference = new BinaryExpr(CilOpCodes.Sub, rcx, rdx, width);
+                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.Set(Register.RAX, difference);
+                return HelperOutcome.Handled;
+            }
+            case RuntimeHelperKind.InterlockedInteger
+                when map.InterlockedIntegerOp(target) is { } atomic
+                && TryInterlockedInteger(ctx, atomic.Op, atomic.Width, rcx, rdx,
+                    ArgumentLocations.ReadHelperArg(regs, 2)) is { } atomicType:
+                return Result(ctx, atomicType);
             case RuntimeHelperKind.WriteBarrier or RuntimeHelperKind.MetadataInit or RuntimeHelperKind.ClassInit
                  or RuntimeHelperKind.ScopeCleanup or RuntimeHelperKind.ArrayStoreCheck:
                 regs.ClobberVolatiles(CallEmitter.Volatile);
@@ -690,6 +706,49 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
         Expr.EmitAs(ctx, value, type);
         Expr.EmitAs(ctx, comparand, type);
         ctx.IL.Add(CilOpCodes.Call, new MethodSpecification(method, new GenericInstanceMethodSignature([type])));
+        return type;
+    }
+
+    /// <summary>
+    /// Emits an integer <c>Interlocked</c> call for a proven locked-body helper. The address
+    /// must prove a by-reference integer of exactly the body's width and every value argument
+    /// must already be an integer expression; anything else declines so the call stays visible
+    /// instead of borrowing the operation's name for an unproven location.
+    /// </summary>
+    private TypeSignature? TryInterlockedInteger(EmitContext ctx, string op, int width,
+        Expr address, Expr value, Expr comparand)
+    {
+        var type = address switch
+        {
+            AddressExpr { Target: LocalExpr or ArgExpr or FieldExpr or StaticFieldExpr or ArrayElementExpr } a => a.Target.Type,
+            _ => address.Type,
+        };
+        if (type is ByReferenceTypeSignature reference) type = reference.BaseType;
+        var wantKind = width == 8 ? ValueKind.I8 : ValueKind.I4;
+        if (type is null || Expr.KindOf(type) != wantKind
+            || address is not AddressExpr && address.Type is not ByReferenceTypeSignature)
+            return null;
+        var arity = op switch
+        {
+            "Increment" or "Decrement" or "Read" => 1,
+            "Add" or "Exchange" => 2,
+            "CompareExchange" => 3,
+            _ => 0,
+        };
+        if (arity == 0) return null;
+        if (arity >= 2 && value.Kind is not (ValueKind.I4 or ValueKind.I8)) return null;
+        if (arity >= 3 && comparand.Kind is not (ValueKind.I4 or ValueKind.I8)) return null;
+
+        var interlocked = new TypeReference(module, module.CorLibTypeFactory.CorLibScope,
+            "System.Threading", "Interlocked");
+        var parameters = new List<TypeSignature> { new ByReferenceTypeSignature(type) };
+        for (var i = 1; i < arity; i++) parameters.Add(type);
+        var method = new MemberReference(interlocked, op,
+            MethodSignature.CreateStatic(type, parameters));
+        address.Emit(ctx);
+        if (arity >= 2) Expr.EmitAs(ctx, value, type);
+        if (arity >= 3) Expr.EmitAs(ctx, comparand, type);
+        ctx.IL.Add(CilOpCodes.Call, method);
         return type;
     }
 

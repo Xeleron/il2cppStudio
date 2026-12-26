@@ -114,6 +114,14 @@ public enum RuntimeHelperKind
     StructCopy,
     /// <summary>Full memory barrier (<c>lock or dword [rsp],0; ret</c> body) → <c>Interlocked.MemoryBarrier()</c>.</summary>
     MemoryBarrier,
+    /// <summary>Checked subtract thunk <c>sub ecx,edx; mov eax,ecx; ret</c> — 32-bit subtract of the first two args.</summary>
+    CheckedSubtract,
+    /// <summary>Checked subtract thunk <c>sub rcx,rdx; mov rax,rcx; ret</c> — 64-bit subtract of the first two args.</summary>
+    CheckedSubtract64,
+    /// <summary>Integer <c>Interlocked</c> accessor thunk (exact locked body; operation and width
+    /// are recorded per address in the map). Emitted as the matching <c>Interlocked</c> call only
+    /// when the address argument proves a by-reference integer of that width.</summary>
+    InterlockedInteger,
 }
 
 /// <summary>Classification of one helper address with the evidence used (logged for verification).</summary>
