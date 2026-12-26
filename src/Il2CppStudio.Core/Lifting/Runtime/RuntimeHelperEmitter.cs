@@ -304,12 +304,14 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.Set(Register.RAX, rcx);
                 return HelperOutcome.Handled;
             case RuntimeHelperKind.IsInst when ElementTypeOf(rdx) is { } elemType
-                && Expr.KindOf(elemType) == ValueKind.Ref && rcx is { Kind: ValueKind.Ref }:
+                && Expr.KindOf(elemType) == ValueKind.Ref && RefViewOf(rcx) is { } isInstObj:
                 // IsInst against an array's element_class where the array type is
                 // proven: the element type is exact, so isinst is the semantics.
                 // (The stelem-proven case above elides instead, because the store
-                // rechecks; here the result itself is the value.)
-                CompareExpr.EmitOperand(ctx, rcx, ValueKind.Ref);
+                // rechecks; here the result itself is the value.) The object may
+                // arrive through a long-typed spill local whose provenance proves
+                // every arm is a reference or null.
+                CompareExpr.EmitOperand(ctx, isInstObj, ValueKind.Ref);
                 ctx.IL.Add(CilOpCodes.Isinst, Expr.TypeToken(elemType));
                 return Result(ctx, elemType);
             case RuntimeHelperKind.Cast when rdx is MarkerExpr { Marker: MarkerKind.ElementClass }:
@@ -328,7 +330,8 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 if (t is GenericParameterSignature)
                     ctx.IL.Add(CilOpCodes.Unbox_Any, Expr.TypeToken(t));
                 return Result(ctx, t);
-            case RuntimeHelperKind.IsInst when TypeOf(rdx) is { } t && Expr.KindOf(t) == ValueKind.Ref && t is not GenericParameterSignature:
+            case RuntimeHelperKind.IsInst when TypeOf(rdx) is { } t && Expr.KindOf(t) == ValueKind.Ref && t is not GenericParameterSignature
+                && (rcx is ConstExpr { Value: 0 } || RefViewOf(rcx) is not null):
                 // Returns the object itself or null, so the CIL instruction is isinst - emitting castclass here would
                 // throw where the program returns null and continue as if the check had passed.
                 if (rcx is ConstExpr { Value: 0 })
@@ -336,7 +339,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                     ctx.IL.Add(CilOpCodes.Ldnull);
                     return Result(ctx, t);
                 }
-                CompareExpr.EmitOperand(ctx, rcx, ValueKind.Ref);
+                CompareExpr.EmitOperand(ctx, RefViewOf(rcx)!, ValueKind.Ref);
                 ctx.IL.Add(CilOpCodes.Isinst, Expr.TypeToken(t));
                 return Result(ctx, t);
             case RuntimeHelperKind.InterfaceLookup when rdx is MarkerExpr { Marker: MarkerKind.TypeInfo } iface:
@@ -349,12 +352,16 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.Set(Register.RAX, new NativeExpr("runtime_exception") { Producer = "runtime-exception" });
                 return HelperOutcome.Handled;
             case RuntimeHelperKind.Raise or RuntimeHelperKind.ThrowHelper:
-                if (kind == RuntimeHelperKind.Raise && rcx.Kind == ValueKind.Ref)
+                if (kind == RuntimeHelperKind.Raise && RefViewOf(rcx) is { } thrown)
                 {
-                    rcx.Emit(ctx);
+                    // The thrown object may arrive through a long-typed spill
+                    // local; provenance proving every arm is a reference or
+                    // null lets the throw name the real object instead of
+                    // degrading to a fabricated null throw.
+                    thrown.Emit(ctx);
                     // This helper takes an Il2CppException*. Shared code can spill
                     // that reference as object even though throw needs its refined type.
-                    if (rcx.Type?.FullName == "System.Object")
+                    if (thrown.Type?.FullName == "System.Object")
                     {
                         var corlib = module.CorLibTypeFactory.CorLibScope;
                         ctx.IL.Add(CilOpCodes.Castclass, new TypeReference(module, corlib, "System", "Exception"));
@@ -642,6 +649,17 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
         return HelperOutcome.NotHandled;
     }
 
+    /// <summary>
+    /// Proven managed-reference view of a helper argument: the argument
+    /// itself when reference-typed, or the indirect load through a
+    /// long-typed spill local whose provenance proves every arm is a
+    /// reference or null. Null when neither proof holds.
+    /// </summary>
+    private Expr? RefViewOf(Expr? expr) =>
+        expr is { Kind: ValueKind.Ref } and not MarkerExpr ? expr
+        : expr is null ? null
+        : regs.ProvenanceRefView(expr);
+
     private HelperOutcome Result(EmitContext ctx, TypeSignature type)
     {
         regs.ClobberVolatiles(CallEmitter.Volatile);
@@ -686,6 +704,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
         // provenance; recovering it here proves cast/isinst/object-new sites
         // whose type argument arrived through the spill.
         if (regs.ProvenanceMarker(e) is { } proven) e = proven;
+        else if (e is LocalExpr local && regs.GetSpillOrigin(local.Local) is MarkerExpr spillMarker) e = spillMarker;
         return e is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } u } marker
             ? marker.ResolvedType ?? stubs.ToSig(module, u.Index)
             : null;
@@ -697,6 +716,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
     private TypeSignature? ElementTypeOf(Expr e)
     {
         if (regs.ProvenanceMarker(e) is { } proven) e = proven;
+        else if (e is LocalExpr local && regs.GetSpillOrigin(local.Local) is MarkerExpr spillMarker) e = spillMarker;
         if (e is not MarkerExpr { Marker: MarkerKind.ElementClass } marker) return null;
         if (marker.Usage is { Kind: MetadataUsageKind.TypeInfo } usage
             && stubs.ToSig(module, usage.Index) is SzArrayTypeSignature usageArray)
