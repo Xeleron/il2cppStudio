@@ -113,7 +113,7 @@ public sealed class ExportCheckpoint
         var assemblies = new JsonArray();
         foreach (var entry in _entries.Values.OrderBy(e => e.Assembly, StringComparer.Ordinal))
         {
-            assemblies.Add(new JsonObject
+            assemblies.Add((JsonNode)new JsonObject
             {
                 ["assembly"] = entry.Assembly,
                 ["directory"] = entry.Directory,

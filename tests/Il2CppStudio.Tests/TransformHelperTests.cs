@@ -222,7 +222,7 @@ public sealed class TransformHelperTests
             Assert.Equal("Proto.IFoo.Item", indexer.Annotation<IProperty>()?.Name);
             var parameter = Assert.Single(indexer.Parameters);
             Assert.Equal("index", parameter.Name);
-            Assert.Equal("int", parameter.Type.ToString());
+            Assert.Equal("int", parameter.Type!.ToString());
         }
         finally
         {

@@ -434,7 +434,7 @@ public static partial class CompileGate
             Environment.ProcessPath is { } processPath ? Path.GetDirectoryName(processPath) : null,
             // The runtime directory is <root>/shared/Microsoft.NETCore.App/<version>.
             Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(
-                typeof(object).Assembly.Location))),
+                System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory()))),
         ];
         foreach (var candidate in candidates)
             if (!string.IsNullOrEmpty(candidate) && seen.Add(candidate))

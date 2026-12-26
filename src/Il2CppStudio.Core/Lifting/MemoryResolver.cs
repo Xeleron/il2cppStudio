@@ -78,7 +78,7 @@ public sealed class StructChunkExpr(Expr source, int offset, int size) : Expr
             // Ceiling instrument: which typed consumer shape still emits a
             // full-coverage chunk bare (our own method names only).
             var frames = new System.Diagnostics.StackTrace(1, false).GetFrames()
-                .Select(f => f.GetMethod()?.Name ?? "?").Take(4);
+                .Select(f => System.Diagnostics.DiagnosticMethodInfo.Create(f)?.Name ?? "?").Take(4);
             ShapeCounters.Hit($"struct-chunk-emit-caller:coverage={Coverage}:{string.Join(">", frames)}");
         }
         if (PackedValue is not null

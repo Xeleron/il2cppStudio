@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Iced.Intel;
 using Il2CppStudio.Core.Disassembly;
 
@@ -515,21 +516,21 @@ public sealed class HelperSignatureLibrary(IReadOnlyList<HelperSignatureEntry> e
 
     public string Serialize()
     {
-        var payload = new
+        var payload = new JsonObject
         {
-            format = FormatName,
-            version = FormatVersion,
-            entries = entries.Select(e => new
+            ["format"] = FormatName,
+            ["version"] = FormatVersion,
+            ["entries"] = new JsonArray(entries.Select(e => (JsonNode)new JsonObject
             {
-                role = e.Role.ToString(),
-                unityVersion = e.UnityVersion,
-                architecture = e.Architecture,
-                pattern = e.Pattern,
-                relaxedPattern = e.RelaxedPattern,
-                source = e.Source,
-            }).ToArray(),
+                ["role"] = e.Role.ToString(),
+                ["unityVersion"] = e.UnityVersion,
+                ["architecture"] = e.Architecture,
+                ["pattern"] = e.Pattern,
+                ["relaxedPattern"] = e.RelaxedPattern,
+                ["source"] = e.Source,
+            }).ToArray()),
         };
-        return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
+        return payload.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
     }
 
     /// <summary>Parse a library; malformed or foreign-format input declines to null.</summary>

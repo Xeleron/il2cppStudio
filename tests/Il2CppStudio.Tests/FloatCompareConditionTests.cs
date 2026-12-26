@@ -88,7 +88,7 @@ internal static class SyntheticIl
         var argCount = ((MethodSignature)member.Signature!).ParameterTypes.Count;
         var args = new object[argCount];
         for (var i = argCount - 1; i >= 0; i--) args[i] = stack.Pop();
-        return member.Name.ToString() switch
+        return member.Name!.ToString() switch
         {
             "IsNaN" => double.IsNaN(ToDouble(args[0])) ? 1 : 0,
             "Round" when argCount == 1 => Math.Round(ToDouble(args[0])),
@@ -408,7 +408,7 @@ public sealed class FloatCompareConditionTests
         h.Branch.EmitConditional(h.Ctx, BranchHarness.Decode(0x7A, 0x00), target, null, _ => false); // jp
         Assert.Contains(h.Body.Instructions, i => i.OpCode.Code == CilCode.Brtrue);
         Assert.DoesNotContain(h.Body.Instructions, i => i.OpCode.Code == CilCode.Ldstr);
-        Assert.Contains(h.Body.Instructions, i => i.Operand is MemberReference mr && mr.Name.ToString() == "IsNaN");
+        Assert.Contains(h.Body.Instructions, i => i.Operand is MemberReference mr && mr.Name!.ToString() == "IsNaN");
     }
 
     [Fact]

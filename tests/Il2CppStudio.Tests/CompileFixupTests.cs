@@ -715,7 +715,7 @@ public sealed class CompileFixupTests
             new VariableDeclarationStatement(
                 new MemberType(new SimpleType("System"), "__Canon"),
                 "c",
-                new PrimitiveExpression(null)),
+                new PrimitiveExpression(null!)),
             new ExpressionStatement(new AssignmentExpression(
                 new IdentifierExpression("k"),
                 new CastExpression(new SimpleType("KeyCode"), new PrimitiveExpression(1387274436608L)))),
@@ -4017,7 +4017,7 @@ public sealed class CompileFixupTests
                             new MemberType(new SimpleType("CommandInvoker", new PrimitiveType("object"), new PrimitiveType("object")), "Pair"),
                             new CastExpression(new PrimitiveType("object"), new ThisReferenceExpression()))),
                         "value"),
-                    new PrimitiveExpression(null))),
+                    new PrimitiveExpression(null!))),
             },
         };
         var pairType = new TypeDeclaration { Name = "Pair", ClassType = ClassType.Class, Members = { pairCtor } };
@@ -4266,7 +4266,7 @@ public sealed class CompileFixupTests
         var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
         var compilation = new DecompilerTypeSystem(pe, resolver);
         var selfType = compilation.FindType(typeof(CompileFixupTests));
-        throwThis.Expression.AddAnnotation(new ResolveResult(selfType));
+        throwThis.Expression!.AddAnnotation(new ResolveResult(selfType));
 
         var flags = AstWalk.ScanFlags(tree);
         CompileFixups.Apply(tree, in flags, visibleInReference: null, compilation: compilation);
@@ -4773,12 +4773,13 @@ internal static class GenericConstraintApi
     public static T Clone<T>(T original) where T : GenericConstraintBase => original;
 }
 
-internal struct StructCastSelf { public uint Value; }
+internal struct StructCastSelf { public uint Value; public StructCastSelf() { Value = 0; } }
 
-internal struct StructCastOther { public uint Value; }
+internal struct StructCastOther { public uint Value; public StructCastOther() { Value = 0; } }
 
 internal struct StructCastWithExplicit
 {
     public ushort Value;
+    public StructCastWithExplicit() { Value = 0; }
     public static explicit operator ushort(StructCastWithExplicit s) => s.Value;
 }

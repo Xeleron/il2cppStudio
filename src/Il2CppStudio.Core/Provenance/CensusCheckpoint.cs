@@ -292,7 +292,7 @@ public static class CensusCheckpoint
         var chunks = new JsonArray();
         foreach (var (index, entry) in manifest.OrderBy(kv => kv.Key))
         {
-            chunks.Add(new JsonObject
+            chunks.Add((JsonNode)new JsonObject
             {
                 ["index"] = index,
                 ["assemblies"] = new JsonArray(entry.Assemblies.Select(a => (JsonNode)a).ToArray()),

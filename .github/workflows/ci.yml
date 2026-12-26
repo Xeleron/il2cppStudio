@@ -54,8 +54,26 @@ jobs:
       - name: Build GUI (Release)
         run: dotnet build src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release
 
+      # Warning ratchet: remaining warnings are nullable-annotation debt in
+      # Core transforms; the count may only shrink. Lower the ceiling as
+      # annotations land. Unique locations are counted so MSBuild summary
+      # repeats do not inflate the total.
       - name: Build Tests (Release)
-        run: dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj -c Release
+        shell: pwsh
+        run: |
+          $ceiling = 430
+          $output = dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj -c Release 2>&1
+          $exit = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host $_ }
+          if ($exit -ne 0) {
+            throw "Test build failed with exit code $exit"
+          }
+          $warnings = @($output | Select-String -Pattern 'warning (CS|IL)\d+:' |
+            ForEach-Object { $_.Line -replace ' \[.*\]$', '' } | Sort-Object -Unique)
+          Write-Host "Unique warnings: $($warnings.Count) (ceiling $ceiling)"
+          if ($warnings.Count -gt $ceiling) {
+            throw "Warning ratchet failed: $($warnings.Count) warnings exceeds ceiling $ceiling."
+          }
 
       - name: Check CLI AOT / Trim / Single-File analyzers
         shell: pwsh
