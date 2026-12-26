@@ -461,6 +461,15 @@ public sealed class CallEmitter(
         {
             NewObjExpr n => n.Type,
             AddressExpr a => a.Target.Type,
+            // An add-adjusted field address (`lea rcx, [this+offset]` before a
+            // struct field method call) is the field's type, proven by the
+            // field layout, not the containing object's type.
+            BinaryExpr { Op.Code: CilCode.Add, Left: var inner, Right: ConstExpr c }
+                when mem.ResolveFieldAddress(inner is ConvExpr conv ? conv.Operand : inner, c.Value)
+                    is AddressExpr { Target.Type: { } fieldType } => fieldType,
+            BinaryExpr { Op.Code: CilCode.Sub, Left: var inner, Right: ConstExpr c }
+                when mem.ResolveFieldAddress(inner is ConvExpr conv ? conv.Operand : inner, -c.Value)
+                    is AddressExpr { Target.Type: { } fieldType } => fieldType,
             var e => e.Type,
         };
     }
@@ -569,7 +578,7 @@ public sealed class CallEmitter(
             StackAddrPlaceholder sp when slots.TryFind(sp.Key, out var slotLocal, out var fieldOff) && fieldOff == 0 => mem.TypeDefOf(slotLocal.VariableType),
             StackAddrPlaceholder sp when regs.GetSlot(sp.Key) is { Type: { } slotType } => mem.TypeDefOf(slotType),
             StackAddrPlaceholder sp when regs.GetSlot(sp.Key) is StructChunkExpr { Offset: 0, Source.Type: { } chunkType } => mem.TypeDefOf(chunkType),
-            var e => mem.TypeDefOf(e.Type),
+            _ => mem.TypeDefOf(ReceiverType()),
         };
     }
 

@@ -271,6 +271,49 @@ public static class IcfResolver
             if (chainCtors.Count == 1
                 && (dominantArgCount < 0 || chainCtors[0].ParamCount == dominantArgCount))
                 return chainCtors[0].Symbol;
+            // Inlined chain: the direct base constructor was inlined into this
+            // constructor, so the remaining call targets a folded parameterless
+            // constructor higher in the chain (every candidate is one, and at
+            // least one sits on the chain above the direct base). The source
+            // form is still the direct base call CIL requires, so identify
+            // that constructor when it is unique and accessible. A candidate
+            // on the caller's own type would be a this(...) chain instead and
+            // declines here, as does any non-constructor candidate.
+            if (directBase >= 0 && (dominantArgCount < 0 || dominantArgCount == 0)
+                && scored.All(x => x.Name == ".ctor" && x.ParamCount == 0 && x.Depth != 0)
+                && scored.Any(x => x.Depth > 1)
+                && UniqueParameterlessCtor(md, directBase) is { } baseCtor)
+            {
+                Diagnostics.ShapeCounters.Hit("icf-ctor-chain-inlined-base");
+                return new NativeSymbol(scored[0].Symbol.Va, baseCtor, -1,
+                    $"{names.TypeDefName(directBase, true)}::.ctor", null);
+            }
+        }
+        // Base-call witness: an override calling a folded body whose only
+        // same-name, same-slot candidate sits on its own inheritance chain is
+        // the base.<Method>() call the source wrote, however many unrelated
+        // empty bodies folded into the same address.
+        if (context.CallerTypeDef >= 0 && receiverTypeDef == context.CallerTypeDef
+            && (uint)context.CallerMethodIndex < (uint)md.Methods.Length)
+        {
+            var callerDef = md.Methods[context.CallerMethodIndex];
+            var callerName = md.GetString(callerDef.NameIndex);
+            // Virtual without newslot: an override. A newslot virtual starts
+            // its own slot and has no base implementation to call.
+            if ((callerDef.Flags & 0x0040) != 0 && (callerDef.Flags & 0x0100) == 0
+                && callerDef.Slot != ushort.MaxValue
+                && !callerName.StartsWith('.'))
+            {
+                var baseCalls = scored.Where(x => x.Name == callerName && x.Depth >= 1
+                    && x.ParamCount == callerDef.ParameterCount
+                    && md.Methods[x.EffectiveIndex].Slot == callerDef.Slot
+                    && md.Methods[x.EffectiveIndex].ReturnType == callerDef.ReturnType).ToList();
+                if (baseCalls.Count == 1)
+                {
+                    Diagnostics.ShapeCounters.Hit("icf-base-call-witness");
+                    return baseCalls[0].Symbol;
+                }
+            }
         }
         if (receiverIsNewObject && receiverTypeDef >= 0)
         {
@@ -286,10 +329,13 @@ public static class IcfResolver
         // remaining candidate is identified structurally, not by preference — the common
         // shape is a public API method folded with its private implementation twin.
         // Internal candidates stay accessible here (friend-assembly grants are not
-        // modelled), so they never serve as the eliminated side of the proof.
+        // modelled), with one bounded exception: an internal framework candidate
+        // cannot be named from a user assembly (see
+        // IsFrameworkInternalFromUserAssembly), so it can be eliminated.
         if (context.CallerTypeDef >= 0)
         {
-            var accessible = scored.Where(x => !IsInaccessibleFrom(md, x.Flags, x.Decl, context.CallerTypeDef, callerChain)).ToList();
+            var accessible = scored.Where(x => !IsInaccessibleFrom(md, x.Flags, x.Decl, context.CallerTypeDef, callerChain)
+                && !IsFrameworkInternalFromUserAssembly(md, x.Flags, x.Decl, context.CallerTypeDef)).ToList();
             if (accessible.Count == 1 && accessible.Count < scored.Count)
             {
                 var winner = accessible[0];
@@ -319,6 +365,45 @@ public static class IcfResolver
         // The unique candidate on the receiver's inheritance chain is identified by the receiver type.
         var inChain = scored.Where(x => x.Depth >= 0).ToList();
         if (inChain.Count == 1) return inChain[0].Symbol;
+
+        // Exact-receiver witness: a direct call on a receiver of known exact
+        // type. The receiver's own type declares the folded candidate(s);
+        // a virtual base method is reached by dispatch (or a same-name base
+        // call, handled above), not by a direct call on this receiver, and a
+        // base constructor is only named from a derived constructor. When
+        // the type declares several folded candidates, the native argument
+        // layout separates them: proven values fill exactly the parameter
+        // positions and the hidden method-info position after them is the
+        // proven zero the generated call passes, with nothing proven beyond.
+        // Exactly one own-type candidate may fit that layout.
+        var exactReceiver = inChain.Where(x => x.Depth == 0).ToList();
+        bool ArityLayoutMatches((NativeSymbol Symbol, int Rank, int Depth, int Signal, bool Proof, int EffectiveIndex, int Decl, string Name, ushort Flags, int ParamCount, RetCategory Ret, int BaseRank, int NativeSignal) x)
+        {
+            if (context.NativeArguments is not { } nativeArgs) return false;
+            var offset = (x.Flags & 0x0010) != 0 ? 0 : 1;
+            var hidden = offset + x.ParamCount;
+            if (hidden >= nativeArgs.Count) return false;
+            if (nativeArgs[hidden] is not { IsConstant: true, ConstantValue: 0 }) return false;
+            for (var pos = offset; pos < hidden; pos++)
+                if (nativeArgs[pos] is null) return false;
+            for (var pos = hidden + 1; pos < nativeArgs.Count; pos++)
+                if (nativeArgs[pos] is not null) return false;
+            return true;
+        }
+        var exactMatches = exactReceiver
+            .Where(x => (x.Flags & 0x0040) == 0
+                && (exactReceiver.Count == 1 || ArityLayoutMatches(x)))
+            .ToList();
+        if (exactMatches.Count == 1
+            && inChain.Where(x => x.Depth > 0).All(x =>
+                (x.Flags & 0x0040) != 0 || x.Name == ".ctor" || !ArityLayoutMatches(x))
+            && (dominantArgCount < 0 || exactMatches[0].ParamCount == dominantArgCount)
+            && (context.ReturnValueUsed is not { } used
+                || used == (exactMatches[0].Ret != RetCategory.Void)))
+        {
+            Diagnostics.ShapeCounters.Hit("icf-exact-receiver-witness");
+            return exactMatches[0].Symbol;
+        }
 
         // Otherwise require scored evidence with a margin no preference adjustment can produce
         // (depth + public + instance preferences total under 100) and a discriminating signal
@@ -409,6 +494,65 @@ public static class IcfResolver
             2 or 4 => !callerChain.Contains(decl),
             _ => false,
         };
+    }
+
+    /// <summary>Whether a candidate is internal to a framework assembly while the
+    /// caller sits in a user assembly. Internal access across assemblies needs a
+    /// friend-assembly grant; framework assemblies grant those to other framework
+    /// assemblies, never to the user assemblies a Unity build compiles from
+    /// project code (Assembly-CSharp and its firstpass/editor variants), so such
+    /// a candidate cannot be the method the caller's source named. Internal
+    /// candidates in engine or project assemblies keep the benefit of the doubt:
+    /// engine assemblies do grant friend access to user code.</summary>
+    internal static bool IsFrameworkInternalFromUserAssembly(
+        GlobalMetadata md, ushort methodFlags, int decl, int callerTd)
+    {
+        if ((methodFlags & 0x0007) != 3) return false;
+        var candidateImage = ResolveImageIndex(md, decl);
+        var callerImage = ResolveImageIndex(md, callerTd);
+        if (candidateImage < 0 || callerImage < 0 || candidateImage == callerImage)
+            return false;
+        return IsFrameworkAssemblyName(md.GetString(md.Images[candidateImage].NameIndex))
+            && IsUserAssemblyName(md.GetString(md.Images[callerImage].NameIndex));
+    }
+
+    /// <summary>The unique accessible parameterless instance constructor of a
+    /// type, or null when there is none or several.</summary>
+    private static int? UniqueParameterlessCtor(GlobalMetadata md, int typeDef)
+    {
+        if ((uint)typeDef >= (uint)md.TypeDefinitions.Length) return null;
+        var def = md.TypeDefinitions[typeDef];
+        int? match = null;
+        for (var m = def.MethodStart; m < def.MethodStart + def.MethodCount; m++)
+        {
+            if ((uint)m >= (uint)md.Methods.Length) break;
+            var method = md.Methods[m];
+            if (method.DeclaringType != typeDef || method.ParameterCount != 0
+                || (method.Flags & 0x0010) != 0
+                || (method.Flags & 0x0007) is 0 or 1
+                || md.GetString(method.NameIndex) != ".ctor")
+                continue;
+            if (match is not null) return null;
+            match = m;
+        }
+        return match;
+    }
+
+    internal static bool IsFrameworkAssemblyName(string imageName)
+    {
+        var name = imageName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+            ? imageName[..^4] : imageName;
+        return name is "mscorlib" or "netstandard" or "System"
+            || name.StartsWith("System.", StringComparison.Ordinal)
+            || name.StartsWith("Microsoft.", StringComparison.Ordinal);
+    }
+
+    internal static bool IsUserAssemblyName(string imageName)
+    {
+        var name = imageName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+            ? imageName[..^4] : imageName;
+        return name is "Assembly-CSharp" or "Assembly-CSharp-firstpass"
+            or "Assembly-CSharp-Editor" or "Assembly-CSharp-Editor-firstpass";
     }
 
     private static bool IsNestedWithin(GlobalMetadata md, int typeDef, int ancestor)
