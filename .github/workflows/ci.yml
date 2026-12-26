@@ -124,7 +124,7 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          $ceiling = 180
+          $ceiling = 130
           [xml]$results = Get-Content test-results.xml
           $skipped = 0
           foreach ($assembly in $results.assemblies.assembly) {
