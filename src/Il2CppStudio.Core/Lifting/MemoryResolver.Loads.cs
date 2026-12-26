@@ -611,6 +611,134 @@ public sealed partial class MemoryResolver
         }
     }
 
+    /// <summary>
+    /// A native pointer proven to address an array element of
+    /// <paramref name="expectedType"/>: the array reference plus the data
+    /// offset plus an affine index term whose coefficient is exactly the
+    /// element size (<c>arr + 0x20 + i * sizeof(T)</c>, including strength
+    /// reductions such as <c>(i + i * 2) * 4</c> for a 12-byte element).
+    /// This is the receiver / by-reference argument form of
+    /// <c>arr[i]</c>; anything else (a different constant, a coefficient
+    /// that is not the element size, a second unknown term, an element
+    /// type mismatch) declines and stays visible residue.
+    /// </summary>
+    internal AddressExpr? ResolveArrayElementAddress(Expr pointer, TypeSignature expectedType)
+    {
+        Expr? array = null;
+        long constant = 0;
+        Expr? indexTerm = null;
+        var terms = new List<Expr>();
+        void Flatten(Expr e)
+        {
+            if (e is BinaryExpr { Op.Code: CilCode.Add } add)
+            {
+                Flatten(add.Left);
+                Flatten(add.Right);
+            }
+            else terms.Add(e);
+        }
+        Flatten(pointer);
+        foreach (var term in terms)
+        {
+            switch (term)
+            {
+                case ConstExpr c:
+                    constant += c.Value;
+                    break;
+                case { Type: SzArrayTypeSignature } when array is null
+                    && term is not (BinaryExpr or NativeExpr or MarkerExpr):
+                    array = term;
+                    break;
+                default:
+                    if (indexTerm is not null) return null;
+                    indexTerm = term;
+                    break;
+            }
+        }
+        if (array?.Type is not SzArrayTypeSignature arr
+            || !SignatureComparer.Default.Equals(arr.BaseType, expectedType))
+            return null;
+        var elemSize = ValueSize(expectedType);
+        if (elemSize <= 0) return null;
+        Expr index;
+        if (indexTerm is null)
+        {
+            if (constant != ArrayDataOffset) return null;
+            index = new ConstExpr(0, ValueKind.I4);
+        }
+        else
+        {
+            if (!TryAffineIndex(indexTerm, out var atom, out var coefficient, out var affineConstant)
+                || coefficient != elemSize || constant + affineConstant != ArrayDataOffset)
+                return null;
+            index = atom;
+        }
+        return new AddressExpr(new ArrayElementExpr(array, index, arr.BaseType));
+    }
+
+    /// <summary>
+    /// An index expression as <c>coefficient * atom + constant</c> with a
+    /// single integer atom, through additions, subtractions, constant
+    /// multiplications, shifts and widening conversions. Two different
+    /// atoms or a non-affine operation decline.
+    /// </summary>
+    private static bool TryAffineIndex(Expr e, out Expr atom, out long coefficient, out long constant)
+    {
+        atom = null!;
+        coefficient = 0;
+        constant = 0;
+        switch (e)
+        {
+            case ConvExpr conv when conv.Operand.Kind is ValueKind.I4 or ValueKind.I8:
+                return TryAffineIndex(conv.Operand, out atom, out coefficient, out constant);
+            case BinaryExpr { Op.Code: CilCode.Add or CilCode.Sub } bin:
+            {
+                if (!TryAffineIndex(bin.Left, out atom, out coefficient, out constant)) return false;
+                var sign = bin.Op.Code == CilCode.Add ? 1 : -1;
+                if (bin.Right is ConstExpr rc)
+                {
+                    constant += sign * rc.Value;
+                    return true;
+                }
+                if (!TryAffineIndex(bin.Right, out var otherAtom, out var otherCoefficient, out var otherConstant)
+                    || !RegisterTracker.AreStructurallyEqual(atom, otherAtom))
+                    return false;
+                coefficient += sign * otherCoefficient;
+                constant += sign * otherConstant;
+                return true;
+            }
+            case BinaryExpr { Op.Code: CilCode.Mul } bin:
+            {
+                var (scaled, factor) = bin.Left is ConstExpr lc ? (bin.Right, lc.Value)
+                    : bin.Right is ConstExpr rc ? (bin.Left, rc.Value)
+                    : (null, 0L);
+                if (scaled is null || !TryAffineIndex(scaled, out atom, out coefficient, out constant))
+                    return false;
+                coefficient *= factor;
+                constant *= factor;
+                return true;
+            }
+            case BinaryExpr { Op.Code: CilCode.Shl, Right: ConstExpr { Value: >= 0 and < 31 } shift } bin:
+            {
+                if (!TryAffineIndex(bin.Left, out atom, out coefficient, out constant)) return false;
+                coefficient <<= (int)shift.Value;
+                constant <<= (int)shift.Value;
+                return true;
+            }
+            case ConstExpr:
+                atom = null!;
+                coefficient = 0;
+                constant = 0;
+                return false;
+            default:
+                atom = e;
+                coefficient = 1;
+                constant = 0;
+                return e.Kind is ValueKind.I4 or ValueKind.I8
+                    && e is not (BinaryExpr or NativeExpr or MarkerExpr);
+        }
+    }
+
     private static void NormalizeArrayPointerExpr(ref Expr baseExpr, ref Expr? index, ref int scale, ref long disp)
     {
         if (baseExpr.Type is not SzArrayTypeSignature && scale == 1 && index is { Type: SzArrayTypeSignature })

@@ -103,7 +103,9 @@ public sealed class StructBinder(RegisterTracker regs, StructSlotTable slots, Me
             && regs.GetSlot(p.Key) is ArgExpr arg
             && SignatureComparer.Default.Equals(arg.Type, structType) => new AddressExpr(arg),
         StackAddrPlaceholder p => new AddressExpr(new LocalExpr(Materialize(ctx, p.Key, structType, isMutableLvalue: true))),
-        _ => pointer,
+        // A receiver / by-reference pointer into an array's data is the
+        // element address (ldelema), not a reinterpreted integer.
+        _ => mem.ResolveArrayElementAddress(pointer, structType) ?? pointer,
     };
 
     /// <summary>Creates (or reuses) the struct local for a stack slot and copies pending scalar stores into it.</summary>
