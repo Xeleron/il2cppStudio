@@ -45,6 +45,7 @@ public sealed class NewObjExpr(TypeSignature type, TypeDefinition? definition, R
             return new LocalExpr(target);
         }
         _local = target ?? regs.NewLocal(type);
+        if (target is null) regs.NoteFreshAllocationLocal(_local, type);
         if (CanMaterializeUninitialized())
         {
             var module = ctx.Module;

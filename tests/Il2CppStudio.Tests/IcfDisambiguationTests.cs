@@ -459,6 +459,170 @@ public sealed class IcfDisambiguationTests(TemplateBuildFixture fx)
     }
 
     [Fact]
+    public void Choose_ValueTypeReceiver_EliminatesUnrelatedStructTwins_BeforeAlias()
+    {
+        var ws = fx.Workspace;
+        var md = ws.Metadata;
+        var reg = ws.Registration!;
+        var names = ws.Names;
+        var fakeVa = 0x140001000UL;
+
+        int TypeOf(string fullName)
+        {
+            for (var t = 0; t < md.TypeDefinitions.Length; t++)
+                if (names.TypeDefName(t, true) == fullName) return t;
+            return -1;
+        }
+
+        int MethodOf(int typeDef, string name, int paramCount)
+        {
+            var td = md.TypeDefinitions[typeDef];
+            for (var m = td.MethodStart; m < td.MethodStart + td.MethodCount; m++)
+                if (md.GetString(md.Methods[m].NameIndex) == name && md.Methods[m].ParameterCount == paramCount)
+                    return m;
+            return -1;
+        }
+
+        NativeSymbol Cand(int methodIndex) => new(fakeVa, methodIndex, -1, "cand", null);
+
+        var rectTd = TypeOf("UnityEngine.Rect");
+        Assert.True(rectTd >= 0, "fixture has no Rect");
+        var getX = MethodOf(rectTd, "get_x", 0);
+        var getXMin = MethodOf(rectTd, "get_xMin", 0);
+        var getWidth = MethodOf(rectTd, "get_width", 0);
+        Assert.True(getX >= 0 && getXMin >= 0 && getWidth >= 0, "fixture lacks the Rect getters");
+
+        // An unrelated public struct with a public parameterless float getter:
+        // folded into the same body, but a Rect receiver cannot carry it.
+        var unrelatedGetter = -1;
+        var otherStructTd = -1;
+        for (var t = 0; t < md.TypeDefinitions.Length && unrelatedGetter < 0; t++)
+        {
+            var td = md.TypeDefinitions[t];
+            if (t == rectTd || !td.IsValueType || (td.Flags & 0x7) is not (1 or 2)) continue;
+            if (otherStructTd < 0) otherStructTd = t;
+            for (var m = td.MethodStart; m < td.MethodStart + td.MethodCount; m++)
+            {
+                var def = md.Methods[m];
+                if (def.ParameterCount != 0 || (def.Flags & 0x10) != 0 || (def.Flags & 0x7) != 6) continue;
+                if (!reg.TryGetType(def.ReturnType, out var ret) || ret.Type != Il2CppTypeEnum.R4) continue;
+                if (md.GetString(def.NameIndex).Contains('.')) continue;
+                unrelatedGetter = m;
+                break;
+            }
+        }
+        Assert.True(unrelatedGetter >= 0, "fixture has no unrelated struct getter");
+        var unrelatedTd = md.Methods[unrelatedGetter].DeclaringType;
+        otherStructTd = -1;
+        for (var t = 0; t < md.TypeDefinitions.Length; t++)
+        {
+            var td = md.TypeDefinitions[t];
+            if (t != rectTd && t != unrelatedTd && td.IsValueType && (td.Flags & 0x7) is 1 or 2)
+            { otherStructTd = t; break; }
+        }
+        Assert.True(otherStructTd >= 0, "fixture has no second struct");
+
+        var callerType = ws.Model.Types.First(t => t.Index != rectTd && t.DeclaringType is null && t.Methods.Count > 0);
+        var callerCtx = new IcfCallContext(CallerTypeDef: callerType.Index, CallerMethodIndex: callerType.Methods[0].Index);
+
+        // The Rect receiver eliminates the unrelated struct twin, leaving the
+        // alias pair; the canonical spelling is emitted.
+        var chosen = IcfResolver.Choose(
+            [Cand(unrelatedGetter), Cand(getXMin), Cand(getX)], rectTd, md, reg, names, context: callerCtx);
+        Assert.Equal(getX, chosen!.MethodIndex);
+
+        // A third getter on the receiver's own type is ambiguity, not an alias pair.
+        var declinedThird = IcfResolver.Choose(
+            [Cand(unrelatedGetter), Cand(getXMin), Cand(getX), Cand(getWidth)], rectTd, md, reg, names, context: callerCtx);
+        Assert.Null(declinedThird);
+
+        // A receiver of some other struct type proves none of the candidates.
+        var declinedReceiver = IcfResolver.Choose(
+            [Cand(unrelatedGetter), Cand(getXMin), Cand(getX)], otherStructTd, md, reg, names, context: callerCtx);
+        Assert.Null(declinedReceiver);
+    }
+
+    [Fact]
+    public void Choose_FreshAllocation_IdentifiesBaseConstructorAmongEmptyBodies()
+    {
+        var ws = fx.Workspace;
+        var md = ws.Metadata;
+        var reg = ws.Registration!;
+        var names = ws.Names;
+        var fakeVa = 0x140001000UL;
+
+        int TypeOf(string fullName)
+        {
+            for (var t = 0; t < md.TypeDefinitions.Length; t++)
+                if (names.TypeDefName(t, true) == fullName) return t;
+            return -1;
+        }
+
+        int MethodOf(int typeDef, string name, int paramCount)
+        {
+            var td = md.TypeDefinitions[typeDef];
+            for (var m = td.MethodStart; m < td.MethodStart + td.MethodCount; m++)
+                if (md.GetString(md.Methods[m].NameIndex) == name && md.Methods[m].ParameterCount == paramCount)
+                    return m;
+            return -1;
+        }
+
+        NativeSymbol Cand(int methodIndex) => new(fakeVa, methodIndex, -1, "cand", null);
+
+        var objectTd = TypeOf("System.Object");
+        var gcTd = TypeOf("System.GC");
+        Assert.True(objectTd >= 0 && gcTd >= 0, "fixture lacks Object/GC");
+        var objectCtor = MethodOf(objectTd, ".ctor", 0);
+        var finalize = MethodOf(objectTd, "Finalize", 0);
+        var keepAlive = MethodOf(gcTd, "KeepAlive", 1);
+        Assert.True(objectCtor >= 0 && finalize >= 0 && keepAlive >= 0, "fixture lacks empty-body candidates");
+
+        // A reference type deriving directly from Object, with no public
+        // parameterless instance method of its own in the candidate set.
+        var receiverTd = -1;
+        var disposeMethod = -1;
+        for (var t = 0; t < md.TypeDefinitions.Length && receiverTd < 0; t++)
+        {
+            var td = md.TypeDefinitions[t];
+            if (td.IsValueType || td.ParentIndex < 0) continue;
+            if (!reg.TryGetType(td.ParentIndex, out var parentRec)
+                || names.ResolveTypeDefIndex(parentRec) != objectTd) continue;
+            var dispose = MethodOf(t, "Dispose", 0);
+            if (dispose >= 0 && (md.Methods[dispose].Flags & 0x7) == 6
+                && (md.Methods[dispose].Flags & 0x10) == 0)
+            { receiverTd = t; disposeMethod = dispose; }
+        }
+        Assert.True(receiverTd >= 0, "fixture has no Object-derived type with a public Dispose");
+
+        var callerType = ws.Model.Types.First(t => t.Index != receiverTd && t.DeclaringType is null && t.Methods.Count > 0);
+        IcfCallContext Context(bool fresh) => new(
+            CallerTypeDef: callerType.Index,
+            CallerMethodIndex: callerType.Methods[0].Index,
+            ReturnValueUsed: false,
+            NativeArguments:
+            [
+                new IcfNativeArgument(Kind: ValueKind.Ref, TypeDef: receiverTd),
+                new IcfNativeArgument(Kind: ValueKind.I8, IsConstant: true, ConstantValue: 0),
+            ],
+            ReceiverIsFreshAllocation: fresh);
+
+        var candidates = new[] { Cand(finalize), Cand(keepAlive), Cand(objectCtor) };
+        var chosen = IcfResolver.Choose(candidates, receiverTd, md, reg, names, context: Context(fresh: true));
+        Assert.Equal(objectCtor, chosen!.MethodIndex);
+
+        // Without fresh-allocation provenance the same call could be a
+        // keep-alive on an existing object: decline.
+        var declined = IcfResolver.Choose(candidates, receiverTd, md, reg, names, context: Context(fresh: false));
+        Assert.Null(declined);
+
+        // A public Dispose on the receiver's own type could be this call.
+        var blocked = IcfResolver.Choose(
+            [Cand(finalize), Cand(disposeMethod), Cand(objectCtor)], receiverTd, md, reg, names,
+            context: Context(fresh: true));
+        Assert.Null(blocked);
+    }
+
+    [Fact]
     public void TryCanonicalAlias_OnlyMatchesTablePairs()
     {
         Assert.True(IcfResolver.TryCanonicalAlias("System.String", "op_Equality", "Equals", out var canonical));

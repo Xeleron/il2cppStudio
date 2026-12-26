@@ -378,6 +378,16 @@ public static class IcfResolver
             var remaining = context.CallerTypeDef >= 0
                 ? scored.Where(x => !IsInaccessibleFrom(md, x.Flags, x.Decl, context.CallerTypeDef, callerChain)).ToList()
                 : scored;
+            // A value-type receiver has one exact type and no derived types, so an
+            // instance candidate declared on an unrelated struct cannot be this
+            // call: the declaring type must be the receiver type, one of its
+            // bases, or an interface it implements. Eliminating the impossible
+            // folded twins first leaves the alias pair the receiver proves.
+            if ((uint)receiverTypeDef < (uint)md.TypeDefinitions.Length
+                && md.TypeDefinitions[receiverTypeDef].IsValueType)
+                remaining = remaining
+                    .Where(x => IsAssignableTo(md, reg, names, receiverTypeDef, x.Decl))
+                    .ToList();
             if (remaining.Count == 2)
             {
                 var (a, b) = (remaining[0], remaining[1]);
@@ -452,6 +462,66 @@ public static class IcfResolver
         {
             Diagnostics.ShapeCounters.Hit("icf-exact-receiver-witness");
             return exactMatches[0].Symbol;
+        }
+
+        // Fresh-allocation base-constructor witness: the receiver is a
+        // just-allocated object whose own constructor was inlined, leaving
+        // the base constructor call folded into a large empty-body set. The
+        // one constructor candidate on the receiver's chain is that call
+        // when the native layout fits it exactly and no other candidate
+        // could be named on this receiver: a non-virtual instance candidate
+        // on the chain (a public Dispose, an explicit interface
+        // implementation), a virtual candidate the caller could reach as a
+        // base call, or a static chain candidate whose first parameter
+        // accepts the receiver all block. Virtual candidates the caller
+        // cannot name as a base call (a finalizer outside a destructor) and
+        // candidates on unrelated types do not.
+        if (context.ReceiverIsFreshAllocation && receiverTypeDef >= 0
+            && (uint)receiverTypeDef < (uint)md.TypeDefinitions.Length
+            && !md.TypeDefinitions[receiverTypeDef].IsValueType)
+        {
+            var chainCtors = inChain.Where(x => x.Name == ".ctor" && (x.Flags & 0x0010) == 0).ToList();
+            if (chainCtors.Count == 1 && ArityLayoutMatches(chainCtors[0])
+                && (context.ReturnValueUsed is not { } ctorUsed || !ctorUsed))
+            {
+                var ctor = chainCtors[0];
+                var callerName = (uint)context.CallerMethodIndex < (uint)md.Methods.Length
+                    ? md.GetString(md.Methods[context.CallerMethodIndex].NameIndex) : "";
+                var callerSlot = (uint)context.CallerMethodIndex < (uint)md.Methods.Length
+                    ? md.Methods[context.CallerMethodIndex].Slot : ushort.MaxValue;
+                bool Blocks((NativeSymbol Symbol, int Rank, int Depth, int Signal, bool Proof, int EffectiveIndex, int Decl, string Name, ushort Flags, int ParamCount, RetCategory Ret, int BaseRank, int NativeSignal) x)
+                {
+                    if (x.Symbol == ctor.Symbol) return false;
+                    var def = md.Methods[x.EffectiveIndex];
+                    if (x.Name.Contains('.') && !x.Name.StartsWith('.'))
+                        return x.Depth >= 0 || IsAssignableTo(md, reg, names, receiverTypeDef, x.Decl);
+                    if (x.Depth < 0) return false;
+                    if ((x.Flags & 0x0010) != 0)
+                    {
+                        // Static chain candidate: blocks only when its first
+                        // parameter could take the receiver as an argument.
+                        if (x.ParamCount == 0) return false;
+                        var pi = def.ParameterStart;
+                        if ((uint)pi >= (uint)md.Parameters.Length
+                            || !reg.TryGetType(md.Parameters[pi].TypeIndex, out var paramRec))
+                            return true;
+                        if (paramRec.Type == Il2CppTypeEnum.Object) return true;
+                        var paramDef = names.ResolveTypeDefIndex(paramRec);
+                        return (uint)paramDef < (uint)md.TypeDefinitions.Length
+                            && IsAssignableTo(md, reg, names, receiverTypeDef, paramDef);
+                    }
+                    if ((x.Flags & 0x0040) != 0)
+                        return x.Name == callerName && def.Slot == callerSlot
+                            && callerSlot != ushort.MaxValue;
+                    return context.CallerTypeDef < 0
+                        || !IsInaccessibleFrom(md, x.Flags, x.Decl, context.CallerTypeDef, callerChain);
+                }
+                if (!scored.Any(Blocks))
+                {
+                    Diagnostics.ShapeCounters.Hit("icf-fresh-base-ctor-witness");
+                    return ctor.Symbol;
+                }
+            }
         }
 
         // Otherwise require scored evidence with a margin no preference adjustment can produce
@@ -545,6 +615,8 @@ public static class IcfResolver
         ("UnityEngine.GameObject", "FindGameObjectWithTag", "FindWithTag"),
         ("UnityEngine.Renderer", "set_material", "set_sharedMaterial"),
         ("UnityEngine.Transform", "get_parent", "get_parentInternal"),
+        ("UnityEngine.Rect", "get_x", "get_xMin"),
+        ("UnityEngine.Rect", "get_y", "get_yMin"),
     ];
 
     /// <summary>Whether two method names on one declaring type form a known alias pair,

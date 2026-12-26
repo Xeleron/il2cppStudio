@@ -103,7 +103,11 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                     ExpectedReturnKind: expectedReturnKind,
                     CrossCallerProfile: helperMap?.IcfProfile,
                     NativeArguments: NativeArgumentEvidence(),
-                    ReceiverIsFreshAllocation: recv is NewObjExpr { IsMaterialized: false });
+                    ReceiverIsFreshAllocation: recv is NewObjExpr
+                        || recv is LocalExpr freshLocal
+                            && regs.FreshAllocationType(freshLocal.Local) is { } freshType
+                            && freshLocal.Type is not null
+                            && SignatureComparer.Default.Equals(freshType, freshLocal.Type));
                 var receiverTypeDef = emitter.ReceiverTypeDef();
                 if (receiverTypeDef < 0 && candidates.Count > 1 && recv is StackAddrPlaceholder slot)
                     receiverTypeDef = ForwardReceiverTypeDef(slot.Key, candidates);

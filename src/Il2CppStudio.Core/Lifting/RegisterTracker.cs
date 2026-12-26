@@ -45,6 +45,16 @@ public sealed partial class RegisterTracker(CilMethodBody body, CorLibTypeFactor
     }
     private readonly Dictionary<NativeBlock, Dictionary<Register, List<SpillRecord>>> _exitSpills = [];
     private readonly Dictionary<CilLocalVariable, Expr?> _spillOrigins = [];
+    private readonly Dictionary<CilLocalVariable, TypeSignature> _freshAllocationLocals = [];
+
+    /// <summary>Records a local created solely to hold a fresh allocation of
+    /// <paramref name="type"/> before any constructor ran on it.</summary>
+    internal void NoteFreshAllocationLocal(CilLocalVariable local, TypeSignature type) =>
+        _freshAllocationLocals[local] = type;
+
+    /// <summary>The allocation type of a fresh-allocation local, or null.</summary>
+    internal TypeSignature? FreshAllocationType(CilLocalVariable local) =>
+        _freshAllocationLocals.GetValueOrDefault(local);
     private readonly Dictionary<CilLocalVariable, ValueProvenance> _localProvenance = [];
     private readonly Dictionary<long, ValueProvenance> _slotProvenance = [];
     private readonly Dictionary<long, ValueProvenance> _homeSlotProvenance = [];
