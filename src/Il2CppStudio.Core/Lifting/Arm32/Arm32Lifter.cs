@@ -196,7 +196,7 @@ public sealed partial class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilde
             method.CilMethodBody = body;
             stub.MarkLifted(methodIndex);
             return new LiftResult(methodIndex, true, insns.Count, body.Instructions.Count, tr.Unsupported, tr.Unresolved, tr.Elided, null)
-            { Notes = notes, Ledger = Provenance.LedgerBuilder.FromCounts(null, insns.Count, tr.Unsupported, tr.Unresolved, tr.Elided) };
+            { Notes = notes, AliasNotes = ctx.AliasNotes, Ledger = Provenance.LedgerBuilder.FromCounts(null, insns.Count, tr.Unsupported, tr.Unresolved, tr.Elided) };
         }
         catch (Exception ex)
         {

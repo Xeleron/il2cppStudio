@@ -30,6 +30,18 @@ public sealed class AstAnnotator(AnnotationContext ctx, EntityMapper map)
                 _ => null,
             };
             if (line is not null && ctx.ShowTokens) node.AddLeadingTrivia(new Comment(" " + line, CommentType.SingleLine));
+            if (symbol is IMethod am && map.Method(am) is { } amm && ctx.AliasNotes(amm) is { Count: > 0 } aliasNotes
+                && node.GetChild(Slots.Body) is { } aliasBody)
+            {
+                foreach (var note in aliasNotes)
+                {
+                    var comment = new Comment($" Il2CppStudio: {note}.", CommentType.SingleLine);
+                    if (aliasBody.Statements.FirstOrDefault() is { } firstStmt)
+                        firstStmt.AddLeadingTrivia(comment);
+                    else
+                        aliasBody.AddLeadingTrivia(comment);
+                }
+            }
         }
     }
 

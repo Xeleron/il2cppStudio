@@ -17,6 +17,10 @@ public sealed record LiftResult(int MethodIndex, bool Success, int NativeInstruc
 {
     /// <summary>Conversion / fallback notes collected during emission (written to the per-assembly error log).</summary>
     public IReadOnlyList<string> Notes { get; init; } = [];
+
+    /// <summary>Known-alias canonicalisation notes for this method's emitted calls,
+    /// printed as comments in the reconstructed C#.</summary>
+    public IReadOnlyList<string> AliasNotes { get; init; } = [];
     public int LoadsMaterialized { get; init; }
 
     /// <summary>
@@ -743,6 +747,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 blocks.Unsupported, calls.Unresolved, graph.ElidedGuards + branch.ElidedChecks + calls.Elided, null)
             {
                 Notes = notes,
+                AliasNotes = ctx.AliasNotes,
                 LoadsMaterialized = loads.Materialized,
                 Ledger = BuildLedger(fn, graph, blocks, calls, writer, probeElided, icallScan?.PreElided, inlinedSites, inlinedImports),
             };

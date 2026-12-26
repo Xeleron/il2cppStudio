@@ -58,6 +58,7 @@ internal sealed partial class Arm64BlockTranslator
                                      || (_method.Name == ".ctor" && x0 is ArgExpr { Parameter.Index: -1 } or AddressExpr { Target: ThisStructExpr }),
                 receiverType: recvType, stubs: _stubs, module: _module,
                 context: icfCtx);
+            ctx.RecordAliasNote(s);
             if (s is not null && EmitManagedCall(ctx, s.MethodIndex, s.MethodSpecIndex, null)) return;
         }
 

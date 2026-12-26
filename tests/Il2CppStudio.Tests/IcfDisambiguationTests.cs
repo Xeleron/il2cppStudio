@@ -411,6 +411,11 @@ public sealed class IcfDisambiguationTests(TemplateBuildFixture fx)
 
         var chosen = IcfResolver.Choose([Cand(opEquality), Cand(equals)], stringTd, md, reg, names, context: callerCtx);
         Assert.Equal(equals, chosen!.MethodIndex);
+        // Canonicalisation is annotated, not silent: the note names both spellings.
+        Assert.NotNull(chosen.AliasNote);
+        Assert.Contains("Equals", chosen.AliasNote);
+        Assert.Contains("op_Equality", chosen.AliasNote);
+        Assert.Contains("not recoverable", chosen.AliasNote);
 
         // A third accessible same-shape candidate is ambiguity, not an alias pair.
         var declinedThird = IcfResolver.Choose(

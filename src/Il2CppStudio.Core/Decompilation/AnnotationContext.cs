@@ -12,6 +12,8 @@ public sealed class AnnotationContext
     public required Func<TypeModel, int, int> FieldOffset { get; init; }
     /// <summary>Why a method body is a typed-gap stub (null when it was lifted).</summary>
     public required Func<MethodModel, string?> FallbackReason { get; init; }
+    /// <summary>Known-alias canonicalisation notes for a method's emitted calls (empty when none).</summary>
+    public Func<MethodModel, IReadOnlyList<string>> AliasNotes { get; init; } = _ => [];
     public bool ShowTokens { get; set; } = true;
     /// <summary>Stable SHA-256 fingerprint of the workspace binary and metadata for on-disk decompilation caching.</summary>
     public string? Fingerprint { get; init; }

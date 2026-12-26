@@ -7,7 +7,12 @@ using Il2CppStudio.Core.Registration;
 namespace Il2CppStudio.Core.Analysis;
 
 /// <summary>A call target known to the analysis: a method definition, optionally a generic instantiation of it.</summary>
-public sealed record NativeSymbol(ulong Va, int MethodIndex, int MethodSpecIndex, string DisplayName, string? CppSymbol);
+public sealed record NativeSymbol(ulong Va, int MethodIndex, int MethodSpecIndex, string DisplayName, string? CppSymbol)
+{
+    /// <summary>Set when this symbol was chosen by known-alias canonicalisation rather than
+    /// identity proof: the human-readable ambiguity note for the emitted call site.</summary>
+    public string? AliasNote { get; init; }
+}
 
 /// <summary>
 /// Maps metadata methods to native addresses (CodeGenModule.methodPointers, indexed by token RID-1) and

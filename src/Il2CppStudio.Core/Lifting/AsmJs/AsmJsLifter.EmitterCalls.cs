@@ -152,6 +152,7 @@ public sealed partial class AsmJsLifter
                 receiverType: recvCandidate?.Type,
                 stubs: _stubs,
                 module: _module);
+            _ctx.RecordAliasNote(chosen);
 
             if (chosen is null)
             {

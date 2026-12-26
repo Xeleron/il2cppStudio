@@ -31,6 +31,7 @@ public sealed partial class Arm32Lifter
                     receiverIsNewObject: r0 is NewObjExpr { IsMaterialized: false },
                     receiverType: recvType, stubs: _stubs, module: _module,
                     context: icfCtx);
+                ctx.RecordAliasNote(s);
                 if (s is not null && EmitManagedCall(ctx, s.MethodIndex, s.MethodSpecIndex)) return;
             }
 

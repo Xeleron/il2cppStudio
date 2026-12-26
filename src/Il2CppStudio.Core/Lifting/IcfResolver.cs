@@ -411,7 +411,13 @@ public static class IcfResolver
                     if ((winner.Flags & 0x0007) == 0x0006)
                     {
                         Diagnostics.ShapeCounters.Hit("icf-alias-choose");
-                        return winner.Symbol;
+                        var other = winner.Name == a.Name ? b.Name : a.Name;
+                        return winner.Symbol with
+                        {
+                            AliasNote = $"call to {names.TypeDefName(a.Decl, true)}.{winner.Name} is a canonical spelling: " +
+                                $"identical-code folding merged it with {other} (same signature and native body), " +
+                                "so the original spelling is not recoverable from the binary",
+                        };
                     }
                 }
             }

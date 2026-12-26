@@ -18,6 +18,17 @@ public sealed class EmitContext(CilInstructionCollection il, ModuleDefinition mo
     /// <summary>Receives informational lifter notes (ICF resolution, inlined ctors) routed to debug diagnostics instead of error logs.</summary>
     public Action<string>? InfoLog { get; init; }
 
+    /// <summary>Known-alias canonicalisation notes for calls emitted into this method,
+    /// deduplicated, in first-use order. Printed as comments in the reconstructed C#:
+    /// the canonical spelling is behaviourally proven, the original spelling is not.</summary>
+    public List<string> AliasNotes { get; init; } = [];
+
+    /// <summary>Records an alias-canonicalisation note from a chosen call target, if any.</summary>
+    public void RecordAliasNote(Analysis.NativeSymbol? symbol)
+    {
+        if (symbol?.AliasNote is { } note && !AliasNotes.Contains(note)) AliasNotes.Add(note);
+    }
+
     /// <summary>Allocated bytes at method-lift start; budget checks measure from here.</summary>
     public long AllocatedAtStart { get; set; }
 
@@ -73,6 +84,7 @@ public sealed class EmitContext(CilInstructionCollection il, ModuleDefinition mo
     {
         Log = Log,
         InfoLog = InfoLog,
+        AliasNotes = AliasNotes,
         AllocatedAtStart = AllocatedAtStart,
         BudgetBytes = BudgetBytes,
         NewLocal = NewLocal,

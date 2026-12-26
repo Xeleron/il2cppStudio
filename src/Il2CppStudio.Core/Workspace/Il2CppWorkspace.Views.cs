@@ -43,6 +43,7 @@ public sealed partial class Il2CppWorkspace
                 null => $"native lifting is unavailable for this build: {LiftingUnavailableReason ?? "the IL2CPP registration tables were not found"}",
                 _ => null,
             },
+            AliasNotes = m => d.BodyProvider is Lifting.LiftingBodyProvider p ? p.AliasNotes(m.Index) : [],
             Fingerprint = Binary is not null ? global::Il2CppStudio.Core.Registration.RegistrationCache.ComputeKey(Binary, Metadata) : null,
         };
         return d;

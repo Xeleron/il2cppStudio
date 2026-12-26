@@ -39,6 +39,10 @@ public sealed class LiftingBodyProvider(IMethodLifter driver, IDiagnosticSink si
     /// <summary>method index → (assembly, member, RVA) for log entries.</summary>
     public Func<int, (string Assembly, string Member, ulong Rva)>? Describe { get; set; }
 
+    /// <summary>Known-alias canonicalisation notes for a lifted method's emitted calls.</summary>
+    public IReadOnlyList<string> AliasNotes(int methodIndex) =>
+        _results.TryGetValue(methodIndex, out var r) ? r.AliasNotes : [];
+
     /// <summary>Human-readable reason a method body is a typed-gap stub, or null when it was lifted.</summary>
     public string? FallbackReason(int methodIndex)
     {

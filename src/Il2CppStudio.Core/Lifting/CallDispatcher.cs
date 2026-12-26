@@ -116,6 +116,7 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                                          || InConstructor && recv is ArgExpr { Parameter.Index: -1 },
                     receiverType: emitter.ReceiverType(), stubs: emitter.Stubs, module: emitter.Module,
                     context: icfCtx);
+                ctx.RecordAliasNote(s);
                 if (s is null)
                     return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call, stelemProven);
                 if (ArgumentLocations.Abi == NativeAbi.Win64 && candidates.Count > 1

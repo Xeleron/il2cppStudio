@@ -1114,6 +1114,7 @@ internal sealed partial class WasmMethodEmit
             ? symbols[0]
             : IcfResolver.Choose(symbols, recvTd, _md, _reg, owner.Symbolizer.Names, ctx.InfoLog, receiverIsNewObject: recvNew,
                 receiverType: recvType, stubs: _stubs, module: _module);
+        ctx.RecordAliasNote(sym);
         if (sym is null)
         {
             EmitNativeFallback("ambiguous_folded_call", args, ft);
