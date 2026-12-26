@@ -44,7 +44,31 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
     Runtime.RuntimeHelperMap? helpers = null, IReadOnlyDictionary<ulong, string>? symbolNames = null) : IMethodLifter
 {
     private readonly Dictionary<string, int> _typeIndex = MemoryResolver.BuildTypeIndex(sym.Model);
-    private readonly ConcurrentDictionary<ulong, Arm64HelperKind> _helperCache = new();
+    private readonly ConcurrentDictionary<ulong, Arm64HelperKind> _helperCache = SeedHelperCache(sym, symbolNames);
+
+    // Trait-census elision seeds (singleton write-barrier/class-init
+    // candidates) fill only addresses the body-shape classifier leaves
+    // Unknown; body proof always wins over trait evidence.
+    private static ConcurrentDictionary<ulong, Arm64HelperKind> SeedHelperCache(
+        NativeSymbolizer sym, IReadOnlyDictionary<ulong, string>? symbolNames)
+    {
+        var cache = new ConcurrentDictionary<ulong, Arm64HelperKind>();
+        try
+        {
+            var census = Arm64TraitCensus.Scan(sym, symbolNames);
+            foreach (var (va, kind) in Arm64TraitCensus.ElisionSeeds(census))
+            {
+                var anchor = Arm64BlockTranslator.ClassifyNativeHelper(
+                    sym.Registration.Reader, cache, va, symbolNames);
+                if (anchor == Arm64HelperKind.Unknown) cache[va] = kind;
+            }
+        }
+        catch
+        {
+            // Trait seeding is an identification aid, never a lift blocker.
+        }
+        return cache;
+    }
 
     public bool SupportsParallelLifting => true;
 
