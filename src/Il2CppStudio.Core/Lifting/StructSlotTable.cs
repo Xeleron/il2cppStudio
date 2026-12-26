@@ -55,11 +55,28 @@ public sealed class StructSlotTable(RegisterTracker regs)
             if (_exitTouched.TryGetValue(p, out var touched))
                 _pathTouched.UnionWith(touched);
 
-        foreach (var (k, v) in _exitSlots[liftedPreds[0]])
+        foreach (var k in liftedPreds.SelectMany(p => _exitSlots[p].Keys).Distinct())
         {
+            var v = liftedPreds.Select(p => _exitSlots[p].GetValueOrDefault(k))
+                .First(x => x.Local is not null);
             if (liftedPreds.All(p => _exitSlots[p].TryGetValue(k, out var pv)
                 && pv.Local == v.Local && pv.Size == v.Size && pv.IsMutableLvalue == v.IsMutableLvalue))
                 _slots[k] = v;
+            else if (Diagnostics.ShapeCounters.Enabled)
+            {
+                var present = liftedPreds.Count(p => _exitSlots[p].ContainsKey(k));
+                var sameLocal = liftedPreds.Count(p => _exitSlots[p].TryGetValue(k, out var pv)
+                    && pv.Local == v.Local);
+                var sameType = liftedPreds.Count(p => _exitSlots[p].TryGetValue(k, out var pv)
+                    && SignatureComparer.Default.Equals(pv.Local.VariableType, v.Local.VariableType)
+                    && pv.Size == v.Size);
+                Diagnostics.ShapeCounters.Hit(
+                    $"struct-slot-merge-decline:preds{Math.Min(block.Predecessors.Count, 8)}"
+                    + $":lifted{Math.Min(liftedPreds.Count, 8)}:present{present}"
+                    + $":samelocal{sameLocal}:sametype{sameType}:size{v.Size}"
+                    + $":mutable{(v.IsMutableLvalue ? "yes" : "no")}"
+                    + $":reachable{(block.IsEntryReachable ? "yes" : "no")}");
+            }
         }
     }
 
@@ -82,6 +99,21 @@ public sealed class StructSlotTable(RegisterTracker regs)
     {
         var local = isMutableLvalue ? GetOrCreateMutableLocal(key, type) : regs.NewLocal(type);
         _slots[key] = (local, size, isMutableLvalue);
+        _pathTouched.Add(key);
+        return local;
+    }
+
+    /// <summary>
+    /// Binds a slot to a fresh copy local that field stores may mutate
+    /// in place: the copy is the slot's place, so a scalar field store
+    /// into the slot updates the bound local and the binding survives
+    /// joins instead of being forgotten. Fresh every time — a reused
+    /// local could alias a sibling path's copy.
+    /// </summary>
+    public CilLocalVariable BindCopy(long key, TypeSignature type, int size)
+    {
+        var local = regs.NewLocal(type);
+        _slots[key] = (local, size, true);
         _pathTouched.Add(key);
         return local;
     }

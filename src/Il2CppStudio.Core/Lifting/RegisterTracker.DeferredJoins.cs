@@ -65,9 +65,9 @@ public sealed partial class RegisterTracker
             rejected.Add(new(join.Va, Register.None, 0, body.LocalVariables.IndexOf(local)));
             valid = false;
         }
-        foreach (var (block, key, local) in _tentativeSlotReads)
+        foreach (var (block, key, baseKey, extent, local, boundLocal, overrides) in _tentativeSlotReads)
         {
-            var reason = TentativeSlotReadDecline(key, local);
+            var reason = TentativeSlotReadDecline(baseKey, extent, local, boundLocal, overrides);
             if (reason is null)
             {
                 ShapeCounters.Hit("orphan-slot-recover:validated");

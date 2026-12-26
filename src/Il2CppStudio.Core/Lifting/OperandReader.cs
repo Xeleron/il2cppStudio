@@ -142,7 +142,13 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             && (ins.Mnemonic is Mnemonic.Movsd or Mnemonic.Movq or Mnemonic.Movlps or Mnemonic.Movlpd or Mnemonic.Movddup
                 || (ins.Op0Kind == OpKind.Register && ins.Op0Register.IsXMM()))
             && mem.TryLoadFloatPair(receiver, disp) is { } floatPair)
-            return floatPair;
+            // An 8-byte memory load into XMM (movsd/movq) zeroes the
+            // upper lanes; movlps/movlpd preserve them and movddup
+            // duplicates the low pair, so only the former proves zeros.
+            return ins.Mnemonic is Mnemonic.Movsd or Mnemonic.Movq
+                   && ins.Op0Kind == OpKind.Register && ins.Op0Register.IsXMM()
+                ? new PackedFloatsExpr(floatPair.Lane0, floatPair.Lane1, corlib.Single) { UpperZero = true }
+                : floatPair;
         if (index is null && disp == mem.ObjectHeaderSize && regs.TryGetProvenBoxType(receiver, out var boxTd)
             && mem.TryUnboxLoad(receiver, boxTd, disp, size) is { } unboxed)
             return unboxed;
@@ -339,7 +345,8 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             var holder = new LocalExpr(local);
             var structSize = mem.ValueSize(local.VariableType);
             if (offset == 0 && size >= structSize) return holder;
-            if (size == 8 && mem.TryLoadFloatPair(new AddressExpr(holder), offset) is { } stackPair) return stackPair;
+            if (size == 8 && mem.TryLoadFloatPair(new AddressExpr(holder), offset) is { } stackPair)
+                return new PackedFloatsExpr(stackPair.Lane0, stackPair.Lane1, corlib.Single) { UpperZero = true };
             if (mem.TypeDefOf(local.VariableType) is var td and >= 0 && mem.StructField(holder, td, offset, desiredSize: size) is { } field
                 && mem.FitsSingleField(td, offset, size, field))
                 return field;
@@ -385,7 +392,9 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 return mem.MakeChunk(sv, sv.Type, d, Math.Min(size, mem.ValueSize(sv.Type) - d));
             }
         }
-        if (regs.TryRecoverSingleWriteSlot(key, size) is { } recovered) return recovered;
+        if (regs.TryRecoverSingleWriteSlot(key, size) is { } recovered
+            && ResolveRecoveredSlot(recovered, size, scalarFloat, floatFallbackKind) is { } resolved)
+            return resolved;
         if (ShapeCounters.Enabled)
         {
             ShapeCounters.Hit($"stack-read-decline:size{size}:key{(key < 0 ? "neg" : key < 0x20 ? "low" : key < 0x100 ? "frame" : "high")}:rspdelta{(regs.RspDelta < 0 ? "neg" : "zero")}");
@@ -394,6 +403,92 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             ShapeCounters.Hit($"stack-read-block:size{size}:{regs.SlotWriteHistory(key)}:{regs.SlotWriteForm(key)}");
         }
         return new NativeExpr($"stack[0x{key:X}]", floatFallbackKind ?? (size == 4 ? ValueKind.I4 : ValueKind.I8)) { Producer = "stack-slot" };
+    }
+
+    /// <summary>
+    /// Resolves a tentative single-write slot recovery against the
+    /// place's field layout: the whole struct local, an exact field at
+    /// the sub-read offset, or a chunk whose bytes are fully proven
+    /// (whole/field coverage or packed scalar tiling). Anything else
+    /// declines and the read stays visible residue.
+    /// </summary>
+    private Expr? ResolveRecoveredSlot(Expr recovered, int size, bool scalarFloat, ValueKind? floatFallbackKind)
+    {
+        if (recovered is not RegisterTracker.RecoveredSlotExpr slot)
+        {
+            // Whole-slot chunk: re-attach the coverage proof so a typed
+            // consumer emits the proven value, not residue.
+            if (recovered is StructChunkExpr chunk)
+            {
+                var remade = mem.MakeChunk(chunk.Source, chunk.Source.Type, chunk.Offset, chunk.Size);
+                return remade.ProvenValue is not null || remade.PackedValue is not null
+                    || remade.Coverage == "fields" ? remade : null;
+            }
+            return recovered;
+        }
+        var place = slot.Place;
+        var (source, sourceOffset) = place switch
+        {
+            StructChunkExpr chunk => (chunk.Source, chunk.Offset),
+            _ => (place, 0),
+        };
+        var offset = sourceOffset + slot.Offset;
+        if (source.Type is not { IsValueType: true } structType) return null;
+        if (slot.Overrides.Count > 0)
+        {
+            // Compose the read from 4-byte lanes: each lane is a field
+            // override stored over the base place, or the base place's
+            // own float field at that offset. A lane neither proves
+            // declines the whole read.
+            if (size is not (4 or 8 or 16) || slot.Offset % 4 != 0) return null;
+            var lanes = new List<Expr>();
+            for (var laneOffset = slot.Offset; laneOffset < slot.Offset + size; laneOffset += 4)
+            {
+                var lane = slot.Overrides
+                    .Where(o => o.Offset == laneOffset && o.Width == 4)
+                    .Select(o => o.Value)
+                    .FirstOrDefault()
+                    ?? slot.Overrides.Where(o => o.Offset == laneOffset && o.Width == 8)
+                        .Select(o => o.Value is PackedFloatsExpr pf ? pf.Lane0 : null)
+                        .FirstOrDefault()
+                    ?? slot.Overrides.Where(o => o.Offset == laneOffset - 4 && o.Width == 8)
+                        .Select(o => o.Value is PackedFloatsExpr pf ? pf.Lane1 : null)
+                        .FirstOrDefault();
+                if (lane is null)
+                {
+                    var tdLane = mem.TypeDefOf(structType);
+                    lane = tdLane >= 0
+                        ? mem.StructField(source, tdLane, sourceOffset + laneOffset, desiredSize: 4)
+                        : null;
+                    if (lane is not { Kind: ValueKind.R4 }) return null;
+                }
+                lanes.Add(lane);
+            }
+            ShapeCounters.Hit($"orphan-slot-compose:size{size}:overrides{slot.Overrides.Count}");
+            return size switch
+            {
+                4 => lanes[0],
+                8 => new PackedFloatsExpr(lanes[0], lanes[1], corlib.Single) { UpperZero = true },
+                _ => new PackedFloat4Expr(lanes[0], lanes[1], lanes[2], lanes[3], corlib.Single),
+            };
+        }
+        if (offset == 0 && size >= mem.ValueSize(structType)
+            && source is LocalExpr { Kind: ValueKind.Struct })
+            return source;
+        if (size == 8 && mem.TryLoadFloatPair(new AddressExpr(source), offset) is { } pair)
+            return new PackedFloatsExpr(pair.Lane0, pair.Lane1, corlib.Single) { UpperZero = true };
+        var td = mem.TypeDefOf(structType);
+        if (td >= 0 && mem.StructField(source, td, offset, desiredSize: size) is { } field
+            && mem.FitsSingleField(td, offset, size, field))
+            return field;
+        var sub = mem.MakeChunk(source, structType, offset, size);
+        if (sub.ProvenValue is not null || sub.PackedValue is not null || sub.Coverage == "fields")
+        {
+            ShapeCounters.Hit($"orphan-slot-place:size{size}:offset{slot.Offset}:coverage={sub.Coverage}");
+            return sub;
+        }
+        ShapeCounters.Hit($"orphan-slot-place-decline:size{size}:offset{slot.Offset}:coverage={sub.Coverage}");
+        return null;
     }
 
     /// <summary>Address computed by <c>lea</c>.</summary>

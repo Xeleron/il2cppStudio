@@ -169,7 +169,7 @@ public sealed class LifterStateTests
         var originalAssembly = new AssemblyReference("Storage", new Version(1, 0));
         var otherAssembly = new AssemblyReference("OtherStorage", new Version(1, 0));
         TypeSignature Payload(AssemblyReference scope) =>
-            new TypeReference(module, scope, "Sample", "Payload").ToTypeSignature(isValueType: true);
+            new TypeReference(module, scope, "Widget", "Payload").ToTypeSignature(isValueType: true);
 
         var original = slots.GetOrCreate(-16, Payload(originalAssembly), 8, isMutableLvalue: true);
         slots.EnterBlock(NewBlock(), isEntry: false);
@@ -1346,6 +1346,154 @@ public sealed class LifterStateTests
             Assert.Equal(valid, regs.ValidateDeferredJoins(rejected: rejected));
             Assert.Equal(!valid,
                 rejected.Contains(new(handler.Va, Register.None, -32)));
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
+
+    // A chunk-bound copy local is the slot's place: field stores may
+    // mutate it, and each bind is a fresh local so sibling paths
+    // cannot alias one another's copy.
+    [Fact]
+    public void BindCopy_IsFreshMutablePlace()
+    {
+        var module = new ModuleDefinition("BindCopy", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var regs = new RegisterTracker(new CilMethodBody(), module.CorLibTypeFactory);
+        var slots = new StructSlotTable(regs);
+        var payload = new TypeReference(module,
+            new AssemblyReference("Storage", new Version(1, 0)), "Widget", "Payload")
+            .ToTypeSignature(isValueType: true);
+
+        var first = slots.BindCopy(-48, payload, 16);
+        Assert.True(slots.TryFind(-36, out var found, out var offset, out var mutable));
+        Assert.Same(first, found);
+        Assert.Equal(12, offset);
+        Assert.True(mutable);
+        Assert.NotSame(first, slots.BindCopy(-48, payload, 16));
+    }
+
+    // Place-typed extension: a 16-byte struct slot written once as a
+    // chunk and bound to a struct local recovers at field width in a
+    // later block whose merge dropped the slot. The bound local is the
+    // witness, so re-seating the chunk's source local afterwards does
+    // not invalidate it; mutating the bound local, an overlapping
+    // write, or taking the slot's address does.
+    [Theory]
+    [InlineData("clean", true)]
+    [InlineData("bound-mutated", false)]
+    [InlineData("overlap-write", false)]
+    [InlineData("address-taken", false)]
+    [InlineData("struct-field-clear", false)]
+    public void ChunkSlotRecovery_ValidatesOnlyWithoutMutationOrOverlap(string mutation, bool valid)
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var module = new ModuleDefinition("ChunkSlot", KnownCorLibs.SystemRuntime_v8_0_0_0);
+            var payload = new TypeReference(module,
+                new AssemblyReference("Storage", new Version(1, 0)), "Widget", "Payload")
+                .ToTypeSignature(isValueType: true);
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, module.CorLibTypeFactory) { AllowDeferredJoins = true };
+            var source = regs.NewLocal(payload);
+            var bound = regs.NewLocal(payload);
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Ldloca, source));
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Initobj, payload.ToTypeDefOrRef()));
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Ldloc, source));
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Stloc, bound));
+
+            var writeBlock = new NativeBlock { Va = 0x4000 };
+            writeBlock.Successors.Add(new NativeBlock { Va = 0x4010 });
+            regs.EnterBlock(writeBlock, isEntry: true);
+            regs.SetSlot(-48, new StructChunkExpr(new LocalExpr(source), 0, 16), width: 16);
+            for (var off = 0; off < 16; off++) regs.ClearSlot(-48 + off, "chunk-bind");
+            regs.NoteChunkBind(-48, bound, 16);
+            // The source local is re-seated after the bind copy; the
+            // bound place still holds the slot's bytes.
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Ldloca, source));
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Initobj, payload.ToTypeDefOrRef()));
+
+            var handler = new NativeBlock { Va = 0x4020 };
+            regs.EnterBlock(handler, isEntry: false);
+            var recovered = Assert.IsType<RegisterTracker.RecoveredSlotExpr>(
+                regs.TryRecoverSingleWriteSlot(-44, size: 4));
+            Assert.Equal(4, recovered.Offset);
+            Assert.Same(bound, Assert.IsType<LocalExpr>(recovered.Place).Local);
+
+            switch (mutation)
+            {
+                case "bound-mutated":
+                    body.Instructions.Add(new CilInstruction(CilOpCodes.Ldloca, bound));
+                    body.Instructions.Add(new CilInstruction(CilOpCodes.Ldc_R4, 1f));
+                    body.Instructions.Add(new CilInstruction(CilOpCodes.Stfld,
+                        new MemberReference(payload.ToTypeDefOrRef(), "Field",
+                            new FieldSignature(module.CorLibTypeFactory.Single))));
+                    break;
+                case "overlap-write":
+                    regs.SetSlot(-44, new ConstExpr(0, ValueKind.I4), width: 4);
+                    break;
+                case "address-taken":
+                    regs.NoteSlotAddressTaken(-48);
+                    break;
+                case "struct-field-clear":
+                    regs.ClearSlot(-44, "struct-field");
+                    break;
+            }
+
+            var rejected = new HashSet<RegisterTracker.DeferredJoinSite>();
+            Assert.Equal(valid, regs.ValidateDeferredJoins(rejected: rejected));
+            Assert.Equal(!valid, rejected.Contains(new(handler.Va, Register.None, -44)));
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
+
+    // An unbound chunk recovers whole only while its source local is
+    // stored once and never mutated through its address; reads the
+    // proof cannot name (never-written, home slot, sub-read of a
+    // reference slot) decline outright.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void UnboundChunkSlotRecovery_RequiresUnmutatedSource(bool mutated, bool valid)
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var module = new ModuleDefinition("ChunkSlot", KnownCorLibs.SystemRuntime_v8_0_0_0);
+            var payload = new TypeReference(module,
+                new AssemblyReference("Storage", new Version(1, 0)), "Widget", "Payload")
+                .ToTypeSignature(isValueType: true);
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, module.CorLibTypeFactory) { AllowDeferredJoins = true };
+            var source = regs.NewLocal(payload);
+            // One whole-value store seats the source local.
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Ldloc, source));
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Stloc, source));
+            if (mutated)
+            {
+                body.Instructions.Add(new CilInstruction(CilOpCodes.Ldloca, source));
+                body.Instructions.Add(new CilInstruction(CilOpCodes.Ldc_R4, 1f));
+                body.Instructions.Add(new CilInstruction(CilOpCodes.Stfld,
+                    new MemberReference(payload.ToTypeDefOrRef(), "Field",
+                        new FieldSignature(module.CorLibTypeFactory.Single))));
+            }
+
+            var writeBlock = new NativeBlock { Va = 0x4000 };
+            writeBlock.Successors.Add(new NativeBlock { Va = 0x4010 });
+            regs.EnterBlock(writeBlock, isEntry: true);
+            regs.SetSlot(-48, new StructChunkExpr(new LocalExpr(source), 0, 16), width: 16);
+            regs.SetSlot(-32, new LocalExpr(regs.NewLocal(module.CorLibTypeFactory.Object)), width: 8);
+
+            var handler = new NativeBlock { Va = 0x4020 };
+            regs.EnterBlock(handler, isEntry: false);
+            Assert.IsType<StructChunkExpr>(regs.TryRecoverSingleWriteSlot(-48, size: 16));
+            Assert.Null(regs.TryRecoverSingleWriteSlot(-64, size: 4));
+            Assert.Null(regs.TryRecoverSingleWriteSlot(8, size: 8));
+            Assert.Null(regs.TryRecoverSingleWriteSlot(-28, size: 4));
+
+            var rejected = new HashSet<RegisterTracker.DeferredJoinSite>();
+            Assert.Equal(valid, regs.ValidateDeferredJoins(rejected: rejected));
         }
         finally { ArgumentLocations.Abi = prevAbi; }
     }

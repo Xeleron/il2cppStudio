@@ -200,13 +200,18 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                     {
                         var sameExisting = slots.TryFind(dstBase, out var existingDst, out var existingOff)
                             && existingOff == 0 && existingDst == srcLocal.Local;
-                        if (!sameExisting)
+                        if (sameExisting)
+                        {
+                            regs.NoteChunkBind(dstBase, srcLocal.Local, structSize);
+                        }
+                        else
                         {
                             for (var off = 0; off < structSize; off++) regs.ClearSlot(dstBase + off, "chunk-bind");
-                            var dstLocal = slots.GetOrCreate(dstBase, srcLocal.Local.VariableType, structSize);
+                            var dstLocal = slots.BindCopy(dstBase, srcLocal.Local.VariableType, structSize);
                             srcLocal.Emit(ctx);
                             ctx.IL.Add(CilOpCodes.Stloc, dstLocal);
                             regs.SetSlotLocal(dstBase, dstLocal);
+                            regs.NoteChunkBind(dstBase, dstLocal, structSize);
                         }
                     }
                 }
@@ -304,7 +309,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                 var single = pf.Type!;
                 var l0 = ReferencesLocal(pf.Lane0, target, mutOffset, mutSize) ? MaterializeScalar(ctx, pf.Lane0, single) : pf.Lane0;
                 var l1 = ReferencesLocal(pf.Lane1, target, mutOffset, mutSize) ? MaterializeScalar(ctx, pf.Lane1, single) : pf.Lane1;
-                var mat = new PackedFloatsExpr(l0, l1, single, pf.WholeSource);
+                var mat = new PackedFloatsExpr(l0, l1, single, pf.WholeSource) { UpperZero = pf.UpperZero };
                 regs.ReplaceAll(e, mat);
                 OnExprMaterialized?.Invoke(e, mat);
                 if (ReferenceEquals(storedValue, e)) storedValue = mat;

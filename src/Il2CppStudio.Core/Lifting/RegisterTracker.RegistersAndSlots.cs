@@ -119,7 +119,29 @@ public sealed partial class RegisterTracker
     private readonly List<(long Key, string Reason)> _slotClears = [];
     private readonly HashSet<long> _slotAddressTaken = [];
     private int _aliasingNativeStores;
-    private readonly List<(NativeBlock Block, long Key, Expr Value)> _tentativeSlotReads = [];
+    private readonly List<(NativeBlock Block, long ReadKey, long BaseKey, int Extent, Expr Value,
+        CilLocalVariable? BoundLocal,
+        IReadOnlyList<(int Offset, int Width, Expr Value)> Overrides)> _tentativeSlotReads = [];
+
+    // Struct locals a chunk-covered slot was bound to (the bind copies the
+    // chunk's source value into the bound local, so the bound local is the
+    // place-typed witness for the slot's bytes even if the source local is
+    // later re-seated). Keyed by slot base; a later bind of a different
+    // local poisons the entry.
+    private readonly Dictionary<long, (CilLocalVariable Local, int Size)> _chunkBinds = [];
+    private readonly HashSet<long> _chunkBindPoisoned = [];
+
+    internal void NoteChunkBind(long key, CilLocalVariable local, int size)
+    {
+        if (_chunkBinds.TryGetValue(key, out var existing)
+            && (existing.Local != local || existing.Size != size))
+        {
+            _chunkBinds.Remove(key);
+            _chunkBindPoisoned.Add(key);
+            return;
+        }
+        if (!_chunkBindPoisoned.Contains(key)) _chunkBinds[key] = (local, size);
+    }
 
     internal void NoteSlotAddressTaken(long key) => _slotAddressTaken.Add(key);
 
@@ -127,63 +149,186 @@ public sealed partial class RegisterTracker
 
     /// <summary>
     /// Tentative recovery of a frame-slot read the current block state
-    /// does not carry: the slot's only tracked write so far stored a
-    /// reference local or a constant, so the read is that value.
-    /// Recorded for
-    /// post-lift validation; a failed proof rejects the site and the
-    /// body is re-lifted without it, exactly like a deferred join.
+    /// does not carry: every tracked write to the slot stored the same
+    /// value — a reference local or constant at pointer width, or a
+    /// place-typed struct chunk / struct local at 8/16 bytes (the read
+    /// may be the whole slot or a field-width sub-read of it) — so the
+    /// read is that value. Recorded for post-lift validation; a failed
+    /// proof rejects the site and the body is re-lifted without it,
+    /// exactly like a deferred join.
     /// </summary>
     internal Expr? TryRecoverSingleWriteSlot(long key, int size)
     {
         if (!AllowDeferredJoins || ArgumentLocations.Abi != NativeAbi.Win64
             || Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_ORPHAN_SLOT") == "1"
-            || size != ArgumentLocations.PointerSize || key >= 0
+            || size is not (1 or 2 or 4 or 8 or 16) || key >= 0
             || _currentBlock is null || !_currentBlock.IsEntryReachable || _currentBlock.IsTrap
             || ExcludedDeferredJoins?.Contains(new(_currentBlock.Va, Register.None, key)) == true)
             return null;
-        if (_slotWriteCounts.GetValueOrDefault(key) != 1
-            || !_slotLastWrite.TryGetValue(key, out var write)
-            || write.Width != ArgumentLocations.PointerSize
-            || write.Value is not (LocalExpr { Kind: ValueKind.Ref } or ConstExpr))
-            return null;
-        var value = write.Value;
-        if (!_tentativeSlotReads.Any(t => ReferenceEquals(t.Block, _currentBlock) && t.Key == key))
-            _tentativeSlotReads.Add((_currentBlock, key, value));
-        if (ShapeCounters.Enabled)
-            ShapeCounters.Hit(
-                $"orphan-slot-recover:preds{Math.Min(_currentBlock.Predecessors.Count, 8)}"
-                + $":writeblock={write.BlockForm}:value={value.GetType().Name}/{value.Kind}"
-                + (value is LocalExpr local
-                    ? $":localstores{Math.Min(body.Instructions.Count(i => IsStoreTo(i, local.Local)), 8)}"
-                        + $":localindex{(local.Local.Index < 4 ? "low" : "high")}"
-                    : ""));
-        return value;
+        // The write may sit at the read key or up to 12 bytes below it
+        // (a field-width sub-read of a wider struct slot).
+        foreach (var delta in (ReadOnlySpan<int>)[0, 4, 8, 12])
+        {
+            var baseKey = key - delta;
+            if (!_slotLastWrite.TryGetValue(baseKey, out var write)
+                || write.Width is not (8 or 16) || delta + size > write.Width)
+                continue;
+            var value = write.Value;
+            var placeTyped = value switch
+            {
+                StructChunkExpr { Size: var chunkSize, Source: LocalExpr { Kind: ValueKind.Struct } }
+                    => chunkSize == write.Width,
+                LocalExpr { Kind: ValueKind.Struct } => true,
+                LocalExpr { Kind: ValueKind.Ref } or ConstExpr
+                    => delta == 0 && size == ArgumentLocations.PointerSize
+                       && write.Width == ArgumentLocations.PointerSize,
+                _ => false,
+            };
+            if (!placeTyped)
+            {
+                if (ShapeCounters.Enabled)
+                    ShapeCounters.Hit(
+                        $"orphan-slot-decline:size{size}:delta{delta}:width{write.Width}"
+                        + $":value={value.GetType().Name}/{value.Kind}"
+                        + (value is StructChunkExpr dc
+                            ? $":chunk{dc.Size}@{dc.Offset}:source={dc.Source.GetType().Name}/{dc.Source.Kind}"
+                            : ""));
+                continue;
+            }
+            // Every write overlapping the slot so far must be the same
+            // base store, or a clean scalar field override inside it
+            // (the alpha lane rewritten after a whole-struct store);
+            // validation re-proves this over the whole body.
+            var overrides = SlotOverrides(baseKey, write.Width, value);
+            if (overrides is null)
+            {
+                if (ShapeCounters.Enabled)
+                    ShapeCounters.Hit(
+                        $"orphan-slot-decline-overlap:size{size}:delta{delta}:width{write.Width}"
+                        + $":value={value.GetType().Name}/{value.Kind}:overlap="
+                        + string.Join("+", _slotWrites.Where(w =>
+                                w.Key < baseKey + write.Width
+                                && baseKey < w.Key + (w.Width > 0 ? w.Width : ArgumentLocations.PointerSize))
+                            .Take(6).Select(w =>
+                                $"{w.Key - baseKey:+0;-0;0}w{w.Width}:{w.Value.GetType().Name}/{w.Value.Kind}"
+                                + (w.Value is StructChunkExpr oc
+                                    ? $"@{oc.Offset}s{oc.Size}:{oc.Source.GetType().Name}"
+                                      + (value is StructChunkExpr vc && oc.Source is LocalExpr ol
+                                         && vc.Source is LocalExpr vl
+                                          ? (ol.Local == vl.Local ? ":same" : ":other") : "")
+                                    : ""))));
+                continue;
+            }
+            var bound = value is StructChunkExpr
+                && _chunkBinds.TryGetValue(baseKey, out var bind) && bind.Size == write.Width
+                ? bind.Local : null;
+            if (!_tentativeSlotReads.Any(t => ReferenceEquals(t.Block, _currentBlock) && t.ReadKey == key))
+                _tentativeSlotReads.Add((_currentBlock, key, baseKey, write.Width, value, bound, overrides));
+            if (ShapeCounters.Enabled)
+                ShapeCounters.Hit(
+                    $"orphan-slot-recover:preds{Math.Min(_currentBlock.Predecessors.Count, 8)}"
+                    + $":writeblock={write.BlockForm}:value={value.GetType().Name}/{value.Kind}"
+                    + $":size{size}:width{write.Width}:delta{delta}:bound{(bound is null ? "no" : "yes")}"
+                    + $":overrides{overrides.Count}"
+                    + (value is LocalExpr local
+                        ? $":localstores{Math.Min(body.Instructions.Count(i => IsStoreTo(i, local.Local)), 8)}"
+                            + $":localindex{(local.Local.Index < 4 ? "low" : "high")}"
+                        : ""));
+            // A bound struct local is the slot's place; a sub-read of it
+            // is resolved by the caller against its field layout. An
+            // unbound chunk is returned as the sub-chunk it names.
+            if (bound is not null) return new RecoveredSlotExpr(new LocalExpr(bound), delta, write.Width, overrides);
+            return delta == 0 && size == write.Width && overrides.Count == 0
+                ? value
+                : new RecoveredSlotExpr(value, delta, write.Width, overrides);
+        }
+        return null;
     }
+
+    /// <summary>
+    /// A tentative slot recovery the caller must still resolve against
+    /// the place's field layout (sub-read offset within the slot).
+    /// Never emitted directly.
+    /// </summary>
+    internal sealed class RecoveredSlotExpr(Expr place, int offset, int extent,
+        IReadOnlyList<(int Offset, int Width, Expr Value)>? overrides = null) : Expr
+    {
+        public Expr Place => place;
+        public int Offset => offset;
+        public int Extent => extent;
+        public IReadOnlyList<(int Offset, int Width, Expr Value)> Overrides => overrides ?? [];
+        public override TypeSignature? Type => place.Type;
+        public override ValueKind Kind => place.Kind;
+        public override void Emit(EmitContext ctx) => place.Emit(ctx);
+    }
+
+    private static bool SameSlotValue(Expr value, Expr other) => (value, other) switch
+    {
+        (LocalExpr a, LocalExpr b) => a.Local == b.Local,
+        (ConstExpr a, ConstExpr b) => a.Value == b.Value && a.Kind == b.Kind,
+        (StructChunkExpr a, StructChunkExpr b) => a.Offset == b.Offset && a.Size == b.Size
+            && a.Source is LocalExpr al && b.Source is LocalExpr bl && al.Local == bl.Local,
+        _ => false,
+    };
+
+    /// <summary>
+    /// Field overrides over a place-typed slot: every overlapping
+    /// tracked write is either the base store itself or a clean
+    /// scalar store strictly inside the slot, with one agreed value
+    /// per offset. Null when any write cannot be composed that way.
+    /// </summary>
+    private List<(int Offset, int Width, Expr Value)>? SlotOverrides(long baseKey, int extent, Expr baseValue)
+    {
+        var overrides = new List<(int Offset, int Width, Expr Value)>();
+        var placeTyped = baseValue is StructChunkExpr or LocalExpr { Kind: ValueKind.Struct };
+        foreach (var w in _slotWrites.Where(w => w.Key < baseKey + extent
+                     && baseKey < w.Key + (w.Width > 0 ? w.Width : ArgumentLocations.PointerSize)))
+        {
+            if (w.Key == baseKey && w.Width == extent && SameSlotValue(baseValue, w.Value)) continue;
+            var offset = w.Key - baseKey;
+            if (!placeTyped || offset < 0 || offset + w.Width > extent
+                || w.Width is not (4 or 8) || !IsCleanSlotValue(w.Value))
+                return null;
+            var existing = overrides.FirstOrDefault(o => o.Offset == offset);
+            if (existing.Value is not null)
+            {
+                if (existing.Width != w.Width || !AreStructurallyEqual(existing.Value, w.Value))
+                    return null;
+                continue;
+            }
+            overrides.Add(((int)offset, w.Width, w.Value));
+        }
+        return overrides;
+    }
+
+    private static bool IsCleanSlotValue(Expr e) => e switch
+    {
+        NativeExpr or MarkerExpr or RecoveredSlotExpr => false,
+        BinaryExpr b => IsCleanSlotValue(b.Left) && IsCleanSlotValue(b.Right),
+        UnaryExpr u => IsCleanSlotValue(u.Operand),
+        ConvExpr c => IsCleanSlotValue(c.Operand),
+        FieldExpr f => IsCleanSlotValue(f.Instance),
+        ArrayElementExpr ae => IsCleanSlotValue(ae.Array) && IsCleanSlotValue(ae.Index),
+        StructChunkExpr ch => IsCleanSlotValue(ch.Source),
+        AddressExpr a => IsCleanSlotValue(a.Target),
+        _ => true,
+    };
 
     /// <summary>Post-lift proof for a tentative single-write slot read;
     /// returns the decline reason, or null when the proof holds.</summary>
-    private string? TentativeSlotReadDecline(long key, Expr value)
+    private string? TentativeSlotReadDecline(long key, int extent, Expr value, CilLocalVariable? boundLocal,
+        IReadOnlyList<(int Offset, int Width, Expr Value)> overrides)
     {
         // Every tracked write overlapping the slot must be the same
         // exact-width store of the same value (a spill repeated on
         // another arm still leaves that value in the slot).
-        var overlapping = _slotWrites.Where(w => w.Key < key + ArgumentLocations.PointerSize
-            && key < w.Key + (w.Width > 0 ? w.Width : ArgumentLocations.PointerSize)).ToList();
-        bool SameValue(Expr other) => (value, other) switch
+        var composed = SlotOverrides(key, extent, value);
+        if (composed is null || composed.Count != overrides.Count
+            || composed.Any(o => !overrides.Any(t => t.Offset == o.Offset && t.Width == o.Width
+                && AreStructurallyEqual(t.Value, o.Value))))
         {
-            (LocalExpr a, LocalExpr b) => a.Local == b.Local,
-            (ConstExpr a, ConstExpr b) => a.Value == b.Value && a.Kind == b.Kind,
-            _ => false,
-        };
-        if (overlapping.Count == 0
-            || overlapping.Any(w => w.Key != key || w.Width != ArgumentLocations.PointerSize
-                || !SameValue(w.Value)))
-        {
-            ShapeCounters.Hit("orphan-slot-overlap:"
-                + string.Join("+", overlapping.Take(4).Select(w =>
-                    $"delta{w.Key - key}:width{w.Width}:{w.Value.GetType().Name}/{w.Value.Kind}"
-                    + (w.Value is LocalExpr o && value is LocalExpr v
-                        ? (o.Local == v.Local ? ":same-local" : ":other-local") : ""))));
+            ShapeCounters.Hit($"orphan-slot-overlap:extent{extent}:value={value.GetType().Name}/{value.Kind}"
+                + $":tentative{overrides.Count}:composed{(composed is null ? "null" : composed.Count.ToString())}");
             return "overlap-write";
         }
         // A clear at the slot itself is an overwrite the write census
@@ -191,21 +336,40 @@ public sealed partial class RegisterTracker
         // plumbing clears from the slot's own store (wide-inner and
         // overlap clears at key+1..) are not overwrites; a struct
         // init/field clear overlapping any part of the slot is.
+        // The chunk-bind clear is the bind itself: it copies the same
+        // bytes into the bound local and is not an overwrite. Any other
+        // clear at the slot, or a non-plumbing clear inside it, is.
         var clear = _slotClears.FirstOrDefault(c =>
-            c.Key >= key && c.Key < key + ArgumentLocations.PointerSize
-            && (c.Key == key || c.Reason is not ("wide-inner" or "overlap-earlier" or "overlap-pointer")));
+            c.Key >= key && c.Key < key + extent
+            && c.Reason is not ("chunk-bind" or "wide-inner" or "overlap-earlier" or "overlap-pointer"));
         if (clear.Reason is not null) return $"clear-{clear.Reason}";
-        if (_slotAddressTaken.Any(k => k >= key - 64 && k < key + ArgumentLocations.PointerSize))
+        if (_slotAddressTaken.Any(k => k >= key - 64 && k < key + extent))
             return "address-taken";
         if (_aliasingNativeStores > 0) return "aliasing-store";
-        if (value is not LocalExpr { Local: var local }) return null;
+        // The local whose current value the recovery reads: the bound
+        // place local when the slot was chunk-bound, else the stored
+        // local / chunk source local. It must be stored exactly once
+        // and never mutated through its address: an ldloca may only
+        // feed a field/object load (a read), never a store, initobj,
+        // call argument or escape, any of which could re-seat the
+        // bytes after the slot write.
+        var local = boundLocal
+            ?? (value as LocalExpr)?.Local
+            ?? ((value as StructChunkExpr)?.Source is LocalExpr chunkSource ? chunkSource.Local : null);
+        if (local is null) return null;
         if (_phiStoredLocals.Contains(local)) return "phi-store";
         var stores = 0;
-        foreach (var ins in body.Instructions)
+        var instructions = body.Instructions;
+        for (var i = 0; i < instructions.Count; i++)
         {
+            var ins = instructions[i];
             if (IsStoreTo(ins, local)) stores++;
             else if (ins.OpCode.Code is CilCode.Ldloca or CilCode.Ldloca_S
-                && ReferenceEquals(ins.Operand, local)) return "local-address-taken";
+                && ReferenceEquals(ins.Operand, local))
+            {
+                var next = i + 1 < instructions.Count ? instructions[i + 1].OpCode.Code : CilCode.Ret;
+                if (next is not (CilCode.Ldfld or CilCode.Ldobj)) return "local-address-taken";
+            }
         }
         if (stores != 1)
         {
