@@ -62,7 +62,7 @@ public sealed class ExportSurfaceTests
         var source = $"namespace Ns {{\npublic class Holder {{\n{members}\n}}\n}}\n";
         var result = CompileGate.Check(new Dictionary<string, string> { ["Holder.cs"] = source });
         if (!result.CompilerAvailable)
-            Assert.Skip($"SDK compiler unavailable: {result.Note}");
+            SdkCompilerGate.Unavailable(result.Note);
         Assert.Equal(0, result.SyntaxErrors);
         Assert.Equal(0, result.BindingErrors);
     }
@@ -84,7 +84,7 @@ public sealed class ExportSurfaceTests
                 "public object Stub() { throw null; } } }\n");
             var result = CompileGate.ValidateDirectory(dir);
             if (!result.CompilerAvailable)
-                Assert.Skip($"SDK compiler unavailable: {result.Note}");
+                SdkCompilerGate.Unavailable(result.Note);
             Assert.Equal(3, result.Files);
             Assert.Equal(0, result.SyntaxErrors);
             Assert.True(result.BindingErrors > 0, "missing type must count as binding, not syntax");
@@ -105,7 +105,7 @@ public sealed class ExportSurfaceTests
             File.WriteAllText(Path.Combine(dir, "Broken.cs"), "namespace Ns { public class Broken { public int ; } }\n");
             var result = CompileGate.ValidateDirectory(dir);
             if (!result.CompilerAvailable)
-                Assert.Skip($"SDK compiler unavailable: {result.Note}");
+                SdkCompilerGate.Unavailable(result.Note);
             Assert.True(result.SyntaxErrors > 0);
             Assert.False(result.Passed);
         }

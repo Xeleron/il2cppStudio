@@ -15,6 +15,7 @@ permissions:
   contents: read
 
 env:
+  IL2CPPSTUDIO_REQUIRE_SDK_COMPILER: "1"
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
   DOTNET_NOLOGO: "1"
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
@@ -96,6 +97,23 @@ jobs:
 
       - name: Run Tests
         run: dotnet tests/Il2CppStudio.Tests/bin/Release/net11.0/Il2CppStudio.Tests.dll -noColor -xml test-results.xml
+
+      # Skip ratchet: fixture-gated skips hide arch/pipeline/export paths,
+      # so the count may only shrink. Lower the ceiling when fixtures land.
+      - name: Skip-count ratchet
+        if: always()
+        shell: pwsh
+        run: |
+          $ceiling = 176
+          [xml]$results = Get-Content test-results.xml
+          $skipped = 0
+          foreach ($assembly in $results.assemblies.assembly) {
+            $skipped += [int]$assembly.skipped
+          }
+          Write-Host "Skipped tests: $skipped (ceiling $ceiling)"
+          if ($skipped -gt $ceiling) {
+            throw "Skip-count ratchet failed: $skipped skipped exceeds ceiling $ceiling."
+          }
 
       # Census/compile/determinism gate over the checked-in synthetic corpus.
       # The verb double-runs corpus generation and byte-compares internally;

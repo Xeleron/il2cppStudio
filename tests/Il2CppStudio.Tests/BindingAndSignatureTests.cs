@@ -95,7 +95,7 @@ public sealed class BindingAndSignatureTests
                 },
                 [mscorlib, secondCorlib]);
             if (!result.CompilerAvailable)
-                Assert.Skip($"SDK compiler unavailable: {result.Note}");
+                SdkCompilerGate.Unavailable(result.Note);
             Assert.Equal(0, result.SyntaxErrors);
             Assert.Equal(0, result.BindingErrors);
             Assert.Equal(1, result.ReferencesUsed);

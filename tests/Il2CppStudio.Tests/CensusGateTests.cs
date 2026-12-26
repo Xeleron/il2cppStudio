@@ -38,7 +38,7 @@ public sealed class CensusGateTests
         var result = CensusGate.Run(baseline);
         Assert.True(result.Deterministic, result.SummaryText());
         if (!result.Compile.CompilerAvailable)
-            Assert.Skip($"SDK compiler unavailable: {result.Compile.Note}");
+            SdkCompilerGate.Unavailable(result.Compile.Note);
         Assert.True(result.Passed, result.SummaryText());
         Assert.Equal(0, result.Compile.SyntaxErrors);
         Assert.Equal(0, result.Compile.BindingErrors);
@@ -77,7 +77,7 @@ public sealed class CensusGateTests
             ["Widget.cs"] = "public sealed class Widget { public int ComputeValue(int value) { return value + ; } }",
         });
         if (!syntax.CompilerAvailable)
-            Assert.Skip($"SDK compiler unavailable: {syntax.Note}");
+            SdkCompilerGate.Unavailable(syntax.Note);
         Assert.True(syntax.SyntaxErrors > 0, string.Join("\n", syntax.Diagnostics));
         Assert.Equal(0, syntax.BindingErrors);
 
