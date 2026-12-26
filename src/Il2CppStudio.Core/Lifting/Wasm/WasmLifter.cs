@@ -32,6 +32,7 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
     private readonly ConcurrentDictionary<uint, bool> _classInitCache = new();
     private readonly ConcurrentDictionary<uint, bool> _isInstCache = new();
     private readonly ConcurrentDictionary<uint, bool> _modfCache = new();
+    private readonly ConcurrentDictionary<uint, bool> _ifaceLookupCache = new();
     private readonly ConcurrentDictionary<uint, (string Ns, string Name)?> _exFactoryCache = new();
 
     public bool SupportsParallelLifting => true;
@@ -140,7 +141,8 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
             {
                 if (directFunctions.Contains(inner)) continue;
                 if (IsModfHelper(inner) || ComputeIsClassInitHelper(inner, checkSymbols: false)
-                    || ComputeIsIsInstHelper(inner, checkSymbols: false) || ComputeIsRaiseHelper(inner, 0, null, checkSymbols: false))
+                    || ComputeIsIsInstHelper(inner, checkSymbols: false) || ComputeIsRaiseHelper(inner, 0, null, checkSymbols: false)
+                    || ComputeIsInterfaceLookupHelper(inner, checkSymbols: false))
                     continue;
                 AddSlot(built, inner, slot);
             }
@@ -234,7 +236,7 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
         if (callTarget == functionIndex || !wasm.TryGetFunctionType(callTarget, out var targetFt)) return false;
         if (wasm.FunctionBody(callTarget).IsEmpty) return false;
         if (targetFt.ParameterCount > callerFt.ParameterCount || targetFt.ResultCount != callerFt.ResultCount) return false;
-        if (checkRuntimeHelpers && (IsModfHelper(callTarget) || IsClassInitHelper(callTarget) || IsIsInstHelper(callTarget) || IsRaiseHelper(callTarget)))
+        if (checkRuntimeHelpers && (IsModfHelper(callTarget) || IsClassInitHelper(callTarget) || IsIsInstHelper(callTarget) || IsRaiseHelper(callTarget) || IsInterfaceLookupHelper(callTarget)))
             return false;
 
         for (var i = 0; i < tail - 1; i++)
@@ -388,6 +390,56 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
     }
 
     internal bool IsModfHelper(uint funcIdx) => _modfCache.GetOrAdd(funcIdx, ComputeIsModfHelper);
+
+    internal bool IsInterfaceLookupHelper(uint funcIdx) =>
+        _ifaceLookupCache.GetOrAdd(funcIdx, static (fi, self) => self.ComputeIsInterfaceLookupHelper(fi, true), this);
+
+    private bool ComputeIsInterfaceLookupHelper(uint funcIdx, bool checkSymbols)
+    {
+        if (checkSymbols && SymbolsFor(funcIdx).Count > 0) return false;
+        if (!wasm.TryGetFunctionType(funcIdx, out var ft)
+            || ft.ParameterCount != 3 || ft.Parameters[0] != 0x7F || ft.Parameters[1] != 0x7F || ft.Parameters[2] != 0x7F
+            || ft.ResultCount != 1 || ft.Results[0] != 0x7F)
+            return false;
+        var body = wasm.FunctionBody(funcIdx);
+        if (body.IsEmpty || body.Length > 80 || !WasmBinaryImage.TryReadLocals(body, out _, out var codeStart))
+            return false;
+        List<WasmInstruction> insns;
+        try { insns = Disassembler.Disassemble(body[codeStart..].ToArray(), (uint)codeStart); }
+        catch { return false; }
+        if (insns.Count is < 10 or > 40) return false;
+        // Look for: local.get 0; i32.load [offset=0]; ... call lookup; ... (if/return or br_if) ... unreachable
+        bool sawKlassLoad = false, sawCall = false, sawUnreachable = false, sawCondReturn = false;
+        for (var i = 0; i < insns.Count; i++)
+        {
+            var m = insns[i].Mnemonic;
+            if (i + 1 < insns.Count
+                && m == WasmMnemonic.LocalGet && insns[i].Operands is { Length: > 0 } lg && Convert.ToUInt32(lg[0]) == 0
+                && insns[i + 1].Mnemonic == WasmMnemonic.I32Load
+                && (insns[i + 1].Operands is not { Length: >= 2 } ld || Convert.ToUInt32(ld[1]) == 0))
+            {
+                sawKlassLoad = true;
+            }
+            else if (m == WasmMnemonic.Call && insns[i].Operands is { Length: > 0 })
+            {
+                var callee = Convert.ToUInt32(insns[i].Operands[0]);
+                if (wasm.TryGetFunctionType(callee, out var cft)
+                    && cft.ParameterCount == 3 && cft.Parameters[0] == 0x7F && cft.Parameters[1] == 0x7F && cft.Parameters[2] == 0x7F)
+                {
+                    sawCall = true;
+                }
+            }
+            else if (m is WasmMnemonic.Return or WasmMnemonic.BrIf)
+            {
+                sawCondReturn = true;
+            }
+            else if (m == WasmMnemonic.Unreachable)
+            {
+                sawUnreachable = true;
+            }
+        }
+        return sawKlassLoad && sawCall && sawCondReturn && sawUnreachable;
+    }
 
     private bool ComputeIsModfHelper(uint funcIdx)
     {

@@ -1078,7 +1078,7 @@ public sealed partial class MemoryResolver
                     return new MarkerExpr(MarkerKind.RgctxData, m.Index, $"{_names.TypeDefName(m.Index, true)}.rgctx_data", usage: m.Usage)
                         { Origin = m.Origin ?? (m.Marker == MarkerKind.MethodInfo ? m : null) };
                 case MarkerKind.TypeInfo when index is null && ((size == 1 && disp >= 0x70 && disp <= 0x180) || (size == 4 && disp is 0x70 or 0x74 or 0xE4 or 0xE8 or 0xEC)):
-                    return new MarkerExpr(MarkerKind.InitFlag, m.Index, $"{_names.TypeDefName(m.Index, true)}.initialized");
+                    return new MarkerExpr(MarkerKind.InitFlag, m.Index, $"{_names.TypeDefName(m.Index, true)}.initialized", m, m.Usage);
                 case MarkerKind.RgctxData when index is null && disp >= 0 && disp % _ptr == 0:
                     return size == _ptr ? ResolveRgctxLoad(m, (int)(disp / _ptr)) : null;
                 case MarkerKind.StaticFields when index is null:

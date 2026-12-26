@@ -24,6 +24,11 @@ public static class YieldRewriter
         foreach (var ret in OwnNodes<ReturnStatement>(body).ToList())
         {
             if (ret.Expression is PrimitiveExpression { Value: false }) { ret.ReplaceWith(new YieldBreakStatement()); continue; }
+            if (TryClassifyStateReturn(ret, body, out var isYieldReturn))
+            {
+                if (!isYieldReturn) { ret.ReplaceWith(new YieldBreakStatement()); continue; }
+                ret.Expression = new PrimitiveExpression(true);
+            }
             if (ret.Expression is not PrimitiveExpression { Value: true } || ret.Parent is not BlockStatement block)
             {
                 failure = $"MoveNext has a return that cannot be paired with a yield ({ret.Expression?.GetType().Name ?? "void"})";
@@ -286,6 +291,12 @@ public static class YieldRewriter
                             ClearOrRemoveAssign(s);
                             brk.ReplaceWith(new ReturnStatement(new PrimitiveExpression(v != 0)));
                         }
+                        else if (brk.PrevSibling is IfElseStatement brkIf)
+                        {
+                            RewriteFallthroughResultAssigns(brkIf, name);
+                            if (!DispatchLayout.CanFallThrough(brkIf))
+                                brk.Remove();
+                        }
                         break;
                     case BlockStatement block:
                         WalkForSwitchBreaks(block.Statements, name);
@@ -364,7 +375,18 @@ public static class YieldRewriter
             case BlockStatement b:
                 var last = b.Statements.LastOrDefault(s => s is not LabelStatement);
                 if (last is not null)
-                    RewriteFallthroughResultAssigns(last, resultName);
+                {
+                    if (last is ExpressionStatement or IfElseStatement or BlockStatement)
+                        RewriteFallthroughResultAssigns(last, resultName);
+                    if (last.Parent == b
+                        && DispatchLayout.CanFallThrough(last)
+                        && last is not IfElseStatement
+                        && FindPrecedingConstAssign(last, resultName, out var earlierAssign, out var epv))
+                    {
+                        ClearOrRemoveAssign(earlierAssign);
+                        b.Statements.Add(new ReturnStatement(new PrimitiveExpression(epv != 0)));
+                    }
+                }
                 if (b.Statements.LastOrDefault(s => s is not LabelStatement) is IfElseStatement trailingGuard
                     && trailingGuard.FalseStatement is null
                     && !DispatchLayout.CanFallThrough(trailingGuard.TrueStatement))
@@ -393,6 +415,11 @@ public static class YieldRewriter
 
     public static void InlineSharedStateReturns(BlockStatement body)
     {
+        foreach (var ret in OwnNodes<ReturnStatement>(body).ToList())
+        {
+            if (TryClassifyStateReturn(ret, body, out var isYieldReturn))
+                ret.Expression = new PrimitiveExpression(isYieldReturn);
+        }
         foreach (var lbl in OwnNodes<LabelStatement>(body).ToList())
         {
             if (lbl.NextSibling is not ExpressionStatement s1
@@ -826,6 +853,75 @@ public static class YieldRewriter
                 i = end;
             }
         }
+    }
+
+    /// <summary>
+    /// Recognizes LLVM-merged returns such as <c>int num = __1__state; ... return num == 0;</c>:
+    /// if a resume-state store (<c>__1__state = K</c>, <c>K &gt; 0</c>) precedes the return in its block, it is a
+    /// <c>yield return</c>; otherwise, if an enclosing <c>if (num != 0)</c> (or <c>else</c> of <c>if (num == 0)</c>)
+    /// proves <c>num != 0</c>, it is a <c>yield break</c>.
+    /// </summary>
+    private static bool TryClassifyStateReturn(ReturnStatement ret, BlockStatement body, out bool isYieldReturn)
+    {
+        isYieldReturn = false;
+        if (ret.Expression is not BinaryOperatorExpression bin) return false;
+        var op = bin.Operator;
+        if (op is not (BinaryOperatorType.Equality or BinaryOperatorType.InEquality)) return false;
+
+        string? stateVar = (bin.Left, bin.Right) switch
+        {
+            (IdentifierExpression id, PrimitiveExpression { Value: 0 }) => id.Identifier,
+            (PrimitiveExpression { Value: 0 }, IdentifierExpression id) => id.Identifier,
+            _ => null,
+        };
+        if (stateVar is null) return false;
+
+        var initializedFromState = false;
+        foreach (var decl in OwnNodes<VariableDeclarationStatement>(body))
+        {
+            foreach (var v in decl.Variables)
+            {
+                if (v.Name != stateVar) continue;
+                if (v.Initializer is IdentifierExpression { Identifier: StateMachineInfo.StateField }
+                    or MemberReferenceExpression { Target: ThisReferenceExpression, MemberName: StateMachineInfo.StateField })
+                {
+                    initializedFromState = true;
+                    break;
+                }
+            }
+            if (initializedFromState) break;
+        }
+        if (!initializedFromState) return false;
+
+        if (ret.Parent is BlockStatement block)
+        {
+            var siblings = block.Statements.ToList();
+            var at = siblings.IndexOf(ret);
+            for (var si = at - 1; si >= 0; si--)
+            {
+                if (TryResolveStateStore(siblings[si], out var state, out _) && state > 0)
+                {
+                    isYieldReturn = op == BinaryOperatorType.Equality;
+                    return true;
+                }
+            }
+        }
+
+        // Check enclosing if-condition proving stateVar != 0 (or == 0).
+        for (AstNode? cur = ret.Parent; cur is not null && cur != body; cur = cur.Parent)
+        {
+            if (cur.Parent is IfElseStatement ifs && ifs.Condition is BinaryOperatorExpression cond)
+            {
+                var condMatchesVar = (cond.Left is IdentifierExpression cl && cl.Identifier == stateVar && cond.Right is PrimitiveExpression { Value: 0 })
+                    || (cond.Right is IdentifierExpression cr && cr.Identifier == stateVar && cond.Left is PrimitiveExpression { Value: 0 });
+                if (!condMatchesVar) continue;
+                var inTrue = cur == ifs.TrueStatement;
+                var varIsZero = cond.Operator == BinaryOperatorType.Equality ? inTrue : !inTrue;
+                isYieldReturn = op == BinaryOperatorType.Equality ? varIsZero : !varIsZero;
+                return true;
+            }
+        }
+        return false;
     }
 
     private static bool IsFieldStore(Statement s, string field, out Expression? value)

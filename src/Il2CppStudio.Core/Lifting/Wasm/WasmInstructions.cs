@@ -425,7 +425,8 @@ internal sealed partial class WasmMethodEmit
 
     private static bool IsAddressLike(WValue v) =>
         v.Pointee is not null || v.Expr is FrameAddrExpr or AddressExpr or MarkerExpr
-        || v.Expr.Kind is ValueKind.Ref or ValueKind.Native or ValueKind.Struct;
+        || v.Expr.Kind is ValueKind.Ref or ValueKind.Native or ValueKind.Struct
+        || IsArrayPointerExpr(v.Expr);
 
     private void EmitBinary(CilOpCode op, byte wasm)
     {
@@ -553,6 +554,17 @@ internal sealed partial class WasmMethodEmit
             }
         }
 
+        // Proven interface dispatch lookup helper (il2cpp_codegen_interface_method_lookup).
+        if (args.Length == 3 && ft.ResultCount == 1 && ft.Result(0) == TI32
+            && owner.IsInterfaceLookupHelper(funcIdx)
+            && args[1].Expr is MarkerExpr { Marker: MarkerKind.TypeInfo } ifaceMarker
+            && args[2].Expr is ConstExpr slotConst)
+        {
+            var slotIdx = unchecked((int)slotConst.Value);
+            Push(new MarkerExpr(MarkerKind.VTableEntry, slotIdx, $"{ifaceMarker.Describe()}[{slotIdx}]", args[0].Expr, ifaceMarker.Usage), TI32);
+            return;
+        }
+
         // Proven exception factory helper (il2cpp_codegen_get_*_exception).
         if (ft.ResultCount == 1 && ft.Result(0) == TI32
             && owner.TryGetExceptionFactory(funcIdx, out var exNs, out var exName)
@@ -620,6 +632,16 @@ internal sealed partial class WasmMethodEmit
 
         if (UnwrapFastcompIndirectTarget(target.Expr) is MarkerExpr { Marker: MarkerKind.VTableEntry or MarkerKind.MethodInfo, Base: { } recv } m)
         {
+            if (m.Usage is { Kind: MetadataUsageKind.TypeInfo } iu && _reg.TryGetType(iu.Index, out var ifaceRaw))
+            {
+                var ifaceTd = owner.Symbolizer.Names.ResolveTypeDefIndex(ifaceRaw);
+                if ((uint)ifaceTd < (uint)_md.TypeDefinitions.Length && _md.TypeDefinitions[ifaceTd].IsInterface)
+                {
+                    var ifaceMethod = ResolveInterfaceSlotMethod(ifaceTd, m.Index);
+                    if (ifaceMethod >= 0 && TryEmitDirectManaged(ifaceMethod, -1, args, ft, exactWasmArity: true))
+                        return;
+                }
+            }
             var td = _mem.TypeDefOf(recv.Type);
             if (td >= 0 && VTableResolver.Resolve(_md, td, m.Index) is { } t)
             {
@@ -628,6 +650,25 @@ internal sealed partial class WasmMethodEmit
             }
         }
         EmitNativeFallback($"wasm_indirect_{typeIdx}", args, ft);
+    }
+
+    private int ResolveInterfaceSlotMethod(int ifaceTd, int slot)
+    {
+        if ((uint)ifaceTd >= (uint)_md.TypeDefinitions.Length || slot < 0) return -1;
+        var td = _md.TypeDefinitions[ifaceTd];
+        for (var i = 0; i < td.MethodCount; i++)
+        {
+            var mi = td.MethodStart + i;
+            if ((uint)mi < (uint)_md.Methods.Length && _md.Methods[mi].Slot == slot)
+                return mi;
+        }
+        if (slot < td.MethodCount)
+        {
+            var mi = td.MethodStart + slot;
+            if ((uint)mi < (uint)_md.Methods.Length)
+                return mi;
+        }
+        return -1;
     }
 
     private static Expr UnwrapFastcompIndirectTarget(Expr e)
@@ -684,8 +725,70 @@ internal sealed partial class WasmMethodEmit
             return;
         }
         var specIndex = ExactInstantiation(methodIndex, sym.MethodSpecIndex, args);
+        if (recvTd >= 0 && RebindFoldedExplicitInterfaceToBase(methodIndex, recvTd) is { } rebound)
+        {
+            methodIndex = rebound;
+            specIndex = -1;
+        }
         if (!TryEmitDirectManaged(methodIndex, specIndex, args, ft))
             EmitNativeFallback(sym.DisplayName, args, ft);
+    }
+
+    private int? RebindFoldedExplicitInterfaceToBase(int methodIndex, int recvTd)
+    {
+        var mdef = _md.Methods[methodIndex];
+        if ((mdef.Flags & 0x0010) != 0) return null; // static
+        var mname = _md.GetString(mdef.NameIndex);
+        var lastDot = mname.LastIndexOf('.');
+        if (lastDot <= 0 || lastDot + 1 >= mname.Length || mname.StartsWith('.')) return null;
+
+        var declTd = mdef.DeclaringType;
+        var recvChain = InheritanceChain(recvTd);
+        if (recvChain.Contains(declTd)) return null;
+
+        var shortName = mname[(lastDot + 1)..];
+        var declChain = InheritanceChain(declTd);
+        foreach (var baseTd in declChain)
+        {
+            if (baseTd == declTd || !recvChain.Contains(baseTd)) continue;
+            var bt = _md.TypeDefinitions[baseTd];
+            for (var i = 0; i < bt.MethodCount; i++)
+            {
+                var candIdx = bt.MethodStart + i;
+                if ((uint)candIdx >= (uint)_md.Methods.Length) continue;
+                var cand = _md.Methods[candIdx];
+                if ((cand.Flags & 0x0010) != 0) continue; // static
+                if (cand.ParameterCount != mdef.ParameterCount) continue;
+                if (_md.GetString(cand.NameIndex) != shortName) continue;
+                if (cand.ReturnType != mdef.ReturnType) continue;
+                var paramsMatch = true;
+                for (var p = 0; p < cand.ParameterCount; p++)
+                {
+                    if (_md.Parameters[cand.ParameterStart + p].TypeIndex != _md.Parameters[mdef.ParameterStart + p].TypeIndex)
+                    {
+                        paramsMatch = false;
+                        break;
+                    }
+                }
+                if (paramsMatch) return candIdx;
+            }
+        }
+        return null;
+    }
+
+    private List<int> InheritanceChain(int td)
+    {
+        var chain = new List<int>();
+        var cur = td;
+        for (var depth = 0; depth < 32 && (uint)cur < (uint)_md.TypeDefinitions.Length; depth++)
+        {
+            if (chain.Contains(cur)) break;
+            chain.Add(cur);
+            var parentIdx = _md.TypeDefinitions[cur].ParentIndex;
+            if (parentIdx < 0 || !_reg.TryGetType(parentIdx, out var parentType)) break;
+            cur = owner.Symbolizer.Names.ResolveTypeDefIndex(parentType);
+        }
+        return chain;
     }
 
     private int ExactInstantiation(int methodIndex, int specIndex, WValue[] args)
@@ -793,9 +896,25 @@ internal sealed partial class WasmMethodEmit
             new AddressExpr(thisArg.Expr).Emit(ctx);
             return;
         }
-        if (thisArg.Expr is FrameAddrExpr boxedFa && TryEmitStackBoxedValue(boxedFa.Offset, out var boxedExpr))
+        if (thisArg.Expr is FrameAddrExpr boxedFa)
         {
-            boxedExpr!.Emit(ctx);
+            if (TryEmitStackBoxedValue(boxedFa.Offset, out var boxedExpr))
+            {
+                boxedExpr!.Emit(ctx);
+                return;
+            }
+            // LLVM sometimes passes the stack-frame pointer as a dead placeholder for an unused `this`.
+            if (!_shape.IsStatic && _shape.MethodIndex >= 0 && (uint)_shape.MethodIndex < (uint)_md.Methods.Length)
+            {
+                var selfTd = _md.Methods[_shape.MethodIndex].DeclaringType;
+                var calleeTd = _md.Methods[callee.MethodIndex].DeclaringType;
+                if (InheritanceChain(selfTd).Contains(calleeTd))
+                {
+                    ctx.IL.Add(CilOpCodes.Ldarg_0);
+                    return;
+                }
+            }
+            ctx.IL.Add(CilOpCodes.Ldnull);
             return;
         }
         if (thisArg.Expr is ConstExpr { Value: 0 }) { ctx.IL.Add(CilOpCodes.Ldnull); return; }

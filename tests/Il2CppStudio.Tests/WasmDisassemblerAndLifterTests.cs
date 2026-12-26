@@ -738,4 +738,79 @@ public sealed class WasmDisassemblerAndLifterTests
         Assert.Contains("((global::UnityEngine.UI.ICanvasElement)x).transform", text, StringComparison.Ordinal);
         Assert.DoesNotContain("get_transform", text, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Unity6000_7_WebGl_InterfaceLookupHelper_PositiveAndNegative()
+    {
+        var dir = RequireWebGlTarget("6000700f1");
+        using var ws = Il2CppWorkspace.Load(dir, NullDiagnosticSink.Instance, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        WorkspaceSetup.Attach(ws);
+        var wasm = Assert.IsType<WasmBinaryImage>(ws.Binary);
+        var lifter = new WasmLifter(ws.Symbolizer!, ws.Stubs!, wasm, NullDiagnosticSink.Instance);
+
+        Assert.True(lifter.IsInterfaceLookupHelper(2400));
+        Assert.False(lifter.IsInterfaceLookupHelper(79992));
+        Assert.False(lifter.IsInterfaceLookupHelper(7442));
+        Assert.False(lifter.IsInterfaceLookupHelper(2256));
+    }
+
+    [Fact]
+    public void Unity6000_7_WebGl_Pass2_LiftFailures_EventManager_And_Coroutines()
+    {
+        var dir = RequireWebGlTarget("6000700f1");
+        using var ws = Il2CppWorkspace.Load(dir, NullDiagnosticSink.Instance, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        WorkspaceSetup.Attach(ws);
+
+        // InputManager.ConvertInputActionToString: lifts cleanly without LiftFailure.
+        var inputMgr = ws.Model.Types.FirstOrDefault(t => t.FullName == "InputManager");
+        Assert.NotNull(inputMgr);
+        var inputCs = ws.Decompiler.DecompileType(inputMgr!);
+        var convIdx = inputCs.IndexOf("ConvertInputActionToString", StringComparison.Ordinal);
+        Assert.True(convIdx >= 0);
+        var convEnd = inputCs.IndexOf("\n\tpublic ", convIdx, StringComparison.Ordinal);
+        var convSlice = convEnd > convIdx ? inputCs[convIdx..convEnd] : inputCs[convIdx..];
+        Assert.DoesNotContain("Lifting failed", convSlice, StringComparison.Ordinal);
+        Assert.DoesNotContain("throw null;", convSlice, StringComparison.Ordinal);
+
+        // CameraController.LateUpdate: lifts cleanly without LiftFailure.
+        var camCtrl = ws.Model.Types.FirstOrDefault(t => t.FullName == "TMPro.Examples.CameraController");
+        Assert.NotNull(camCtrl);
+        var camCs = ws.Decompiler.DecompileType(camCtrl!);
+        Assert.DoesNotContain("Lifting failed", camCs, StringComparison.Ordinal);
+
+        // TMP_TextSelector_B OnEnable/OnDisable: class-init result-if elides TMPro_EventManager_TypeInfo Asm.
+        var selB = ws.Model.Types.FirstOrDefault(t => t.FullName == "TMPro.Examples.TMP_TextSelector_B");
+        Assert.NotNull(selB);
+        var selBCs = ws.Decompiler.DecompileType(selB!);
+        Assert.Contains("TMPro_EventManager.TEXT_CHANGED_EVENT", selBCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("NativeIntrinsics.Asm(\"TMPro_EventManager_TypeInfo\")", selBCs, StringComparison.Ordinal);
+
+        // DefaultSettingsScript.CloseOptions and PlayerScript.KeepTheHudOff: reconstructed into yield return iterators.
+        var defSettings = ws.Model.Types.FirstOrDefault(t => t.FullName == "DefaultSettingsScript");
+        Assert.NotNull(defSettings);
+        var defCs = ws.Decompiler.DecompileType(defSettings!);
+        Assert.Contains("IEnumerator CloseOptions()", defCs, StringComparison.Ordinal);
+        Assert.Contains("yield return new WaitForEndOfFrame();", defCs, StringComparison.Ordinal);
+
+        var player = ws.Model.Types.FirstOrDefault(t => t.FullName == "PlayerScript");
+        Assert.NotNull(player);
+        var playerCs = ws.Decompiler.DecompileType(player!);
+        Assert.Contains("IEnumerator KeepTheHudOff()", playerCs, StringComparison.Ordinal);
+        Assert.Contains("yield return new WaitForEndOfFrame();", playerCs, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Unity7000_0_WebGl_DoorScript_RebindsFoldedGetTransformToComponent()
+    {
+        var dir = RequireWebGlTarget("700000a23");
+        using var ws = Il2CppWorkspace.Load(dir, NullDiagnosticSink.Instance, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        WorkspaceSetup.Attach(ws);
+
+        var door = ws.Model.Types.FirstOrDefault(t => t.FullName == "DoorScript");
+        Assert.NotNull(door);
+        var doorCs = ws.Decompiler.DecompileType(door!);
+        Assert.Contains("transform.position", doorCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("default(UnityEngine.Transform)", doorCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("ICanvasElement", doorCs, StringComparison.Ordinal);
+    }
 }

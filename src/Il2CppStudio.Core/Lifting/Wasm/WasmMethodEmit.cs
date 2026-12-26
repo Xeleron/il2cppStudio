@@ -34,6 +34,8 @@ internal sealed partial class WasmMethodEmit(
     private readonly Dictionary<int, CilLocalVariable> _locals = [];          // wasm local (non-parameter) → CIL local
     private readonly Dictionary<int, CilLocalVariable[]> _v128Locals = [];    // v128 local → 4 scalar lane CIL locals
     private readonly Dictionary<CilLocalVariable, CilLocalVariable[]> _v128BlockLocals = [];
+    private readonly HashSet<CilLocalVariable> _structPtrBlockLocals = [];
+    private readonly HashSet<CilLocalVariable> _immutableSnapshots = [];
     private readonly Dictionary<int, Expr> _paramValue = [];                 // wasm local → the value it starts with
     private readonly Dictionary<int, Expr> _subst = [];                      // wasm local → pure substitutable value
     private readonly Dictionary<int, TypeSignature?> _localPointee = [];      // wasm local holding a raw struct pointer
@@ -650,10 +652,17 @@ internal sealed partial class WasmMethodEmit(
             return;
         }
         if (value.Disp != 0 || value.Expr is FrameAddrExpr or AddressExpr or MarkerExpr or NewObjExpr { IsMaterialized: false }
-            || _setCount.GetValueOrDefault(index) == 1 && IsSubstitutable(value))
+            || _setCount.GetValueOrDefault(index) == 1 && IsSubstitutable(value) && CanElideStoreToSubst(index))
         {
             _subst[index] = value.Expr;
             _localPointee[index] = value.Pointee;
+            if (value.Disp != 0) _localDisp[index] = value.Disp; else _localDisp.Remove(index);
+            return;
+        }
+        if (IsArrayPointerExpr(value.Expr))
+        {
+            _subst[index] = SnapshotArrayPointer(value.Expr);
+            _localPointee[index] = null;
             if (value.Disp != 0) _localDisp[index] = value.Disp; else _localDisp.Remove(index);
             return;
         }
@@ -751,6 +760,14 @@ internal sealed partial class WasmMethodEmit(
         return TypeOf(value.Wasm);
     }
 
+    private bool CanElideStoreToSubst(int localIndex)
+    {
+        foreach (var f in _frames)
+            if (!IsLocalDeadAfter(localIndex, f.EndPc))
+                return false;
+        return true;
+    }
+
     private bool CanSplitLocal(int localIndex)
     {
         foreach (var f in _frames)
@@ -761,9 +778,73 @@ internal sealed partial class WasmMethodEmit(
                     if (_insns[k].Mnemonic == WasmMnemonic.LocalGet && (int)Convert.ToUInt32(_insns[k].Operands[0]) == localIndex)
                         return false;
             }
+            if (f.Kind == WasmMnemonic.If && CurrentIfBranchTerminates(f))
+                continue;
             if (!IsLocalDeadAfter(localIndex, f.EndPc)) return false;
         }
         return true;
+    }
+
+    private bool CurrentIfBranchTerminates(BlockFrame frame)
+    {
+        var depth = 0;
+        for (var j = _currentPc + 1; j <= frame.EndPc && j < _insns.Count; j++)
+        {
+            var m = _insns[j].Mnemonic;
+            if (m is WasmMnemonic.Block or WasmMnemonic.Loop or WasmMnemonic.If or WasmMnemonic.Try or WasmMnemonic.TryTable)
+            {
+                depth++;
+            }
+            else if (m is WasmMnemonic.Else or WasmMnemonic.End or WasmMnemonic.Delegate)
+            {
+                if (depth == 0) return false;
+                if (m is WasmMnemonic.End or WasmMnemonic.Delegate) depth--;
+            }
+            else if (depth == 0 && m is WasmMnemonic.Br or WasmMnemonic.Return or WasmMnemonic.Unreachable or WasmMnemonic.BrTable)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal static bool IsArrayPointerExpr(Expr expr)
+    {
+        if (expr is not BinaryExpr { Op.Code: CilCode.Add, Left: var left, Right: var right }) return false;
+        if (left.Type is SzArrayTypeSignature || right.Type is SzArrayTypeSignature) return true;
+        if (right is ConstExpr && IsArrayPointerExpr(left)) return true;
+        if (left is ConstExpr && IsArrayPointerExpr(right)) return true;
+        return false;
+    }
+
+    private Expr SnapshotArrayPointer(Expr expr)
+    {
+        if (expr is LocalExpr le)
+        {
+            if (_immutableSnapshots.Contains(le.Local)) return le;
+            var snap = NewLocal(le.Local.VariableType);
+            _immutableSnapshots.Add(snap);
+            ctx.IL.Add(CilOpCodes.Ldloc, le.Local);
+            ctx.IL.Add(CilOpCodes.Stloc, snap);
+            return new LocalExpr(snap);
+        }
+        if (expr is BinaryExpr be)
+        {
+            var l = SnapshotArrayPointer(be.Left);
+            var r = SnapshotArrayPointer(be.Right);
+            return new BinaryExpr(be.Op, l, r, be.Kind);
+        }
+        if (expr is ConstExpr or FloatExpr or ArgExpr or StringExpr or MarkerExpr or StaticFieldExpr)
+            return expr;
+        if (expr.Type is { } t)
+        {
+            var snap = NewLocal(t);
+            _immutableSnapshots.Add(snap);
+            Expr.EmitAs(ctx, expr, t);
+            ctx.IL.Add(CilOpCodes.Stloc, snap);
+            return new LocalExpr(snap);
+        }
+        return expr;
     }
 
     private bool IsLocalDeadAfter(int localIndex, int afterPc)
@@ -915,6 +996,11 @@ internal sealed partial class WasmMethodEmit(
         foreach (var (k, v) in src) dst[k] = v;
     }
 
+    private static void RestoreExistingKeys<TK, TV>(Dictionary<TK, TV> dst, Dictionary<TK, TV> saved) where TK : notnull
+    {
+        foreach (var (k, v) in saved) dst[k] = v;
+    }
+
     private void EmitIf(WasmInstruction ins, ref int i)
     {
         if (!_reachable)
@@ -944,6 +1030,16 @@ internal sealed partial class WasmMethodEmit(
             // il2cpp_codegen_initialize_* or covariant array-store mismatch guard: no managed effect.
             Elided++;
             i = endIdx;
+            return;
+        }
+
+        if (sig.ResultCount == 1 && sig.Results[0] == TI32
+            && cond.Expr is MarkerExpr { Marker: MarkerKind.InitFlag, Base: { } klassMarker }
+            && IsClassInitResultIf(i, out var classInitEnd))
+        {
+            Elided++;
+            Push(new WValue(klassMarker, TI32));
+            i = classInitEnd;
             return;
         }
 
@@ -998,7 +1094,7 @@ internal sealed partial class WasmMethodEmit(
         if (frame.SavedSubst is not null) ReplaceDict(_subst, frame.SavedSubst);
         if (frame.SavedPointee is not null) ReplaceDict(_localPointee, frame.SavedPointee);
         if (frame.SavedDisp is not null) ReplaceDict(_localDisp, frame.SavedDisp);
-        if (frame.SavedLocals is not null) ReplaceDict(_locals, frame.SavedLocals);
+        if (frame.SavedLocals is not null) RestoreExistingKeys(_locals, frame.SavedLocals);
         if (frame.SavedParamValue is not null) ReplaceDict(_paramValue, frame.SavedParamValue);
         _reachable = frame.EntryReachable;
     }
@@ -1046,6 +1142,21 @@ internal sealed partial class WasmMethodEmit(
             StoreV128ToLocals(vec, laneLocals);
             return;
         }
+        if (_structPtrBlockLocals.Contains(target))
+        {
+            if (value.Expr is FrameAddrExpr fa)
+            {
+                StructLValue(fa.Offset, target.VariableType, preserveExisting: true).Emit(ctx);
+                ctx.IL.Add(CilOpCodes.Stloc, target);
+                return;
+            }
+            if (value.Expr is AddressExpr ae)
+            {
+                Expr.EmitAs(ctx, ae.Target, target.VariableType);
+                ctx.IL.Add(CilOpCodes.Stloc, target);
+                return;
+            }
+        }
         Expr.EmitAs(ctx, value.Expr, target.VariableType);
         ctx.IL.Add(CilOpCodes.Stloc, target);
     }
@@ -1055,6 +1166,11 @@ internal sealed partial class WasmMethodEmit(
         if (_v128BlockLocals.TryGetValue(source, out var laneLocals))
         {
             Push(new WasmV128Expr([new LocalExpr(laneLocals[0]), new LocalExpr(laneLocals[1]), new LocalExpr(laneLocals[2]), new LocalExpr(laneLocals[3])]), TV128);
+            return;
+        }
+        if (_structPtrBlockLocals.Contains(source))
+        {
+            Push(new AddressExpr(new LocalExpr(source)), TI32);
             return;
         }
         Push(new LocalExpr(source), wasmType);
@@ -1098,7 +1214,7 @@ internal sealed partial class WasmMethodEmit(
                     ReplaceDict(_subst, frame.SavedSubst);
                     ReplaceDict(_localPointee, frame.SavedPointee!);
                     if (frame.SavedDisp is not null) ReplaceDict(_localDisp, frame.SavedDisp);
-                    ReplaceDict(_locals, frame.SavedLocals!);
+                    RestoreExistingKeys(_locals, frame.SavedLocals!);
                     ReplaceDict(_paramValue, frame.SavedParamValue!);
                 }
                 else if (frame.HadElse && thenReachable && !elseReachable && frame.ThenEndSubst is not null)
@@ -1106,7 +1222,7 @@ internal sealed partial class WasmMethodEmit(
                     ReplaceDict(_subst, frame.ThenEndSubst);
                     ReplaceDict(_localPointee, frame.ThenEndPointee!);
                     if (frame.ThenEndDisp is not null) ReplaceDict(_localDisp, frame.ThenEndDisp);
-                    ReplaceDict(_locals, frame.ThenEndLocals!);
+                    RestoreExistingKeys(_locals, frame.ThenEndLocals!);
                     ReplaceDict(_paramValue, frame.ThenEndParamValue!);
                 }
                 else if (thenReachable && elseReachable)
@@ -1132,7 +1248,7 @@ internal sealed partial class WasmMethodEmit(
                         if (elseDisp.TryGetValue(k, out var ev) && v == ev)
                             _localDisp[k] = v;
 
-                    ReplaceDict(_locals, frame.SavedLocals!);
+                    RestoreExistingKeys(_locals, frame.SavedLocals!);
                     ReplaceDict(_paramValue, frame.SavedParamValue!);
                 }
             }
@@ -1197,7 +1313,7 @@ internal sealed partial class WasmMethodEmit(
                     ReplaceDict(_subst, frame.ThenEndSubst);
                     ReplaceDict(_localPointee, frame.ThenEndPointee!);
                     if (frame.ThenEndDisp is not null) ReplaceDict(_localDisp, frame.ThenEndDisp);
-                    ReplaceDict(_locals, frame.ThenEndLocals!);
+                    RestoreExistingKeys(_locals, frame.ThenEndLocals!);
                     ReplaceDict(_paramValue, frame.ThenEndParamValue!);
                 }
                 else if (frame.SavedSubst is not null)
@@ -1205,7 +1321,7 @@ internal sealed partial class WasmMethodEmit(
                     ReplaceDict(_subst, frame.SavedSubst);
                     ReplaceDict(_localPointee, frame.SavedPointee!);
                     if (frame.SavedDisp is not null) ReplaceDict(_localDisp, frame.SavedDisp);
-                    ReplaceDict(_locals, frame.SavedLocals!);
+                    RestoreExistingKeys(_locals, frame.SavedLocals!);
                     ReplaceDict(_paramValue, frame.SavedParamValue!);
                 }
             }
@@ -1219,16 +1335,87 @@ internal sealed partial class WasmMethodEmit(
         _reachable = frame.EntryReachable && _reachable;
     }
 
+    private bool TryResolveStructPtrType(Expr expr, out TypeSignature? structType)
+    {
+        structType = null;
+        if (expr is FrameAddrExpr fa
+            && StructSlotCovering(fa.Offset) is { } slot
+            && slot.Offset == fa.Offset
+            && slot.StructType is not null)
+        {
+            structType = slot.StructType;
+            return true;
+        }
+        if (expr is AddressExpr { Target.Type: { } t } && Expr.KindOf(t) == ValueKind.Struct)
+        {
+            structType = t;
+            return true;
+        }
+        return false;
+    }
+
     private CilLocalVariable[] LocalsFor(BlockFrame frame, byte[] types, string prefix)
     {
         var locals = new CilLocalVariable[types.Length];
         for (var k = 0; k < types.Length; k++)
         {
+            var stackPos = _stack.Count - 1 - (types.Length - 1 - k);
+            if (types[k] == TI32 && (uint)stackPos < (uint)_stack.Count
+                && TryResolveStructPtrType(_stack[stackPos].Expr, out var structType))
+            {
+                var sl = NewLocal(structType!);
+                _structPtrBlockLocals.Add(sl);
+                locals[k] = sl;
+                continue;
+            }
             var hint = k == types.Length - 1 ? HintForResult(frame, k) : null;
             locals[k] = NewLocal(hint ?? TypeOf(types[k]));
         }
         _ = prefix;
         return locals;
+    }
+
+    private bool IsClassInitResultIf(int ifIndex, out int endIndex)
+    {
+        endIndex = -1;
+        var depth = 0;
+        var inElse = false;
+        var sawInitCall = false;
+        for (var i = ifIndex + 1; i < _insns.Count; i++)
+        {
+            var m = _insns[i].Mnemonic;
+            if (m is WasmMnemonic.Block or WasmMnemonic.Loop or WasmMnemonic.If) depth++;
+            else if (m == WasmMnemonic.End)
+            {
+                if (depth == 0) { endIndex = i; return inElse && sawInitCall; }
+                depth--;
+            }
+            else if (m == WasmMnemonic.Else)
+            {
+                if (depth == 0)
+                {
+                    if (inElse) return false;
+                    inElse = true;
+                }
+            }
+            else if (!inElse)
+            {
+                if (m is not (WasmMnemonic.LocalGet or WasmMnemonic.I32Const or WasmMnemonic.I32Load or WasmMnemonic.Nop))
+                    return false;
+            }
+            else if (m == WasmMnemonic.Call)
+            {
+                if (_insns[i].Operands is not { Length: > 0 } || !IsInitHelper(Convert.ToUInt32(_insns[i].Operands[0])))
+                    return false;
+                sawInitCall = true;
+            }
+            else if (m is not (WasmMnemonic.LocalGet or WasmMnemonic.I32Const or WasmMnemonic.I32Load or WasmMnemonic.I32Load8_U
+                     or WasmMnemonic.I32Store8 or WasmMnemonic.LocalSet or WasmMnemonic.LocalTee or WasmMnemonic.Drop or WasmMnemonic.Nop))
+            {
+                return false;
+            }
+        }
+        return false;
     }
 
     private TypeSignature? HintForResult(BlockFrame frame, int index)
