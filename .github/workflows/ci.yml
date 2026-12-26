@@ -153,3 +153,58 @@ jobs:
           name: test-results-${{ matrix.os }}
           path: test-results.xml
           if-no-files-found: ignore
+
+  # Coverage floor: Core line/branch coverage may only ratchet upward
+  # from scripts/coverage-floor.json (measured minus 0.5 points).
+  # Collection is scoped to the Core, CLI and vendor assemblies:
+  # unscoped collection also instruments test and UI assemblies, and
+  # the Cobertura writer fails on a control character in a UI type
+  # name, truncating the report. Linux only, matching the platform
+  # the floor was measured on. This is clean-clone coverage; the
+  # fixture-gated skipped count is printed with the result.
+  coverage:
+    name: Coverage floor
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('Directory.Packages.props', '**/*.csproj', 'global.json') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Build Tests (Release)
+        run: dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj -c Release
+
+      - name: Install coverage tool
+        run: dotnet tool install dotnet-coverage --version 18.12.0 --tool-path .tools
+
+      - name: Collect coverage
+        run: |
+          .tools/dotnet-coverage collect \
+            -o coverage.cobertura.xml -f cobertura \
+            -if "**/Il2CppStudio.Core.dll" \
+            -if "**/il2cppstudio.dll" \
+            -if "**/WasmDisassembler.dll" \
+            -- dotnet tests/Il2CppStudio.Tests/bin/Release/net11.0/Il2CppStudio.Tests.dll -noColor -xml test-results.xml
+
+      - name: Check coverage floor
+        run: python3 scripts/check_coverage_floor.py coverage.cobertura.xml --test-results test-results.xml
+
+      - name: Upload coverage report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-report
+          path: |
+            coverage.cobertura.xml
+            test-results.xml
+          if-no-files-found: ignore
