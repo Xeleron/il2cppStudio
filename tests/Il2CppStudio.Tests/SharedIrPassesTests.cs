@@ -7,6 +7,7 @@ using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Lifting.Runtime;
+using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Registration;
 using Il2CppStudio.Core.Workspace;
 
@@ -1714,22 +1715,21 @@ public sealed class SharedIrPassesTests
     }
 
     [Fact]
-    public void Arm64Fixture_DecompilesVectorAndBranchMethodsCleanly_WhenPresent()
+    public void Arm64Fixture_DecompilesVectorAndBranchMethodsCleanly()
     {
-        var root = TemplateBuildFixture.RepositoryRoot;
-        if (root is null) Assert.Skip("Repository root not found.");
-        var arm64Dir = Path.Combine(root, "testdata", "template il2cpp 6000.3 win arm64");
-        if (!Directory.Exists(arm64Dir)) Assert.Skip($"ARM64 fixture not found at '{arm64Dir}'.");
-
+        using var build = SyntheticWorkspaceFixture.WriteFolder(
+            SyntheticWorkspaceFixture.BinaryKind.PeArm64, new MetadataVersion(31));
         var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
-        using var ws = Il2CppWorkspace.Load(arm64Dir, sink, new WorkspaceOptions { SubstituteBcl = true, UseBuildBackup = false });
+        using var ws = Il2CppWorkspace.Load(build.Root, sink, new WorkspaceOptions { SubstituteBcl = true, UseBuildBackup = false });
         WorkspaceSetup.Attach(ws);
 
-        var cameraType = ws.FindTypes("CameraScript").Single();
-        var lateUpdate = cameraType.Methods.First(m => m.Name == "LateUpdate");
-        var cs = ws.Render(cameraType, lateUpdate, CodeView.CSharp);
-        Assert.Contains("LateUpdate", cs);
+        var player = Assert.Single(ws.FindTypes("Game.Player"));
+        var run = player.Methods.First(m => m.Name == "Run");
+        var cs = ws.Render(player, run, CodeView.CSharp);
+        Assert.Contains("lane = hp;", cs);
+        Assert.Contains(SyntheticWorkspaceFixture.Literal, cs);
         Assert.DoesNotContain("Unsupported", cs);
+        Assert.DoesNotContain("NativeIntrinsics", cs);
         Assert.False(sink.HasErrors);
     }
 
@@ -3015,18 +3015,18 @@ public sealed class SharedIrPassesTests
     }
 
     [Fact]
-    public void ElfRelocator_PltImportSymbols_ResolvesX64PltFromFixture_WhenPresent()
+    public void ElfRelocator_PltImportSymbols_ResolvesX64PltFromSyntheticFixture()
     {
-        var root = TemplateBuildFixture.RepositoryRoot;
-        if (root is null) Assert.Skip("Repository root not found.");
-        var soPath = Path.Combine(root, "testdata", "template", "6000700f1", "linux", "64", "GameAssembly.so");
-        if (!File.Exists(soPath)) Assert.Skip($"Linux64 fixture not found at '{soPath}'.");
-
+        using var build = SyntheticWorkspaceFixture.WriteFolder(
+            SyntheticWorkspaceFixture.BinaryKind.ElfX64, new MetadataVersion(31));
         var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
-        using var elf = ElfBinaryImage.Load(soPath, sink);
-        var pltNames = elf.GetSymbols().Select(s => s.Name).ToHashSet(StringComparer.Ordinal);
-        Assert.Contains("sinf", pltNames);
-        Assert.Contains("cosf", pltNames);
-        Assert.Contains("fmodf", pltNames);
+        using var elf = ElfBinaryImage.Load(build.BinaryPath, sink);
+        var plt = elf.GetSymbols()
+            .Where(s => s.Name is "sinf" or "cosf" or "fmodf")
+            .OrderBy(s => s.Rva)
+            .ToList();
+        Assert.Equal(
+            [("sinf", 0x1810UL), ("cosf", 0x1820UL), ("fmodf", 0x1830UL)],
+            plt.Select(s => (s.Name, s.Rva)));
     }
 }

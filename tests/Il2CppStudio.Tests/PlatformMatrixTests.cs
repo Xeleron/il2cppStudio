@@ -12,8 +12,9 @@ using Il2CppStudio.Core.Workspace;
 namespace Il2CppStudio.Tests;
 
 /// <summary>
-/// Cross-platform bring-up: every build in testdata/ must locate and parse its metadata, and native images must
-/// load and yield registration data where the format allows. Builds that are absent are skipped, not failed.
+/// Cross-platform bring-up: synthetic builds for every platform shape must locate and parse
+/// their metadata, and native images must load and yield registration data. Real-build rows
+/// that remain below skip when their local test data is absent.
 /// </summary>
 public sealed class PlatformMatrixTests
 {
@@ -31,77 +32,102 @@ public sealed class PlatformMatrixTests
     private static DiagnosticCollector Sink() => new(new Serilog.LoggerConfiguration().CreateLogger());
 
     [Theory]
-    [InlineData("template il2cpp 2018 win", 24)]
-    [InlineData("template il2cpp 2018 win 32", 24)]
-    [InlineData("template il2cpp 2022 win", 31)]
-    [InlineData("template il2cpp 6000 win 32", 31)]
-    [InlineData("template il2cpp 2022 linux", 31)]
-    [InlineData("Template il2cpp android", 31)]
-    [InlineData("Template il2cpp webgl", 31)]
-    [InlineData("template il2cpp webgl with gzip", 31)]
-    [InlineData("template il2cpp ios", 31)]
-    public void Metadata_IsFoundAndParsed(string build, int major)
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.PeX64, 24)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.PeX86, 24)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.PeX64, 31)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.PeX86, 31)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.ElfX64, 31)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.ElfArm64, 31)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.ElfArm32, 24)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.PeArm64, 31)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.MachOArm64, 31)]
+    public void Metadata_IsFoundAndParsed(SyntheticWorkspaceFixture.BinaryKind kind, int major)
     {
+        using var build = SyntheticWorkspaceFixture.WriteFolder(kind, new MetadataVersion(major));
         var sink = Sink();
-        var files = GameFolderLocator.Locate(Build(build)!, sink);
+        var files = GameFolderLocator.Locate(build.Root, sink);
         using var archiveOwner = files.Archive;
-        Assert.NotNull(files.MetadataPath);
-        using var md = files.Archive?.Metadata is { } metaBuf
-            ? GlobalMetadata.Load(metaBuf, sink)
-            : GlobalMetadata.Load(files.MetadataPath!, sink);
+        Assert.Equal(build.MetadataPath, files.MetadataPath);
+        Assert.Equal(build.BinaryPath, files.BinaryPath);
+        using var md = GlobalMetadata.Load(files.MetadataPath!, sink);
         Assert.Equal(major, md.Version.Major);
+        Assert.Equal(2, md.Images.Length);
+        Assert.Equal(2, md.TypeDefinitions.Length);
+        Assert.Equal(2, md.Methods.Length);
+        Assert.Equal(SyntheticWorkspaceFixture.Literal, md.GetStringLiteral(0));
         var model = MetadataModel.Build(md, sink);
-        Assert.Contains(model.Types, t => t.FullName == "BaldiScript" || t.FullName == "AmbienceScript");
-        Assert.DoesNotContain(md.SectionReports, r => !r.InBounds || !r.Aligned);
+        var player = Assert.Single(model.Types, t => t.FullName == "Game.Player");
+        Assert.Equal(["Run", "CallRun"], player.Methods.Select(m => m.Name));
+        Assert.Equal(["hp", "lane"], player.Fields.Select(f => f.Name));
+        Assert.All(md.SectionReports, r => { Assert.True(r.InBounds); Assert.True(r.Aligned); });
+        Assert.Empty(sink.Query(DiagnosticSeverity.Error));
     }
 
     [Theory]
-    [InlineData("template il2cpp 2022 linux", CpuArchitecture.X64)]
-    [InlineData("Template il2cpp android", CpuArchitecture.Arm64)]
-    public void Elf_LoadsWithRelocationsAndExports(string build, CpuArchitecture arch)
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.ElfX64, CpuArchitecture.X64)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.ElfArm64, CpuArchitecture.Arm64)]
+    public void Elf_LoadsWithRelocationsAndExports(
+        SyntheticWorkspaceFixture.BinaryKind kind, CpuArchitecture arch)
     {
+        using var build = SyntheticWorkspaceFixture.WriteFolder(kind, new MetadataVersion(31));
         var sink = Sink();
-        var files = GameFolderLocator.Locate(Build(build)!, sink);
-        Assert.NotNull(files.BinaryPath);
+        var files = GameFolderLocator.Locate(build.Root, sink);
+        Assert.Equal(build.BinaryPath, files.BinaryPath);
         using var img = ElfBinaryImage.Load(files.BinaryPath!, sink);
         Assert.Equal(arch, img.Architecture);
         Assert.True(img.Is64Bit);
-        Assert.Contains(img.Sections, s => s.IsExecutable);
-        Assert.Contains(img.GetSymbols(), s => s.Name == "il2cpp_object_new");
+        Assert.Equal(
+            [".text", ".plt", ".dynsym", ".dynstr", ".rela.plt", ".dynamic", ".rodata", ".data"],
+            img.Sections.Select(s => s.Name));
+        Assert.Equal(
+            [("il2cpp_object_new", (ulong)SyntheticWorkspaceFixture.TextRva + 0x100),
+             ("il2cpp_init", (ulong)SyntheticWorkspaceFixture.TextRva + 0x110)],
+            img.GetSymbols().Where(s => s.Name.StartsWith("il2cpp_", StringComparison.Ordinal)));
+        Assert.Empty(sink.Query(DiagnosticSeverity.Error));
     }
 
     [Theory]
-    [InlineData("template il2cpp 2018 win")]
-    [InlineData("template il2cpp 2018 win 32")]
-    [InlineData("template il2cpp 6000 win 32")]
-    [InlineData("template il2cpp 2022 linux")]
-    [InlineData("Template il2cpp android")]
-    [InlineData("Template il2cpp android/Baldi's Basics Classic.armeabi-v7a")]
-    [InlineData("Template il2cpp webgl")]
-    [InlineData("template il2cpp webgl with gzip")]
-    public void Workspace_RecoversRegistration(string build)
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.PeX64, 24)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.PeX86, 24)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.PeX86, 31)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.ElfX64, 31)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.ElfArm64, 31)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.ElfArm32, 31)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.PeArm64, 31)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.MachOArm64, 31)]
+    public void Workspace_RecoversRegistration(SyntheticWorkspaceFixture.BinaryKind kind, int major)
     {
+        using var build = SyntheticWorkspaceFixture.WriteFolder(kind, new MetadataVersion(major));
         var sink = Sink();
-        using var ws = Il2CppWorkspace.Load(Build(build)!, sink);
+        using var ws = Il2CppWorkspace.Load(build.Root, sink);
+        WorkspaceSetup.Attach(ws);
         Assert.NotNull(ws.Registration);
         Assert.True(ws.Registration!.IsComplete, string.Join(" | ", sink.Query(DiagnosticSeverity.Warning).Select(e => e.Message)));
-        var t = ws.FindTypes("AmbienceScript").Single();
-        Assert.All(t.Methods, m => Assert.NotEqual(0UL, ws.GetMethodRva(m)));
+        Assert.Equal(2, ws.Registration.CodeGenModules.Count);
+        Assert.Equal(["Assembly-CSharp.dll", "mscorlib.dll"], ws.Registration.CodeGenModules.Select(m => m.Name));
+        var t = Assert.Single(ws.FindTypes("Game.Player"));
+        Assert.Equal(
+            [(ulong)SyntheticWorkspaceFixture.RunRva, (ulong)SyntheticWorkspaceFixture.CallRunRva],
+            t.Methods.Select(ws.GetMethodRva));
+        Assert.Empty(sink.Query(DiagnosticSeverity.Error));
     }
 
     /// <summary>Every CPU gets a native view, and calls into managed methods resolve to their names.</summary>
     [Theory]
-    [InlineData("template il2cpp 2022 win", "Random::Range")]
-    [InlineData("template il2cpp 2018 win 32", "Random::Range")]
-    [InlineData("Template il2cpp android", "Random::Range")]
-    [InlineData("Template il2cpp android/Baldi's Basics Classic.armeabi-v7a", "Random::Range")]
-    [InlineData("Template il2cpp webgl", "Random::Range")]
-    public void Disassembly_ResolvesManagedCalls(string build, string expected)
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.PeX64)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.PeX86)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.ElfArm64)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.ElfArm32)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.PeArm64)]
+    public void Disassembly_ResolvesManagedCalls(SyntheticWorkspaceFixture.BinaryKind kind)
     {
-        using var ws = Il2CppWorkspace.Load(Build(build)!, Sink());
-        var m = ws.FindTypes("AmbienceScript").Single().Methods.Single(x => x.Name == "PlayAudio");
-        // Managed name (Random::Range) or, in Enhanced mode, the IL2CPP C++ symbol (Random_Range_m…).
-        Assert.Matches(expected.Replace("::", "(::|_)"), ws.DisassembleMethod(m) ?? "");
+        using var build = SyntheticWorkspaceFixture.WriteFolder(kind, new MetadataVersion(31));
+        using var ws = Il2CppWorkspace.Load(build.Root, Sink());
+        WorkspaceSetup.Attach(ws);
+        var m = Assert.Single(ws.FindTypes("Game.Player")).Methods.Single(x => x.Name == "CallRun");
+        var asm = ws.DisassembleMethod(m);
+        Assert.NotNull(asm);
+        Assert.Contains("Game.Player::Run", asm);
     }
 
     [Theory]

@@ -137,29 +137,27 @@ public sealed class Arm32DisassemblerTests
     }
 
     [Fact]
-    public void RealAndroidArmv7_DisassemblesAndLiftsWithPureCSharpDecoder()
+    public void SyntheticAndroidArmv7_DisassemblesAndLiftsWithPureCSharpDecoder()
     {
-        var root = TemplateBuildFixture.RepositoryRoot;
-        var dir = root is null ? null : Path.Combine(root, "testdata", "Template il2cpp android", "Baldi's Basics Classic.armeabi-v7a");
-        if (dir is null || !Directory.Exists(dir))
-            Assert.Skip("ARMv7 testdata build not found.");
-
-        using var ws = Il2CppWorkspace.Load(dir, NullDiagnosticSink.Instance);
+        using var build = SyntheticWorkspaceFixture.WriteApk(
+            SyntheticWorkspaceFixture.BinaryKind.ElfArm32, new MetadataVersion(31));
+        using var ws = Il2CppWorkspace.Load(build.BinaryPath, NullDiagnosticSink.Instance);
         WorkspaceSetup.Attach(ws);
         var armDisasm = Assert.IsType<Arm32Disassembler>(ws.TextDisassembler);
+        Assert.NotNull(armDisasm);
 
-        foreach (var (typeName, methodName) in new[] { ("CameraScript", "Start"), ("AmbienceScript", "PlayAudio"), ("BaldiScript", "Start") })
-        {
-            var type = ws.FindTypes(typeName).Single();
-            var method = type.Methods.Single(m => m.Name == methodName);
-            var asm = ws.DisassembleMethod(method);
-            Assert.NotNull(asm);
-            Assert.Contains("ARMv7 (Pure C#,", asm);
-            Assert.Contains("push", asm);
-            Assert.Contains("pop", asm);
+        var type = Assert.Single(ws.FindTypes("Game.Player"));
+        var run = type.Methods.Single(m => m.Name == "Run");
+        var asm = ws.DisassembleMethod(run);
+        Assert.NotNull(asm);
+        Assert.Contains("ARMv7 (Pure C#,", asm);
+        Assert.Contains("push", asm);
+        Assert.Contains("pop", asm);
 
-            var cs = ws.Render(type, method, CodeView.CSharp);
-            Assert.DoesNotContain("throw null;", cs);
-        }
+        var cs = ws.Render(type, run, CodeView.CSharp);
+        Assert.Contains("lane = hp;", cs);
+        Assert.Contains(SyntheticWorkspaceFixture.Literal, cs);
+        Assert.DoesNotContain("throw null;", cs);
+        Assert.DoesNotContain("NativeIntrinsics", cs);
     }
 }
