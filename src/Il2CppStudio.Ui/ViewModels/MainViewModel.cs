@@ -688,6 +688,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         return $"{s.Resources} resources, {s.StringLiterals:N0} string literals exported to {dir}.";
     });
 
+    [RelayCommand]
+    private async Task CopyMcpConfig()
+    {
+        if (OperatingSystem.IsAndroid() || Ui is null) return;
+        var (cliPath, found) = McpConfigBuilder.ResolveCliPath();
+        var json = McpConfigBuilder.BuildJson(cliPath);
+        await Ui.SetClipboardAsync(json);
+        Status = found
+            ? $"Copied MCP config to clipboard ({cliPath})."
+            : "Copied MCP config to clipboard (il2cppstudio not found nearby — update \"command\" to your CLI path).";
+    }
+
     private void ShowArtifacts(SerializationSummary s)
     {
         ExportedResources.Clear();

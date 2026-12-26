@@ -40,6 +40,10 @@
             <MenuItem Header="Set Metadata _XOR Key…" Command="{Binding SetMetadataXorKeyCommand}" />
             <MenuItem Header="Configure Diagnostic _Boot Flags…" Command="{Binding ConfigureBootFlagsCommand}" />
             <MenuItem Header="Export _Resources…" Command="{Binding ExportResourcesCommand}" />
+            <Separator />
+            <MenuItem Header="Copy _MCP Config"
+                      Command="{Binding CopyMcpConfigCommand}"
+                      ToolTip.Tip="Copy mcpServers JSON for Antigravity, Claude, or Cursor to the clipboard" />
           </MenuItem>
         </Menu>
 
@@ -97,6 +101,14 @@
                     Margin="8,0,0,0"
                     Padding="8,2"
                     FontSize="11" />
+            <Button DockPanel.Dock="Right"
+                    Content="Copy MCP Config"
+                    Command="{Binding CopyMcpConfigCommand}"
+                    IsVisible="{Binding IsDesktop}"
+                    Margin="8,0,0,0"
+                    Padding="8,2"
+                    FontSize="11"
+                    ToolTip.Tip="Copy mcpServers JSON for Antigravity, Claude, or Cursor to the clipboard" />
             <TextBlock DockPanel.Dock="Right" Text="{Binding ModeLabel}" Foreground="#4EC9B0" FontWeight="SemiBold" VerticalAlignment="Center" />
             <ProgressBar DockPanel.Dock="Right" IsIndeterminate="True" IsVisible="{Binding IsBusy}" Width="120" Margin="8,0" />
             <TextBlock Text="{Binding Status}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />

@@ -97,18 +97,20 @@ il2cppstudio --mcp
 il2cppstudio mcp
 ```
 
-Example MCP client configuration (Claude Desktop `claude_desktop_config.json`, `.mcp.json`, or Antigravity IDE `~/.gemini/config/mcp_config.json`—use the full path to `Il2CppStudio.Cli.exe` if `il2cppstudio` is not on your `PATH`):
+In the desktop GUI, click **Copy MCP Config** in the status bar (or **Tools → Copy MCP Config**) to copy a ready-to-paste `mcpServers` snippet with the resolved `il2cppstudio` binary path for **Antigravity** (`~/.gemini/config/mcp_config.json`), **Claude Desktop** (`claude_desktop_config.json`), **Claude Code** (`.mcp.json`), or **Cursor**:
 
 ```json
 {
   "mcpServers": {
     "il2cppstudio": {
       "command": "il2cppstudio",
-      "args": ["--mcp"]
+      "args": ["mcp"]
     }
   }
 }
 ```
+
+Use the full path to `il2cppstudio.exe` (Windows) or `il2cppstudio` (Linux/macOS) if it is not on your `PATH`.
 
 **Exposed tools (14):** `load_workspace`, `list_assemblies`, `search_types`, `search_methods`, `search_strings`, `inspect_type`, `decompile_type`, `decompile_method`, `disassemble_method`, `export_assembly`, `find_callers`, `find_field_refs`, `find_string_refs`, and `export_scripts`.
 
