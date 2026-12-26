@@ -169,6 +169,9 @@ public abstract class Expr
         FieldExpr f => [f.Instance],
         ArrayLengthExpr a => [a.Array],
         ArrayElementExpr a => [a.Array, a.Index],
+        ArrayBoundsExpr a => [a.Array],
+        ArrayDimensionLengthExpr a => [a.Array],
+        Array2DElementExpr a => [a.Array, a.Index0, a.Index1],
         IndirectExpr i => [i.Pointer],
         IndirectStructExpr i => [i.Address],
         CondSelectExpr c => [c.Cond, c.TrueVal, c.FalseVal],
@@ -978,6 +981,8 @@ public sealed class FieldExpr(Expr instance, IFieldDescriptor fieldRef, TypeSign
     public IFieldDescriptor Field => fieldRef;
     public override TypeSignature Type => type;
     public override ValueKind Kind => KindOf(type);
+    internal override string DescribeAddress() =>
+        $"{instance.DescribeAddress()}.{fieldRef.DeclaringType?.FullName}::{fieldRef.Name}";
     public override void Emit(EmitContext ctx)
     {
         if (instance is LocalExpr { Kind: ValueKind.Struct } l) ctx.IL.Add(CilOpCodes.Ldloca, l.Local);
@@ -993,6 +998,7 @@ public sealed class StaticFieldExpr(IFieldDescriptor fieldRef, TypeSignature typ
     public IFieldDescriptor Field => fieldRef;
     public override TypeSignature Type => type;
     public override ValueKind Kind => KindOf(type);
+    internal override string DescribeAddress() => $"{fieldRef.DeclaringType?.FullName}::{fieldRef.Name}";
     public override void Emit(EmitContext ctx) => ctx.IL.Add(CilOpCodes.Ldsfld, fieldRef);
 }
 
@@ -1029,6 +1035,55 @@ public sealed class ArrayElementExpr(Expr array, Expr index, TypeSignature eleme
         array.Emit(ctx);
         EmitAs(ctx, index, ctx.Module.CorLibTypeFactory.Int32);
         ctx.IL.Add(CilOpCodes.Ldelem, elementType.ToTypeDefOrRef());
+    }
+}
+
+/// <summary>Bounds pointer of a multi-dimensional array; only dimension-length loads consume it.</summary>
+public sealed class ArrayBoundsExpr(Expr array, TypeSignature arrayType) : Expr
+{
+    public Expr Array => array;
+    public TypeSignature ArrayType => arrayType;
+    public override ValueKind Kind => ValueKind.Native;
+    internal override string DescribeAddress() => $"{array.DescribeAddress()}->bounds";
+    public override void Emit(EmitContext ctx) => ctx.Native(DescribeAddress());
+}
+
+/// <summary><c>array.GetLength(dimension)</c> recovered from a bounds-entry length load.</summary>
+public sealed class ArrayDimensionLengthExpr(Expr array, int dimension) : Expr
+{
+    public Expr Array => array;
+    public int Dimension => dimension;
+    public override ValueKind Kind => ValueKind.I4;
+    internal override string DescribeAddress() => $"{array.DescribeAddress()}.GetLength({dimension})";
+    public override void Emit(EmitContext ctx)
+    {
+        array.Emit(ctx);
+        ctx.IL.Add(CilOpCodes.Ldc_I4, dimension);
+        var sig = MethodSignature.CreateInstance(
+            ctx.Module.CorLibTypeFactory.Int32, [ctx.Module.CorLibTypeFactory.Int32]);
+        var arrayType = new TypeReference(ctx.Module, "System", "Array");
+        ctx.IL.Add(CilOpCodes.Callvirt, new MemberReference(arrayType, "GetLength", sig));
+    }
+}
+
+/// <summary><c>array[i, j]</c> recovered from an inlined rank-2 element load.</summary>
+public sealed class Array2DElementExpr(Expr array, Expr index0, Expr index1, TypeSignature elementType) : Expr
+{
+    public Expr Array => array;
+    public Expr Index0 => index0;
+    public Expr Index1 => index1;
+    public override TypeSignature Type => elementType;
+    public override ValueKind Kind => KindOf(elementType);
+    internal override string DescribeAddress() =>
+        $"{array.DescribeAddress()}[{index0.DescribeAddress()}, {index1.DescribeAddress()}]";
+    public override void Emit(EmitContext ctx)
+    {
+        array.Emit(ctx);
+        EmitAs(ctx, index0, ctx.Module.CorLibTypeFactory.Int32);
+        EmitAs(ctx, index1, ctx.Module.CorLibTypeFactory.Int32);
+        var sig = MethodSignature.CreateInstance(elementType,
+            [ctx.Module.CorLibTypeFactory.Int32, ctx.Module.CorLibTypeFactory.Int32]);
+        ctx.IL.Add(CilOpCodes.Call, new MemberReference(array.Type!.ToTypeDefOrRef(), "Get", sig));
     }
 }
 

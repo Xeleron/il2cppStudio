@@ -183,6 +183,12 @@ public sealed partial class MemoryResolver
             return new MarkerExpr(MarkerKind.StaticFields, -1, $"{ne.Describe()}.static_fields");
         }
 
+        // Bounds-entry length load: [bounds + dimension * entrySize] is
+        // GetLength(dimension); the lower-bound lane (+_ptr) declines.
+        if (baseExpr is ArrayBoundsExpr bounds && index is null && size == _ptr
+            && disp >= 0 && disp % (2 * _ptr) == 0 && disp / (2 * _ptr) < 32)
+            return new ArrayDimensionLengthExpr(bounds.Array, (int)(disp / (2 * _ptr)));
+
         NormalizeArrayPointerExpr(ref baseExpr, ref index, ref scale, ref disp);
         var kind = baseExpr.Kind;
         var type = baseExpr.Type;
@@ -263,6 +269,29 @@ public sealed partial class MemoryResolver
 
         if (type.FullName == "System.Array" && index is null && disp == ArrayLengthOffset && size == 4)
             return new SystemArrayLengthExpr(baseExpr, type);
+        if (type is ArrayTypeSignature { Rank: 2 } arr2)
+        {
+            // [array + boundsOffset] is the bounds pointer; dimension lengths
+            // load through it (see ArrayBoundsExpr handling above).
+            if (index is null && disp == ArrayLengthOffset - _ptr && size == _ptr)
+                return new ArrayBoundsExpr(baseExpr, arr2);
+            if (index is null && disp == ArrayLengthOffset) return new ArrayLengthExpr(baseExpr);
+            // Inlined rank-2 element load: [array + dataOffset + flat * elemSize]
+            // where flat = i * GetLength(1) + j, proven by the multiplier being
+            // exactly this array's second-dimension length load. Any other
+            // multiplier could name a different element, so it declines.
+            var elemSize = ValueSize(arr2.BaseType);
+            if (index is not null && scale == elemSize && disp == ArrayDataOffset
+                && size == elemSize && TryDecomposeRank2Index(baseExpr, index, out var idx0, out var idx1))
+            {
+                Diagnostics.ShapeCounters.Hit("array2d-inline-load");
+                return new Array2DElementExpr(baseExpr, idx0!, idx1!, arr2.BaseType);
+            }
+            Diagnostics.ShapeCounters.Hit(
+                $"array2d-load-decline:scale{scale}:disp{(disp is >= 0 and <= 0x80 ? disp.ToString("X") : "other")}"
+                + $":size{size}:idx{(index is null ? "none" : IndexShape(index, 0))}");
+            return null;
+        }
 
         if (type.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.String)
         {
@@ -737,6 +766,35 @@ public sealed partial class MemoryResolver
                 return e.Kind is ValueKind.I4 or ValueKind.I8
                     && e is not (BinaryExpr or NativeExpr or MarkerExpr);
         }
+    }
+
+    /// <summary>
+    /// Decomposes a flattened rank-2 index <c>i * GetLength(1) + j</c> (either
+    /// addend order, either multiply order). The multiplier must be exactly
+    /// this array's second-dimension length; a constant or foreign multiplier
+    /// does not prove which element the flat offset names.
+    /// </summary>
+    private static bool TryDecomposeRank2Index(Expr array, Expr index, out Expr? idx0, out Expr? idx1)
+    {
+        idx0 = idx1 = null;
+        if (index is not BinaryExpr { Op.Code: CilCode.Add } add) return false;
+        foreach (var (mulSide, other) in new[] { (add.Left, add.Right), (add.Right, add.Left) })
+        {
+            if (mulSide is not BinaryExpr { Op.Code: CilCode.Mul } mul) continue;
+            foreach (var (factor, lenSide) in new[] { (mul.Left, mul.Right), (mul.Right, mul.Left) })
+            {
+                if (lenSide is ArrayDimensionLengthExpr { Dimension: 1 } len
+                    && len.Array.DescribeAddress() == array.DescribeAddress()
+                    && factor.Kind is ValueKind.I4 or ValueKind.I8
+                    && other.Kind is ValueKind.I4 or ValueKind.I8)
+                {
+                    idx0 = factor;
+                    idx1 = other;
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static void NormalizeArrayPointerExpr(ref Expr baseExpr, ref Expr? index, ref int scale, ref long disp)
