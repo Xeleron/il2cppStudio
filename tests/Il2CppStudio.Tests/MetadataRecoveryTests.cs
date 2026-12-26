@@ -10,21 +10,15 @@ public sealed class MetadataRecoveryTests
 {
     private static byte[] LoadBaselineMetadataBytes(out GlobalMetadata baseline)
     {
-        var root = TemplateBuildFixture.RepositoryRoot;
-        if (root is null)
-            Assert.Skip("Repository root not found.");
-
-        var candidate = Path.Combine(root, "testdata", "template il2cpp 6000.3 win64");
-        if (!Directory.Exists(candidate))
-            candidate = Path.Combine(root, "testdata", "template il2cpp 2022 win");
-        if (!Directory.Exists(candidate))
-            Assert.Skip("No metadata test build found under testdata/.");
-
+        var raw = SyntheticWorkspaceFixture.MetadataBytes(new MetadataVersion(31));
         var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
-        var files = GameFolderLocator.Locate(candidate, sink);
-        Assert.NotNull(files.MetadataPath);
-        baseline = GlobalMetadata.Load(files.MetadataPath!, sink);
-        return File.ReadAllBytes(files.MetadataPath!);
+        baseline = GlobalMetadata.Load(VirtualFileBuffer.FromArray("global-metadata.dat", raw), sink);
+        Assert.Equal(31, baseline.Version.Major);
+        Assert.Equal(2, baseline.Images.Length);
+        Assert.Equal(2, baseline.TypeDefinitions.Length);
+        Assert.Equal(2, baseline.Methods.Length);
+        Assert.False(sink.HasErrors);
+        return raw;
     }
 
     private static byte[] XorBytes(byte[] raw, byte[] key)

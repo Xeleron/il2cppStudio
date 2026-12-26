@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Text;
 using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
+using Il2CppStudio.Core.IO;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Registration;
 using Il2CppStudio.Core.Workspace;
@@ -39,20 +40,12 @@ public sealed class RegistrationRecoveryTests
     [Fact]
     public void RecoverPermutedCodeAndMetadataRegistration_FromSyntheticShuffledBinary()
     {
-        var root = TemplateBuildFixture.RepositoryRoot;
-        if (root is null)
-            Assert.Skip("Repository root not found.");
-
-        var fixtureDir = Path.Combine(root, "testdata", "template il2cpp 2022 win");
-        if (!Directory.Exists(fixtureDir))
-            fixtureDir = Path.Combine(root, "testdata", "template il2cpp 6000.3 win64");
-        if (!Directory.Exists(fixtureDir))
-            Assert.Skip("No suitable IL2CPP fixture found under testdata/.");
-
         var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
-        var files = GameFolderLocator.Locate(fixtureDir, sink);
-        Assert.NotNull(files.MetadataPath);
-        using var md = GlobalMetadata.Load(files.MetadataPath!, sink);
+        using var md = GlobalMetadata.Load(
+            VirtualFileBuffer.FromArray("global-metadata.dat",
+                SyntheticWorkspaceFixture.MetadataBytes(new MetadataVersion(31))), sink);
+        Assert.Equal(2, md.TypeDefinitions.Length);
+        Assert.Equal(2, md.Images.Length);
 
         const ulong imageBase = 0x180000000UL;
         const int textOff = 0x1000;
