@@ -219,21 +219,24 @@ public sealed class ArchiveAndSplitApkTests
     }
 
     [Theory]
-    [InlineData("sample game unity android.apk")]
-    [InlineData("unity 5.3 android/sum.apk")]
-    [InlineData("Template il2cpp webgl")]
-    public void RealContainers_LoadCleanlyViaZeroCopySession(string target)
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.ElfArm64, 31)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.ElfArm32, 16)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.ElfArm64, 24)]
+    public void SyntheticContainers_LoadCleanlyViaZeroCopySession(
+        SyntheticWorkspaceFixture.BinaryKind kind, int major)
     {
-        var root = TemplateBuildFixture.RepositoryRoot;
-        var path = root is null ? null : Path.Combine(root, "testdata", target);
-        if (path is null || (!File.Exists(path) && !Directory.Exists(path)))
-            Assert.Skip($"Test target '{target}' not found.");
-
+        using var build = SyntheticWorkspaceFixture.WriteApk(kind, new MetadataVersion(major));
         var sink = Sink();
-        using var ws = Il2CppWorkspace.Load(path!, sink);
+        using var ws = Il2CppWorkspace.Load(build.BinaryPath, sink);
+        WorkspaceSetup.Attach(ws);
         Assert.NotNull(ws.Files.Archive);
         Assert.NotNull(ws.Registration);
         Assert.True(ws.Registration!.IsComplete);
+        Assert.Equal(major, ws.Metadata.Version.Major);
+        var player = Assert.Single(ws.FindTypes("Game.Player"));
+        Assert.Equal(
+            [(ulong)SyntheticWorkspaceFixture.RunRva, (ulong)SyntheticWorkspaceFixture.CallRunRva],
+            player.Methods.Select(ws.GetMethodRva));
         Assert.Empty(sink.Query(DiagnosticSeverity.Error));
     }
 

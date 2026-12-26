@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
+using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Tests;
@@ -82,36 +83,34 @@ public sealed class MachOBinaryGuardTests
     }
 
     [Fact]
-    public void RealEncryptedIpa_BaldisBasics_SkipsRegistrationAndFallsBackCleanly()
+    public void SyntheticEncryptedIpa_SkipsRegistrationAndFallsBackCleanly()
     {
-        var root = TemplateBuildFixture.RepositoryRoot;
-        if (root is null)
-            Assert.Skip("Repository root not found.");
-
-        var ipa = Path.Combine(root, "testdata", "otherGames", "Original_versions_of_baldi",
-            "com.BasicallyGames.BaldisBasicsClassic_1473998368_1.4.3.ipa");
-        if (!File.Exists(ipa))
-            Assert.Skip($"Encrypted IPA fixture not found at '{ipa}'.");
-
+        using var build = SyntheticWorkspaceFixture.WriteIpa(new MetadataVersion(31), encrypted: true);
         var sink = Sink();
-        using var ws = Il2CppWorkspace.Load(ipa, sink, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        using var ws = Il2CppWorkspace.Load(build.BinaryPath, sink, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
         WorkspaceSetup.Attach(ws);
 
         Assert.NotNull(ws.Binary);
         var macho = Assert.IsType<MachOBinaryImage>(ws.Binary);
         Assert.True(macho.IsEncrypted);
-        Assert.True(macho.EncryptedRangeEnd > macho.EncryptedRangeStart);
+        Assert.Equal(0x1000UL, macho.EncryptedRangeStart);
+        Assert.Equal(0x2000UL, macho.EncryptedRangeEnd);
         Assert.Null(ws.Registration);
         Assert.False(ws.HasNativeCode);
-        Assert.Contains("FairPlay-encrypted Mach-O binary", ws.LiftingUnavailableReason ?? string.Empty, StringComparison.Ordinal);
 
         var entries = sink.Snapshot();
         Assert.Contains(entries, d => d.Severity == DiagnosticSeverity.Warning && d.Code == DiagnosticCodes.BinaryFormatUnsupported);
         Assert.DoesNotContain(entries, d => d.Severity >= DiagnosticSeverity.Error);
 
-        var gc = ws.FindTypes("GameControllerScript").Single();
-        var csharp = ws.Render(gc, null, CodeView.CSharp);
-        Assert.Contains("FairPlay-encrypted Mach-O binary", csharp, StringComparison.Ordinal);
+        var player = Assert.Single(ws.FindTypes("Game.Player"));
+        var csharp = ws.Render(player, null, CodeView.CSharp);
+        Assert.Equal(
+            "FairPlay-encrypted Mach-O binary (cryptid != 0; encrypted file range 0x1000..0x2000); " +
+            "native registration, field offsets, and method-body lifting are skipped — " +
+            "provide a decrypted IPA dump for full C# recovery",
+            ws.LiftingUnavailableReason);
+        Assert.Contains("class Player", csharp, StringComparison.Ordinal);
+        Assert.Contains("return null;", csharp, StringComparison.Ordinal);
         Assert.DoesNotContain("ref object", csharp, StringComparison.Ordinal);
     }
 }

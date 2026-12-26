@@ -268,26 +268,22 @@ public sealed class PackageAndParityTests
     [Fact]
     public void UwpAppxFixture_LoadsAndDecompilesCleanly()
     {
-        var root = TemplateBuildFixture.RepositoryRoot;
-        if (root is null)
-            Assert.Skip("Repository root not found.");
-        var appx = Path.Combine(root!, "testdata", "template", "2022362f3", "UWP", "AppPackages",
-            "Baldi's Basics Classic", "Baldi's Basics Classic_1.0.4.0_x64_Test", "Baldi's Basics Classic_1.0.4.0_x64.appx");
-        if (!File.Exists(appx))
-            Assert.Skip($"UWP appx fixture not found at '{appx}'.");
-
+        using var build = SyntheticWorkspaceFixture.WriteAppx(new MetadataVersion(31));
         var sink = Sink();
-        using var ws = Il2CppWorkspace.Load(appx, sink, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        using var ws = Il2CppWorkspace.Load(build.BinaryPath, sink, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
         WorkspaceSetup.Attach(ws);
 
         Assert.NotNull(ws.Binary);
         Assert.Equal(BinaryFormat.PE, ws.Binary!.Format);
         Assert.Equal(CpuArchitecture.X64, ws.Binary.Architecture);
         Assert.True(ws.HasNativeCode);
+        Assert.True(ws.Registration!.IsComplete);
 
-        var t = ws.FindTypes("AILocationSelectorScript").Single();
+        var t = Assert.Single(ws.FindTypes("Game.Player"));
         var cs = ws.Render(t, null, CodeView.CSharp);
-        Assert.Contains("Mathf.RoundToInt", cs);
+        Assert.Contains("lane = hp;", cs);
+        Assert.Contains(SyntheticWorkspaceFixture.Literal, cs);
+        Assert.DoesNotContain("NativeIntrinsics", cs);
         Assert.DoesNotContain(sink.Snapshot(), e => e.Severity == DiagnosticSeverity.Error);
     }
 
@@ -419,25 +415,21 @@ public sealed class PackageAndParityTests
     }
 
     [Fact]
-    public void BaldiApk_AiLocationSelectorScript_IdenticalWithAndWithoutBcl()
+    public void SyntheticApk_PlayerScript_IdenticalWithAndWithoutBcl()
     {
-        var root = TemplateBuildFixture.RepositoryRoot;
-        if (root is null)
-            Assert.Skip("Repository root not found.");
-        var apk = Path.Combine(root!, "testdata", "otherGames", "Original_versions_of_baldi", "Baldis-Basics-Classic_1.4.5_apkcube.apk");
-        if (!File.Exists(apk))
-            Assert.Skip($"Baldi APK fixture not found at '{apk}'.");
-
-        using var wsWithBcl = Il2CppWorkspace.Load(apk, Sink(), new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        using var build = SyntheticWorkspaceFixture.WriteApk(
+            SyntheticWorkspaceFixture.BinaryKind.ElfArm64, new MetadataVersion(31));
+        using var wsWithBcl = Il2CppWorkspace.Load(build.BinaryPath, Sink(), new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
         WorkspaceSetup.Attach(wsWithBcl);
-        var csWithBcl = wsWithBcl.Render(wsWithBcl.FindTypes("AILocationSelectorScript").Single(), null, CodeView.CSharp);
+        var csWithBcl = wsWithBcl.Render(Assert.Single(wsWithBcl.FindTypes("Game.Player")), null, CodeView.CSharp);
 
-        using var wsWithoutBcl = Il2CppWorkspace.Load(apk, Sink(), new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = false });
+        using var wsWithoutBcl = Il2CppWorkspace.Load(build.BinaryPath, Sink(), new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = false });
         WorkspaceSetup.Attach(wsWithoutBcl);
-        var csWithoutBcl = wsWithoutBcl.Render(wsWithoutBcl.FindTypes("AILocationSelectorScript").Single(), null, CodeView.CSharp);
+        var csWithoutBcl = wsWithoutBcl.Render(Assert.Single(wsWithoutBcl.FindTypes("Game.Player")), null, CodeView.CSharp);
 
-        Assert.Contains("Mathf.RoundToInt(UnityEngine.Random.Range(0f, 28f))", csWithBcl);
-        Assert.DoesNotContain("Math.Truncate", csWithoutBcl);
+        Assert.Contains("lane = hp;", csWithBcl);
+        Assert.Contains(SyntheticWorkspaceFixture.Literal, csWithBcl);
+        Assert.DoesNotContain("NativeIntrinsics", csWithoutBcl);
         Assert.Equal(csWithBcl, csWithoutBcl);
     }
 
@@ -834,21 +826,19 @@ public sealed class PackageAndParityTests
     }
 
     [Fact]
-    public void LinuxX64_AiLocationSelectorScript_CollapsesToMathfRoundToInt()
+    public void LinuxX64_PlayerScript_RendersCleanly()
     {
-        var root = TemplateBuildFixture.RepositoryRoot;
-        if (root is null) Assert.Skip("Repository root not found.");
-        var linuxDir = Path.Combine(root!, "testdata", "template", "2022362f3", "linux", "64");
-        if (!Directory.Exists(linuxDir)) Assert.Skip($"Linux x64 fixture not found at '{linuxDir}'.");
-
-        using var ws = Il2CppWorkspace.Load(linuxDir, Sink(), new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        using var build = SyntheticWorkspaceFixture.WriteFolder(
+            SyntheticWorkspaceFixture.BinaryKind.ElfX64, new MetadataVersion(31));
+        using var ws = Il2CppWorkspace.Load(build.Root, Sink(), new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
         WorkspaceSetup.Attach(ws);
-        var cs = ws.Render(ws.FindTypes("AILocationSelectorScript").Single(), null, CodeView.CSharp);
+        Assert.Equal(CpuArchitecture.X64, ws.Binary!.Architecture);
+        var cs = ws.Render(Assert.Single(ws.FindTypes("Game.Player")), null, CodeView.CSharp);
 
-        Assert.Contains("Mathf.RoundToInt(UnityEngine.Random.Range(0f, 28f))", cs);
-        Assert.Contains("Mathf.RoundToInt(UnityEngine.Random.Range(0f, 15f))", cs);
-        Assert.Contains("Mathf.RoundToInt(UnityEngine.Random.Range(1f, 15f))", cs);
-        Assert.DoesNotContain("Math.Truncate", cs);
+        Assert.Contains("lane = hp;", cs);
+        Assert.Contains(SyntheticWorkspaceFixture.Literal, cs);
+        Assert.Contains("Run(7)", cs);
+        Assert.DoesNotContain("NativeIntrinsics", cs);
     }
 
     [Fact]
