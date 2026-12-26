@@ -372,6 +372,103 @@ public sealed class IcfDisambiguationTests(TemplateBuildFixture fx)
     }
 
     [Fact]
+    public void Choose_CanonicalisesKnownAliasPair_AndDeclinesAmbiguousShapes()
+    {
+        var ws = fx.Workspace;
+        var md = ws.Metadata;
+        var reg = ws.Registration!;
+        var names = ws.Names;
+        var fakeVa = 0x140001000UL;
+
+        int TypeOf(string fullName)
+        {
+            for (var t = 0; t < md.TypeDefinitions.Length; t++)
+                if (names.TypeDefName(t, true) == fullName) return t;
+            return -1;
+        }
+
+        int MethodOf(int typeDef, string name, int paramCount)
+        {
+            var td = md.TypeDefinitions[typeDef];
+            for (var m = td.MethodStart; m < td.MethodStart + td.MethodCount; m++)
+                if (md.GetString(md.Methods[m].NameIndex) == name && md.Methods[m].ParameterCount == paramCount)
+                    return m;
+            return -1;
+        }
+
+        NativeSymbol Cand(int methodIndex) => new(fakeVa, methodIndex, -1, "cand", null);
+
+        // Static alias pair: the canonical spelling wins regardless of candidate order.
+        var stringTd = TypeOf("System.String");
+        Assert.True(stringTd >= 0, "fixture has no System.String");
+        var equals = MethodOf(stringTd, "Equals", 2);
+        var opEquality = MethodOf(stringTd, "op_Equality", 2);
+        var opInequality = MethodOf(stringTd, "op_Inequality", 2);
+        Assert.True(equals >= 0 && opEquality >= 0 && opInequality >= 0, "fixture lacks the string equality trio");
+        var callerType = ws.Model.Types.First(t => t.Index != stringTd && t.DeclaringType is null
+            && t.FullName is not ("UnityEngine.MonoBehaviour" or "UnityEngine.Renderer") && t.Methods.Count > 0);
+        var callerCtx = new IcfCallContext(CallerTypeDef: callerType.Index, CallerMethodIndex: callerType.Methods[0].Index);
+
+        var chosen = IcfResolver.Choose([Cand(opEquality), Cand(equals)], stringTd, md, reg, names, context: callerCtx);
+        Assert.Equal(equals, chosen!.MethodIndex);
+
+        // A third accessible same-shape candidate is ambiguity, not an alias pair.
+        var declinedThird = IcfResolver.Choose(
+            [Cand(opEquality), Cand(equals), Cand(opInequality)], stringTd, md, reg, names, context: callerCtx);
+        Assert.Null(declinedThird);
+
+        // Instance alias pair on the receiver's chain: canonical public spelling.
+        var monoTd = TypeOf("UnityEngine.MonoBehaviour");
+        Assert.True(monoTd >= 0, "fixture has no MonoBehaviour");
+        var startAuto = MethodOf(monoTd, "StartCoroutine_Auto", 1);
+        Assert.True(startAuto >= 0, "fixture lacks the coroutine pair");
+        // StartCoroutine also has a string overload; the alias is the overload whose
+        // parameter type matches the internal spelling exactly.
+        var start = -1;
+        var monoDef = md.TypeDefinitions[monoTd];
+        for (var m = monoDef.MethodStart; m < monoDef.MethodStart + monoDef.MethodCount; m++)
+        {
+            var def = md.Methods[m];
+            if (md.GetString(def.NameIndex) == "StartCoroutine" && def.ParameterCount == 1
+                && md.Parameters[def.ParameterStart].TypeIndex
+                   == md.Parameters[md.Methods[startAuto].ParameterStart].TypeIndex)
+                start = m;
+        }
+        Assert.True(start >= 0, "fixture lacks the coroutine pair");
+        var chosenInstance = IcfResolver.Choose([Cand(startAuto), Cand(start)], monoTd, md, reg, names, context: callerCtx);
+        Assert.Equal(start, chosenInstance!.MethodIndex);
+
+        // The same pair with a receiver outside the declaring type's chain declines:
+        // nothing proves the receiver could carry either spelling.
+        var declinedReceiver = IcfResolver.Choose([Cand(startAuto), Cand(start)], stringTd, md, reg, names, context: callerCtx);
+        Assert.Null(declinedReceiver);
+
+        // A private implementation twin is eliminated by accessibility first, leaving
+        // the alias pair; the canonical setter is emitted.
+        var rendererTd = TypeOf("UnityEngine.Renderer");
+        Assert.True(rendererTd >= 0, "fixture has no Renderer");
+        var setMaterial = MethodOf(rendererTd, "set_material", 1);
+        var setShared = MethodOf(rendererTd, "set_sharedMaterial", 1);
+        var setPrivate = MethodOf(rendererTd, "SetMaterial", 1);
+        Assert.True(setMaterial >= 0 && setShared >= 0, "fixture lacks the material setters");
+        var setterCands = setPrivate >= 0
+            ? new[] { Cand(setPrivate), Cand(setShared), Cand(setMaterial) }
+            : new[] { Cand(setShared), Cand(setMaterial) };
+        var chosenSetter = IcfResolver.Choose(setterCands, rendererTd, md, reg, names, context: callerCtx);
+        Assert.Equal(setMaterial, chosenSetter!.MethodIndex);
+    }
+
+    [Fact]
+    public void TryCanonicalAlias_OnlyMatchesTablePairs()
+    {
+        Assert.True(IcfResolver.TryCanonicalAlias("System.String", "op_Equality", "Equals", out var canonical));
+        Assert.Equal("Equals", canonical);
+        Assert.False(IcfResolver.TryCanonicalAlias("System.String", "Equals", "op_Inequality", out _));
+        Assert.False(IcfResolver.TryCanonicalAlias("System.Object", "Equals", "op_Equality", out _));
+        Assert.False(IcfResolver.TryCanonicalAlias("UnityEngine.MonoBehaviour", "StartCoroutine", "StopCoroutine", out _));
+    }
+
+    [Fact]
     public void BaseOverrideWitness_RejectsNewSlotVirtualFlags()
     {
         Assert.True(IcfResolver.IsBaseOverrideCaller(0x0040));

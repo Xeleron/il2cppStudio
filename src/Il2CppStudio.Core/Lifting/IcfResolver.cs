@@ -67,7 +67,10 @@ public readonly record struct IcfCallContext(
 /// (base-override slot, the unique constructor of a fresh object, an exact generic receiver match, or
 /// the unique candidate on the receiver's inheritance chain) or on scored evidence that beats the
 /// runner-up by a margin larger than every preference adjustment (public/instance/depth) with a
-/// discriminating signal behind it. Ties, preference-only wins, receiver-unrelated candidates without
+/// discriminating signal behind it. The one exception is a known alias pair (two spellings of one
+/// public operation sharing the folded body and an identical signature), where the canonical
+/// spelling is emitted: behaviour is identical, the original spelling is not claimed. Ties,
+/// preference-only wins, receiver-unrelated candidates without
 /// discriminating evidence, and all-invalid candidate sets decline to visible native residue instead
 /// of silently picking a winner. Signals: receiver &amp; argument type compatibility, caller assembly
 /// &amp; namespace affinity, and method-signature / return-value usage across callers.
@@ -358,6 +361,52 @@ public static class IcfResolver
             }
         }
 
+        // Known-alias canonicalisation. Some public API pairs are two spellings of one
+        // operation (an obsolete or internal spelling forwarding to the public one, an
+        // operator and its named equivalent, two property setters assigning the same
+        // slot), and identical-code folding proves the two bodies in this binary are
+        // the same native code, so either spelling has identical observable behaviour.
+        // The call's original spelling is not recoverable, so this is canonicalisation,
+        // not identity proof: it fires only for an explicit table of such pairs, with
+        // identical declaring type, signature and static-ness, after provably
+        // inaccessible twins (a private implementation helper) are eliminated. A third
+        // accessible candidate, a signature difference, a generic instantiation, a
+        // virtual slot, or an instance receiver outside the declaring type's chain all
+        // decline to residue.
+        if (scored.Count == candidates.Count && scored.All(x => !x.Proof))
+        {
+            var remaining = context.CallerTypeDef >= 0
+                ? scored.Where(x => !IsInaccessibleFrom(md, x.Flags, x.Decl, context.CallerTypeDef, callerChain)).ToList()
+                : scored;
+            if (remaining.Count == 2)
+            {
+                var (a, b) = (remaining[0], remaining[1]);
+                var aDef = md.Methods[a.EffectiveIndex];
+                var bDef = md.Methods[b.EffectiveIndex];
+                var sameSignature = a.Decl == b.Decl
+                    && a.ParamCount == b.ParamCount
+                    && aDef.ReturnType == bDef.ReturnType
+                    && ((a.Flags ^ b.Flags) & 0x0010) == 0
+                    && aDef.Slot == ushort.MaxValue && bDef.Slot == ushort.MaxValue
+                    && a.Symbol.MethodSpecIndex < 0 && b.Symbol.MethodSpecIndex < 0
+                    && Enumerable.Range(0, a.ParamCount).All(p =>
+                        md.Parameters[aDef.ParameterStart + p].TypeIndex
+                        == md.Parameters[bDef.ParameterStart + p].TypeIndex);
+                var isStatic = (a.Flags & 0x0010) != 0;
+                if (sameSignature && (isStatic || a.Depth >= 0)
+                    && TryCanonicalAlias(names.TypeDefName(a.Decl, true), a.Name, b.Name, out var canonical)
+                    && (context.CallerTypeDef < 0 || IsAccessibleFrom(md, a.Decl, context.CallerTypeDef)))
+                {
+                    var winner = a.Name == canonical ? a : b;
+                    if ((winner.Flags & 0x0007) == 0x0006)
+                    {
+                        Diagnostics.ShapeCounters.Hit("icf-alias-choose");
+                        return winner.Symbol;
+                    }
+                }
+            }
+        }
+
         // A unique structural witness decides identity outright.
         var proofs = scored.Where(x => x.Proof).ToList();
         if (proofs.Count == 1) return proofs[0].Symbol;
@@ -479,6 +528,40 @@ public static class IcfResolver
             + $"(best {best.Symbol.DisplayName}, margin {margin}); call left as native residue. Candidates: "
             + string.Join(", ", ordered.Select(x => x.Symbol.DisplayName)));
         return null;
+    }
+
+    /// <summary>Public API pairs that are two spellings of one operation, as
+    /// (declaring type, canonical spelling, alias spelling). Only pairs whose two
+    /// members are documented or structural equivalents belong here: an operator and
+    /// its named form, an obsolete name and its replacement, an internal spelling and
+    /// the public entry point it forwards to, and property setters that assign the
+    /// same slot. The caller additionally requires the two candidates to share one
+    /// folded native body and an identical signature, so a pair whose implementations
+    /// ever diverge simply stops folding and declines again.</summary>
+    private static readonly (string DeclaringType, string Canonical, string Alias)[] KnownAliases =
+    [
+        ("System.String", "Equals", "op_Equality"),
+        ("UnityEngine.MonoBehaviour", "StartCoroutine", "StartCoroutine_Auto"),
+        ("UnityEngine.GameObject", "FindGameObjectWithTag", "FindWithTag"),
+        ("UnityEngine.Renderer", "set_material", "set_sharedMaterial"),
+        ("UnityEngine.Transform", "get_parent", "get_parentInternal"),
+    ];
+
+    /// <summary>Whether two method names on one declaring type form a known alias pair,
+    /// returning the canonical spelling to emit.</summary>
+    internal static bool TryCanonicalAlias(string declaringType, string nameA, string nameB, out string canonical)
+    {
+        foreach (var (decl, canon, alias) in KnownAliases)
+        {
+            if (declaringType != decl) continue;
+            if ((nameA == canon && nameB == alias) || (nameA == alias && nameB == canon))
+            {
+                canonical = canon;
+                return true;
+            }
+        }
+        canonical = "";
+        return false;
     }
 
     /// <summary>Whether a method is provably not nameable from the caller type: private to an
