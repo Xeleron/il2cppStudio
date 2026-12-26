@@ -1,3 +1,4 @@
+using Il2CppStudio.Core;
 namespace Il2CppStudio.Tests;
 
 /// <summary>
@@ -9,7 +10,7 @@ namespace Il2CppStudio.Tests;
 internal static class SdkCompilerGate
 {
     internal static bool Required =>
-        Environment.GetEnvironmentVariable("IL2CPPSTUDIO_REQUIRE_SDK_COMPILER") == "1"
+        EnvSwitches.IsOn(EnvSwitches.RequireSdkCompiler)
         || Environment.GetEnvironmentVariable("CI") == "true";
 
     internal static void Unavailable(string? note)

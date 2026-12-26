@@ -379,7 +379,7 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
         for (var i = block.Start; i < block.End; i++)
         {
             ctx.CheckBudget();
-            if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_ALLOC_TRACE") == "1")
+            if (EnvSwitches.IsOn(EnvSwitches.AllocTrace))
                 ctx.LastInstructionForm = $"index{i}:depth{depth}:{graph.Instructions[i].Mnemonic}:{graph.Instructions[i].FlowControl}"
                     + $":alloc{(GC.GetAllocatedBytesForCurrentThread() - ctx.AllocatedAtStart) / (1024 * 1024)}MiB";
             VisitedIndices.Add(i);
@@ -660,7 +660,7 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
     private bool WithTailFrame(Func<bool> dispatch)
     {
         if (ArgumentLocations.Abi == NativeAbi.Wasm32
-            || Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_TAIL_FRAME") == "1") return dispatch();
+            || EnvSwitches.IsOn(EnvSwitches.NoTailFrame)) return dispatch();
         regs.RspDelta -= ArgumentLocations.PointerSize;
         try { return dispatch(); }
         finally { regs.RspDelta += ArgumentLocations.PointerSize; }

@@ -27,7 +27,7 @@ internal static class RegistrationCache
     {
         get
         {
-            var overrideDir = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_REG_CACHE_DIR");
+            var overrideDir = EnvSwitches.GetValue(EnvSwitches.RegCacheDir);
             return !string.IsNullOrWhiteSpace(overrideDir)
                 ? overrideDir
                 : Path.Combine(SecureCache.Root, "reg-cache");

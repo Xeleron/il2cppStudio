@@ -1,6 +1,7 @@
 using System.CommandLine;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
+using Il2CppStudio.Core;
 using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
@@ -70,7 +71,7 @@ internal static class CliHost
 {
     public static int Run(bool verbose, Func<DiagnosticCollector, int> body)
     {
-        var logDir = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_LOG_DIR") ?? LoggingOptions.DefaultLogDirectory;
+        var logDir = EnvSwitches.GetValue(EnvSwitches.LogDir) ?? LoggingOptions.DefaultLogDirectory;
         using var logger = LoggingSetup.CreateLogger(new LoggingOptions
         {
             ConsoleLevel = verbose ? LogEventLevel.Verbose : LogEventLevel.Information,

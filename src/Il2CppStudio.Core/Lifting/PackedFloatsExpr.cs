@@ -126,7 +126,7 @@ public sealed class PackedLanesExpr : Expr
         // uncovered bytes stay native residue.
         if (TotalSize <= 8 && CoversWholeValue()
             && Parts.All(part => part.Value.Kind is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8)
-            && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_PACKED_LANES_EMIT") != "1")
+            && !EnvSwitches.IsOn(EnvSwitches.NoPackedLanesEmit))
         {
             ShapeCounters.Hit($"packed-lanes-emit:size{TotalSize}:lanes{Parts.Count}");
             new PackedChunkExpr(Parts, TotalSize).Emit(ctx);

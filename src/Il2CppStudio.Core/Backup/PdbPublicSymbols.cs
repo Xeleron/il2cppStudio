@@ -16,7 +16,7 @@ public static partial class PdbPublicSymbols
     private static partial Regex PublicRegex();
 
     public static string? FindTool() =>
-        new[] { Environment.GetEnvironmentVariable("IL2CPPSTUDIO_PDBUTIL"), @"C:\Program Files\LLVM\bin\llvm-pdbutil.exe" }
+        new[] { EnvSwitches.GetValue(EnvSwitches.Pdbutil), @"C:\Program Files\LLVM\bin\llvm-pdbutil.exe" }
             .FirstOrDefault(p => !string.IsNullOrEmpty(p) && File.Exists(p));
 
     /// <summary>RVA → undecorated function name for every function public symbol, or empty when unavailable.</summary>

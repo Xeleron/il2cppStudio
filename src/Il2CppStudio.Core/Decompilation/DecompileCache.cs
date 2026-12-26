@@ -18,13 +18,13 @@ internal static class DecompileCache
     private const int FormatVersion = 3;
     private const long MaxDecompressedBytes = 1L << 30; // 1 GiB decompression cap
 
-    public static bool IsDisabled => Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE") == "1";
+    public static bool IsDisabled => EnvSwitches.IsOn(EnvSwitches.NoCache);
 
     public static string CacheDirectory
     {
         get
         {
-            var overrideDir = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_CACHE_DIR");
+            var overrideDir = EnvSwitches.GetValue(EnvSwitches.CacheDir);
             return !string.IsNullOrWhiteSpace(overrideDir)
                 ? overrideDir
                 : Path.Combine(SecureCache.Root, "decompile-cache");

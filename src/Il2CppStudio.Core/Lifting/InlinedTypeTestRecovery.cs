@@ -392,7 +392,7 @@ internal static class InlinedTypeTestRecovery
     {
         cmovIdx = -1;
         dstReg = Register.None;
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_TYPETEST_DUP_TAIL") == "1") return false;
+        if (EnvSwitches.IsOn(EnvSwitches.NoTypetestDupTail)) return false;
         var failIdx = indexOfVa[instructions[jneIdx].NearBranchTarget];
         // The fail block's only predecessors may be this jne and the
         // core's depth jb, which targets the same fail block.
@@ -709,7 +709,7 @@ internal static class InlinedTypeTestRecovery
         InstructionInfoFactory factory, int i0, Register[] scratch, int[] successorStarts,
         Register overwrittenAfterCore = Register.None)
     {
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_TYPETEST_CORE_ELIDE") == "1") return;
+        if (EnvSwitches.IsOn(EnvSwitches.NoTypetestCoreElide)) return;
         foreach (var reg in scratch.Distinct())
         {
             if (reg == overwrittenAfterCore) continue;

@@ -359,12 +359,12 @@ public sealed partial class RuntimeHelperMap
                 map.Add(va, RuntimeHelperKind.ClassInit,
                     $"SysV ClassInit helper (checks [klass+0x{initExcOff:X}] initializationExceptionGCHandle and returns klass)", s.Sites);
             else if (abi == Lifting.NativeAbi.Win64 && s.Sites >= 2
-                     && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CAST_DEPTH") != "1"
+                     && !EnvSwitches.IsOn(EnvSwitches.NoCastDepth)
                      && IsCastClassWithDepthInstructions(disasm.Disassemble(va, 0x200).Instructions))
                 map.Add(va, RuntimeHelperKind.Cast,
                     "castclass(obj, klass, depth) body: reads [obj] klass, zero-extends r8w depth, assignability call, slow-path flag/cached-pointer gate, throw tail, no null return, no non-frame stores", s.Sites);
             else if (abi == Lifting.NativeAbi.Win64 && s.Sites >= 2
-                     && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CLASSINIT_RETURNS") != "1"
+                     && !EnvSwitches.IsOn(EnvSwitches.NoClassinitReturns)
                      && IsClassInitReturnsKlassInstructions(disasm.Disassemble(va, 0x100).Instructions))
             {
                 map.Add(va, RuntimeHelperKind.ClassInit,
@@ -372,7 +372,7 @@ public sealed partial class RuntimeHelperMap
                 map._classInitReturnsKlass.Add(va);
             }
             else if (abi == Lifting.NativeAbi.Win64 && s.Sites >= 2
-                     && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_STRUCT_COPY") != "1"
+                     && !EnvSwitches.IsOn(EnvSwitches.NoStructCopy)
                      && IsStructCopyBySizeInstructions(disasm.Disassemble(va, 0xA00).Instructions))
                 map.Add(va, RuntimeHelperKind.StructCopy,
                     "bounded struct copy by size (memcpy shape): dst returned in rax, size dispatched at 15 through a jump table, scalar accesses in [src/dst+0..15], large-size path only through vector registers on dst/src cursors, no calls", s.Sites);

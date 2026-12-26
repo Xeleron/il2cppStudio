@@ -85,7 +85,7 @@ public sealed class RuntimeDiagnosticsLog : IDisposable
     {
         _capacity = Math.Max(16, capacity);
         _logDirectory = string.IsNullOrWhiteSpace(logDirectory) ? DefaultLogDirectory : logDirectory;
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_CAPTURE_FIRST_CHANCE") == "1")
+        if (EnvSwitches.IsOn(EnvSwitches.CaptureFirstChance))
             CaptureFirstChanceExceptions = true;
     }
 

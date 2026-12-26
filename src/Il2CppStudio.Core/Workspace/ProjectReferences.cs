@@ -24,7 +24,7 @@ public static class ProjectReferences
         BclReferenceProvider sharedBcl,
         ConcurrentDictionary<string, Lazy<string?>> materialized)
     {
-        var profile = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_PROFILE_EXPORT") == "1";
+        var profile = EnvSwitches.IsOn(EnvSwitches.ProfileExport);
         var swTotal = System.Diagnostics.Stopwatch.StartNew();
         var fullRefDir = Path.GetFullPath(referencesDir);
         var uniqueDeps = new Dictionary<string, AssemblyModel>(StringComparer.OrdinalIgnoreCase);
@@ -333,7 +333,7 @@ public static class ProjectReferences
 
     private static string? DependenciesDiskKey(Il2CppWorkspace ws, AssemblyModel asm)
     {
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE") == "1" || ws.Binary is null)
+        if (EnvSwitches.IsOn(EnvSwitches.NoCache) || ws.Binary is null)
             return null;
         try
         {
@@ -568,7 +568,7 @@ public static class ProjectReferences
     /// </summary>
     private static byte[] PublicizeCached(byte[] bytes, ISet<string>? skipTypeFullNames, byte[]? publicKey, bool isIl2CppStub)
     {
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE") == "1")
+        if (EnvSwitches.IsOn(EnvSwitches.NoCache))
             return ReferencePublicizer.Publicize(bytes, skipTypeFullNames, publicKey, isIl2CppStub);
         try
         {

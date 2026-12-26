@@ -570,7 +570,7 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
     /// </summary>
     private bool CompareExchangePointer(EmitContext ctx, in Instruction ins, Expr? addressExpr, int size)
     {
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_POINTER_CAS") == "1") return false;
+        if (EnvSwitches.IsOn(EnvSwitches.NoPointerCas)) return false;
         if (addressExpr is null or MarkerExpr or NativeExpr)
         {
             ShapeCounters.Hit($"cas-decline:pointer-address:{addressExpr?.GetType().Name ?? "null"}");

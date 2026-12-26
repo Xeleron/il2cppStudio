@@ -30,7 +30,7 @@ public static class SecureCache
     {
         get
         {
-            var overrideRoot = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_CACHE_ROOT");
+            var overrideRoot = EnvSwitches.GetValue(EnvSwitches.CacheRoot);
             if (!string.IsNullOrWhiteSpace(overrideRoot)) return overrideRoot;
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             return !string.IsNullOrWhiteSpace(local)

@@ -216,7 +216,7 @@ public sealed class DecompilerService : IDisposable
         }
 
         // Diagnostic switch: IL2CPPSTUDIO_NO_AST_TRANSFORMS=1 prints the raw ILSpy tree (no coroutine / else-if rewrites).
-        var skipAstTransforms = noAstTransforms ?? (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_AST_TRANSFORMS") == "1");
+        var skipAstTransforms = noAstTransforms ?? (EnvSwitches.IsOn(EnvSwitches.NoAstTransforms));
         var flags = annotate ? Transforms.AstWalk.ScanFlags(tree) : default;
         if (annotate && flags.HasBodies && !skipAstTransforms)
         {
@@ -775,7 +775,7 @@ public sealed class DecompilerService : IDisposable
         var pristine = IsSubstitutedBcl(imageIndex) ? TryPristine(imageIndex) : null;
         MetadataFile file = pristine ?? GetStubFile(imageIndex);
         var crossTypeTokens = RelaxInlinedAccess && pristine is null && CachedStubBytes(imageIndex) is { } bytes ? CrossTypeTokens(bytes) : null;   // warm shared caches before fan-out
-        var noAstTransforms = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_AST_TRANSFORMS") == "1";
+        var noAstTransforms = EnvSwitches.IsOn(EnvSwitches.NoAstTransforms);
         _ = Mapper();
         if (includeIl && pristine is null) _ = TypeMapFor(file);
         var isPristine = pristine is not null;
@@ -885,7 +885,7 @@ public sealed class DecompilerService : IDisposable
     {
         if (requests.Count == 0) return;
 
-        var noAstTransforms = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_AST_TRANSFORMS") == "1";
+        var noAstTransforms = EnvSwitches.IsOn(EnvSwitches.NoAstTransforms);
         var fingerprint = Annotations?.Fingerprint;
         var bclDir = _bcl.SearchDirectories.Count > 0 ? _bcl.SearchDirectories[0] : "";
         var showTokens = Annotations is not null;
@@ -1114,8 +1114,8 @@ public sealed class DecompilerService : IDisposable
     private static bool UsePreparedTrees(IReadOnlyList<TypeModel> types, bool noAstTransforms)
     {
         if (noAstTransforms || types.Count < 2 || types.Count > 512) return false;
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_PREPARED_TREES") == "1") return false;
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_TEMPLATE_MODE") is not null) return false;
+        if (EnvSwitches.IsOn(EnvSwitches.NoPreparedTrees)) return false;
+        if (EnvSwitches.GetValue(EnvSwitches.TemplateMode) is not null) return false;
         var methods = 0;
         foreach (var t in types)
         {
@@ -1306,9 +1306,7 @@ public sealed class DecompilerService : IDisposable
 
     /// <summary>Export parallelism; <c>IL2CPPSTUDIO_EXPORT_DEGREE</c> overrides for measurement on CPU-capped hosts.</summary>
     internal static int ExportDegree() =>
-        int.TryParse(Environment.GetEnvironmentVariable("IL2CPPSTUDIO_EXPORT_DEGREE"), out var d) && d > 0
-            ? d
-            : Environment.ProcessorCount;
+        EnvSwitches.GetInt(EnvSwitches.ExportDegree, Environment.ProcessorCount, requirePositive: true);
 
     private static int CountMethods(TypeModel t)
     {
@@ -1406,7 +1404,7 @@ public sealed class DecompilerService : IDisposable
                         var flags = Transforms.AstWalk.ScanFlags(syntax);
                         // Diagnostic: IL2CPPSTUDIO_TEMPLATE_MODE=raw|pre skips template-preparation
                         // stages so their cost/output effect can be measured; default is full.
-                        var tmplMode = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_TEMPLATE_MODE");
+                        var tmplMode = EnvSwitches.GetValue(EnvSwitches.TemplateMode);
                         IReadOnlyList<Transforms.CalleeTemplate> preTemplates = [];
                         if (flags.HasBodies && tmplMode != "raw")
                         {

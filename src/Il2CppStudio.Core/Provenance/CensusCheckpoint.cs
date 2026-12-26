@@ -178,7 +178,7 @@ public static class CensusCheckpoint
                     provider?.EvictResults(sub);
                     part = null!;
                     GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-                    if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_CENSUS_TRACE") == "1")
+                    if (EnvSwitches.IsOn(EnvSwitches.CensusTrace))
                         progress?.Report(
                             $"Census chunk {i + 1}/{chunks.Count} sub {offset / subChunkMethods + 1}: " +
                             $"managed {GC.GetTotalMemory(false) / (1024 * 1024):N0} MiB after eviction.");

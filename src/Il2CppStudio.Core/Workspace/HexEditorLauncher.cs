@@ -17,7 +17,7 @@ public static class HexEditorLauncher
 
     public static string? FindHxd(string? configured = null)
     {
-        foreach (var p in new[] { configured, Environment.GetEnvironmentVariable("IL2CPPSTUDIO_HXD"), DefaultHxdPath, @"C:\Program Files (x86)\HxD\HxD.exe" })
+        foreach (var p in new[] { configured, EnvSwitches.GetValue(EnvSwitches.Hxd), DefaultHxdPath, @"C:\Program Files (x86)\HxD\HxD.exe" })
             if (!string.IsNullOrEmpty(p) && File.Exists(p)) return p;
         return null;
     }

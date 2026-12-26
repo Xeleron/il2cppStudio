@@ -82,7 +82,7 @@ public sealed class StructChunkExpr(Expr source, int offset, int size) : Expr
             ShapeCounters.Hit($"struct-chunk-emit-caller:coverage={Coverage}:{string.Join(">", frames)}");
         }
         if (PackedValue is not null
-            && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_STRUCT_PACKED_CHUNK") != "1")
+            && !EnvSwitches.IsOn(EnvSwitches.NoStructPackedChunk))
         {
             ShapeCounters.Hit($"struct-chunk-packed-emit:size{size}:coverage={Coverage}");
             PackedValue.Emit(ctx);

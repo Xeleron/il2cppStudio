@@ -9,7 +9,7 @@ namespace Il2CppStudio.Core.Decompilation;
 /// </summary>
 internal static class ExportProfiler
 {
-    public static volatile bool Enabled = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_PROFILE_EXPORT") == "1";
+    public static volatile bool Enabled = EnvSwitches.IsOn(EnvSwitches.ProfileExport);
 
     private static long _preLiftTicks;
     private static long _stubPeTicks;
@@ -63,7 +63,7 @@ internal static class ExportProfiler
 
     public static void Reset()
     {
-        Enabled = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_PROFILE_EXPORT") == "1";
+        Enabled = EnvSwitches.IsOn(EnvSwitches.ProfileExport);
         if (!Enabled) return;
         Interlocked.Exchange(ref _preLiftTicks, 0);
         Interlocked.Exchange(ref _stubPeTicks, 0);

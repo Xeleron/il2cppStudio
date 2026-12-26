@@ -169,7 +169,7 @@ public sealed partial class MemoryResolver
         Expr? instance, int typeDef, TypeSignature? owner, bool statics,
         long disp, int size, ValueKind? desiredKind)
     {
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_PLACE_TYPED") == "1") return null;
+        if (EnvSwitches.IsOn(EnvSwitches.NoPlaceTyped)) return null;
         if (typeDef < 0 || (uint)typeDef >= (uint)_md.TypeDefinitions.Length
             || _md.TypeDefinitions[typeDef].IsEnum)
             return null;
@@ -244,7 +244,7 @@ public sealed partial class MemoryResolver
     internal ResolvedField? PlaceTypedStoreField(
         int typeDef, TypeSignature? owner, bool statics, long disp, int size, ValueKind valueKind)
     {
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_PLACE_TYPED") == "1") return null;
+        if (EnvSwitches.IsOn(EnvSwitches.NoPlaceTyped)) return null;
         if (typeDef < 0 || (uint)typeDef >= (uint)_md.TypeDefinitions.Length
             || _md.TypeDefinitions[typeDef].IsEnum)
             return null;
@@ -267,7 +267,7 @@ public sealed partial class MemoryResolver
         EmitContext ctx, Expr instance, int typeDef, TypeSignature owner,
         long disp, int size, Expr value)
     {
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_PLACE_TYPED") == "1") return false;
+        if (EnvSwitches.IsOn(EnvSwitches.NoPlaceTyped)) return false;
         if (!IsPurePlaceBase(instance) || value.Kind is not (ValueKind.I4 or ValueKind.I8))
             return false;
         var fields = PlaceFields(typeDef, owner, statics: false);

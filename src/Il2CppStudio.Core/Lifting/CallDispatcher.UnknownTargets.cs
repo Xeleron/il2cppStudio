@@ -67,7 +67,7 @@ public sealed partial class CallDispatcher
     private IReadOnlyList<IcfNativeArgument?>? NativeArgumentEvidence()
     {
         if (ArgumentLocations.Abi != NativeAbi.Win64
-            || Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_ICF_ARG_EVIDENCE") == "1") return null;
+            || EnvSwitches.IsOn(EnvSwitches.NoIcfArgEvidence)) return null;
         var args = new IcfNativeArgument?[6];
         for (var pos = 0; pos < 6; pos++)
         {
@@ -246,10 +246,9 @@ public sealed partial class CallDispatcher
         var method = sym.Metadata.Methods[methodIndex];
         var parameterCount = method.ParameterCount;
         if (parameterCount is not (1 or 2) || method.GenericContainerIndex >= 0
-            || Environment.GetEnvironmentVariable(
-                parameterCount == 1
-                    ? "IL2CPPSTUDIO_NO_IFACE_TAIL_PARAM1"
-                    : "IL2CPPSTUDIO_NO_IFACE_TAIL_PARAM2") == "1"
+            || EnvSwitches.IsOn(parameterCount == 1
+                ? EnvSwitches.NoIfaceTailParam1
+                : EnvSwitches.NoIfaceTailParam2)
             || helperMap!.InterfaceTailArity(target) is not (-1) and var provenArity
                 && provenArity != parameterCount
             || receiver is ConstExpr or FloatExpr or MarkerExpr or NativeExpr

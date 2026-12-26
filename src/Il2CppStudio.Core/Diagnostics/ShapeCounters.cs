@@ -11,7 +11,7 @@ namespace Il2CppStudio.Core.Diagnostics;
 public static class ShapeCounters
 {
     public static readonly bool Enabled =
-        Environment.GetEnvironmentVariable("IL2CPPSTUDIO_SHAPE_COUNTERS") == "1";
+        EnvSwitches.IsOn(EnvSwitches.ShapeCounters);
 
     private static readonly ConcurrentDictionary<string, long> Counts = new();
 

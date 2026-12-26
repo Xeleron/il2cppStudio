@@ -9,6 +9,7 @@ using AsmResolver.PE.DotNet.Cil;
 using AsmResolver.PE.DotNet.Metadata.Tables;
 using AsmResolver.PE.DotNet.StrongName;
 using Iced.Intel;
+using Il2CppStudio.Core;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
@@ -596,11 +597,11 @@ public sealed class PreV24MetadataTests
         int major, bool is64Bit, bool v21PointerFieldOffsets)
     {
         var tmpDir = Path.Combine(Path.GetTempPath(), $"il2cppstudio-prev24-reg-{major}-{Guid.NewGuid():N}");
-        var prevCacheDir = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_REG_CACHE_DIR");
+        var prevCacheDir = EnvSwitches.GetValue(EnvSwitches.RegCacheDir);
         Directory.CreateDirectory(tmpDir);
         try
         {
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_REG_CACHE_DIR", Path.Combine(tmpDir, "cache"));
+            Environment.SetEnvironmentVariable(EnvSwitches.RegCacheDir, Path.Combine(tmpDir, "cache"));
             var version = new MetadataVersion(major);
             var metaPath = Path.Combine(tmpDir, "global-metadata.dat");
             File.WriteAllBytes(metaPath, BuildSyntheticMetadata(version, out _));
@@ -646,7 +647,7 @@ public sealed class PreV24MetadataTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_REG_CACHE_DIR", prevCacheDir);
+            Environment.SetEnvironmentVariable(EnvSwitches.RegCacheDir, prevCacheDir);
             if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
         }
     }

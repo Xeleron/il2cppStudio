@@ -1500,7 +1500,7 @@ internal static class InlineWriteBarrier
     {
         bit = Register.None;
         temps = [];
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_BARRIER_GENERIC_ADDRESS") == "1") return false;
+        if (EnvSwitches.IsOn(EnvSwitches.NoBarrierGenericAddress)) return false;
         var saved = cursor;
         var forms = new Dictionary<Register, AddressForm>();
         var (guardForms, storeForms) = ComputeGuardForms(graph, guardBlock, instructions, guardStart, branchIndex);

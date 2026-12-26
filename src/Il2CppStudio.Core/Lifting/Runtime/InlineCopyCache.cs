@@ -42,15 +42,15 @@ internal static class InlineCopyCache
     /// Every one is part of the cache key.</summary>
     internal static readonly string[] MatcherSwitches =
     [
-        "IL2CPPSTUDIO_NO_GENERIC_SPEC_COPY",
-        "IL2CPPSTUDIO_NO_GENERIC_SPEC_NORM",
-        "IL2CPPSTUDIO_NO_GENERIC_SPEC_REBIND",
-        "IL2CPPSTUDIO_NO_GENERIC_SPEC_SELF",
-        "IL2CPPSTUDIO_NO_GENERIC_SPEC_RGCTX_CHAIN",
-        "IL2CPPSTUDIO_NO_GENERIC_MARKER_ONLY",
+        EnvSwitches.NoGenericSpecCopy,
+        EnvSwitches.NoGenericSpecNorm,
+        EnvSwitches.NoGenericSpecRebind,
+        EnvSwitches.NoGenericSpecSelf,
+        EnvSwitches.NoGenericSpecRgctxChain,
+        EnvSwitches.NoGenericMarkerOnly,
     ];
 
-    public static bool IsDisabled => Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE") == "1";
+    public static bool IsDisabled => EnvSwitches.IsOn(EnvSwitches.NoCache);
 
     private static string CacheDirectory => Path.Combine(SecureCache.Root, "inline-copy-cache");
 
@@ -80,7 +80,7 @@ internal static class InlineCopyCache
         Span<byte> mvid = stackalloc byte[16];
         typeof(InlineCopyCache).Assembly.ManifestModule.ModuleVersionId.TryWriteBytes(mvid);
         hasher.AppendData(mvid);
-        hasher.AppendData(MatcherSwitchDigest(Environment.GetEnvironmentVariable));
+        hasher.AppendData(MatcherSwitchDigest(EnvSwitches.GetValue));
         // Helper classification digest: candidate set and attribution inputs.
         // Export names are included by value, not just presence: the callee
         // matcher treats known CRT names differently from other exports.

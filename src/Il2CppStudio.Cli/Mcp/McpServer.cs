@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Il2CppStudio.Core;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Provenance;
 using Il2CppStudio.Core.Metadata;
@@ -51,11 +52,11 @@ public sealed class McpServer : IDisposable
     {
         _allowedRoots = ResolveAllowedRoots(allowedRoots);
         _maxResponseChars = maxResponseChars
-            ?? EnvInt("IL2CPPSTUDIO_MCP_MAX_RESPONSE_CHARS", DefaultMaxResponseChars);
+            ?? EnvSwitches.GetInt(EnvSwitches.McpMaxResponseChars, DefaultMaxResponseChars, requirePositive: true);
         _toolTimeout = toolTimeout
-            ?? TimeSpan.FromSeconds(EnvInt("IL2CPPSTUDIO_MCP_TIMEOUT_SECONDS",
-                (int)DefaultToolTimeout.TotalSeconds));
-        var logDir = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_LOG_DIR") ?? LoggingOptions.DefaultLogDirectory;
+            ?? TimeSpan.FromSeconds(EnvSwitches.GetInt(EnvSwitches.McpTimeoutSeconds,
+                (int)DefaultToolTimeout.TotalSeconds, requirePositive: true));
+        var logDir = EnvSwitches.GetValue(EnvSwitches.LogDir) ?? LoggingOptions.DefaultLogDirectory;
         _logger = LoggingSetup.CreateLogger(new LoggingOptions
         {
             ConsoleLevel = LogEventLevel.Warning,
@@ -412,9 +413,6 @@ public sealed class McpServer : IDisposable
     }
 
     private sealed class McpToolFailure(string message) : Exception(message);
-
-    private static int EnvInt(string name, int fallback) =>
-        int.TryParse(Environment.GetEnvironmentVariable(name), out var value) && value > 0 ? value : fallback;
 
     /// <summary>Caps a tool response, appending an explicit truncation notice with both sizes.</summary>
     internal static string CapResponse(string text, int maxChars)
@@ -988,7 +986,7 @@ public sealed class McpServer : IDisposable
         var roots = configured?.Where(r => !string.IsNullOrWhiteSpace(r)).ToList();
         if (roots is null or { Count: 0 })
         {
-            var env = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_MCP_ALLOWED_ROOTS");
+            var env = EnvSwitches.GetValue(EnvSwitches.McpAllowedRoots);
             roots = string.IsNullOrWhiteSpace(env)
                 ? [Directory.GetCurrentDirectory()]
                 : [.. env.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
@@ -1229,10 +1227,11 @@ public sealed class McpServer : IDisposable
     private JsonObject Provenance(string outputText)
     {
         var ws = _workspace;
-        var switches = Environment.GetEnvironmentVariables()
-            .Cast<System.Collections.DictionaryEntry>()
-            .Select(e => e.Key.ToString() ?? "")
-            .Where(k => k.StartsWith("IL2CPPSTUDIO_", StringComparison.Ordinal))
+        // Names only, never values: registered switches at a non-default
+        // value, plus unknown names (a typo'd switch changes nothing, and
+        // provenance is where that becomes visible).
+        var switches = EnvSwitches.NonDefaultNames()
+            .Concat(EnvSwitches.UnknownNames())
             .OrderBy(k => k, StringComparer.Ordinal)
             .ToList();
         return new JsonObject

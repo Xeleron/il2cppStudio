@@ -1,3 +1,4 @@
+using Il2CppStudio.Core;
 using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
@@ -37,7 +38,7 @@ public sealed class RegistrationCacheTests
         Directory.CreateDirectory(workDir);
         Directory.CreateDirectory(cacheDir);
 
-        var prevEnv = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_REG_CACHE_DIR");
+        var prevEnv = EnvSwitches.GetValue(EnvSwitches.RegCacheDir);
         try
         {
             var binCopy = Path.Combine(workDir, Path.GetFileName(files.BinaryPath!));
@@ -45,7 +46,7 @@ public sealed class RegistrationCacheTests
             File.Copy(files.BinaryPath!, binCopy);
             File.Copy(files.MetadataPath!, metaCopy);
 
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_REG_CACHE_DIR", cacheDir);
+            Environment.SetEnvironmentVariable(EnvSwitches.RegCacheDir, cacheDir);
 
             // 1. Cache miss -> full scan + cache file written.
             using var bin1 = PeBinaryImage.Load(binCopy, NullDiagnosticSink.Instance);
@@ -106,7 +107,7 @@ public sealed class RegistrationCacheTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_REG_CACHE_DIR", prevEnv);
+            Environment.SetEnvironmentVariable(EnvSwitches.RegCacheDir, prevEnv);
             try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }

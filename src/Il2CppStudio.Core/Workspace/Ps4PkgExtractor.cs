@@ -402,7 +402,7 @@ public static class Ps4PkgExtractor
 
     private static bool TryParseUserEkpfs(string? overrideValue, out byte[] ekpfs)
     {
-        var raw = overrideValue ?? Environment.GetEnvironmentVariable("IL2CPPSTUDIO_PKG_EKPFS");
+        var raw = overrideValue ?? EnvSwitches.GetValue(EnvSwitches.PkgEkpfs);
         return TryParseHex32(raw, out ekpfs);
     }
 
@@ -462,7 +462,7 @@ public static class Ps4PkgExtractor
 
     private static string? FindPkgExtractTool()
     {
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_PKGEXTRACT") is { Length: > 0 } envPath && File.Exists(envPath))
+        if (EnvSwitches.GetValue(EnvSwitches.Pkgextract) is { Length: > 0 } envPath && File.Exists(envPath))
             return envPath;
         var names = OperatingSystem.IsWindows() ? new[] { "pkgextract.exe", "pkgextract" } : new[] { "pkgextract" };
         foreach (var n in names)

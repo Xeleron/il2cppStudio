@@ -237,7 +237,7 @@ public sealed partial class MemoryResolver
         // layouts must tile exactly or the copy declines.
         var sameType = SignatureComparer.Default.Equals(sourceType, targetType);
         var strict = !sameType
-            && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_STRUCT_FULL_COVERAGE") != "1";
+            && !EnvSwitches.IsOn(EnvSwitches.NoStructFullCoverage);
         if (strict && (!FieldsTileExactly(targetTypeDef, targetType, offset, size)
                        || !FieldsTileExactly(srcTd, sourceType, chunk.Offset, size)))
         {

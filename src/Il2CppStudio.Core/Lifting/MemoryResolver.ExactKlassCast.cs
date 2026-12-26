@@ -25,7 +25,7 @@ public sealed partial class MemoryResolver
         target = null!;
         equal = cond.Condition == Condition.Eq;
         if (cond.Condition is not (Condition.Eq or Condition.Ne)) return false;
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_EXACT_KLASS_CAST") == "1") return false;
+        if (EnvSwitches.IsOn(EnvSwitches.NoExactKlassCast)) return false;
         var hit = TrySide(cond.Left, cond.Right) ?? TrySide(cond.Right, cond.Left);
         if (hit is null) return false;
         (obj, target) = hit.Value;

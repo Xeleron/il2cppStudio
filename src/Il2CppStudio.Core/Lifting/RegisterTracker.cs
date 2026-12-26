@@ -425,7 +425,7 @@ public sealed partial class RegisterTracker(CilMethodBody body, CorLibTypeFactor
         LocalExpr local, TypeSignature type, int guardSeq)
     {
         if (!AllowDeferredJoins || ArgumentLocations.Abi != NativeAbi.Win64
-            || Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_LOCAL_DOMINANCE") == "1")
+            || EnvSwitches.IsOn(EnvSwitches.NoLocalDominance))
             return false;
         var index = body.LocalVariables.IndexOf(local.Local);
         if (index < 0 || ExcludedDeferredJoins?.Contains(new(join.Va, Register.None, 0, index)) == true)

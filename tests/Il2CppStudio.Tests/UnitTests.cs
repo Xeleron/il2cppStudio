@@ -17,6 +17,7 @@ using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Workspace;
 using Iced.Intel;
+using Il2CppStudio.Core;
 
 namespace Il2CppStudio.Tests;
 
@@ -169,10 +170,10 @@ public sealed class UnitTests
     public void DecompileCache_RoundTrip_PreservesEntries()
     {
         var dir = Path.Combine(Path.GetTempPath(), $"il2cppstudio-dcache-test-{Guid.NewGuid():N}");
-        var prev = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE");
+        var prev = EnvSwitches.GetValue(EnvSwitches.NoCache);
         try
         {
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE", null);
+            Environment.SetEnvironmentVariable(EnvSwitches.NoCache, null);
             var key = DecompileCache.ComputeKey("fp-1", "Assembly-CSharp.dll", includeIl: true, substituteBcl: true, showTokens: true, "C:\\bcl");
             var input = new List<CachedDecompiledType>
             {
@@ -186,7 +187,7 @@ public sealed class UnitTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE", prev);
+            Environment.SetEnvironmentVariable(EnvSwitches.NoCache, prev);
             try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
         }
     }
@@ -214,19 +215,19 @@ public sealed class UnitTests
     [Fact]
     public void PassSwitch_DisablesListedPassesFromEnvironment()
     {
-        var prev = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_DISABLED_PASSES");
+        var prev = EnvSwitches.GetValue(EnvSwitches.DisabledPasses);
         try
         {
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_DISABLED_PASSES", "UnityInlineRecognizer.Apply, StringConcatFolder.Apply");
+            Environment.SetEnvironmentVariable(EnvSwitches.DisabledPasses, "UnityInlineRecognizer.Apply, StringConcatFolder.Apply");
             Assert.False(PassSwitch.IsEnabled("UnityInlineRecognizer.Apply"));
             Assert.False(PassSwitch.IsEnabled("StringConcatFolder.Apply"));
             Assert.True(PassSwitch.IsEnabled("BoolNormalizer.Apply"));
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_DISABLED_PASSES", null);
+            Environment.SetEnvironmentVariable(EnvSwitches.DisabledPasses, null);
             Assert.True(PassSwitch.IsEnabled("UnityInlineRecognizer.Apply"));
         }
         finally
         {
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_DISABLED_PASSES", prev);
+            Environment.SetEnvironmentVariable(EnvSwitches.DisabledPasses, prev);
         }
     }
 
@@ -234,18 +235,18 @@ public sealed class UnitTests
     public void DecompileCache_DisabledEnvVar_SkipsReadAndWrite()
     {
         var dir = Path.Combine(Path.GetTempPath(), $"il2cppstudio-dcache-off-{Guid.NewGuid():N}");
-        var prev = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE");
+        var prev = EnvSwitches.GetValue(EnvSwitches.NoCache);
         try
         {
             var key = DecompileCache.ComputeKey("fp-x", "Game.dll", includeIl: false, substituteBcl: true, showTokens: true, null);
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE", "1");
+            Environment.SetEnvironmentVariable(EnvSwitches.NoCache, "1");
             DecompileCache.Write(key, [new(1, "Foo", "class Foo {}", "")], dir);
             Assert.False(File.Exists(Path.Combine(dir, key + ".dcache")));
             Assert.False(DecompileCache.TryRead(key, out _, dir));
         }
         finally
         {
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE", prev);
+            Environment.SetEnvironmentVariable(EnvSwitches.NoCache, prev);
             try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
         }
     }
@@ -254,10 +255,10 @@ public sealed class UnitTests
     public void DecompileCache_TryRead_RejectsCorruptOrMismatchedEntries()
     {
         var dir = Path.Combine(Path.GetTempPath(), $"il2cppstudio-dcache-corrupt-{Guid.NewGuid():N}");
-        var prev = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE");
+        var prev = EnvSwitches.GetValue(EnvSwitches.NoCache);
         try
         {
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE", null);
+            Environment.SetEnvironmentVariable(EnvSwitches.NoCache, null);
             var key = DecompileCache.ComputeKey("fp-c", "Game.dll", includeIl: false, substituteBcl: true, showTokens: true, null);
             DecompileCache.Write(key, [new(1, "Foo", "class Foo {}", "")], dir);
             var path = Path.Combine(dir, key + ".dcache");
@@ -290,7 +291,7 @@ public sealed class UnitTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE", prev);
+            Environment.SetEnvironmentVariable(EnvSwitches.NoCache, prev);
             try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
         }
     }
@@ -299,17 +300,17 @@ public sealed class UnitTests
     public void DecompileCache_CacheDirectory_HonoursEnvOverride()
     {
         var custom = Path.Combine(Path.GetTempPath(), $"il2cppstudio-dcache-dir-{Guid.NewGuid():N}");
-        var prev = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_CACHE_DIR");
+        var prev = EnvSwitches.GetValue(EnvSwitches.CacheDir);
         try
         {
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_CACHE_DIR", custom);
+            Environment.SetEnvironmentVariable(EnvSwitches.CacheDir, custom);
             Assert.Equal(custom, DecompileCache.CacheDirectory);
             DecompileCache.Write("deadbeef", [new(1, "Foo", "class Foo {}", "")]);
             Assert.True(File.Exists(Path.Combine(custom, "deadbeef.dcache")));
         }
         finally
         {
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_CACHE_DIR", prev);
+            Environment.SetEnvironmentVariable(EnvSwitches.CacheDir, prev);
             try { if (Directory.Exists(custom)) Directory.Delete(custom, recursive: true); } catch { }
         }
     }

@@ -293,7 +293,7 @@ public sealed partial class CallDispatcher
             ? ReadDelegateStackArgument(regs, methodPosition, sizeof(long))
             : ArgumentLocations.ReadHelperArg(regs, methodPosition);
         if ((shape.HasReturnBuffer
-                && (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_DELEGATE_RETURN_BUFFER") == "1"
+                && (EnvSwitches.IsOn(EnvSwitches.NoDelegateReturnBuffer)
                     || shape.FirstParameterPosition != 2))
             || shape.ReturnType is ByReferenceTypeSignature
             || returnKind is not (ValueKind.Void or ValueKind.Ref or ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8)
@@ -393,12 +393,12 @@ public sealed partial class CallDispatcher
         // An object-typed reference (array element, field) forwarding to a
         // class-typed delegate parameter emits a checked castclass: the
         // parameter type is the evidence for the expected runtime type.
-        || Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_DELEGATE_CAST_FORWARD") != "1"
+        || !EnvSwitches.IsOn(EnvSwitches.NoDelegateCastForward)
             && value.Kind == ValueKind.Ref
             && value.Type?.ElementType == ElementType.Object
             && Expr.KindOf(parameter) == ValueKind.Ref
             && parameter.ElementType == ElementType.Class
-        || Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_DELEGATE_SCALAR_FORWARD") != "1"
+        || !EnvSwitches.IsOn(EnvSwitches.NoDelegateScalarForward)
             && value is not (NativeExpr or MarkerExpr or ConstExpr)
             && value.Kind is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8
             && value.Kind == Expr.KindOf(parameter)
@@ -428,7 +428,7 @@ public sealed partial class CallDispatcher
             if (argument is not GenericParameterSignature parameter) return false;
             var scope = parameter.ParameterType == GenericParameterType.Type ? caller.DeclaringType?.GenericParameters : caller.GenericParameters;
             if (scope is null || (uint)parameter.Index >= (uint)scope.Count
-                || (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_DELEGATE_GENERIC_SCOPE") == "1"
+                || (EnvSwitches.IsOn(EnvSwitches.NoDelegateGenericScope)
                     && !scope[parameter.Index].HasReferenceTypeConstraint))
                 return false;
         }

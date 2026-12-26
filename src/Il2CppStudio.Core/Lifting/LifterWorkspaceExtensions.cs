@@ -108,7 +108,7 @@ public sealed class LiftingBodyProvider(IMethodLifter driver, IDiagnosticSink si
                 {
                     ct.ThrowIfCancellationRequested();
                     if (_results.ContainsKey(m)) continue;
-                    if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_LIFT_TRACE") == "1")
+                    if (EnvSwitches.IsOn(EnvSwitches.LiftTrace))
                         Console.Error.WriteLine($"lift {m} {Describe?.Invoke(m).Member}");
                     var r = driver.Lift(m);
                     _results[m] = r;

@@ -35,7 +35,7 @@ internal static class Arm64TypeTestRecovery
         long depthOffset, long hierarchyOffset)
     {
         var tests = new List<Arm64HierarchyTypeTest>();
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_ARM64_TYPE_TEST") == "1")
+        if (EnvSwitches.IsOn(EnvSwitches.NoArm64TypeTest))
             return tests;
         var byVa = new Dictionary<ulong, Arm64Block>();
         foreach (var b in blocks) byVa.TryAdd(b.Va, b);

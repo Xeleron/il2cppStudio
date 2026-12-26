@@ -39,9 +39,9 @@ public static class GenericSpecCopyMatcher
         IReadOnlyList<ulong>? extraCallers = null)
     {
         if (unmatched.Count == 0) return [];
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_GENERIC_SPEC_COPY") == "1") return [];
+        if (EnvSwitches.IsOn(EnvSwitches.NoGenericSpecCopy)) return [];
 
-        var normEnabled = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_GENERIC_SPEC_NORM") != "1";
+        var normEnabled = !EnvSwitches.IsOn(EnvSwitches.NoGenericSpecNorm);
         var candidatePrints = new ConcurrentDictionary<ulong, (string Print, string Loose, string Bag, string[] Norm, int NormTokens, int Count, List<Instruction> Ins, ulong Start, ulong End)>();
         Parallel.ForEach(unmatched, va =>
         {
@@ -242,7 +242,7 @@ public static class GenericSpecCopyMatcher
             result.Add(new InlineCopyMatch(va, chosen with { Va = va }, cand.Count));
         }
         if (rebindCandidates.Count > 0
-            && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_GENERIC_SPEC_REBIND") != "1")
+            && !EnvSwitches.IsOn(EnvSwitches.NoGenericSpecRebind))
             result.AddRange(RebindByCallSites(sym, map, disasm, unmatched, extraCallers, rebindCandidates, markerProbeSpecs));
         result.Sort((a, b) => a.Va.CompareTo(b.Va));
         return result;
@@ -397,7 +397,7 @@ public static class GenericSpecCopyMatcher
                 // the address must never be taken, and at least two sites must prove
                 // it (a single caller could be forwarding through a thunk).
                 var siteBucket = list.Count >= 5 ? "5+" : list.Count.ToString();
-                if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_GENERIC_MARKER_ONLY") == "1"
+                if (EnvSwitches.IsOn(EnvSwitches.NoGenericMarkerOnly)
                     || list.Count < 2)
                 {
                     ShapeCounters.Hit($"generic-spec-copy:marker-only-would-rebind:sites{siteBucket}");
@@ -779,7 +779,7 @@ public static class GenericSpecCopyMatcher
     /// </summary>
     internal static NativeSymbol? RgctxChainSpec(NativeSymbolizer sym, IReadOnlyList<Instruction> ins)
     {
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_GENERIC_SPEC_RGCTX_CHAIN") == "1")
+        if (EnvSwitches.IsOn(EnvSwitches.NoGenericSpecRgctxChain))
             return null;
         // Register -> spec index, by derivation stage.
         var holders = new Dictionary<Register, int>();
@@ -908,7 +908,7 @@ public static class GenericSpecCopyMatcher
     /// </summary>
     internal static NativeSymbol? SelfSpecOnly(NativeSymbolizer sym, IReadOnlyList<Instruction> ins)
     {
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_GENERIC_SPEC_SELF") == "1") return null;
+        if (EnvSwitches.IsOn(EnvSwitches.NoGenericSpecSelf)) return null;
         // Rgctx-chain tier: entry-slot use proves identity without the
         // length/single-spec/early-load limits below. Counted separately from
         // the definition-proven chain tier; the caller also counts this under

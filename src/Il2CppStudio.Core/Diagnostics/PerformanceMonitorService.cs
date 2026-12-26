@@ -87,7 +87,7 @@ public sealed class PerformanceMonitorService : IDisposable
         _logDirectory = string.IsNullOrWhiteSpace(logDirectory) ? RuntimeDiagnosticsLog.DefaultLogDirectory : logDirectory;
         InitializeBaselines();
 
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_PERF_LOG") == "1")
+        if (EnvSwitches.IsOn(EnvSwitches.PerfLog))
             StartCsvLogging();
     }
 

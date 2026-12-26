@@ -46,7 +46,7 @@ public sealed partial class CallDispatcher
         // after the most recent call boundary: a stale slot could still hold a
         // previous call's marker for a different target. The shape check in the
         // caller still requires the position to match receiver+parameters exactly.
-        if (markerPos < 0 && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_RGCTX_STACK_MARKER") != "1")
+        if (markerPos < 0 && !EnvSwitches.IsOn(EnvSwitches.NoRgctxStackMarker))
         {
             for (var i = 4; i < 8; i++)
             {

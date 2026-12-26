@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Text;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Il2CppStudio.Core;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
@@ -145,7 +146,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _sink = new DiagnosticCollector(_logger);
         _runtimeLog = new RuntimeDiagnosticsLog();
         _runtimeLog.InstallGlobalHooks();
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_PERF_LOG") == "1")
+        if (EnvSwitches.IsOn(EnvSwitches.PerfLog))
             _runtimeLog.StartFileLogging();
         _perfMonitor = new PerformanceMonitorService(_runtimeLog);
         _perfLogFolder = _perfMonitor.LogDirectory;

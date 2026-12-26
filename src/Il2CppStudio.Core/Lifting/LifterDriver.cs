@@ -56,9 +56,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     /// decline, and they decline visibly, never silently.
     /// </summary>
     public static int LiftBudgetInstructions { get; set; } =
-        int.TryParse(Environment.GetEnvironmentVariable("IL2CPPSTUDIO_LIFT_BUDGET"), out var budget)
-            ? budget
-            : 8192;
+        EnvSwitches.GetInt(EnvSwitches.LiftBudget, 8192);
 
     /// <summary>
     /// Per-method allocated-bytes budget, checked between blocks: expression
@@ -67,9 +65,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     /// overrides; 0 disables.
     /// </summary>
     public static long LiftBudgetBytes { get; set; } =
-        long.TryParse(Environment.GetEnvironmentVariable("IL2CPPSTUDIO_LIFT_BUDGET_BYTES"), out var byteBudget)
-            ? byteBudget
-            : 512L * 1024 * 1024;
+        EnvSwitches.GetLong(EnvSwitches.LiftBudgetBytes, 512L * 1024 * 1024);
 
 
     // A jmp-only thunk (adjustor/ICF stub) hides the real callee: the thunk VA itself has no
@@ -259,7 +255,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var f = stub.Module.CorLibTypeFactory;
             void AllocTrace(string phase)
             {
-                if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_ALLOC_TRACE") != "1") return;
+                if (!EnvSwitches.IsOn(EnvSwitches.AllocTrace)) return;
                 var mib = (GC.GetAllocatedBytesForCurrentThread() - ctx.AllocatedAtStart) / (1024 * 1024);
                 if (mib > 50) Console.Error.WriteLine($"alloc-trace phase={phase} mib={mib} native={nativeTotal}");
             }
@@ -492,7 +488,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             // and any failure leaves the lifted body untouched.
             var handlerInputs = new List<HandlerRegionInput>();
             if (abi == NativeAbi.Win64 && donorSpec < 0 && exceptionInfo is not null
-                && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_HANDLER_EMISSION") != "1")
+                && !EnvSwitches.IsOn(EnvSwitches.NoHandlerEmission))
             {
                 var imageBase = sym.Registration.Reader.ImageBase;
                 var eh = exceptionInfo((uint)(va - imageBase));
@@ -555,8 +551,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 isInterfaceLookup: helpers is null ? null : helpers.IsInterfaceInvokeDataLookup);
             BlockGraph graph;
             if (handlerInputs.Count > 1
-                && Environment.GetEnvironmentVariable(
-                    "IL2CPPSTUDIO_NO_MULTI_CLAUSE_VIABILITY") != "1")
+                && !EnvSwitches.IsOn(EnvSwitches.NoMultiClauseViability))
             {
                 graph = MakeGraph(null);
                 var viability = HandlerRegionEmitter.AssessViability(
@@ -622,7 +617,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
 
             for (var n = 0; n < graph.Blocks.Count; n++)
             {
-                if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_BLOCK_TRACE") == "1")
+                if (EnvSwitches.IsOn(EnvSwitches.BlockTrace))
                     Console.Error.WriteLine($"block {n}/{graph.Blocks.Count} alloc {(GC.GetAllocatedBytesForCurrentThread() - ctx.AllocatedAtStart) / (1024 * 1024)} MiB");
                 AllocTrace($"block{n}of{graph.Blocks.Count}");
                 ctx.CheckBudget();
@@ -765,7 +760,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         }
         catch (LiftBudgetException ex)
         {
-            if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_ALLOC_TRACE") == "1")
+            if (EnvSwitches.IsOn(EnvSwitches.AllocTrace))
                 Console.Error.WriteLine($"alloc-trace budget native={nativeTotal} last={ex.LastInstructionForm} stack={ex.StackTrace}");
             StubAssemblyBuilder.SetPlaceholderBody(method);
             ShapeCounters.Hit("lift-budget-bytes-decline");

@@ -14,7 +14,7 @@ internal static class PassSwitch
 
     public static bool IsEnabled(string pass)
     {
-        var raw = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_DISABLED_PASSES");
+        var raw = EnvSwitches.GetValue(EnvSwitches.DisabledPasses);
         if (string.IsNullOrWhiteSpace(raw)) return true;
         var snapshot = _snapshot;
         if (snapshot is null || !string.Equals(snapshot.Raw, raw, StringComparison.Ordinal))

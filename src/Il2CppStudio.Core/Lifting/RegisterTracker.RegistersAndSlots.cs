@@ -160,7 +160,7 @@ public sealed partial class RegisterTracker
     internal Expr? TryRecoverSingleWriteSlot(long key, int size)
     {
         if (!AllowDeferredJoins || ArgumentLocations.Abi != NativeAbi.Win64
-            || Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_ORPHAN_SLOT") == "1"
+            || EnvSwitches.IsOn(EnvSwitches.NoOrphanSlot)
             || size is not (1 or 2 or 4 or 8 or 16) || key >= 0
             || _currentBlock is null || !_currentBlock.IsEntryReachable || _currentBlock.IsTrap
             || ExcludedDeferredJoins?.Contains(new(_currentBlock.Va, Register.None, key)) == true)

@@ -224,7 +224,7 @@ public abstract class Expr
                 && SignatureComparer.Default.Equals(provenType, target);
             Diagnostics.ShapeCounters.Hit(
                 $"struct-chunk-emitas:coverage={chunk.Coverage}:target={KindOf(target)}:match={(match ? "yes" : "no")}");
-            if (match && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_STRUCT_FULL_COVERAGE") != "1")
+            if (match && !EnvSwitches.IsOn(EnvSwitches.NoStructFullCoverage))
             {
                 proven!.Emit(ctx);
                 return;
@@ -236,7 +236,7 @@ public abstract class Expr
                 && KindOf(target) is ValueKind.I4 or ValueKind.I8 or ValueKind.Native
                     or ValueKind.R4 or ValueKind.R8
                 && target is not ByReferenceTypeSignature
-                && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_STRUCT_PACKED_CHUNK") != "1")
+                && !EnvSwitches.IsOn(EnvSwitches.NoStructPackedChunk))
             {
                 Diagnostics.ShapeCounters.Hit(
                     $"struct-chunk-packed-emitas:target={KindOf(target)}:coverage={chunk.Coverage}");
@@ -581,7 +581,7 @@ public abstract class Expr
                 Diagnostics.ShapeCounters.Hit($"exact-box-upstream:{shapeOf(producerExpr, target)}");
             return false;
         }
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_EXACT_BOX") == "1") return false;
+        if (EnvSwitches.IsOn(EnvSwitches.NoExactBox)) return false;
         Diagnostics.ShapeCounters.Hit(
             $"exact-box:from={from}:target={(interfaceBox ? "interface" : target.ElementType.ToString())}");
         ctx.IL.Add(CilOpCodes.Box, TypeToken(src!));
@@ -1231,7 +1231,7 @@ public sealed class CompareExpr(Condition cond, Expr left, Expr right) : Expr
         // need an address-range proof this slice does not claim.
         if (cond is Condition.GtUn or Condition.LeUn
                 or Condition.GeUn or Condition.LtUn
-            && Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_REF_NULL_COMPARE") != "1")
+            && !EnvSwitches.IsOn(EnvSwitches.NoRefNullCompare))
         {
             var (refSide, constSide, refFirst) =
                 left.Kind == ValueKind.Ref && right is ConstExpr

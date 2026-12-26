@@ -54,7 +54,7 @@ public sealed class SwitchKeySet : IDisposable
         if (!string.IsNullOrWhiteSpace(explicitPath))
             return File.Exists(explicitPath) ? Path.GetFullPath(explicitPath) : null;
 
-        var envPath = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_SWITCH_KEYS");
+        var envPath = EnvSwitches.GetValue(EnvSwitches.SwitchKeys);
         if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
             return Path.GetFullPath(envPath);
 

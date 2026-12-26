@@ -266,7 +266,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
     /// </summary>
     private Expr? TryPointerLoad(Expr baseExpr, Expr? index, int scale, long disp, int size, ValueKind? floatKind)
     {
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_POINTER_LOAD") == "1") return null;
+        if (EnvSwitches.IsOn(EnvSwitches.NoPointerLoad)) return null;
         if (ArgumentLocations.PointerSize != 8) return null;
         if (baseExpr.Kind is not (ValueKind.I8 or ValueKind.Native)
             || !IsCleanAddress(baseExpr) || index is not null && !IsCleanAddress(index)

@@ -1,0 +1,267 @@
+using System.Collections;
+
+namespace Il2CppStudio.Core;
+
+/// <summary>What an environment switch is for; drives listing, expiry and documentation.</summary>
+public enum EnvSwitchKind
+{
+    /// <summary>Disables one recovery mechanism for bisection. Scaffolding, expires.</summary>
+    KillSwitch,
+    /// <summary>Enables diagnostic tracing or counters. Expires with its subsystem.</summary>
+    Trace,
+    /// <summary>Controls derived-data caching. A genuine user/agent lever, permanent.</summary>
+    Cache,
+    /// <summary>Operational setting (paths, budgets, modes). Permanent.</summary>
+    Operational,
+    /// <summary>Security boundary setting. Permanent, never a kill-switch.</summary>
+    Security,
+}
+
+/// <summary>One registered environment switch. <see cref="Default"/> describes behaviour when
+/// unset; <see cref="Expiry"/> is the removal condition, or null for permanent switches;
+/// <see cref="Documented"/> marks the user-facing surface (the rest are internal bisection
+/// switches, listed by the CLI <c>switches</c> command and the MCP <c>list_switches</c> tool).</summary>
+public sealed record EnvSwitch(
+    string Name,
+    EnvSwitchKind Kind,
+    string Purpose,
+    string Default,
+    string Owner,
+    string AddedIn,
+    string? Expiry,
+    bool Documented);
+
+/// <summary>
+/// The single registry of <c>IL2CPPSTUDIO_*</c> environment switches. Every read in the
+/// codebase goes through here (a source-scan test bans direct reads and unregistered or
+/// unused switches), so a typo'd switch name is caught by the unknown-name startup warning
+/// instead of silently doing nothing, and the full switch surface is listable in one place.
+///
+/// Boolean semantics are uniform: a switch is on when set to a non-empty value other than
+/// <c>0</c>, <c>false</c>, <c>no</c> or <c>off</c> (case-insensitive). This widens the old
+/// per-site <c>== "1"</c> checks only for values other than <c>1</c>.
+///
+/// New switches must add a constant and a registry entry in the same commit, with
+/// <see cref="EnvSwitch.AddedIn"/> naming the introducing commit or slice; entries that
+/// predate the registry say <c>pre-registry</c>. Kill-switches and trace switches must
+/// carry an expiry condition; they are bisection scaffolding, not features.
+/// </summary>
+public static class EnvSwitches
+{
+    public const string AllocTrace = "IL2CPPSTUDIO_ALLOC_TRACE";
+    public const string BlockTrace = "IL2CPPSTUDIO_BLOCK_TRACE";
+    public const string CacheDir = "IL2CPPSTUDIO_CACHE_DIR";
+    public const string CacheRoot = "IL2CPPSTUDIO_CACHE_ROOT";
+    public const string CaptureFirstChance = "IL2CPPSTUDIO_CAPTURE_FIRST_CHANCE";
+    public const string CensusTrace = "IL2CPPSTUDIO_CENSUS_TRACE";
+    public const string DisabledPasses = "IL2CPPSTUDIO_DISABLED_PASSES";
+    public const string ExportDegree = "IL2CPPSTUDIO_EXPORT_DEGREE";
+    public const string Hxd = "IL2CPPSTUDIO_HXD";
+    public const string LiftBudget = "IL2CPPSTUDIO_LIFT_BUDGET";
+    public const string LiftBudgetBytes = "IL2CPPSTUDIO_LIFT_BUDGET_BYTES";
+    public const string LiftTrace = "IL2CPPSTUDIO_LIFT_TRACE";
+    public const string LogDir = "IL2CPPSTUDIO_LOG_DIR";
+    public const string McpAllowedRoots = "IL2CPPSTUDIO_MCP_ALLOWED_ROOTS";
+    public const string McpMaxResponseChars = "IL2CPPSTUDIO_MCP_MAX_RESPONSE_CHARS";
+    public const string McpTimeoutSeconds = "IL2CPPSTUDIO_MCP_TIMEOUT_SECONDS";
+    public const string NoArm64TypeTest = "IL2CPPSTUDIO_NO_ARM64_TYPE_TEST";
+    public const string NoAstTransforms = "IL2CPPSTUDIO_NO_AST_TRANSFORMS";
+    public const string NoBarrierGenericAddress = "IL2CPPSTUDIO_NO_BARRIER_GENERIC_ADDRESS";
+    public const string NoCache = "IL2CPPSTUDIO_NO_CACHE";
+    public const string NoCastDepth = "IL2CPPSTUDIO_NO_CAST_DEPTH";
+    public const string NoClassinitReturns = "IL2CPPSTUDIO_NO_CLASSINIT_RETURNS";
+    public const string NoDelegateCastForward = "IL2CPPSTUDIO_NO_DELEGATE_CAST_FORWARD";
+    public const string NoDelegateGenericScope = "IL2CPPSTUDIO_NO_DELEGATE_GENERIC_SCOPE";
+    public const string NoDelegateReturnBuffer = "IL2CPPSTUDIO_NO_DELEGATE_RETURN_BUFFER";
+    public const string NoDelegateScalarForward = "IL2CPPSTUDIO_NO_DELEGATE_SCALAR_FORWARD";
+    public const string NoExactBox = "IL2CPPSTUDIO_NO_EXACT_BOX";
+    public const string NoExactKlassCast = "IL2CPPSTUDIO_NO_EXACT_KLASS_CAST";
+    public const string NoGenericMarkerOnly = "IL2CPPSTUDIO_NO_GENERIC_MARKER_ONLY";
+    public const string NoGenericSpecCopy = "IL2CPPSTUDIO_NO_GENERIC_SPEC_COPY";
+    public const string NoGenericSpecNorm = "IL2CPPSTUDIO_NO_GENERIC_SPEC_NORM";
+    public const string NoGenericSpecRebind = "IL2CPPSTUDIO_NO_GENERIC_SPEC_REBIND";
+    public const string NoGenericSpecRgctxChain = "IL2CPPSTUDIO_NO_GENERIC_SPEC_RGCTX_CHAIN";
+    public const string NoGenericSpecSelf = "IL2CPPSTUDIO_NO_GENERIC_SPEC_SELF";
+    public const string NoHandlerEmission = "IL2CPPSTUDIO_NO_HANDLER_EMISSION";
+    public const string NoIcfArgEvidence = "IL2CPPSTUDIO_NO_ICF_ARG_EVIDENCE";
+    public const string NoIfaceTailParam1 = "IL2CPPSTUDIO_NO_IFACE_TAIL_PARAM1";
+    public const string NoIfaceTailParam2 = "IL2CPPSTUDIO_NO_IFACE_TAIL_PARAM2";
+    public const string NoLocalDominance = "IL2CPPSTUDIO_NO_LOCAL_DOMINANCE";
+    public const string NoMultiClauseViability = "IL2CPPSTUDIO_NO_MULTI_CLAUSE_VIABILITY";
+    public const string NoOrphanSlot = "IL2CPPSTUDIO_NO_ORPHAN_SLOT";
+    public const string NoPackedLanesEmit = "IL2CPPSTUDIO_NO_PACKED_LANES_EMIT";
+    public const string NoPlaceTyped = "IL2CPPSTUDIO_NO_PLACE_TYPED";
+    public const string NoPointerCas = "IL2CPPSTUDIO_NO_POINTER_CAS";
+    public const string NoPointerLoad = "IL2CPPSTUDIO_NO_POINTER_LOAD";
+    public const string NoPreparedTrees = "IL2CPPSTUDIO_NO_PREPARED_TREES";
+    public const string NoRefNullCompare = "IL2CPPSTUDIO_NO_REF_NULL_COMPARE";
+    public const string NoRgctxStackMarker = "IL2CPPSTUDIO_NO_RGCTX_STACK_MARKER";
+    public const string NoStructCopy = "IL2CPPSTUDIO_NO_STRUCT_COPY";
+    public const string NoStructFullCoverage = "IL2CPPSTUDIO_NO_STRUCT_FULL_COVERAGE";
+    public const string NoStructPackedChunk = "IL2CPPSTUDIO_NO_STRUCT_PACKED_CHUNK";
+    public const string NoTailFrame = "IL2CPPSTUDIO_NO_TAIL_FRAME";
+    public const string NoTypetestCoreElide = "IL2CPPSTUDIO_NO_TYPETEST_CORE_ELIDE";
+    public const string NoTypetestDupTail = "IL2CPPSTUDIO_NO_TYPETEST_DUP_TAIL";
+    public const string Pdbutil = "IL2CPPSTUDIO_PDBUTIL";
+    public const string PerfLog = "IL2CPPSTUDIO_PERF_LOG";
+    public const string Pkgextract = "IL2CPPSTUDIO_PKGEXTRACT";
+    public const string PkgEkpfs = "IL2CPPSTUDIO_PKG_EKPFS";
+    public const string ProfileExport = "IL2CPPSTUDIO_PROFILE_EXPORT";
+    public const string RegCacheDir = "IL2CPPSTUDIO_REG_CACHE_DIR";
+    public const string RequireSdkCompiler = "IL2CPPSTUDIO_REQUIRE_SDK_COMPILER";
+    public const string ShapeCounters = "IL2CPPSTUDIO_SHAPE_COUNTERS";
+    public const string SwitchKeys = "IL2CPPSTUDIO_SWITCH_KEYS";
+    public const string TemplateMode = "IL2CPPSTUDIO_TEMPLATE_MODE";
+    /// <summary>Every registered switch, ordered by name.</summary>
+    public static IReadOnlyList<EnvSwitch> All { get; } =
+    [
+        new(AllocTrace, EnvSwitchKind.Trace, "Trace allocation-shape lifting decisions to stderr.", "trace off", "Lifting", "pre-registry", "Remove once the owning subsystem is quiet for two gated slices and no workflow sets it.", false),
+        new(BlockTrace, EnvSwitchKind.Trace, "Trace lifted block structure to stderr.", "trace off", "Lifting", "pre-registry", "Remove once the owning subsystem is quiet for two gated slices and no workflow sets it.", false),
+        new(CacheDir, EnvSwitchKind.Cache, "Override the decompile cache directory.", "platform cache directory", "Decompilation cache", "pre-registry", null, true),
+        new(CacheRoot, EnvSwitchKind.Cache, "Override the root directory for all derived-data caches.", "platform cache directory", "Workspace cache", "pre-registry", null, true),
+        new(CaptureFirstChance, EnvSwitchKind.Trace, "Capture first-chance exceptions into the diagnostics log.", "trace off", "Diagnostics", "pre-registry", "Remove once the owning subsystem is quiet for two gated slices and no workflow sets it.", false),
+        new(CensusTrace, EnvSwitchKind.Trace, "Trace census checkpoint decisions to stderr.", "trace off", "Provenance census", "pre-registry", "Remove once the owning subsystem is quiet for two gated slices and no workflow sets it.", false),
+        new(DisabledPasses, EnvSwitchKind.Operational, "Comma-separated AST pass keys (Class.Method) to skip, for pass-interaction bisection.", "every pass runs", "Decompilation transforms", "pre-registry", null, true),
+        new(ExportDegree, EnvSwitchKind.Operational, "Override export parallelism degree.", "processor count", "Decompilation export", "pre-registry", null, true),
+        new(Hxd, EnvSwitchKind.Operational, "Path to the hex editor executable used by the open-hex command.", "well-known install paths", "Workspace tools", "pre-registry", null, true),
+        new(LiftBudget, EnvSwitchKind.Operational, "Override the per-method lift instruction budget.", "built-in budget", "Lifting", "pre-registry", null, false),
+        new(LiftBudgetBytes, EnvSwitchKind.Operational, "Override the per-method lift byte budget.", "built-in budget", "Lifting", "pre-registry", null, false),
+        new(LiftTrace, EnvSwitchKind.Trace, "Trace per-method lift progress to stderr.", "trace off", "Lifting", "pre-registry", "Remove once the owning subsystem is quiet for two gated slices and no workflow sets it.", false),
+        new(LogDir, EnvSwitchKind.Operational, "Override the diagnostics log directory.", "platform log directory", "Diagnostics", "pre-registry", null, true),
+        new(McpAllowedRoots, EnvSwitchKind.Security, "Path-separator-separated roots the MCP server may read and write under.", "process working directory only", "MCP server", "pre-registry", null, true),
+        new(McpMaxResponseChars, EnvSwitchKind.Operational, "Override the MCP per-tool response character cap.", "65536", "MCP server", "pre-registry", null, true),
+        new(McpTimeoutSeconds, EnvSwitchKind.Operational, "Override the MCP per-tool timeout in seconds.", "300", "MCP server", "pre-registry", null, true),
+        new(NoArm64TypeTest, EnvSwitchKind.KillSwitch, "Disable ARM64 inlined type-test recovery.", "mechanism enabled", "ARM64 lifting", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoAstTransforms, EnvSwitchKind.KillSwitch, "Print the raw syntax tree without AST transforms.", "mechanism enabled", "Decompilation", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoBarrierGenericAddress, EnvSwitchKind.KillSwitch, "Disable generic-address write-barrier elision.", "mechanism enabled", "Lifting write barrier", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoCache, EnvSwitchKind.Cache, "Disable all derived-data caches (cold measurement).", "caches enabled", "Derived-data caches", "pre-registry", null, true),
+        new(NoCastDepth, EnvSwitchKind.KillSwitch, "Disable cast-depth recovery in runtime-helper mapping.", "mechanism enabled", "Runtime helper mapping", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoClassinitReturns, EnvSwitchKind.KillSwitch, "Disable class-initializer return recovery.", "mechanism enabled", "Runtime helper mapping", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoDelegateCastForward, EnvSwitchKind.KillSwitch, "Disable delegate cast forwarding.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoDelegateGenericScope, EnvSwitchKind.KillSwitch, "Disable delegate generic-scope recovery.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoDelegateReturnBuffer, EnvSwitchKind.KillSwitch, "Disable delegate return-buffer recovery.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoDelegateScalarForward, EnvSwitchKind.KillSwitch, "Disable delegate scalar forwarding.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoExactBox, EnvSwitchKind.KillSwitch, "Disable exact-box recovery.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoExactKlassCast, EnvSwitchKind.KillSwitch, "Disable exact class-cast recovery.", "mechanism enabled", "Memory resolution", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoGenericMarkerOnly, EnvSwitchKind.KillSwitch, "Disable marker-only generic-spec attribution.", "mechanism enabled", "Generic-spec matching", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoGenericSpecCopy, EnvSwitchKind.KillSwitch, "Disable inline generic-spec copy matching.", "mechanism enabled", "Generic-spec matching", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoGenericSpecNorm, EnvSwitchKind.KillSwitch, "Disable generic-spec normalization in copy matching.", "mechanism enabled", "Generic-spec matching", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoGenericSpecRebind, EnvSwitchKind.KillSwitch, "Disable call-site rebinding in generic-spec copy matching.", "mechanism enabled", "Generic-spec matching", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoGenericSpecRgctxChain, EnvSwitchKind.KillSwitch, "Disable rgctx-chain generic-spec attribution.", "mechanism enabled", "Generic-spec matching", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoGenericSpecSelf, EnvSwitchKind.KillSwitch, "Disable self-spec generic attribution.", "mechanism enabled", "Generic-spec matching", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoHandlerEmission, EnvSwitchKind.KillSwitch, "Disable exception-handler region emission recovery.", "mechanism enabled", "Lifting", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoIcfArgEvidence, EnvSwitchKind.KillSwitch, "Disable identical-code-folding argument evidence.", "mechanism enabled", "Call dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoIfaceTailParam1, EnvSwitchKind.KillSwitch, "Disable one-parameter interface tail-call recovery.", "mechanism enabled", "Call dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoIfaceTailParam2, EnvSwitchKind.KillSwitch, "Disable two-parameter interface tail-call recovery.", "mechanism enabled", "Call dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoLocalDominance, EnvSwitchKind.KillSwitch, "Disable local-dominance slot recovery.", "mechanism enabled", "Register tracking", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoMultiClauseViability, EnvSwitchKind.KillSwitch, "Disable multi-clause handler viability assessment.", "mechanism enabled", "Lifting", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoOrphanSlot, EnvSwitchKind.KillSwitch, "Disable orphan-slot recovery.", "mechanism enabled", "Register tracking", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoPackedLanesEmit, EnvSwitchKind.KillSwitch, "Disable packed-lane emission recovery.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoPlaceTyped, EnvSwitchKind.KillSwitch, "Disable place-typed load/store recovery.", "mechanism enabled", "Memory resolution", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoPointerCas, EnvSwitchKind.KillSwitch, "Disable pointer compare-and-swap recovery.", "mechanism enabled", "Instruction translation", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoPointerLoad, EnvSwitchKind.KillSwitch, "Disable pointer-load recovery.", "mechanism enabled", "Operand reading", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoPreparedTrees, EnvSwitchKind.KillSwitch, "Force the lazy syntax-tree path instead of prepared trees.", "mechanism enabled", "Decompilation", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoRefNullCompare, EnvSwitchKind.KillSwitch, "Disable reference null-compare recovery.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoRgctxStackMarker, EnvSwitchKind.KillSwitch, "Disable rgctx stack-marker recovery.", "mechanism enabled", "Call dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoStructCopy, EnvSwitchKind.KillSwitch, "Disable struct-copy recovery in runtime-helper mapping.", "mechanism enabled", "Runtime helper mapping", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoStructFullCoverage, EnvSwitchKind.KillSwitch, "Disable full-coverage struct reconstruction.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoStructPackedChunk, EnvSwitchKind.KillSwitch, "Disable packed-chunk struct reconstruction.", "mechanism enabled", "Memory resolution", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoTailFrame, EnvSwitchKind.KillSwitch, "Disable tail-frame dispatch recovery.", "mechanism enabled", "Lifting", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoTypetestCoreElide, EnvSwitchKind.KillSwitch, "Disable type-test core elision.", "mechanism enabled", "Type-test recovery", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoTypetestDupTail, EnvSwitchKind.KillSwitch, "Disable type-test duplicate-tail recovery.", "mechanism enabled", "Type-test recovery", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(Pdbutil, EnvSwitchKind.Operational, "Path to the PDB utility executable used for public-symbol extraction.", "well-known install paths", "Backup symbols", "pre-registry", null, true),
+        new(PerfLog, EnvSwitchKind.Trace, "Enable performance logging.", "trace off", "Diagnostics", "pre-registry", "Remove once the owning subsystem is quiet for two gated slices and no workflow sets it.", false),
+        new(Pkgextract, EnvSwitchKind.Operational, "Path to the package extractor executable.", "searched on PATH", "Workspace packages", "pre-registry", null, true),
+        new(PkgEkpfs, EnvSwitchKind.Operational, "Package key material override for encrypted package extraction.", "none", "Workspace packages", "pre-registry", null, true),
+        new(ProfileExport, EnvSwitchKind.Trace, "Profile export stages and report timings.", "trace off", "Decompilation export", "pre-registry", "Remove once the owning subsystem is quiet for two gated slices and no workflow sets it.", false),
+        new(RegCacheDir, EnvSwitchKind.Cache, "Override the registration cache directory.", "platform cache directory", "Registration cache", "pre-registry", null, true),
+        new(RequireSdkCompiler, EnvSwitchKind.Operational, "Fail tests loudly when no SDK compiler is available (CI contract).", "tests skip without a compiler", "Tests", "pre-registry", null, true),
+        new(ShapeCounters, EnvSwitchKind.Trace, "Enable residue-shape counters during census.", "trace off", "Diagnostics", "pre-registry", "Remove once the owning subsystem is quiet for two gated slices and no workflow sets it.", false),
+        new(SwitchKeys, EnvSwitchKind.Operational, "Path to an external switch-keyset file.", "none", "Workspace", "pre-registry", null, true),
+        new(TemplateMode, EnvSwitchKind.Operational, "Template preparation mode override (raw or pre) for measurement.", "full preparation", "Decompilation", "pre-registry", null, true),    ];
+
+    private static readonly Dictionary<string, EnvSwitch> ByName =
+        All.ToDictionary(s => s.Name, StringComparer.Ordinal);
+
+    private static int _warnedUnknown;
+
+    /// <summary>The registry entry for <paramref name="name"/>, or null when unregistered.</summary>
+    public static EnvSwitch? Find(string name) => ByName.GetValueOrDefault(name);
+
+    private static string Require(string name) =>
+        ByName.ContainsKey(name)
+            ? name
+            : throw new ArgumentException(
+                $"Unregistered environment switch '{name}'. Register it in EnvSwitches first.",
+                nameof(name));
+
+    /// <summary>Uniform boolean semantics: set, non-empty, and not an explicit off value.</summary>
+    public static bool IsTruthy(string? value) =>
+        !string.IsNullOrWhiteSpace(value)
+        && !value.Trim().Equals("0", StringComparison.Ordinal)
+        && !value.Trim().Equals("false", StringComparison.OrdinalIgnoreCase)
+        && !value.Trim().Equals("no", StringComparison.OrdinalIgnoreCase)
+        && !value.Trim().Equals("off", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Whether the registered boolean switch <paramref name="name"/> is on.</summary>
+    public static bool IsOn(string name) => IsTruthy(Environment.GetEnvironmentVariable(Require(name)));
+
+    /// <summary>Raw value of the registered switch <paramref name="name"/>, or null when unset.</summary>
+    public static string? GetValue(string name) => Environment.GetEnvironmentVariable(Require(name));
+
+    /// <summary>Integer value of the registered switch, or <paramref name="fallback"/> when
+    /// unset or unparseable. With <paramref name="requirePositive"/>, non-positive values also
+    /// fall back.</summary>
+    public static int GetInt(string name, int fallback, bool requirePositive = false) =>
+        int.TryParse(GetValue(name), out var value) && (!requirePositive || value > 0)
+            ? value
+            : fallback;
+
+    /// <summary>Long value of the registered switch, or <paramref name="fallback"/> when unset
+    /// or unparseable.</summary>
+    public static long GetLong(string name, long fallback) =>
+        long.TryParse(GetValue(name), out var value) ? value : fallback;
+
+    /// <summary>Names of <c>IL2CPPSTUDIO_*</c> variables present in the environment, sorted.
+    /// Names only, never values, so provenance can record them safely.</summary>
+    public static IReadOnlyList<string> PresentNames() =>
+        Environment.GetEnvironmentVariables()
+            .Cast<DictionaryEntry>()
+            .Select(e => e.Key.ToString() ?? "")
+            .Where(k => k.StartsWith("IL2CPPSTUDIO_", StringComparison.Ordinal))
+            .OrderBy(k => k, StringComparer.Ordinal)
+            .ToList();
+
+    /// <summary>Present <c>IL2CPPSTUDIO_*</c> names with no registry entry: almost always a
+    /// typo, since an unregistered name changes nothing.</summary>
+    public static IReadOnlyList<string> UnknownNames() =>
+        PresentNames().Where(k => !ByName.ContainsKey(k)).ToList();
+
+    /// <summary>Registered switches whose current value differs from their default: boolean
+    /// switches that are on, and value switches set to a non-empty value. Names only.</summary>
+    public static IReadOnlyList<string> NonDefaultNames() =>
+        All.Where(s => IsNonDefault(s, Environment.GetEnvironmentVariable(s.Name)))
+            .Select(s => s.Name)
+            .ToList();
+
+    internal static bool IsNonDefault(EnvSwitch entry, string? value) =>
+        entry.Kind is EnvSwitchKind.KillSwitch or EnvSwitchKind.Trace
+            || entry.Name == NoCache || entry.Name == RequireSdkCompiler
+            ? IsTruthy(value)
+            : !string.IsNullOrWhiteSpace(value);
+
+    /// <summary>Warns once per process, to <paramref name="writer"/> (stderr by default),
+    /// listing unknown <c>IL2CPPSTUDIO_*</c> names present in the environment. Names only;
+    /// never fails. Returns the unknown names.</summary>
+    public static IReadOnlyList<string> WarnUnknownOnce(TextWriter? writer = null)
+    {
+        var unknown = UnknownNames();
+        if (unknown.Count > 0 && Interlocked.Exchange(ref _warnedUnknown, 1) == 0)
+        {
+            (writer ?? Console.Error).WriteLine(
+                $"warning: unknown environment switch(es) ignored: {string.Join(", ", unknown)}. " +
+                "Run the switches command for the registered list.");
+        }
+        return unknown;
+    }
+}
