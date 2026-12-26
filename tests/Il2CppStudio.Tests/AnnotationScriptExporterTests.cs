@@ -155,15 +155,12 @@ public sealed class AnnotationScriptExporterTests(TemplateBuildFixture fx)
     }
 
     [Fact]
-    public void Export_Real2022362f3Win64Fixture_MatchesHeaderTypedefsAndAutoSignatures()
+    public void Export_SyntheticFixture_MatchesHeaderTypedefsAndAutoSignatures()
     {
-        var root = TemplateBuildFixture.RepositoryRoot;
-        if (root is null) Assert.Skip("Repository root not found.");
-        var dir = Path.Combine(root, "testdata", "template", "2022362f3", "windows", "64");
-        if (!Directory.Exists(dir)) Assert.Skip("2022362f3 win64 fixture absent.");
-
+        using var build = SyntheticWorkspaceFixture.WriteFolder(
+            SyntheticWorkspaceFixture.BinaryKind.PeX64, new MetadataVersion(31));
         var sink = new Il2CppStudio.Core.Diagnostics.DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
-        using var ws = Il2CppWorkspace.Load(dir, sink, new WorkspaceOptions { UseBuildBackup = false });
+        using var ws = Il2CppWorkspace.Load(build.Root, sink, new WorkspaceOptions { UseBuildBackup = false });
         WorkspaceSetup.Attach(ws);
 
         var outDir = Path.Combine(Path.GetTempPath(), $"il2cpp_scripts_parity_{Guid.NewGuid():N}");
@@ -188,7 +185,12 @@ public sealed class AnnotationScriptExporterTests(TemplateBuildFixture fx)
 
             var scriptJson = System.Text.Json.JsonDocument.Parse(File.ReadAllText(summary.ScriptJsonPath));
             var sm = scriptJson.RootElement.GetProperty("ScriptMethod");
-            Assert.True(sm.GetArrayLength() > 100);
+            Assert.Equal(2, summary.MethodCount);
+            Assert.Equal(1, summary.StringLiteralCount);
+            Assert.Equal(2, sm.GetArrayLength());
+            Assert.Equal(
+                ["Player_CallRun", "Player_Run"],
+                sm.EnumerateArray().Select(e => e.GetProperty("Name").GetString()).OrderBy(n => n, StringComparer.Ordinal));
             foreach (var entry in sm.EnumerateArray())
             {
                 var sig = entry.GetProperty("Signature").GetString() ?? "";

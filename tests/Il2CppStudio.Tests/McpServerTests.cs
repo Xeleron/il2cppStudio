@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Il2CppStudio.Cli.Mcp;
 using Il2CppStudio.Core;
+using Il2CppStudio.Core.Metadata;
 
 namespace Il2CppStudio.Tests;
 
@@ -86,9 +87,9 @@ public sealed class McpServerTests
     [Fact]
     public void EndToEnd_AllTenTools_WorkAgainstWorkspace()
     {
-        var gamePath = TemplateBuildFixture.TestBuild;
-        if (gamePath is null || !Directory.Exists(gamePath))
-            Assert.Skip("Test build not available for end-to-end MCP tool test.");
+        using var build = SyntheticWorkspaceFixture.WriteFolder(
+            SyntheticWorkspaceFixture.BinaryKind.PeX64, new MetadataVersion(31));
+        var gamePath = build.Root;
 
         var exportDir = Path.Combine(Path.GetTempPath(), $"il2cpp_mcp_test_{Guid.NewGuid():N}");
         // MCP file access is confined to allowed roots; configure them explicitly for the fixture.
@@ -127,28 +128,28 @@ public sealed class McpServerTests
             var assemblies = CallTool(2, "list_assemblies", new JsonObject());
             Assert.Contains("Assembly-CSharp", assemblies);
 
-            var types = CallTool(3, "search_types", new JsonObject { ["query"] = "YouWonScript", ["assembly"] = "Assembly-CSharp" });
-            Assert.Contains("YouWonScript", types);
+            var types = CallTool(3, "search_types", new JsonObject { ["query"] = "Player", ["assembly"] = "Assembly-CSharp" });
+            Assert.Contains("Game.Player", types);
 
-            var methods = CallTool(4, "search_methods", new JsonObject { ["query"] = "Update", ["type"] = "YouWonScript" });
-            Assert.Contains("YouWonScript", methods);
-            Assert.Contains("\"method\": \"Update\"", methods);
+            var methods = CallTool(4, "search_methods", new JsonObject { ["query"] = "CallRun", ["type"] = "Game.Player" });
+            Assert.Contains("Game.Player", methods);
+            Assert.Contains("\"method\": \"CallRun\"", methods);
 
-            var strings = CallTool(5, "search_strings", new JsonObject { ["query"] = "Player" });
-            Assert.Contains("Player", strings);
+            var strings = CallTool(5, "search_strings", new JsonObject { ["query"] = SyntheticWorkspaceFixture.Literal });
+            Assert.Contains(SyntheticWorkspaceFixture.Literal, strings);
 
-            var inspected = CallTool(6, "inspect_type", new JsonObject { ["type"] = "YouWonScript" });
-            Assert.Contains("\"name\": \"delay\"", inspected);
+            var inspected = CallTool(6, "inspect_type", new JsonObject { ["type"] = "Game.Player" });
+            Assert.Contains("\"name\": \"hp\"", inspected);
 
-            var decompiledType = CallTool(7, "decompile_type", new JsonObject { ["type"] = "YouWonScript", ["view"] = "csharp" });
-            Assert.Contains("class YouWonScript", decompiledType);
+            var decompiledType = CallTool(7, "decompile_type", new JsonObject { ["type"] = "Game.Player", ["view"] = "csharp" });
+            Assert.Contains("class Player", decompiledType);
 
-            var decompiledMethod = CallTool(8, "decompile_method", new JsonObject { ["type"] = "YouWonScript", ["method"] = "Update", ["view"] = "csharp" });
-            Assert.Contains("Application.Quit", decompiledMethod);
+            var decompiledMethod = CallTool(8, "decompile_method", new JsonObject { ["type"] = "Game.Player", ["method"] = "CallRun", ["view"] = "csharp" });
+            Assert.Contains("Run(7)", decompiledMethod);
 
-            var disasm = CallTool(9, "disassemble_method", new JsonObject { ["type"] = "YouWonScript", ["method"] = "Update" });
+            var disasm = CallTool(9, "disassemble_method", new JsonObject { ["type"] = "Game.Player", ["method"] = "Run" });
             Assert.Contains("push", disasm);
-            Assert.Contains("UnityEngine.Application::Quit", disasm);
+            Assert.Contains(SyntheticWorkspaceFixture.Literal, disasm);
 
             var exported = CallTool(10, "export_assembly", new JsonObject
             {
@@ -161,23 +162,23 @@ public sealed class McpServerTests
 
             var callers = CallTool(11, "find_callers", new JsonObject
             {
-                ["type_name"] = "UnityEngine.Application",
-                ["method_name"] = "Quit",
+                ["type_name"] = "Game.Player",
+                ["method_name"] = "Run",
             });
-            Assert.Contains("YouWonScript", callers);
+            Assert.Contains("CallRun", callers);
 
             var fieldRefs = CallTool(12, "find_field_refs", new JsonObject
             {
-                ["type_name"] = "YouWonScript",
-                ["field_name"] = "delay",
+                ["type_name"] = "Game.Player",
+                ["field_name"] = "hp",
             });
-            Assert.Contains("Update", fieldRefs);
+            Assert.Contains("Run", fieldRefs);
 
             var stringRefs = CallTool(13, "find_string_refs", new JsonObject
             {
-                ["query"] = "story",
+                ["query"] = SyntheticWorkspaceFixture.Literal,
             });
-            Assert.Contains("story", stringRefs);
+            Assert.Contains(SyntheticWorkspaceFixture.Literal, stringRefs);
 
             var scriptsDir = Path.Combine(exportDir, "scripts");
             var scripts = CallTool(14, "export_scripts", new JsonObject

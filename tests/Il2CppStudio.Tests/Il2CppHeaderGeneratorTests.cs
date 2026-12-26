@@ -1,6 +1,8 @@
 using System.Text.RegularExpressions;
 using Il2CppStudio.Core.CodeGen;
+using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
+using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Tests;
 
@@ -147,29 +149,29 @@ public sealed class Il2CppHeaderGeneratorTests
     }
 
     [Fact]
-    public void Generate_RealFixture_IsDeterministicAndHasNoDuplicateDefsOrUnresolvedValueRefs()
+    public void Generate_SyntheticFixture_IsDeterministicAndStructurallySound()
     {
-        var root = TemplateBuildFixture.RepositoryRoot;
-        if (root is null) Assert.Skip("Repository root not found.");
-        var dir = Path.Combine(root, "testdata", "template", "2022362f3", "windows", "64");
-        if (!Directory.Exists(dir)) Assert.Skip("2022362f3 win64 fixture absent.");
-
-        var sink = new Il2CppStudio.Core.Diagnostics.DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
-        using var ws = Il2CppStudio.Core.Workspace.Il2CppWorkspace.Load(dir, sink, new Il2CppStudio.Core.Workspace.WorkspaceOptions { UseBuildBackup = false });
-        Il2CppStudio.Core.Workspace.WorkspaceSetup.Attach(ws);
+        using var build = SyntheticWorkspaceFixture.WriteFolder(
+            SyntheticWorkspaceFixture.BinaryKind.PeX64, new MetadataVersion(31), extraTypes: 40);
+        var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+        using var ws = Il2CppWorkspace.Load(build.Root, sink, new WorkspaceOptions { UseBuildBackup = false });
+        WorkspaceSetup.Attach(ws);
 
         var r1 = Il2CppHeaderGenerator.Generate(ws);
         var r2 = Il2CppHeaderGenerator.Generate(ws);
+
+        Assert.Equal(42, r1.TypeCount);
+        Assert.Equal(r1.TypeCount, r2.TypeCount);
+        Assert.Equal(r1.StructCount, r2.StructCount);
         Assert.Equal(r1.Content, r2.Content);
-        Assert.True(r1.TypeCount > 1000);
-        Assert.True(r1.StructCount > 5000);
+        Assert.Contains("Game_Player", r1.Content);
+        Assert.Contains("Game_Widget00", r1.Content);
+        Assert.Contains("Game_Widget39", r1.Content);
 
         var defPositions = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (Match m in Regex.Matches(r1.Content, @"^struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", RegexOptions.Multiline))
-        {
-            var name = m.Groups[1].Value;
-            Assert.True(defPositions.TryAdd(name, m.Index), $"Duplicate struct definition: {name}");
-        }
+            Assert.True(defPositions.TryAdd(m.Groups[1].Value, m.Index), $"Duplicate struct definition: {m.Groups[1].Value}");
+        Assert.Equal(226, defPositions.Count);
 
         // Every by-value embedded metadata struct (not followed by '*') must already be defined earlier in the file.
         foreach (Match m in Regex.Matches(r1.Content, @"^\s+struct\s+([A-Za-z_][A-Za-z0-9_]*_(?:Fields|o|VTable))\s+[A-Za-z_][A-Za-z0-9_]*\s*;", RegexOptions.Multiline))
