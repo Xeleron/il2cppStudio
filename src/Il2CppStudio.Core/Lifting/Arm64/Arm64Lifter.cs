@@ -196,6 +196,8 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                 tr.EmitDefaultReturn(ctx);
 
             ProvenNullLocals.Apply(body, stub.Intrinsics);
+            SlotWitnessPropagation.Apply(body, stub.Intrinsics, stub.Module,
+                shape.Parameters, shape.IsStatic);
             body.Instructions.OptimizeMacros();
             method.CilMethodBody = body;
             stub.MarkLifted(methodIndex);

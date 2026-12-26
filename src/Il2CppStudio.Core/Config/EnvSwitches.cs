@@ -100,6 +100,7 @@ public static class EnvSwitches
     public const string NoProvenNullLocal = "IL2CPPSTUDIO_NO_PROVEN_NULL_LOCAL";
     public const string NoRefNullCompare = "IL2CPPSTUDIO_NO_REF_NULL_COMPARE";
     public const string NoRgctxStackMarker = "IL2CPPSTUDIO_NO_RGCTX_STACK_MARKER";
+    public const string NoSlotWitness = "IL2CPPSTUDIO_NO_SLOT_WITNESS";
     public const string NoStructCopy = "IL2CPPSTUDIO_NO_STRUCT_COPY";
     public const string NoStructFullCoverage = "IL2CPPSTUDIO_NO_STRUCT_FULL_COVERAGE";
     public const string NoStructPackedChunk = "IL2CPPSTUDIO_NO_STRUCT_PACKED_CHUNK";
@@ -168,6 +169,7 @@ public static class EnvSwitches
         new(NoProvenNullLocal, EnvSwitchKind.KillSwitch, "Disable proven-null spill-local recovery on ARM64.", "mechanism enabled", "ARM64 lifting", "proven-null spill locals", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoRefNullCompare, EnvSwitchKind.KillSwitch, "Disable reference null-compare recovery.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoRgctxStackMarker, EnvSwitchKind.KillSwitch, "Disable rgctx stack-marker recovery.", "mechanism enabled", "Call dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoSlotWitness, EnvSwitchKind.KillSwitch, "Disable slot-witness propagation over proven producers on ARM64.", "mechanism enabled", "ARM64 lifting", "slot witness propagation", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoStructCopy, EnvSwitchKind.KillSwitch, "Disable struct-copy recovery in runtime-helper mapping.", "mechanism enabled", "Runtime helper mapping", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoStructFullCoverage, EnvSwitchKind.KillSwitch, "Disable full-coverage struct reconstruction.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoStructPackedChunk, EnvSwitchKind.KillSwitch, "Disable packed-chunk struct reconstruction.", "mechanism enabled", "Memory resolution", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
