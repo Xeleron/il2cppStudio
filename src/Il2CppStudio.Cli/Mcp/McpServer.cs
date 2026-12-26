@@ -283,7 +283,9 @@ public sealed class McpServer : IDisposable
                     ("content", "string", "Text content to write (max 262144 characters)."),
                     ("dry_run", "boolean", "Report hashes without writing (default: true)."),
                     ("allow_overwrite", "boolean", "Allow replacing an existing file, snapshotting it first (default: false).")),
-                "root", "relative_path", "content")
+                "root", "relative_path", "content"),
+            ToolSchema("list_switches", "List every registered IL2CPPSTUDIO_* environment switch (kind, purpose, default, current state, expiry) plus unknown switch names present in the environment. Read-only: switches are process-start state and cannot be set through MCP. Values are never reported.",
+                Props())
         ),
     };
 
@@ -328,6 +330,7 @@ public sealed class McpServer : IDisposable
                 "export_scripts" => ToolExportScripts(args),
                 "helpers" => ToolHelpers(args),
                 "validate" => ToolValidate(args),
+                "list_switches" => ToolListSwitches(),
                 _ => throw new McpToolException($"Unknown tool '{name}'."),
             };
         }
@@ -785,6 +788,37 @@ public sealed class McpServer : IDisposable
         return JsonResult(JsonSerializer.Serialize(refs, McpJsonContext.Default.ListMcpStringRefItem), pagination);
     }
 
+    private static McpToolResult ToolListSwitches()
+    {
+        var states = EnvSwitches.Describe();
+        var unknown = EnvSwitches.UnknownNames();
+        var data = new JsonObject
+        {
+            ["switches"] = new JsonArray(states.Select(s => (JsonNode)new JsonObject
+            {
+                ["name"] = s.Switch.Name,
+                ["kind"] = s.Switch.Kind.ToString(),
+                ["purpose"] = s.Switch.Purpose,
+                ["default"] = s.Switch.Default,
+                ["owner"] = s.Switch.Owner,
+                ["addedIn"] = s.Switch.AddedIn,
+                ["expiry"] = s.Switch.Expiry,
+                ["documented"] = s.Switch.Documented,
+                ["state"] = s.State,
+                ["nonDefault"] = s.NonDefault,
+            }).ToArray()),
+            ["unknownNames"] = new JsonArray(
+                unknown.Select(k => (JsonNode)JsonValue.Create(k)!).ToArray()),
+        };
+        var text = new StringBuilder();
+        foreach (var s in states)
+            text.AppendLine(
+                $"{(s.NonDefault ? "*" : " ")} {s.Switch.Name} [{s.Switch.Kind}, {s.State}] default: {s.Switch.Default} — {s.Switch.Purpose}");
+        if (unknown.Count > 0)
+            text.AppendLine($"Unknown switch name(s) in the environment (ignored, likely a typo): {string.Join(", ", unknown)}");
+        return new McpToolResult(text.ToString(), data, null);
+    }
+
     private McpToolResult ToolCensus(JsonObject args)
     {
         var ws = RequireWorkspace();
@@ -1077,6 +1111,7 @@ public sealed class McpServer : IDisposable
         "list_assemblies", "search_types", "search_methods", "search_strings", "inspect_type",
         "decompile_type", "decompile_method", "disassemble_method", "find_callers",
         "find_field_refs", "find_string_refs", "census", "evidence_cards", "helpers", "validate",
+        "list_switches",
     };
 
     private static readonly HashSet<string> DestructiveTools = new(StringComparer.Ordinal)

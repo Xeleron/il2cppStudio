@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Il2CppStudio.Cli.Mcp;
+using Il2CppStudio.Core;
 
 namespace Il2CppStudio.Tests;
 
@@ -257,6 +258,9 @@ public sealed class McpServerTests
         var tools = ParseLine(raw!)["result"]!["tools"]!.AsArray()
             .ToDictionary(t => t!["name"]!.GetValue<string>(), t => t!);
         Assert.Contains("helpers", tools.Keys);
+        Assert.Contains("list_switches", tools.Keys);
+        Assert.True(tools["list_switches"]["annotations"]!["readOnlyHint"]!.GetValue<bool>());
+        Assert.False(tools["list_switches"]["annotations"]!["destructiveHint"]!.GetValue<bool>());
         Assert.Contains("validate", tools.Keys);
         foreach (var tool in tools.Values)
         {
@@ -270,6 +274,22 @@ public sealed class McpServerTests
         Assert.False(tools["apply_write"]["annotations"]!["readOnlyHint"]!.GetValue<bool>());
         Assert.True(tools["apply_write"]["annotations"]!["destructiveHint"]!.GetValue<bool>());
         Assert.NotNull(tools["search_types"]["inputSchema"]!["properties"]!["cursor"]);
+    }
+
+    [Fact]
+    public void ListSwitchesTool_ListsRegistryWithoutValuesOrWorkspace()
+    {
+        using var server = new McpServer();
+        var raw = server.HandleMessage(
+            """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_switches","arguments":{}}}""");
+        var result = ParseLine(raw!)["result"]!;
+        Assert.False(result["isError"]!.GetValue<bool>());
+        var switches = result["structuredContent"]!["data"]!["switches"]!.AsArray();
+        Assert.Equal(EnvSwitches.All.Count, switches.Count);
+        var names = switches.Select(s => s!["name"]!.GetValue<string>()).ToList();
+        Assert.Contains(EnvSwitches.NoCache, names);
+        Assert.Contains(EnvSwitches.McpAllowedRoots, names);
+        Assert.All(switches, s => Assert.NotNull(s!["state"]));
     }
 
     [Fact]

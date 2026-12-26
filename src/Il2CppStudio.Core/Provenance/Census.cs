@@ -132,6 +132,10 @@ public sealed record CensusReport(
 {
     public const int CurrentSchemaVersion = 1;
 
+    /// <summary>Registered environment switches at a non-default value when this census
+    /// ran, names only. A bisected run is self-identifying; empty for a default run.</summary>
+    public IReadOnlyList<string> NonDefaultSwitches { get; init; } = [];
+
     /// <summary>Methods that needed promotion (everything except legit-empty).</summary>
     public int PromotionDenominator =>
         Methods - CategoryCounts.GetValueOrDefault("legit-empty");
@@ -223,6 +227,9 @@ public sealed record CensusReport(
         if (ReasonCounts.Count > 0)
             sb.AppendLine(FormattableString.Invariant(
                 $"  reasons: {string.Join(", ", ReasonCounts.Select(kv => $"{kv.Key} {kv.Value:N0}"))}"));
+        if (NonDefaultSwitches.Count > 0)
+            sb.AppendLine(
+                $"  non-default switches: {string.Join(", ", NonDefaultSwitches)} (output is not comparable to a default run)");
         return sb.ToString();
     }
 
@@ -383,7 +390,10 @@ public static class CensusClassifier
             SumCounts(all.Select(m => m.IntrinsicCounts)),
             ReasonCounts(all),
             LedgerTotals.Sum(all.Select(m => m.Ledger)),
-            assemblies);
+            assemblies)
+        {
+            NonDefaultSwitches = EnvSwitches.NonDefaultNames(),
+        };
     }
 
     private static IReadOnlyDictionary<string, int> CategoryCounts(IReadOnlyList<CensusMethod> methods)

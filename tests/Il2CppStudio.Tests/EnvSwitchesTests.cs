@@ -88,7 +88,7 @@ public sealed class EnvSwitchesTests
             foreach (Match match in directRead.Matches(text))
                 if (!allowed.Contains(match.Groups[1].Value))
                     offenders.Add($"{relative}: direct read of {match.Groups[1].Value}");
-            if (text.Contains("GetEnvironmentVariables()"))
+            if (text.Contains("GetEnvironment" + "Variables()"))
                 offenders.Add($"{relative}: enumerates the environment outside the registry");
         }
         Assert.True(offenders.Count == 0, string.Join("\n", offenders));
@@ -168,6 +168,17 @@ public sealed class EnvSwitchesTests
             Environment.SetEnvironmentVariable(unknown, previousUnknown);
             Environment.SetEnvironmentVariable(EnvSwitches.NoCache, previousNoCache);
         }
+    }
+
+    [Fact]
+    public void DescribeReportsStateWithoutValues()
+    {
+        var states = EnvSwitches.Describe();
+        Assert.Equal(EnvSwitches.All.Count, states.Count);
+        Assert.All(states, s => Assert.Contains(s.State, new[] { "on", "off", "set", "unset" }));
+        var noCache = states.Single(s => s.Switch.Name == EnvSwitches.NoCache);
+        Assert.Equal(EnvSwitches.IsOn(EnvSwitches.NoCache) ? "on" : "off", noCache.State);
+        Assert.Equal(noCache.State == "on", noCache.NonDefault);
     }
 
     [Fact]

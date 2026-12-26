@@ -31,6 +31,9 @@ public sealed record EnvSwitch(
     string? Expiry,
     bool Documented);
 
+/// <summary>One registry entry with its current state; see <see cref="EnvSwitches.Describe"/>.</summary>
+public sealed record EnvSwitchState(EnvSwitch Switch, string State, bool NonDefault);
+
 /// <summary>
 /// The single registry of <c>IL2CPPSTUDIO_*</c> environment switches. Every read in the
 /// codebase goes through here (a source-scan test bans direct reads and unregistered or
@@ -244,11 +247,25 @@ public static class EnvSwitches
             .Select(s => s.Name)
             .ToList();
 
-    internal static bool IsNonDefault(EnvSwitch entry, string? value) =>
+    internal static bool IsBoolean(EnvSwitch entry) =>
         entry.Kind is EnvSwitchKind.KillSwitch or EnvSwitchKind.Trace
-            || entry.Name == NoCache || entry.Name == RequireSdkCompiler
-            ? IsTruthy(value)
-            : !string.IsNullOrWhiteSpace(value);
+        || entry.Name == NoCache || entry.Name == RequireSdkCompiler;
+
+    internal static bool IsNonDefault(EnvSwitch entry, string? value) =>
+        IsBoolean(entry) ? IsTruthy(value) : !string.IsNullOrWhiteSpace(value);
+
+    /// <summary>Every registered switch with its current state (<c>on</c>/<c>off</c> for
+    /// boolean switches, <c>set</c>/<c>unset</c> for value switches; values are never
+    /// reported) and whether that state differs from the default.</summary>
+    public static IReadOnlyList<EnvSwitchState> Describe() =>
+        All.Select(entry =>
+        {
+            var value = Environment.GetEnvironmentVariable(entry.Name);
+            var state = IsBoolean(entry)
+                ? IsTruthy(value) ? "on" : "off"
+                : string.IsNullOrWhiteSpace(value) ? "unset" : "set";
+            return new EnvSwitchState(entry, state, IsNonDefault(entry, value));
+        }).ToList();
 
     /// <summary>Warns once per process, to <paramref name="writer"/> (stderr by default),
     /// listing unknown <c>IL2CPPSTUDIO_*</c> names present in the environment. Names only;
