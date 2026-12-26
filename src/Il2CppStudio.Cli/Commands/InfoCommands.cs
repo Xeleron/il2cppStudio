@@ -141,7 +141,30 @@ internal static class InfoCommands
                 isMemoryDump: isDump, imageBaseOverride: imgBase, archOverride: arch, codeRegVa: codeReg, metaRegVa: metaReg,
                 signaturesPath: pr.GetValue(signatures), signaturesClosest: pr.GetValue(signaturesClosest));
             var map = ws.RuntimeHelpers;
-            if (map is null) { Console.Error.WriteLine("No native code available."); return 2; }
+            if (map is null)
+            {
+                // Native code exists; the x64 helper-discovery stack does not apply to this
+                // architecture. Report what identification surface does exist instead of
+                // claiming there is no native code.
+                if (ws.Binary is null) { Console.Error.WriteLine("No native code available."); return 2; }
+                var binArch = ws.Binary.Architecture;
+                var symbols = ws.Binary.GetSymbols();
+                if (pr.GetValue(json))
+                {
+                    CliHost.WriteJson(symbols.Select(s => new CliHelperEntry($"0x{s.Rva:X}", Core.Lifting.Runtime.RuntimeHelperKind.Unknown, 0, s.Name)).ToList(),
+                        CliHost.JsonContext.ListCliHelperEntry);
+                    return 0;
+                }
+                Console.WriteLine($"Architecture: {binArch}. x64 helper discovery is not applicable; " +
+                    (binArch == CpuArchitecture.Arm64
+                        ? "the ARM64 lifter classifies helpers by body shape and symbol name " +
+                          "(NoReturn, WriteBarrier, ClassInit, ObjectNew, ArrayCheck, Unbox, MathfRoundToInt, Vector3Distance)."
+                        : "helper classification for this architecture is body-shape based in its lifter."));
+                Console.WriteLine($"Named symbols (exports + PLT imports): {symbols.Count:N0}");
+                foreach (var s in symbols.OrderBy(s => s.Name, StringComparer.Ordinal))
+                    Console.WriteLine($"sub_{s.Rva:X8}  {s.Name}");
+                return 0;
+            }
             var rows = map.Helpers.OrderBy(h => h.Kind).ThenByDescending(h => h.CallSites).ToList();
             if (pr.GetValue(json))
             {
