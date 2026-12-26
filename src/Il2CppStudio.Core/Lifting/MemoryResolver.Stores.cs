@@ -363,6 +363,23 @@ public sealed partial class MemoryResolver
             {
                 var st = FieldType(sf, ownerSig);
                 var se = new StaticFieldExpr(sfr, st);
+                // A store narrower than a static struct field writes one of
+                // its fields (the native form of assigning a struct value
+                // field by field), not the whole field: delegate to the
+                // field-address store, as the instance-field path does.
+                // A whole-width scalar store into a single-field struct is
+                // likewise that field's store. Anything else keeps the
+                // whole-field assignment below.
+                if (Expr.KindOf(st) == ValueKind.Struct && !IsEnumType(st)
+                    && (value is StructChunkExpr
+                        || size < ValueSize(st) && value.Kind != ValueKind.Struct
+                        || size == ValueSize(st) && value.Kind is ValueKind.I4 or ValueKind.I8
+                            or ValueKind.R4 or ValueKind.R8
+                            && TypeDefOf(st) is var std2 and >= 0
+                            && FieldsOf(std2, st).Where(x => !x.IsStatic).ToList()
+                                is [{ Offset: 0 } onlyStaticField]
+                            && ValueSize(FieldType(onlyStaticField, st)) == size))
+                    return Store(ctx, new AddressExpr(se), null, 1, disp - sf.Offset, size, value);
                 BeforeFieldStored?.Invoke(ctx, value, se);
                 if (st is GenericParameterSignature && value is ConstExpr { Value: 0 })
                 {
