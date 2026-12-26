@@ -126,6 +126,17 @@ public sealed partial class MemoryResolver
             decline = KlassPlaceDecline.TypeTestPlace;
             return KlassPlace.None;
         }
+        // 64-bit pre-v107 interface places: implemented-interface and
+        // interface-offset tables with their counts. Halves of an
+        // interface type test or dispatch walk; only a consumer
+        // proving the whole walk may consume them.
+        if (pointerSize == 8 && versionMajor < 107
+            && ((disp is 0xA8 or 0xB0 && size == 8)
+                || (disp is 0x12C or 0x12E && size == 2)))
+        {
+            decline = KlassPlaceDecline.TypeTestPlace;
+            return KlassPlace.None;
+        }
         // 64-bit related-descriptor places: cast target, declaring type, parent.
         if (pointerSize == 8 && size == 8 && disp is 0x48 or 0x50 or 0x58)
         {

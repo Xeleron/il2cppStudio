@@ -73,6 +73,26 @@ public sealed class KlassPlaceTests
     }
 
     [Fact]
+    public void InterfacePlaces_DeclineForRuntimeDescriptor()
+    {
+        // Implemented-interface / interface-offset tables and their
+        // counts are halves of an interface walk, not places.
+        foreach (var (disp, size) in new[] { (0xA8L, 8), (0xB0L, 8), (0x12CL, 2), (0x12EL, 2) })
+        {
+            Assert.Equal(KlassPlace.None, Classify(MarkerKind.Klass, false, disp, size, out var d));
+            Assert.Equal(KlassPlaceDecline.TypeTestPlace, d);
+        }
+        // The v107+ layout moves these fields; the old offsets are not
+        // interface places there and must not be named as such.
+        Assert.Equal(KlassPlace.None,
+            Classify(MarkerKind.Klass, false, 0x12E, 2, out var d107, version: 107));
+        Assert.Equal(KlassPlaceDecline.UnknownOffset, d107);
+        // A width mismatch is not the count place either.
+        Assert.Equal(KlassPlace.None, Classify(MarkerKind.Klass, false, 0x12E, 4, out var dw));
+        Assert.Equal(KlassPlaceDecline.UnknownOffset, dw);
+    }
+
+    [Fact]
     public void RelatedKlassAndReceiverlessVTable_Decline()
     {
         foreach (var disp in new[] { 0x48, 0x50, 0x58 })
