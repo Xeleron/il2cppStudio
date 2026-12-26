@@ -71,6 +71,10 @@ internal sealed partial class Arm64BlockTranslator
     private int _thunkDepth;
     private readonly IcfCrossCallerProfile? _icfProfile;
     private (Expr StoredVal, Expr FieldExpr, Expr? InverseExpr)? _pendingFieldRewrite;
+    // Interface klass marker captured at a collapsed diamond call
+    // block's entry, before GOT loads or argument moves in the block
+    // reuse the compare register.
+    private readonly Dictionary<Arm64Block, Expr> _interfaceMarkers = [];
 
     internal static void Counter(string key)
     {
@@ -333,6 +337,8 @@ internal sealed partial class Arm64BlockTranslator
         _curInsns = insns;
         _curBlockLiveAfter = ComputeLiveAfterMap(insns, b);
         _curBlockStart = b.Start;
+        if (b.InterfaceCall is { } entryIc && !_interfaceMarkers.ContainsKey(b))
+            _interfaceMarkers[b] = GetRegRaw(entryIc.IfaceReg);
         for (var i = b.Start; i < b.End; i++)
         {
             _curInsnIdx = i;
@@ -342,7 +348,11 @@ internal sealed partial class Arm64BlockTranslator
             var isLast = i == b.End - 1;
             var m = ins.Mnemonic;
 
-            if (b.InterfaceCall is { } ic && pc == ic.SkipLdpVa)
+            // The invoke-data pair load (and the variant's vtable-base
+            // add feeding it) are dispatch plumbing proven by the
+            // diamond collapse; the managed call replaces them.
+            if (b.InterfaceCall is { } ic
+                && (pc == ic.SkipLdpVa || (ic.SkipAddVa != 0 && pc == ic.SkipAddVa)))
                 continue;
 
             // Proven hierarchy type test: the header already emitted the
@@ -362,6 +372,11 @@ internal sealed partial class Arm64BlockTranslator
 
             if (isLast && b.InterfaceRedirect is { } redir)
             {
+                // Capture the interface marker at the diamond header,
+                // where the compare register still carries it, before
+                // spill/reload or argument marshalling reuse the register.
+                if (redir.InterfaceCall is { } redirIc && !_interfaceMarkers.ContainsKey(redir))
+                    _interfaceMarkers[redir] = GetRegRaw(redirIc.IfaceReg);
                 SpillLiveOut(ctx, b);
                 if (redir != nextInEmit)
                     ctx.IL.Add(CilOpCodes.Br, redir.Label);
@@ -433,6 +448,15 @@ internal sealed partial class Arm64BlockTranslator
             {
                 var targetExpr = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
                 Counter($"arm64-call:tail-br:spDelta{_spDelta}:expr{targetExpr.GetType().Name}{(targetExpr is MarkerExpr tbm ? "/" + tbm.Marker : "")}{(targetExpr is FieldExpr tbf ? "/" + tbf.Field.Name.ToString() : "")}");
+                // A collapsed interface diamond ending in a tail branch
+                // is the same proven dispatch as the blr form; the
+                // managed call's result is this method's result.
+                if (TryEmitInterfaceDiamondCall(ctx, b,
+                        Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0))))
+                {
+                    EmitReturn(ctx);
+                    return;
+                }
                 if (TryEmitVTableCall(ctx, targetExpr, b.Predecessors.Count > 1)
                     || TryEmitDelegateCall(ctx, targetExpr))
                 {

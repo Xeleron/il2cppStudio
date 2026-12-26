@@ -772,15 +772,10 @@ internal sealed partial class Arm64BlockTranslator
             {
                 _inPrologue = false;
                 SetFlagUnknown();
-                if (curBlock?.InterfaceCall is { } ic && ins.GetOperand(0).Kind == Arm64OperandKind.Register
-                    && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0)) == ic.CallReg
-                    && GetRegRaw(ic.IfaceReg) is MarkerExpr { Index: >= 0 and var ifaceTd }
-                    && ResolveInterfaceSlotMethod(ifaceTd, ic.Slot) is var (ifaceMi, ifaceSpec) && ifaceMi >= 0
-                    && EmitManagedCall(ctx, ifaceMi, ifaceSpec, GetRegRaw(0)))
-                {
-                    Counter($"arm64-call:indirect:interface-diamond:slot{(ic.Slot <= 8 ? ic.Slot.ToString() : "large")}");
+                if (ins.GetOperand(0).Kind == Arm64OperandKind.Register
+                    && TryEmitInterfaceDiamondCall(ctx, curBlock,
+                        Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0))))
                     return;
-                }
                 var targetExpr = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
                 if (TryEmitVTableCall(ctx, targetExpr, curBlock is { Predecessors.Count: > 1 }))
                     return;

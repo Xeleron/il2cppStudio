@@ -14,7 +14,8 @@ internal sealed record Arm64Insn(ulong Address, Arm64Instruction Ins);
 
 internal sealed record Arm64JumpTable(int IndexReg, ulong[] Targets, ulong DefaultTargetVa);
 
-internal sealed record Arm64InterfaceCall(int IfaceReg, int Slot, int CallReg, ulong SkipLdpVa);
+internal sealed record Arm64InterfaceCall(int IfaceReg, int Slot, int CallReg, ulong SkipLdpVa,
+    ulong SkipAddVa = 0, int ReceiverReg = -1, bool IsTail = false);
 
 internal sealed class Arm64Block(int start, ulong va)
 {
@@ -602,7 +603,25 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
         return blocks;
     }
 
-    private static void CollapseInterfaceDiamonds(List<Arm64Insn> insns, List<Arm64Block> blocks)
+    // Interface-offset diamond collapse. The header tests the
+    // interface_offsets_count, the loop compares each entry's interface
+    // klass against the target interface register, the found (fast) block
+    // and the runtime-helper (slow) block converge on one call block that
+    // loads the invoke-data pair and calls through it. That convergence,
+    // plus the interface identity in the compare register and the slot
+    // carried by the slow path, is the dispatch proof; the helper itself
+    // is never named. Two call-block codegen forms are recognised:
+    //   classic: ldp xCall,xMethod,[x0] ... blr xCall
+    //   variant: add x0,xKlassOff,#312 [got loads] ldp xCall,xMethod,[x0]
+    //            mov x0,xReceiver [arg moves] blr|br xCall
+    // where 312 is the vtable base offset within the klass and xKlassOff
+    // is klass+interfaceOffset as left by either converging path. The
+    // variant is only collapsed when x0 is restored from a receiver
+    // register after the pair load (an adjustor delta on the restore, a
+    // clobbered receiver register, or a slot disagreement
+    // between the slow immediate, the fast offset arithmetic and the
+    // pair-load displacement all decline, leaving visible residue).
+    internal static void CollapseInterfaceDiamonds(List<Arm64Insn> insns, List<Arm64Block> blocks)
     {
         foreach (var hdr in blocks)
         {
@@ -626,15 +645,18 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
 
             var slow = hdr.Successors[0];
             var loopInit = hdr.Successors[1];
-            if (slow.IsTrap || loopInit.IsTrap || slow.Successors.Count != 1 || loopInit.Successors.Count != 1) continue;
+            if (slow.IsTrap || loopInit.IsTrap || slow.Successors.Count != 1 || loopInit.Successors.Count != 1)
+            { ShapeCounters.Hit("arm64-iface-diamond:decline:cfg-slow-init"); continue; }
             var callBlock = slow.Successors[0];
             var loopHead = loopInit.Successors[0];
-            if (loopHead.Successors.Count != 2) continue;
+            if (loopHead.Successors.Count != 2)
+            { ShapeCounters.Hit("arm64-iface-diamond:decline:cfg-loop-head"); continue; }
             var fast = loopHead.Successors[0];
             var loopTail = loopHead.Successors[1];
-            if (fast.Successors.Count != 1 || fast.Successors[0] != callBlock) continue;
+            if (fast.Successors.Count != 1 || fast.Successors[0] != callBlock)
+            { ShapeCounters.Hit("arm64-iface-diamond:decline:cfg-fast"); continue; }
             if (loopTail.Successors.Count != 2 || loopTail.Successors[0] != loopHead || loopTail.Successors[1] != slow)
-                continue;
+            { ShapeCounters.Hit("arm64-iface-diamond:decline:cfg-loop-tail"); continue; }
 
             var ifaceReg = -1;
             for (var i = loopHead.Start; i < loopHead.End; i++)
@@ -651,52 +673,234 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                     && ((Arm64ImmediateOperand)ti.GetOperand(2)).Value == 16)
                     hasStride16 = true;
             }
-            if (ifaceReg < 0 || !hasStride16 || callBlock.End - callBlock.Start < 2) continue;
+            if (ifaceReg < 0 || !hasStride16 || callBlock.End - callBlock.Start < 2)
+            { ShapeCounters.Hit($"arm64-iface-diamond:decline:cfg-iface-stride:iface{(ifaceReg >= 0 ? "yes" : "no")}:stride{(hasStride16 ? "yes" : "no")}"); continue; }
 
-            var callFirst = insns[callBlock.Start].Ins;
-            if (callFirst.Mnemonic != Arm64Mnemonic.LDP || callFirst.OperandCount < 3
-                || callFirst.GetOperand(2).Kind != Arm64OperandKind.Memory
-                || RawRegKey(((Arm64MemoryOperand)callFirst.GetOperand(2)).Accessor.BaseRegister) != 0)
-                continue;
+            void Decline(string reason) =>
+                ShapeCounters.Hit($"arm64-iface-diamond:decline:{reason}");
 
-            var callReg = -1;
-            for (var i = callBlock.Start + 1; i < callBlock.End; i++)
+            // Call-block prefix: optional vtable-base add and interleaved
+            // GOT materialisation, then the invoke-data pair load through
+            // x0. Anything else before the pair load declines.
+            var ldpIdx = -1;
+            ulong skipAddVa = 0;
+            var prefixDefs = new HashSet<int>();
+            var prefixOk = true;
+            for (var i = callBlock.Start; i < callBlock.End; i++)
             {
                 var ci = insns[i].Ins;
-                if (ci.Mnemonic == Arm64Mnemonic.BLR && ci.OperandCount >= 1 && ci.GetOperand(0).Kind == Arm64OperandKind.Register)
+                if (ci.Mnemonic == Arm64Mnemonic.LDP && ci.OperandCount >= 3
+                    && ci.GetOperand(2).Kind == Arm64OperandKind.Memory
+                    && RawRegKey(((Arm64MemoryOperand)ci.GetOperand(2)).Accessor.BaseRegister) == 0)
                 {
-                    callReg = RegKey((Arm64RegisterOperand)ci.GetOperand(0));
+                    ldpIdx = i;
                     break;
                 }
+                var defs = new List<int>(2);
+                var reads = new List<int>(4);
+                ClassifyOperands(ci, defs, reads);
+                var isVtableBaseAdd = ci.Mnemonic == Arm64Mnemonic.ADD && ci.OperandCount >= 3
+                    && ci.GetOperand(0).Kind == Arm64OperandKind.Register
+                    && RegKey((Arm64RegisterOperand)ci.GetOperand(0)) == 0
+                    && ci.GetOperand(1).Kind == Arm64OperandKind.Register
+                    && RegKey((Arm64RegisterOperand)ci.GetOperand(1)) > 0
+                    && ci.GetOperand(2).Kind == Arm64OperandKind.Immediate
+                    && ((Arm64ImmediateOperand)ci.GetOperand(2)).Value == 312;
+                var isGotLoad = ci.Mnemonic is Arm64Mnemonic.ADRP or Arm64Mnemonic.LDR
+                    && defs.Count == 1 && defs[0] > 0;
+                var isImmMove = ci.Mnemonic is Arm64Mnemonic.MOV or Arm64Mnemonic.MOVZ
+                    && ci.OperandCount >= 2 && ci.GetOperand(1).Kind == Arm64OperandKind.Immediate
+                    && defs.Count == 1 && defs[0] > 0;
+                if (isVtableBaseAdd && skipAddVa == 0)
+                    skipAddVa = insns[i].Address;
+                else if (!isGotLoad && !isImmMove)
+                {
+                    prefixOk = false;
+                    break;
+                }
+                foreach (var d in defs) prefixDefs.Add(d);
             }
-            if (callReg < 0) continue;
+            if (!prefixOk || ldpIdx < 0)
+            {
+                Decline("call-prefix");
+                continue;
+            }
 
-            var slot = 0;
+            var ldp = insns[ldpIdx].Ins;
+            var lane0 = ldp.GetOperand(0).Kind == Arm64OperandKind.Register
+                ? RegKey((Arm64RegisterOperand)ldp.GetOperand(0)) : -1;
+            var ldpImm = ((Arm64MemoryOperand)ldp.GetOperand(2)).Accessor.Immediate;
+            if (lane0 <= 0 || ldpImm < 0 || ldpImm % 16 != 0)
+            {
+                Decline("pair-load");
+                continue;
+            }
+            var ldpSlot = (int)(ldpImm / 16);
+
+            // Between the pair load and the indirect call: an exact
+            // receiver restore into x0 and argument moves. The call
+            // register must be the pair's first lane or an exact copy of
+            // it; a tail br must end the block.
+            var callIdx = -1;
+            var callReg = -1;
+            var isTail = false;
+            var receiverReg = -1;
+            var defsBeforeRestore = new HashSet<int>(prefixDefs);
+            var copies = new HashSet<int> { lane0 };
+            var bodyOk = true;
+            for (var i = ldpIdx + 1; i < callBlock.End; i++)
+            {
+                var ci = insns[i].Ins;
+                if (ci.Mnemonic is Arm64Mnemonic.BLR or Arm64Mnemonic.BR)
+                {
+                    if (ci.OperandCount < 1 || ci.GetOperand(0).Kind != Arm64OperandKind.Register
+                        || !copies.Contains(RegKey((Arm64RegisterOperand)ci.GetOperand(0)))
+                        || (ci.Mnemonic == Arm64Mnemonic.BR && i != callBlock.End - 1))
+                    {
+                        bodyOk = false;
+                        break;
+                    }
+                    callIdx = i;
+                    callReg = RegKey((Arm64RegisterOperand)ci.GetOperand(0));
+                    isTail = ci.Mnemonic == Arm64Mnemonic.BR;
+                    break;
+                }
+                if (ci.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.B or Arm64Mnemonic.CBZ
+                    or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ or Arm64Mnemonic.RET)
+                {
+                    bodyOk = false;
+                    break;
+                }
+                var isRestore = ci.Mnemonic == Arm64Mnemonic.MOV && ci.OperandCount >= 2
+                    && ci.GetOperand(0).Kind == Arm64OperandKind.Register
+                    && RegKey((Arm64RegisterOperand)ci.GetOperand(0)) == 0
+                    && ci.GetOperand(1).Kind == Arm64OperandKind.Register
+                    && RegKey((Arm64RegisterOperand)ci.GetOperand(1)) > 0;
+                if (isRestore && receiverReg < 0)
+                {
+                    receiverReg = RegKey((Arm64RegisterOperand)ci.GetOperand(1));
+                    continue;
+                }
+                var defs = new List<int>(2);
+                var reads = new List<int>(4);
+                ClassifyOperands(ci, defs, reads);
+                // Any other write to x0 (including an adjustor delta on
+                // the receiver) or to the call-target lane destroys a
+                // proof leg. The interface register may be reused by
+                // argument moves: its marker is captured at block entry.
+                if (defs.Contains(0) || defs.Contains(lane0))
+                {
+                    bodyOk = false;
+                    break;
+                }
+                if (receiverReg < 0)
+                    foreach (var d in defs) defsBeforeRestore.Add(d);
+                if (ci.Mnemonic == Arm64Mnemonic.MOV && ci.OperandCount >= 2
+                    && ci.GetOperand(0).Kind == Arm64OperandKind.Register
+                    && ci.GetOperand(1).Kind == Arm64OperandKind.Register)
+                {
+                    var dst = RegKey((Arm64RegisterOperand)ci.GetOperand(0));
+                    var src = RegKey((Arm64RegisterOperand)ci.GetOperand(1));
+                    if (copies.Contains(src)) copies.Add(dst);
+                    else copies.Remove(dst);
+                }
+            }
+            if (!bodyOk || callIdx < 0)
+            {
+                Decline("call-body");
+                continue;
+            }
+            // The variant overwrote x0 with the vtable base, so without
+            // an exact restore the receiver provenance is gone. A restore
+            // source clobbered earlier in the block is equally unproven.
+            if (skipAddVa != 0 && receiverReg < 0)
+            {
+                Decline("no-restore");
+                continue;
+            }
+            if (receiverReg >= 0 && (receiverReg == ifaceReg || receiverReg == lane0
+                || defsBeforeRestore.Contains(receiverReg)))
+            {
+                Decline("receiver-clobbered");
+                continue;
+            }
+
+            // Slot identity: the slow path carries it in w2 for the
+            // helper; the fast path's constant offset arithmetic and the
+            // pair-load displacement must agree with it (slot or slot*16
+            // byte offset), never override it silently.
+            var slowSlot = -1;
+            var slowConflict = false;
+            for (var i = slow.Start; i < slow.End; i++)
+            {
+                var si = insns[i].Ins;
+                if (si.Mnemonic is Arm64Mnemonic.MOV or Arm64Mnemonic.MOVZ && si.OperandCount >= 2
+                    && si.GetOperand(0).Kind == Arm64OperandKind.Register && RegKey((Arm64RegisterOperand)si.GetOperand(0)) == 2
+                    && si.GetOperand(1).Kind == Arm64OperandKind.Immediate)
+                {
+                    var imm = (int)((Arm64ImmediateOperand)si.GetOperand(1)).Value;
+                    if (slowSlot >= 0 && slowSlot != imm) slowConflict = true;
+                    slowSlot = imm;
+                }
+            }
+            var fastImms = new List<long>();
             for (var i = fast.Start; i < fast.End; i++)
             {
                 var fi = insns[i].Ins;
                 if (fi.Mnemonic == Arm64Mnemonic.ADD && fi.OperandCount >= 3 && fi.GetOperand(2).Kind == Arm64OperandKind.Immediate)
                 {
                     var imm = ((Arm64ImmediateOperand)fi.GetOperand(2)).Value;
-                    if (imm is > 0 and < 100) slot = (int)imm;
+                    if (imm is > 0 and < 100) fastImms.Add(imm);
                 }
             }
-            if (slot == 0)
+            int slot;
+            if (slowConflict || slowSlot > 10000)
             {
-                for (var i = slow.Start; i < slow.End; i++)
+                Decline("slot-conflict");
+                continue;
+            }
+            if (ldpSlot > 0)
+            {
+                if (fastImms.Count > 0 || (slowSlot >= 0 && slowSlot != ldpSlot))
                 {
-                    var si = insns[i].Ins;
-                    if (si.Mnemonic is Arm64Mnemonic.MOV or Arm64Mnemonic.MOVZ && si.OperandCount >= 2
-                        && si.GetOperand(0).Kind == Arm64OperandKind.Register && RegKey((Arm64RegisterOperand)si.GetOperand(0)) == 2
-                        && si.GetOperand(1).Kind == Arm64OperandKind.Immediate)
-                        slot = (int)((Arm64ImmediateOperand)si.GetOperand(1)).Value;
+                    Decline("slot-mismatch");
+                    continue;
                 }
+                slot = ldpSlot;
+            }
+            else if (slowSlot >= 0)
+            {
+                if (fastImms.Any(imm => imm != slowSlot && imm != slowSlot * 16L))
+                {
+                    Decline("slot-mismatch");
+                    continue;
+                }
+                slot = slowSlot;
+            }
+            else if (fastImms.Count == 0)
+            {
+                slot = 0;
+            }
+            else if (fastImms[^1] % 16 == 0)
+            {
+                // A lone multiple-of-16 fast offset is ambiguous between
+                // a slot index and a slot byte offset without the slow
+                // immediate to cross-check.
+                Decline("slot-ambiguous");
+                continue;
+            }
+            else
+            {
+                slot = (int)fastImms[^1];
             }
 
+            ShapeCounters.Hit(
+                $"arm64-iface-diamond:collapse:{(skipAddVa != 0 ? "variant" : "classic")}:{(isTail ? "tail-br" : "blr")}:slot{(slot <= 8 ? slot.ToString() : "large")}");
             hdr.Successors.Clear();
             hdr.Successors.Add(callBlock);
             hdr.InterfaceRedirect = callBlock;
-            callBlock.InterfaceCall = new Arm64InterfaceCall(ifaceReg, slot, callReg, insns[callBlock.Start].Address);
+            callBlock.InterfaceCall = new Arm64InterfaceCall(
+                ifaceReg, slot, callReg, insns[ldpIdx].Address, skipAddVa, receiverReg, isTail);
         }
     }
 
@@ -721,7 +925,9 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
         {
             for (var i = b.Start; i < b.End; i++)
             {
-                if (b.InterfaceCall is { } skipIc && insns[i].Address == skipIc.SkipLdpVa)
+                if (b.InterfaceCall is { } skipIc
+                    && (insns[i].Address == skipIc.SkipLdpVa
+                        || (skipIc.SkipAddVa != 0 && insns[i].Address == skipIc.SkipAddVa)))
                     continue;
                 var ins = insns[i].Ins;
                 // Mark register reads/writes conservatively across basic blocks.
@@ -753,6 +959,7 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             {
                 if (!b.Def.Contains(ic.IfaceReg)) b.Use.Add(ic.IfaceReg);
                 if (!b.Def.Contains(0)) b.Use.Add(0);
+                if (ic.ReceiverReg >= 0 && !b.Def.Contains(ic.ReceiverReg)) b.Use.Add(ic.ReceiverReg);
             }
         }
         bool changed;

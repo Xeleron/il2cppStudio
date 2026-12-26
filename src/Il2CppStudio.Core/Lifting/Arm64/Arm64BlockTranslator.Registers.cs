@@ -210,15 +210,79 @@ internal sealed partial class Arm64BlockTranslator
         var def = _sym.Metadata.TypeDefinitions[ifaceTd];
         // Only an interface's own slot table proves dispatch identity; a
         // positional guess (method start + slot) on a slot mismatch would
-        // name a method the binary never proved.
+        // name a method the binary never proved. Exactly one method may
+        // carry the slot: a second claimant is ambiguity, not a tie to
+        // break by order.
         if (!def.IsInterface || slot < 0 || slot >= def.MethodCount) return (-1, -1);
+        var found = -1;
         for (var m = 0; m < def.MethodCount; m++)
         {
             var mi = def.MethodStart + m;
-            if ((uint)mi < (uint)_sym.Metadata.Methods.Length && _sym.Metadata.Methods[mi].Slot == slot)
-                return (mi, -1);
+            if ((uint)mi >= (uint)_sym.Metadata.Methods.Length || _sym.Metadata.Methods[mi].Slot != slot)
+                continue;
+            if (found >= 0) return (-1, -1);
+            found = mi;
         }
-        return (-1, -1);
+        return (found, -1);
+    }
+
+    /// <summary>
+    /// Emit a collapsed interface-offset diamond as the managed interface
+    /// call it proves. The collapse established the dispatch shape and
+    /// slot; emission re-proves the remaining legs against live register
+    /// state: the compare register still carries the interface klass
+    /// marker, a restored receiver is a typed reference (never a native
+    /// or marker value), and a generic interface's instantiation is
+    /// proven by the marker's type usage or by the receiver's type.
+    /// Any leg missing declines to the caller's visible residue.
+    /// </summary>
+    private bool TryEmitInterfaceDiamondCall(EmitContext ctx, Arm64Block? curBlock, int callReg)
+    {
+        if (curBlock?.InterfaceCall is not { } ic || callReg != ic.CallReg) return false;
+        var markerExpr = curBlock is not null && _interfaceMarkers.TryGetValue(curBlock, out var snapshot)
+            ? snapshot
+            : GetRegRaw(ic.IfaceReg);
+        if (markerExpr is not MarkerExpr { Index: >= 0 and var ifaceTd } marker)
+        {
+            Counter($"arm64-iface-diamond:emit-decline:marker:{markerExpr.GetType().Name}/{markerExpr.Kind}");
+            return false;
+        }
+        var receiver = GetRegRaw(0);
+        if (ic.ReceiverReg >= 0
+            && (receiver.Kind != ValueKind.Ref || receiver.Type is null
+                || receiver is NativeExpr or MarkerExpr or ConstExpr))
+        {
+            Counter("arm64-iface-diamond:emit-decline:receiver");
+            return false;
+        }
+        if ((uint)ifaceTd >= (uint)_sym.Metadata.TypeDefinitions.Length) return false;
+        IReadOnlyList<TypeSignature>? classArgs = null;
+        if (_sym.Metadata.TypeDefinitions[ifaceTd].GenericContainerIndex >= 0)
+        {
+            if (marker.Usage is { Kind: MetadataUsageKind.TypeInfo } usage
+                && _stubs.ToSig(_module, usage.Index) is GenericInstanceTypeSignature instantiation
+                && _mem.TypeDefOf(instantiation) == ifaceTd)
+                classArgs = instantiation.TypeArguments.ToList();
+            else if (receiver.Type is null
+                || _mem.InstantiateAgainstBase(receiver.Type, ifaceTd) is null)
+            {
+                Counter("arm64-iface-diamond:emit-decline:generic");
+                return false;
+            }
+        }
+        var (ifaceMi, ifaceSpec) = ResolveInterfaceSlotMethod(ifaceTd, ic.Slot);
+        if (ifaceMi < 0)
+        {
+            Counter("arm64-iface-diamond:emit-decline:slot");
+            return false;
+        }
+        if (!EmitManagedCall(ctx, ifaceMi, ifaceSpec, receiver, classArgs))
+        {
+            Counter("arm64-iface-diamond:emit-decline:emit");
+            return false;
+        }
+        Counter($"arm64-call:indirect:interface-diamond:{(ic.SkipAddVa != 0 ? "variant" : "classic")}:{(ic.IsTail ? "tail-br" : "blr")}:slot{(ic.Slot <= 8 ? ic.Slot.ToString() : "large")}");
+        return true;
     }
 
     /// <summary>
