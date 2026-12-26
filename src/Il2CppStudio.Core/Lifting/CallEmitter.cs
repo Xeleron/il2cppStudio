@@ -715,7 +715,7 @@ public sealed class CallEmitter(
         {
             return;
         }
-        if (type.FullName is "UnityEngine.Vector3" or "UnityEngine.Vector4" or "UnityEngine.Quaternion" or "UnityEngine.Color"
+        if (type.FullName is "UnityEngine.Vector2" or "UnityEngine.Vector3" or "UnityEngine.Vector4" or "UnityEngine.Quaternion" or "UnityEngine.Color"
             && chunks.All(c => c is PackedFloatsExpr or PackedFloat4Expr or VectorConstExpr || c.Kind == ValueKind.R4)
             && PackedFloatHelpers.TryEmitPackedFloatStructCtor(ctx, type, PackedFloatHelpers.ExpandPackedToFloatLanes(chunks)))
         {

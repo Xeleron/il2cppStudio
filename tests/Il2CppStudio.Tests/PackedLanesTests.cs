@@ -725,6 +725,70 @@ public sealed class PackedLanesTests
         Assert.Same(scalar, regs.Get(Register.AX));
     }
 
+    // A lane-0 merge into a pair whose upper lanes are provably zero
+    // keeps all four lanes, so a later rotate names lane 1 and the
+    // zero lane 2 instead of residue. A scalar held value proves no
+    // upper lane and the merge declines.
+    [Fact]
+    public void MovssMerge_UpperZeroPair_RotateNamesLanes()
+    {
+        var (module, _, regs, _, _, _, idioms, ctx) = NewFixture();
+        var single = module.CorLibTypeFactory.Single;
+        var lane0 = new LocalExpr(regs.NewLocal(single));
+        var lane1 = new LocalExpr(regs.NewLocal(single));
+        var replacement = new LocalExpr(regs.NewLocal(single));
+        regs.Set(Register.XMM0, new PackedFloatsExpr(lane0, lane1, single) { UpperZero = true });
+        regs.Set(Register.XMM1, replacement);
+
+        // movss xmm0, xmm1
+        Assert.True(idioms.TryTranslate(ctx, Decode(0xF3, 0x0F, 0x10, 0xC1)));
+        var merged = Assert.IsType<PackedFloat4Expr>(regs.Get(Register.XMM0));
+        Assert.Same(replacement, merged.Lane0);
+        Assert.Same(lane1, merged.Lane1);
+        Assert.Equal(0f, Assert.IsType<FloatExpr>(merged.Lane2).Value);
+        Assert.Equal(0f, Assert.IsType<FloatExpr>(merged.Lane3).Value);
+
+        // shufps xmm0, xmm0, 0x39 (rotate lanes 1,2,3,0)
+        Assert.True(idioms.TryTranslate(ctx, Decode(0x0F, 0xC6, 0xC0, 0x39)));
+        var rotated = Assert.IsType<PackedFloat4Expr>(regs.Get(Register.XMM0));
+        Assert.Same(lane1, rotated.Lane0);
+        Assert.Equal(0f, Assert.IsType<FloatExpr>(rotated.Lane1).Value);
+    }
+
+    [Fact]
+    public void MovssMerge_ScalarHeld_Declines()
+    {
+        var (module, _, regs, _, _, _, idioms, ctx) = NewFixture();
+        var single = module.CorLibTypeFactory.Single;
+        regs.Set(Register.XMM0, new LocalExpr(regs.NewLocal(single)));
+        regs.Set(Register.XMM1, new LocalExpr(regs.NewLocal(single)));
+
+        // movss xmm0, xmm1: upper lanes of a scalar are unproven.
+        Assert.False(idioms.TryTranslate(ctx, Decode(0xF3, 0x0F, 0x10, 0xC1)));
+    }
+
+    // Interleaving low lanes preserves the destination's upper lanes
+    // when they are proven; without that proof only the low pair is
+    // claimed.
+    [Fact]
+    public void Unpcklps_PreservesProvenUpperLanes()
+    {
+        var (module, _, regs, _, _, _, idioms, ctx) = NewFixture();
+        var single = module.CorLibTypeFactory.Single;
+        var lanes = Enumerable.Range(0, 5)
+            .Select(_ => new LocalExpr(regs.NewLocal(single))).ToArray();
+        regs.Set(Register.XMM0, new PackedFloat4Expr(lanes[0], lanes[1], lanes[2], lanes[3], single));
+        regs.Set(Register.XMM1, lanes[4]);
+
+        // unpcklps xmm0, xmm1
+        Assert.True(idioms.TryTranslate(ctx, Decode(0x0F, 0x14, 0xC1)));
+        var merged = Assert.IsType<PackedFloat4Expr>(regs.Get(Register.XMM0));
+        Assert.Same(lanes[0], merged.Lane0);
+        Assert.Same(lanes[4], merged.Lane1);
+        Assert.Same(lanes[2], merged.Lane2);
+        Assert.Same(lanes[3], merged.Lane3);
+    }
+
     private sealed class EmptyImage : Il2CppStudio.Core.Binary.IBinaryImage
     {
         public string Path => "empty.dll";

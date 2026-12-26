@@ -314,6 +314,15 @@ public abstract class Expr
             ctx.IL.Add(CilOpCodes.Ldloc, temp);
             return;
         }
+        // Packed float lanes flowing into a float-lane struct slot
+        // construct that struct from exactly the lanes it names; extra
+        // register lanes are not part of the value. Fewer lanes than
+        // the struct has declines rather than inventing components.
+        if (tk == ValueKind.Struct && target is not ByReferenceTypeSignature
+            && e is PackedFloatsExpr or PackedFloat4Expr
+            && PackedFloatHelpers.TryEmitPackedFloatStructCtor(ctx, target,
+                PackedFloatHelpers.ExpandPackedToFloatLanes([e])))
+            return;
         // A primitive flowing into a single-field struct slot whose one field
         // covers the whole value constructs that struct exactly.
         if (tk == ValueKind.Struct && sk is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8

@@ -15,6 +15,14 @@ public sealed class PackedFloatsExpr(Expr lane0, Expr lane1, TypeSignature singl
     public Expr Lane0 => lane0;
     public Expr Lane1 => lane1;
     public Expr? WholeSource => wholeSource;
+
+    /// <summary>
+    /// The 128-bit register image's upper lanes are provably zero (an
+    /// 8-byte memory load into XMM zeroes them), so lane 2/3 reads are
+    /// exact zeros rather than unknown residue.
+    /// </summary>
+    public bool UpperZero { get; init; }
+
     public override ValueKind Kind => ValueKind.R4;
     public override TypeSignature Type => single;
     public override string Describe() => $"pack({lane0.Describe()}, {lane1.Describe()})";
