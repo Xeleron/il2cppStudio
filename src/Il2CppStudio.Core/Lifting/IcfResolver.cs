@@ -59,7 +59,10 @@ public readonly record struct IcfCallContext(
     ValueKind? ExpectedReturnKind = null,
     IcfCrossCallerProfile? CrossCallerProfile = null,
     IReadOnlyList<IcfNativeArgument?>? NativeArguments = null,
-    bool ReceiverIsFreshAllocation = false);
+    bool ReceiverIsFreshAllocation = false,
+    // AAPCS64 evidence is indexed by integer register (x0-x7), not by
+    // parameter position: float/HFA parameters consume no integer slot.
+    bool NativeArgumentsAreIntRegisters = false);
 
 /// <summary>
 /// Chooses among methods folded to one address by identical-code folding (/OPT:ICF), or declines
@@ -444,6 +447,9 @@ public static class IcfResolver
         var exactReceiver = inChain.Where(x => x.Depth == 0).ToList();
         bool ArityLayoutMatches((NativeSymbol Symbol, int Rank, int Depth, int Signal, bool Proof, int EffectiveIndex, int Decl, string Name, ushort Flags, int ParamCount, RetCategory Ret, int BaseRank, int NativeSignal) x)
         {
+            // The exact-layout witness assumes Win64 positional evidence;
+            // integer-register evidence cannot prove it.
+            if (context.NativeArgumentsAreIntRegisters) return false;
             if (context.NativeArguments is not { } nativeArgs) return false;
             var offset = (x.Flags & 0x0010) != 0 ? 0 : 1;
             var hidden = offset + x.ParamCount;
@@ -875,14 +881,18 @@ public static class IcfResolver
             && retRec.Type == Il2CppTypeEnum.ValueType && !retRec.ByRef) return 0;
         var score = 0;
         var offset = (mdef.Flags & 0x10) != 0 ? 0 : 1;
+        var intPos = offset;
         for (var p = 0; p < mdef.ParameterCount; p++)
         {
-            var pos = offset + p;
-            if (pos >= nativeArgs.Count) break;
-            if (nativeArgs[pos] is not { } arg) continue;
             var pi = mdef.ParameterStart + p;
             if ((uint)pi >= (uint)md.Parameters.Length) break;
             if (!reg.TryGetType(md.Parameters[pi].TypeIndex, out var paramRec)) continue;
+            if (ctx.NativeArgumentsAreIntRegisters
+                && !paramRec.ByRef && paramRec.Type is Il2CppTypeEnum.R4 or Il2CppTypeEnum.R8)
+                continue; // float parameter: no integer register consumed
+            var pos = ctx.NativeArgumentsAreIntRegisters ? intPos++ : offset + p;
+            if (pos >= nativeArgs.Count) break;
+            if (nativeArgs[pos] is not { } arg) continue;
             score += ScoreNativeArgument(md, reg, names, paramRec, arg);
         }
         return score;

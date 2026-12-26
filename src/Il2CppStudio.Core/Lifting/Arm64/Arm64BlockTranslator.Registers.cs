@@ -156,27 +156,143 @@ internal sealed partial class Arm64BlockTranslator
     private bool TryEmitVTableCall(EmitContext ctx, Expr targetExpr, bool multiPred)
     {
         if (targetExpr is not MarkerExpr { Marker: MarkerKind.VTableEntry, Base: { } obj } mkt)
+        {
+            Counter($"arm64-call:indirect:not-vtable:expr{targetExpr.GetType().Name}:marker{(targetExpr is MarkerExpr mm ? mm.Marker.ToString() : "-")}:kind{targetExpr.Kind}");
+            if (targetExpr is MarkerExpr { Marker: MarkerKind.Klass, Base: { } kobj } km)
+            {
+                Counter($"arm64-call:indirect:klass-target:obj{kobj.GetType().Name}/{kobj.Kind}:td{(km.Index >= 0 ? "yes" : "no")}:x0same{(ReferenceEquals(GetRegRaw(0), kobj) ? "yes" : "no")}");
+            }
+            if (targetExpr is FieldExpr fe)
+            {
+                Counter($"arm64-call:indirect:field-target:field{(fe.Field.Name.ToString() is var fn && fn is "method_ptr" or "invoke_impl" or "method" or "m_target" ? fn : "other")}:inst{fe.Instance.GetType().Name}");
+                var rx0 = GetRegRaw(0);
+                Counter($"arm64-call:indirect:delegate-x0:{rx0.GetType().Name}{(rx0 is FieldExpr rfe ? "/" + (rfe.Field.Name.ToString() is var rfn && rfn is "m_target" or "method_ptr" or "invoke_impl" ? rfn : "other") + ":sameInst" + (SameValue(rfe.Instance, fe.Instance) ? "yes" : "no") : "")}:x1{GetRegRaw(1).GetType().Name}");
+            }
             return false;
+        }
         var curX0 = GetRegRaw(0);
         if (multiPred && curX0 is not NativeExpr && curX0.Kind == ValueKind.Ref && !ReferenceEquals(curX0, obj))
             obj = curX0;
         var td = _mem.TypeDefOf(obj.Type);
         if (td < 0 && mkt.Base?.Type is { } bt) td = _mem.TypeDefOf(bt);
-        return td >= 0 && VTableResolver.Resolve(_sym.Metadata, td, mkt.Index) is { } vt
-            && EmitManagedCall(ctx, vt.MethodIndex, vt.SpecIndex, obj);
+        // The klass marker the entry was loaded through carries the
+        // receiver's declared type even when the object expression lost
+        // its type (join, spill): that identity is the slot's proof base.
+        if (td < 0 && mkt.Usage is { Kind: MetadataUsageKind.TypeInfo, Index: >= 0 } usageTd)
+            td = usageTd.Index;
+        var vtCount = td >= 0 && td < _sym.Metadata.TypeDefinitions.Length ? _sym.Metadata.TypeDefinitions[td].VtableCount : -1;
+        // Encoded entries with no usage tag (interface-region slots of a
+        // declared base) resolve through the hierarchy slot search: a
+        // method carrying exactly this slot, never a neighbouring one.
+        var resolved = td >= 0 ? VTableResolver.Resolve(_sym.Metadata, td, mkt.Index, _sym.Registration, _sym.Names) : null;
+        if (!Arm64NamedCall.SlotProven(mkt.Index, vtCount, resolved is not null))
+            resolved = null;
+        if (resolved is null && td >= 0 && td < _sym.Metadata.TypeDefinitions.Length)
+        {
+            var tdef = _sym.Metadata.TypeDefinitions[td];
+            var enc = mkt.Index >= 0 && mkt.Index < tdef.VtableCount ? _sym.Metadata.VTableMethods[tdef.VtableStart + mkt.Index] : 0;
+            Counter($"arm64-call:indirect:vtable-decline-fallback:{(VTableResolver.Resolve(_sym.Metadata, td, mkt.Index, _sym.Registration, _sym.Names) is null ? "no" : "yes")}");
+            Counter($"arm64-call:indirect:vtable-decline:iface{(tdef.IsInterface ? "yes" : "no")}:enc{(enc == 0 ? "zero" : $"usage{(enc >> 29) & 7}")}:slotBucket{(mkt.Index <= 8 ? mkt.Index.ToString() : "large")}");
+        }
+        Counter($"arm64-call:indirect:vtable:td{(td >= 0 ? "yes" : "no")}:slotIn{(mkt.Index >= 0 && mkt.Index < vtCount ? "yes" : "no")}:resolved{(resolved is null ? "no" : "yes")}:obj{obj.GetType().Name}/{obj.Kind}:usageTd{(mkt.Usage is { Index: >= 0 } ? "yes" : "no")}");
+        if (resolved is not { } vt) return false;
+        var emitted = EmitManagedCall(ctx, vt.MethodIndex, vt.SpecIndex, obj);
+        if (!emitted) Counter("arm64-call:indirect:vtable-emit-fail");
+        return emitted;
     }
 
     private (int MethodIndex, int SpecIndex) ResolveInterfaceSlotMethod(int ifaceTd, int slot)
     {
         if ((uint)ifaceTd >= (uint)_sym.Metadata.TypeDefinitions.Length) return (-1, -1);
         var def = _sym.Metadata.TypeDefinitions[ifaceTd];
+        // Only an interface's own slot table proves dispatch identity; a
+        // positional guess (method start + slot) on a slot mismatch would
+        // name a method the binary never proved.
+        if (!def.IsInterface || slot < 0 || slot >= def.MethodCount) return (-1, -1);
         for (var m = 0; m < def.MethodCount; m++)
         {
             var mi = def.MethodStart + m;
             if ((uint)mi < (uint)_sym.Metadata.Methods.Length && _sym.Metadata.Methods[mi].Slot == slot)
                 return (mi, -1);
         }
-        return (uint)slot < (uint)def.MethodCount ? (def.MethodStart + slot, -1) : (-1, -1);
+        return (-1, -1);
+    }
+
+    /// <summary>
+    /// Delegate dispatch proof: the call target is the <c>invoke_impl</c>
+    /// field of a delegate instance, x0 carries the same instance's
+    /// <c>method_code</c> field, and the hidden method-info position
+    /// carries its <c>method</c> field. All three legs naming one receiver
+    /// prove the call is that delegate's <c>Invoke</c>; any leg missing or
+    /// naming another instance declines to residue.
+    /// </summary>
+    private bool TryEmitDelegateCall(EmitContext ctx, Expr targetExpr)
+    {
+        if (targetExpr is not FieldExpr invokeImpl
+            || invokeImpl.Field.Name.ToString() != "invoke_impl")
+            return false;
+        var receiver = invokeImpl.Instance;
+        if (receiver.Kind != ValueKind.Ref || receiver.Type is null
+            || receiver is MarkerExpr or NativeExpr or ConstExpr)
+            return false;
+        if (GetRegRaw(0) is not FieldExpr methodCode
+            || methodCode.Field.Name.ToString() != "method_code"
+            || !SameValue(methodCode.Instance, receiver))
+        {
+            Counter("arm64-call:indirect:delegate-decline:method-code");
+            return false;
+        }
+        var td = _mem.TypeDefOf(receiver.Type);
+        if ((uint)td >= (uint)_sym.Metadata.TypeDefinitions.Length) return false;
+        var def = _sym.Metadata.TypeDefinitions[td];
+        var invoke = -1;
+        for (var m = def.MethodStart; m < def.MethodStart + def.MethodCount; m++)
+        {
+            if ((uint)m >= (uint)_sym.Metadata.Methods.Length) break;
+            if (_sym.Metadata.GetString(_sym.Metadata.Methods[m].NameIndex) != "Invoke") continue;
+            if (_stubs.GetMethodDef(m) is not { IsStatic: false, DeclaringType.BaseType.FullName: "System.MulticastDelegate" })
+                continue;
+            if (invoke >= 0) return false;
+            invoke = m;
+        }
+        if (invoke < 0)
+        {
+            Counter("arm64-call:indirect:delegate-decline:no-invoke");
+            return false;
+        }
+        var generic = receiver.Type as GenericInstanceTypeSignature;
+        var shape = MethodShape.Create(_sym.Metadata, _sym.Registration, _stubs, _mem, _module,
+            invoke, -1, forCallSite: true, classArgsOverride: generic?.TypeArguments.ToArray());
+        var layout = Arm64NamedCall.Layout(hasReceiver: true,
+            shape.Parameters.Select(p => ArgShapeOf(p)).ToList());
+        var methodAlloc = layout[^1];
+        var methodValue = methodAlloc.Place switch
+        {
+            Arm64NamedCall.ArgPlace.XReg => GetRegRaw(methodAlloc.Index),
+            Arm64NamedCall.ArgPlace.Stack => LoadStackSlot(methodAlloc.Index - _spDelta, 8, false),
+            _ => null,
+        };
+        if (methodValue is not FieldExpr methodField
+            || methodField.Field.Name.ToString() != "method"
+            || !SameValue(methodField.Instance, receiver))
+        {
+            Counter("arm64-call:indirect:delegate-decline:method-field");
+            return false;
+        }
+        Counter($"arm64-call:indirect:delegate:params{Math.Min(shape.Parameters.Count, 9)}");
+        return EmitManagedCall(ctx, invoke, -1, receiver,
+            classArgsOverride: generic?.TypeArguments.ToArray());
+    }
+
+    internal Arm64NamedCall.ArgShape ArgShapeOf(TypeSignature pt)
+    {
+        if (pt is ByReferenceTypeSignature) return new(Arm64NamedCall.ArgClass.Int);
+        if (IsHfa(pt, out var count, out var isD))
+            return new(Arm64NamedCall.ArgClass.Hfa, count, count * (isD ? 8 : 4), isD ? 8 : 4);
+        if (MethodShape.IsFloat(pt)) return new(Arm64NamedCall.ArgClass.Float);
+        if (Expr.KindOf(pt) == ValueKind.Struct)
+            return new(Arm64NamedCall.ArgClass.Struct, 1, Math.Max(1, _mem.ValueSize(pt)));
+        return new(Arm64NamedCall.ArgClass.Int);
     }
 
     internal static bool TryExtractArrayDataBase(Expr expr, int arrayDataOffset, out Expr? arrayExpr)

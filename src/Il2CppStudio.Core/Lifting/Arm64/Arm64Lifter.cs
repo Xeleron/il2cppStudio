@@ -45,6 +45,69 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
 {
     private readonly Dictionary<string, int> _typeIndex = MemoryResolver.BuildTypeIndex(sym.Model);
     private readonly ConcurrentDictionary<ulong, Arm64HelperKind> _helperCache = SeedHelperCache(sym, symbolNames);
+    private readonly IcfCrossCallerProfile _icfProfile = BuildIcfProfile(sym);
+
+    // Cross-caller profile for folded direct-call targets: caller
+    // assembly/namespace/type and return-register use per site. Evidence
+    // only; identity still needs the resolver's discriminating margin.
+    private static IcfCrossCallerProfile BuildIcfProfile(NativeSymbolizer sym)
+    {
+        var profile = new IcfCrossCallerProfile();
+        try
+        {
+            var callers = sym.Map.Symbols.Values.Where(s => s.MethodSpecIndex < 0)
+                .GroupBy(s => s.Va).Select(g => g.OrderBy(s => s.MethodIndex).First())
+                .OrderBy(s => s.Va).ToList();
+            var reader = sym.Registration.Reader;
+            Parallel.ForEach(callers, caller =>
+            {
+                var (start, end) = sym.Map.GetFunctionBounds(caller.Va, 0x10000);
+                var code = reader.Slice(start, (int)Math.Min(end - start, 0x10000UL));
+                var insns = Arm64TraitCensus.Decode(code, start);
+                var callerTd = (uint)caller.MethodIndex < (uint)sym.Metadata.Methods.Length
+                    ? sym.Metadata.Methods[caller.MethodIndex].DeclaringType : -1;
+                for (var i = 0; i < insns.Count; i++)
+                {
+                    if (insns[i].Ins.Mnemonic != Arm64Mnemonic.BL) continue;
+                    var target = BranchTarget(insns[i].Address, insns[i].Ins, 0);
+                    if (target == 0 || sym.Map.CandidatesAt(target).Count < 2) continue;
+                    var stats = profile.GetOrAdd(target);
+                    lock (stats)
+                    {
+                        stats.SiteCount++;
+                        if (callerTd >= 0)
+                        {
+                            stats.CallerTypeDefCounts.AddOrUpdate(callerTd, 1, (_, c) => c + 1);
+                            var img = IcfResolver.ResolveImageIndex(sym.Metadata, callerTd);
+                            if (img >= 0) stats.CallerAssemblyCounts.AddOrUpdate(img, 1, (_, c) => c + 1);
+                            if ((uint)callerTd < (uint)sym.Metadata.TypeDefinitions.Length)
+                            {
+                                var ns = sym.Metadata.GetString(sym.Metadata.TypeDefinitions[callerTd].NamespaceIndex);
+                                stats.CallerNamespaceCounts.AddOrUpdate(ns, 1, (_, c) => c + 1);
+                            }
+                        }
+                        var defs = new List<int>();
+                        var reads = new List<int>();
+                        for (var k = i + 1; k < Math.Min(insns.Count, i + 9); k++)
+                        {
+                            defs.Clear(); reads.Clear();
+                            ClassifyOperands(insns[k].Ins, defs, reads);
+                            if (reads.Contains(0)) { stats.ReturnIntUsedCount++; break; }
+                            if (reads.Contains(32)) { stats.ReturnFloatUsedCount++; break; }
+                            if (defs.Contains(0) || defs.Contains(32)) { stats.ReturnUnusedCount++; break; }
+                            if (insns[k].Ins.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR
+                                or Arm64Mnemonic.RET or Arm64Mnemonic.B or Arm64Mnemonic.BR) break;
+                        }
+                    }
+                }
+            });
+        }
+        catch
+        {
+            // Profile evidence is an identification aid, never a lift blocker.
+        }
+        return profile;
+    }
 
     // Trait-census elision seeds (singleton write-barrier/class-init
     // candidates) fill only addresses the body-shape classifier leaves
@@ -106,7 +169,7 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             var ctx = new EmitContext(body.Instructions, stub.Module, stub.Intrinsics) { Log = notes.Add };
             var mem = new MemoryResolver(md, sym.Model, sym.Registration, sym.Names, stubs, stub.Module, _typeIndex, pointerSize: 8, hasTypeObjectField: sym.HasTypeObjectField);
             var shape = MethodShape.Create(md, sym.Registration, stubs, mem, stub.Module, methodIndex, -1);
-            var tr = new Arm64BlockTranslator(sym, stubs, stub.Module, method, shape, mem, body, helpers, loc, sink, notes, start, end, _helperCache, symbolNames);
+            var tr = new Arm64BlockTranslator(sym, stubs, stub.Module, method, shape, mem, body, helpers, loc, sink, notes, start, end, _helperCache, symbolNames, _icfProfile);
 
             var order = TopologicalOrder(blocks);
             var emitted = order.ToHashSet();

@@ -343,6 +343,30 @@ internal sealed partial class Arm64BlockTranslator
             && i3.Mnemonic == Arm64Mnemonic.RET;
     }
 
+    internal static string HeadShape(Binary.VirtualReader reader, ulong va)
+    {
+        var s = reader.Slice(va, 24);
+        var parts = new List<string>();
+        for (var off = 0; off + 4 <= s.Length && parts.Count < 4; off += 4)
+        {
+            var ins = Arm64Instruction.Decode(BinaryPrimitives.ReadUInt32LittleEndian(s.Slice(off, 4)));
+            if (ins.Id == Arm64InstructionId.Invalid) { parts.Add("invalid"); break; }
+            var m = ins.Mnemonic;
+            if (m is Arm64Mnemonic.BTI or Arm64Mnemonic.PACIASP or Arm64Mnemonic.HINT or Arm64Mnemonic.NOP) continue;
+            if (m == Arm64Mnemonic.ADD && ins.OperandCount >= 3
+                && ins.GetOperand(0).Kind == Arm64OperandKind.Register && ins.GetOperand(1).Kind == Arm64OperandKind.Register
+                && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0)) == 0
+                && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(1)) == 0
+                && ins.GetOperand(2).Kind == Arm64OperandKind.Immediate)
+                parts.Add($"addx0#{((Arm64ImmediateOperand)ins.GetOperand(2)).Value}");
+            else if (m == Arm64Mnemonic.B && ins.OperandCount == 1) { parts.Add("b"); break; }
+            else if (m == Arm64Mnemonic.BR) { parts.Add("br"); break; }
+            else if (m == Arm64Mnemonic.RET) { parts.Add("ret"); break; }
+            else parts.Add(m.ToString().ToLowerInvariant());
+        }
+        return parts.Count == 0 ? "empty" : string.Join("+", parts);
+    }
+
     private static int FindStaticMethodIndex(MetadataModel md, string typeFullName, string methodName, int paramCount)
     {
         foreach (var t in md.Types)

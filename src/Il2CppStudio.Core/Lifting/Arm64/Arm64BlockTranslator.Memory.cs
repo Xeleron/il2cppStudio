@@ -31,6 +31,17 @@ internal sealed partial class Arm64BlockTranslator
         if ((_gotValues.Contains(baseExpr) || (baseExpr is LocalExpr gl && _gotLocals.Contains(gl.Local)))
             && !acc.HasIndexRegister && disp == 0)
             return baseExpr is LocalExpr gLoc && _gotLocalValues.TryGetValue(gLoc.Local, out var gm) ? gm : baseExpr;
+        // GOT-loaded klass spilled to a local, then a place load at a
+        // nonzero displacement: the marker identity survives the spill.
+        if (baseExpr is LocalExpr gotLocal && !acc.HasIndexRegister
+            && _gotLocalValues.TryGetValue(gotLocal.Local, out var gotMarker)
+            && _mem.Load(gotMarker, null, 1, disp, size) is { } gotPlace)
+            return gotPlace;
+        // Add-first place load: (marker + const) + disp folds to the
+        // marker place at the summed displacement, exactly.
+        if (!acc.HasIndexRegister && TryFlattenMarkerAdd(baseExpr, out var flatMarker, out var flatConst)
+            && _mem.Load(flatMarker, null, 1, disp + flatConst, size) is { } flatPlace)
+            return flatPlace;
         if (baseExpr is LocalExpr dl && _derefedRefLocals.Contains(dl.Local)
             && !acc.HasIndexRegister && (disp == 0 || (_byRefOffsetBias.TryGetValue(dl.Local, out var dbias) && disp == dbias)))
             return dl;
@@ -321,18 +332,35 @@ internal sealed partial class Arm64BlockTranslator
         return false;
     }
 
+    private static bool TryFlattenMarkerAdd(Expr expr, out MarkerExpr marker, out long constant)
+    {
+        marker = null!;
+        constant = 0;
+        var cur = expr;
+        while (cur is BinaryExpr { Op.Code: CilCode.Add } add)
+        {
+            if (add.Right is ConstExpr rc) { constant += rc.Value; cur = add.Left; }
+            else if (add.Left is ConstExpr lc) { constant += lc.Value; cur = add.Right; }
+            else return false;
+        }
+        if (cur is MarkerExpr m) { marker = m; return true; }
+        return false;
+    }
+
     private Expr ReadGlobal(ulong va, int size, bool isFloat)
     {
-        if (ResolveUsageAt(va) is { } u) return u;
+        if (ResolveUsageAt(va) is { } u) { Counter($"arm64-got:usage-at-slot:size{size}"); return u; }
         var reader = _sym.Registration.Reader;
         if (size == 8 && reader.IsWritableData(va))
         {
             var ptr = reader.ReadPointer(va);
             if (ResolveUsageAt(ptr) is { } gu)
             {
+                Counter("arm64-got:usage-via-pointer");
                 _gotValues.Add(gu);
                 return gu;
             }
+            Counter($"arm64-got:pointer-no-usage:ptr{(ptr == 0 ? "zero" : "nonzero")}");
         }
         if (!reader.IsWritableData(va) && reader.IsMapped(va))
         {

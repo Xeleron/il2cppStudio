@@ -67,7 +67,15 @@ internal sealed partial class Arm64BlockTranslator
     private Expr? _flagLeft, _flagRight;
     private ulong[]? _curBlockLiveAfter;
     private int _curBlockStart, _curInsnIdx;
+    private List<Arm64Insn>? _curInsns;
+    private int _thunkDepth;
+    private readonly IcfCrossCallerProfile? _icfProfile;
     private (Expr StoredVal, Expr FieldExpr, Expr? InverseExpr)? _pendingFieldRewrite;
+
+    internal static void Counter(string key)
+    {
+        if (ShapeCounters.Enabled) ShapeCounters.Hit(key);
+    }
 
     public int Unsupported { get; private set; }
     public int Unresolved { get; private set; }
@@ -78,13 +86,15 @@ internal sealed partial class Arm64BlockTranslator
         MethodShape shape, MemoryResolver mem, CilMethodBody body, Runtime.RuntimeHelperMap? helpers,
         Func<ulong, DiagnosticLocation> loc, IDiagnosticSink sink, List<string> notes, ulong funcStart, ulong funcEnd,
         ConcurrentDictionary<ulong, Arm64HelperKind>? helperCache = null,
-        IReadOnlyDictionary<ulong, string>? symbolNames = null)
+        IReadOnlyDictionary<ulong, string>? symbolNames = null,
+        IcfCrossCallerProfile? icfProfile = null)
     {
         _sym = sym; _stubs = stubs; _module = module; _method = method; _shape = shape;
         _mem = mem; _body = body; _f = module.CorLibTypeFactory; _helpers = helpers;
         _loc = loc; _sink = sink; _notes = notes; _funcStart = funcStart; _funcEnd = funcEnd;
         _helperCache = helperCache ?? new();
         _symbolNames = symbolNames;
+        _icfProfile = icfProfile;
         _mem.BeforeFieldStored = (ctx, val, fieldExpr) =>
         {
             _pendingFieldRewrite = null;
@@ -236,9 +246,9 @@ internal sealed partial class Arm64BlockTranslator
                 _regs[r] = new LocalExpr(SpillLocalFor(r, TypeFor(storable)));
             else if (_spillLocals.Where(kv => kv.Key.Reg == r).Select(kv => kv.Value).LastOrDefault() is { } existing)
                 _regs[r] = new LocalExpr(existing);
-            else if (values.FirstOrDefault() is { } any && IsRematerializable(any))
+            else if (values.Count == 1 && values[0] is { } any && IsRematerializable(any))
                 _regs[r] = any;
-            else if (r is >= 19 and <= 28 && _lastRemat.TryGetValue(r, out var remat))
+            else if (values.Count == 0 && r is >= 19 and <= 28 && _lastRemat.TryGetValue(r, out var remat))
                 _regs[r] = remat;
             if (_regs.TryGetValue(r, out var bound) && bound is LocalExpr bl)
                 (_entryLocals.TryGetValue(block, out var m) ? m : _entryLocals[block] = [])[r] = bl.Local;
@@ -263,17 +273,17 @@ internal sealed partial class Arm64BlockTranslator
         _spillFloatPairs.Clear();
         _spillFloat4s.Clear();
         _needsArrayBiasJoin.Clear();
-        var xIdx = 0;
-        var vIdx = 0;
         if (!IsHfa(_shape.ReturnType, out _, out _) && _shape.HasReturnBuffer)
         {
             _retBuf = NewLocal(_shape.ReturnType);
             _regs[8] = new AddressExpr(new LocalExpr(_retBuf));
         }
+        var entryLayout = Arm64NamedCall.Layout(!_shape.IsStatic,
+            _shape.Parameters.Select(p => ArgShapeOf(p)).ToList());
         if (!_shape.IsStatic)
         {
             var thisType = _method.DeclaringType!.ToTypeSignature(_shape.DeclaringIsValueType);
-            _regs[xIdx++] = _shape.DeclaringIsValueType
+            _regs[0] = _shape.DeclaringIsValueType
                 ? new AddressExpr(new ThisStructExpr(thisType))
                 : new ArgExpr(_method.Parameters.ThisParameter!, thisType);
         }
@@ -281,34 +291,43 @@ internal sealed partial class Arm64BlockTranslator
         {
             var pt = _shape.Parameters[i];
             var arg = new ArgExpr(_method.Parameters[i], pt);
-            if (pt is ByReferenceTypeSignature)
+            var alloc = entryLayout[(_shape.IsStatic ? 0 : 1) + i];
+            switch (alloc.Place)
             {
-                if (xIdx < 8) _regs[xIdx++] = arg;
-            }
-            else if (IsHfa(pt, out var count, out _) && vIdx + count <= 8)
-            {
-                var td = _mem.TypeDefOf(pt);
-                for (var c = 0; c < count; c++)
-                    _regs[32 + vIdx++] = (td >= 0 ? _mem.StructField(arg, td, c * 4) : null) ?? new StructChunkExpr(arg, c * 4, 4);
-            }
-            else if (MethodShape.IsFloat(pt))
-            {
-                if (vIdx < 8) _regs[32 + vIdx++] = arg;
-            }
-            else if (Expr.KindOf(pt) == ValueKind.Struct)
-            {
-                if (xIdx < 8) _regs[xIdx++] = _mem.ValueSize(pt) > 16 ? new AddressExpr(arg) : arg;
-            }
-            else
-            {
-                if (xIdx < 8) _regs[xIdx++] = arg;
+                case Arm64NamedCall.ArgPlace.VReg when IsHfa(pt, out var count, out var isD):
+                {
+                    var td = _mem.TypeDefOf(pt);
+                    for (var c = 0; c < count; c++)
+                        _regs[32 + alloc.Index + c] = (td >= 0 ? _mem.StructField(arg, td, c * (isD ? 8 : 4)) : null)
+                            ?? new StructChunkExpr(arg, c * (isD ? 8 : 4), isD ? 8 : 4);
+                    break;
+                }
+                case Arm64NamedCall.ArgPlace.VReg:
+                    _regs[32 + alloc.Index] = arg;
+                    break;
+                case Arm64NamedCall.ArgPlace.XReg:
+                    _regs[alloc.Index] = Expr.KindOf(pt) == ValueKind.Struct && _mem.ValueSize(pt) > 16
+                        ? new AddressExpr(arg) : arg;
+                    if (Expr.KindOf(pt) == ValueKind.Struct && _mem.ValueSize(pt) is > 8 and <= 16
+                        && alloc.Index + 1 < 8)
+                        _regs[alloc.Index + 1] = new StructChunkExpr(arg, 8, _mem.ValueSize(pt) - 8);
+                    break;
+                default:
+                    // Incoming stack argument at [sp + offset] on entry.
+                    _slots[alloc.Index] = arg;
+                    break;
             }
         }
-        if (xIdx < 8) _regs[xIdx] = new MarkerExpr(MarkerKind.MethodInfo, _shape.MethodIndex, "method");
+        var miAlloc = entryLayout[^1];
+        if (miAlloc.Place == Arm64NamedCall.ArgPlace.XReg)
+            _regs[miAlloc.Index] = new MarkerExpr(MarkerKind.MethodInfo, _shape.MethodIndex, "method");
+        else if (miAlloc.Place == Arm64NamedCall.ArgPlace.Stack)
+            _slots[miAlloc.Index] = new MarkerExpr(MarkerKind.MethodInfo, _shape.MethodIndex, "method");
     }
 
     public void TranslateBlock(EmitContext ctx, List<Arm64Insn> insns, Arm64Block b, Arm64Block? nextInEmit, HashSet<Arm64Block> emitted)
     {
+        _curInsns = insns;
         _curBlockLiveAfter = ComputeLiveAfterMap(insns, b);
         _curBlockStart = b.Start;
         for (var i = b.Start; i < b.End; i++)
@@ -336,6 +355,7 @@ internal sealed partial class Arm64BlockTranslator
                 var target = Arm64Lifter.BranchTarget(pc, ins, 0);
                 if (target < _funcStart || target >= _funcEnd)
                 {
+                    Counter($"arm64-call:tail-b:spDelta{_spDelta}:symbol{(_sym.Map.SymbolAt(target) is null ? "no" : "yes")}");
                     EmitCallTarget(ctx, target, pc);
                     EmitReturn(ctx);
                     return;
@@ -394,11 +414,23 @@ internal sealed partial class Arm64BlockTranslator
             if (isLast && b.Successors.Count == 0 && m == Arm64Mnemonic.BR)
             {
                 var targetExpr = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
-                if (TryEmitVTableCall(ctx, targetExpr, b.Predecessors.Count > 1))
+                Counter($"arm64-call:tail-br:spDelta{_spDelta}:expr{targetExpr.GetType().Name}{(targetExpr is MarkerExpr tbm ? "/" + tbm.Marker : "")}{(targetExpr is FieldExpr tbf ? "/" + tbf.Field.Name.ToString() : "")}");
+                if (TryEmitVTableCall(ctx, targetExpr, b.Predecessors.Count > 1)
+                    || TryEmitDelegateCall(ctx, targetExpr))
                 {
                     EmitReturn(ctx);
                     return;
                 }
+                // An unproven tail branch is visible residue, never a
+                // silent elision: the callee identity was not established.
+                Counter($"arm64-call:tail-br:unresolved:frame{(Arm64NamedCall.TailFrameRestored(_spDelta) ? "restored" : "open")}");
+                Unresolved++;
+                ctx.IL.Add(CilOpCodes.Ldstr, $"arm64_tail_indirect@{pc - _sym.Registration.Reader.ImageBase:X}");
+                EmitFourCallNativeArgs(ctx);
+                ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.CallNative);
+                ctx.IL.Add(CilOpCodes.Pop);
+                EmitReturn(ctx);
+                return;
             }
 
             if (m == Arm64Mnemonic.B && ins.OperandCount == 1)

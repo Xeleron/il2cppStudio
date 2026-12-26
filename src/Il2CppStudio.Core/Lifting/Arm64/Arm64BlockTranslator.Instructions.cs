@@ -726,10 +726,16 @@ internal sealed partial class Arm64BlockTranslator
                     && GetRegRaw(ic.IfaceReg) is MarkerExpr { Index: >= 0 and var ifaceTd }
                     && ResolveInterfaceSlotMethod(ifaceTd, ic.Slot) is var (ifaceMi, ifaceSpec) && ifaceMi >= 0
                     && EmitManagedCall(ctx, ifaceMi, ifaceSpec, GetRegRaw(0)))
+                {
+                    Counter($"arm64-call:indirect:interface-diamond:slot{(ic.Slot <= 8 ? ic.Slot.ToString() : "large")}");
                     return;
+                }
                 var targetExpr = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
                 if (TryEmitVTableCall(ctx, targetExpr, curBlock is { Predecessors.Count: > 1 }))
                     return;
+                if (TryEmitDelegateCall(ctx, targetExpr))
+                    return;
+                Counter($"arm64-call:indirect:unresolved:x0{GetRegRaw(0).GetType().Name}/{GetRegRaw(0).Kind}");
                 Unresolved++;
                 ctx.IL.Add(CilOpCodes.Ldstr, $"arm64_indirect@{pc - _sym.Registration.Reader.ImageBase:X}");
                 EmitFourCallNativeArgs(ctx);

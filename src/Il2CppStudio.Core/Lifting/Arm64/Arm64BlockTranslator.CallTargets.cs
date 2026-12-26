@@ -16,24 +16,48 @@ internal sealed partial class Arm64BlockTranslator
 {
     private void EmitCallTarget(EmitContext ctx, ulong targetVa, ulong pc)
     {
+        Counter($"arm64-call:direct:symbol{(_sym.Map.SymbolAt(targetVa) is null ? "no" : "yes")}:cands{Math.Min(_sym.Map.CandidatesAt(targetVa).Count, 9)}");
+        // Thunk following: a proven b-only thunk names its implementation;
+        // an adjustor thunk (add x0,x0,#16; b impl) additionally proves
+        // the receiver is boxed and the implementation takes the unboxed
+        // address. Alias annotation transfers only on successful emission
+        // of the implementation identity.
+        if (_thunkDepth < 4
+            && Arm64NamedCall.DecodeThunk(_sym.Registration.Reader.Slice(targetVa, 24), targetVa) is { } thunk
+            && thunk.ImplVa != targetVa)
+        {
+            if (thunk.ReceiverDelta == 0)
+            {
+                Counter("arm64-call:direct:thunk-follow");
+                _thunkDepth++;
+                try { EmitCallTarget(ctx, thunk.ImplVa, pc); }
+                finally { _thunkDepth--; }
+                return;
+            }
+            if (TryEmitAdjustorCall(ctx, thunk.ImplVa)) return;
+            Counter("arm64-call:direct:adjustor-decline");
+        }
         if (_sym.Map.SymbolAt(targetVa) is not null)
         {
             var candidates = _sym.Map.CandidatesAt(targetVa);
-            for (var r = 7; r >= 0; r--)
+            // MethodInfo marker proof at its exact layout position
+            // (register or stack slot), for spec and definition usages.
+            foreach (var (marker, markerAlloc) in MethodInfoMarkers())
             {
-                if (GetRegRaw(r) is not MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { } mu }) continue;
-                if (mu.Kind == MetadataUsageKind.MethodRef && (uint)mu.Index < (uint)_sym.Registration.MethodSpecs.Count)
+                if (marker.Usage is not { } mu) continue;
+                if (mu.Kind == MetadataUsageKind.MethodRef
+                    && (uint)mu.Index < (uint)_sym.Registration.MethodSpecs.Count)
                 {
                     var spec = _sym.Registration.MethodSpecs[mu.Index];
-                    var sShape = MethodShape.Create(_sym.Metadata, _sym.Registration, _stubs, _mem, _module, spec.MethodDefinitionIndex, mu.Index, forCallSite: true);
-                    var expR = (!sShape.IsStatic ? 1 : 0) + sShape.Parameters.Count(p => !IsHfa(p, out _, out _) && !MethodShape.IsFloat(p));
-                    if (r == expR && EmitManagedCall(ctx, spec.MethodDefinitionIndex, mu.Index, null)) return;
+                    if (MarkerAtLayoutPosition(spec.MethodDefinitionIndex, mu.Index, markerAlloc)
+                        && EmitManagedCall(ctx, spec.MethodDefinitionIndex, mu.Index, null)) return;
                 }
-                else if (mu.Kind == MetadataUsageKind.MethodDef && (uint)mu.Index < (uint)_sym.Metadata.Methods.Length && candidates.Count > 1)
+                else if (mu.Kind == MetadataUsageKind.MethodDef
+                    && (uint)mu.Index < (uint)_sym.Metadata.Methods.Length && candidates.Count > 1
+                    && candidates.Any(c => c.MethodIndex == mu.Index))
                 {
-                    var sShape = MethodShape.Create(_sym.Metadata, _sym.Registration, _stubs, _mem, _module, mu.Index, -1, forCallSite: true);
-                    var expR = (!sShape.IsStatic ? 1 : 0) + sShape.Parameters.Count(p => !IsHfa(p, out _, out _) && !MethodShape.IsFloat(p));
-                    if (r == expR && EmitManagedCall(ctx, mu.Index, -1, null)) return;
+                    if (MarkerAtLayoutPosition(mu.Index, -1, markerAlloc)
+                        && EmitManagedCall(ctx, mu.Index, -1, null)) return;
                 }
             }
             var x0 = GetRegRaw(0);
@@ -49,17 +73,27 @@ internal sealed partial class Arm64BlockTranslator
                 AddressExpr a => a.Target.Type,
                 _ => x0.Type,
             };
+            var fresh = x0 is NewObjExpr { IsMaterialized: false }
+                || (_method.Name == ".ctor" && x0 is ArgExpr { Parameter.Index: -1 } or AddressExpr { Target: ThisStructExpr });
             var icfCtx = new IcfCallContext(
                 CallerTypeDef: (uint)_shape.MethodIndex < (uint)_sym.Metadata.Methods.Length ? _sym.Metadata.Methods[_shape.MethodIndex].DeclaringType : -1,
                 CallerMethodIndex: _shape.MethodIndex,
-                CrossCallerProfile: _helpers?.IcfProfile);
+                ReturnValueUsed: ReturnRegisterUsed(),
+                CrossCallerProfile: _icfProfile ?? _helpers?.IcfProfile,
+                NativeArguments: NativeIntRegisterEvidence(),
+                ReceiverIsFreshAllocation: fresh,
+                NativeArgumentsAreIntRegisters: true);
             var s = IcfResolver.Choose(candidates, recvTd, _sym.Metadata, _sym.Registration, _sym.Names, ctx.InfoLog,
-                receiverIsNewObject: x0 is NewObjExpr { IsMaterialized: false }
-                                     || (_method.Name == ".ctor" && x0 is ArgExpr { Parameter.Index: -1 } or AddressExpr { Target: ThisStructExpr }),
+                receiverIsNewObject: fresh,
                 receiverType: recvType, stubs: _stubs, module: _module,
                 context: icfCtx);
-            ctx.RecordAliasNote(s);
-            if (s is not null && EmitManagedCall(ctx, s.MethodIndex, s.MethodSpecIndex, null)) return;
+            Counter($"arm64-call:direct:icf{(s is null ? "decline" : "choose")}:alias{(s?.AliasNote is null ? "no" : "yes")}");
+            if (s is not null && EmitManagedCall(ctx, s.MethodIndex, s.MethodSpecIndex, null))
+            {
+                ctx.RecordAliasNote(s);
+                return;
+            }
+            if (s is not null) Counter("arm64-call:direct:icf-emit-fail");
         }
 
         // Runtime helpers via anchor map or heuristic argument shape
@@ -311,6 +345,15 @@ internal sealed partial class Arm64BlockTranslator
             return;
         }
 
+        // PLT veneer / exported-name identity for runtime helpers whose
+        // managed meaning is proven by name plus argument shape. Copy
+        // routines stay residue here (place-typed emission owns them).
+        var pltName = _helpers?.ExportNames.GetValueOrDefault(targetVa)
+            ?? _symbolNames?.GetValueOrDefault(targetVa);
+        if (pltName is not null && TryEmitNamedHelper(ctx, pltName)) return;
+        Counter($"arm64-call:direct:unresolved-args:head{HeadShape(_sym.Registration.Reader, targetVa)}:x0{GetRegRaw(0).GetType().Name}{(GetRegRaw(0) is MarkerExpr mx0 ? "/" + mx0.Marker : "")}:x1{GetRegRaw(1).GetType().Name}{(GetRegRaw(1) is MarkerExpr mx1 ? "/" + mx1.Marker : "")}:x2{GetRegRaw(2).GetType().Name}");
+        Counter($"arm64-call:direct:unresolved-head:{HeadShape(_sym.Registration.Reader, targetVa)}:export{(_helpers?.ExportNames.ContainsKey(targetVa) == true || _symbolNames?.ContainsKey(targetVa) == true ? "yes" : "no")}");
+        Counter($"arm64-call:direct:unresolved:symbol{(_sym.Map.SymbolAt(targetVa) is null ? "no" : "yes")}:export{(_helpers?.ExportNames.ContainsKey(targetVa) == true || _symbolNames?.ContainsKey(targetVa) == true ? "yes" : "no")}:helper{ClassifyNativeHelper(targetVa)}:x0{GetRegRaw(0).GetType().Name}:x1{GetRegRaw(1).GetType().Name}");
         Unresolved++;
         var name = _helpers?.ExportNames.GetValueOrDefault(targetVa)
             ?? _symbolNames?.GetValueOrDefault(targetVa)
@@ -325,4 +368,157 @@ internal sealed partial class Arm64BlockTranslator
         _ = pc;
     }
 
+
+    private IEnumerable<(MarkerExpr Marker, Arm64NamedCall.ArgAlloc Alloc)> MethodInfoMarkers()
+    {
+        for (var r = 0; r < 8; r++)
+            if (_regs.TryGetValue(r, out var e) && e is MarkerExpr { Marker: MarkerKind.MethodInfo } m)
+                yield return (m, new Arm64NamedCall.ArgAlloc(Arm64NamedCall.ArgPlace.XReg, r));
+        foreach (var (key, e) in _slots)
+            if (e is MarkerExpr { Marker: MarkerKind.MethodInfo } m && key + _spDelta >= 0)
+                yield return (m, new Arm64NamedCall.ArgAlloc(
+                    Arm64NamedCall.ArgPlace.Stack, (int)(key + _spDelta)));
+    }
+
+    private bool MarkerAtLayoutPosition(int methodIndex, int specIndex, Arm64NamedCall.ArgAlloc alloc)
+    {
+        if ((uint)methodIndex >= (uint)_sym.Metadata.Methods.Length) return false;
+        var shape = MethodShape.Create(_sym.Metadata, _sym.Registration, _stubs, _mem, _module,
+            methodIndex, specIndex, forCallSite: true);
+        var layout = Arm64NamedCall.Layout(!shape.IsStatic,
+            shape.Parameters.Select(p => ArgShapeOf(p)).ToList());
+        return layout[^1] == alloc;
+    }
+
+    private IReadOnlyList<IcfNativeArgument?> NativeIntRegisterEvidence()
+    {
+        var args = new IcfNativeArgument?[8];
+        for (var r = 0; r < 8; r++)
+        {
+            if (!_regs.TryGetValue(r, out var expr)) continue;
+            args[r] = expr switch
+            {
+                ConstExpr c => new IcfNativeArgument(Kind: c.Kind, IsConstant: true, ConstantValue: c.Value),
+                MarkerExpr or NativeExpr or StackAddrPlaceholder => null,
+                AddressExpr a => new IcfNativeArgument(a.Target.Type, a.Target.Kind,
+                    _mem.TypeDefOf(a.Target.Type)),
+                NewObjExpr n => new IcfNativeArgument(n.Type, ValueKind.Ref, _mem.TypeDefOf(n.Type)),
+                _ when expr.Type is not null => new IcfNativeArgument(expr.Type, expr.Kind,
+                    _mem.TypeDefOf(expr.Type)),
+                _ => null,
+            };
+        }
+        return args;
+    }
+
+    private bool? ReturnRegisterUsed()
+    {
+        if (_curInsns is null) return null;
+        var defs = new List<int>();
+        var reads = new List<int>();
+        for (var k = _curInsnIdx + 1; k < Math.Min(_curInsns.Count, _curInsnIdx + 9); k++)
+        {
+            var ins = _curInsns[k].Ins;
+            if (ins.Mnemonic is Arm64Mnemonic.B or Arm64Mnemonic.BR or Arm64Mnemonic.RET) return null;
+            defs.Clear(); reads.Clear();
+            Arm64Lifter.ClassifyOperands(ins, defs, reads);
+            if (reads.Contains(0) || reads.Contains(32)) return true;
+            if (defs.Contains(0) && defs.Contains(32)) return false;
+            if (ins.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR) return null;
+        }
+        return null;
+    }
+
+    private bool TryEmitAdjustorCall(EmitContext ctx, ulong implVa)
+    {
+        var x0 = GetRegRaw(0);
+        if (x0.Kind != ValueKind.Ref || x0.Type is null || x0 is MarkerExpr or NativeExpr or ConstExpr)
+            return false;
+        var candidates = _sym.Map.CandidatesAt(implVa);
+        if (candidates.Count == 0) return false;
+        var recvTd = _mem.TypeDefOf(x0.Type);
+        var s = IcfResolver.Choose(candidates, recvTd, _sym.Metadata, _sym.Registration, _sym.Names,
+            ctx.InfoLog, receiverType: x0.Type, stubs: _stubs, module: _module,
+            context: new IcfCallContext(
+                CallerTypeDef: (uint)_shape.MethodIndex < (uint)_sym.Metadata.Methods.Length
+                    ? _sym.Metadata.Methods[_shape.MethodIndex].DeclaringType : -1,
+                CallerMethodIndex: _shape.MethodIndex,
+                CrossCallerProfile: _icfProfile ?? _helpers?.IcfProfile,
+                NativeArguments: NativeIntRegisterEvidence(),
+                NativeArgumentsAreIntRegisters: true));
+        if (s is null) return false;
+        var shape = MethodShape.Create(_sym.Metadata, _sym.Registration, _stubs, _mem, _module,
+            s.MethodIndex, s.MethodSpecIndex, forCallSite: true);
+        if (shape.IsStatic || !shape.DeclaringIsValueType) return false;
+        var declTd = (uint)s.MethodIndex < (uint)_sym.Metadata.Methods.Length
+            ? _sym.Metadata.Methods[s.MethodIndex].DeclaringType : -1;
+        var declSig = declTd >= 0 ? _stubs.TypeRefFor(_module, declTd)?.ToTypeSignature(true) : null;
+        if (declSig is null) return false;
+        // Receiver must be the boxed value type, a base of it, or an
+        // interface it implements; anything else declines.
+        if (recvTd >= 0 && declTd >= 0 && recvTd != declTd
+            && !_mem.IsStrictDerivedFrom(declTd, recvTd)
+            && !_sym.Metadata.TypeDefinitions[recvTd].IsInterface
+            && x0.Type.FullName is not ("System.Object" or "System.ValueType" or "System.Enum"))
+            return false;
+        Counter("arm64-call:direct:adjustor");
+        var unboxed = new UnboxAddressExpr(x0, declSig);
+        if (!EmitManagedCall(ctx, s.MethodIndex, s.MethodSpecIndex, unboxed)) return false;
+        ctx.RecordAliasNote(s);
+        return true;
+    }
+
+    private bool TryEmitNamedHelper(EmitContext ctx, string name)
+    {
+        if (name.Contains("wbarrier", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("runtime_class_init", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("metadata_init", StringComparison.OrdinalIgnoreCase))
+        {
+            Elided++;
+            var a0 = GetRegRaw(0);
+            ClobberVolatiles();
+            if (a0 is MarkerExpr or StringExpr) _regs[0] = a0;
+            Counter("arm64-call:direct:plt-helper-elided");
+            return true;
+        }
+        if (name == "il2cpp_object_new"
+            && GetRegRaw(0) is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } ou } ouExpr
+            && _stubs.ToSig(_module, ou.Index) is { } ot)
+        {
+            Elided++;
+            ClobberVolatiles();
+            var td = ouExpr.Index >= 0 ? _stubs.GetTypeDef(ouExpr.Index)
+                : (_mem.TypeDefOf(ot) is >= 0 and var tdi ? _stubs.GetTypeDef(tdi) : null);
+            _regs[0] = new NewObjExpr(ot, td, new RegisterTracker(_body, _f));
+            Counter("arm64-call:direct:plt-object-new");
+            return true;
+        }
+        if (name is "abort" or "__stack_chk_fail"
+            || name.Contains("raise_exception", StringComparison.Ordinal)
+            || name.Contains("il2cpp_codegen_raise_", StringComparison.Ordinal))
+        {
+            Elided++;
+            var ex = GetRegRaw(0);
+            if (ex.Kind == ValueKind.Ref && IsExceptionType(ex.Type)) ex.Emit(ctx);
+            else ctx.IL.Add(CilOpCodes.Ldnull);
+            ClobberVolatiles();
+            ctx.IL.Add(CilOpCodes.Throw);
+            Counter("arm64-call:direct:plt-noreturn");
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Managed pointer to a boxed value: <c>unbox</c>, not a copy.</summary>
+    private sealed class UnboxAddressExpr(Expr value, TypeSignature targetType) : Expr
+    {
+        public override TypeSignature Type => targetType.MakeByReferenceType();
+        public override ValueKind Kind => ValueKind.Native;
+        internal override string DescribeAddress() => $"unbox({value.DescribeAddress()}, {targetType.Name})";
+        public override void Emit(EmitContext ctx)
+        {
+            Expr.EmitAs(ctx, value, ctx.Module.CorLibTypeFactory.Object);
+            ctx.IL.Add(CilOpCodes.Unbox, TypeToken(targetType));
+        }
+    }
 }

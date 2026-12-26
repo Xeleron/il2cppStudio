@@ -14,30 +14,38 @@ namespace Il2CppStudio.Core.Lifting.Arm64;
 
 internal sealed partial class Arm64BlockTranslator
 {
-    private bool EmitManagedCall(EmitContext ctx, int methodIndex, int specIndex, Expr? explicitThis)
+    private bool EmitManagedCall(EmitContext ctx, int methodIndex, int specIndex, Expr? explicitThis,
+        IReadOnlyList<TypeSignature>? classArgsOverride = null)
     {
         if (methodIndex < 0 && specIndex >= 0 && specIndex < _sym.Registration.MethodSpecs.Count)
             methodIndex = _sym.Registration.MethodSpecs[specIndex].MethodDefinitionIndex;
         if ((uint)methodIndex >= (uint)_sym.Metadata.Methods.Length) return false;
 
-        var baseShape = MethodShape.Create(_sym.Metadata, _sym.Registration, _stubs, _mem, _module, methodIndex, specIndex, forCallSite: true);
-        // Check exact instantiation MethodInfo* in X[intArgCount]
-        var miX = (!baseShape.IsStatic ? 1 : 0) + baseShape.Parameters.Count(p => !IsHfa(p, out _, out _) && !MethodShape.IsFloat(p));
-        if (miX < 8 && GetRegRaw(miX) is MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { Kind: MetadataUsageKind.MethodRef } mu }
+        var baseShape = MethodShape.Create(_sym.Metadata, _sym.Registration, _stubs, _mem, _module, methodIndex, specIndex, forCallSite: true, classArgsOverride: classArgsOverride);
+        // Exact instantiation proof: the hidden method-info argument, at
+        // its AAPCS64 layout position (register or stack slot), carries
+        // the MethodRef usage for this method definition.
+        var baseLayout = Arm64NamedCall.Layout(!baseShape.IsStatic,
+            baseShape.Parameters.Select(p => ArgShapeOf(p)).ToList());
+        var miAlloc = baseLayout[^1];
+        var miValue = miAlloc.Place switch
+        {
+            Arm64NamedCall.ArgPlace.XReg => GetRegRaw(miAlloc.Index),
+            Arm64NamedCall.ArgPlace.Stack => LoadStackSlot(miAlloc.Index - _spDelta, 8, false),
+            _ => null,
+        };
+        if (miValue is MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { Kind: MetadataUsageKind.MethodRef } mu }
             && (uint)mu.Index < (uint)_sym.Registration.MethodSpecs.Count && _sym.Registration.MethodSpecs[mu.Index].MethodDefinitionIndex == methodIndex)
             specIndex = mu.Index;
 
         var target = _stubs.MethodRefFor(_module, methodIndex, specIndex);
         if (target is null) return false;
-        var shape = MethodShape.Create(_sym.Metadata, _sym.Registration, _stubs, _mem, _module, methodIndex, specIndex, forCallSite: true);
+        var shape = MethodShape.Create(_sym.Metadata, _sym.Registration, _stubs, _mem, _module, methodIndex, specIndex, forCallSite: true, classArgsOverride: classArgsOverride);
 
-        var xIdx = 0;
-        var vIdx = 0;
-        var hfaStackOff = 0L;
         Expr? thisVal = null;
         if (!shape.IsStatic)
         {
-            var regThis = xIdx < 8 ? GetRegRaw(xIdx++) : new NativeExpr("this");
+            var regThis = GetRegRaw(0);
             thisVal = explicitThis ?? regThis;
             if (!shape.DeclaringIsValueType && explicitThis is null && !_shape.IsStatic && thisVal is not ConstExpr { Value: 0 })
             {
@@ -62,7 +70,8 @@ internal sealed partial class Arm64BlockTranslator
             // base constructor with its real arguments instead of dropping the call.
             var inlinedLocal = inlined.Materialize(ctx);
             inlinedLocal.Emit(ctx);
-            for (var i = 0; i < shape.Parameters.Count; i++) EmitCallParam(ctx, shape.Parameters[i], ref xIdx, ref vIdx, ref hfaStackOff);
+            var inlinedLayout = Arm64NamedCall.Layout(!shape.IsStatic, shape.Parameters.Select(p => ArgShapeOf(p)).ToList());
+            for (var i = 0; i < shape.Parameters.Count; i++) EmitCallParam(ctx, shape.Parameters[i], inlinedLayout[(shape.IsStatic ? 0 : 1) + i]);
             ctx.IL.Add(CilOpCodes.Call, target);
             ClobberVolatiles();
             foreach (var k in _regs.Where(e => ReferenceEquals(e.Value, inlined)).Select(e => e.Key).ToList()) _regs[k] = inlinedLocal;
@@ -70,7 +79,8 @@ internal sealed partial class Arm64BlockTranslator
         }
         if (thisVal is NewObjExpr { IsMaterialized: false } pending && _sym.Metadata.GetString(_sym.Metadata.Methods[methodIndex].NameIndex) == ".ctor")
         {
-            for (var i = 0; i < shape.Parameters.Count; i++) EmitCallParam(ctx, shape.Parameters[i], ref xIdx, ref vIdx, ref hfaStackOff);
+            var pendingLayout = Arm64NamedCall.Layout(!shape.IsStatic, shape.Parameters.Select(p => ArgShapeOf(p)).ToList());
+            for (var i = 0; i < shape.Parameters.Count; i++) EmitCallParam(ctx, shape.Parameters[i], pendingLayout[(shape.IsStatic ? 0 : 1) + i]);
             ctx.IL.Add(CilOpCodes.Newobj, DelegateCtorFor(pending, target) ?? target);
             ClobberVolatiles();
             var obj = NewLocal(pending.Type);
@@ -149,7 +159,8 @@ internal sealed partial class Arm64BlockTranslator
             else thisVal.Emit(ctx);
         }
         var x8BeforeCall = _regs.GetValueOrDefault(8);
-        for (var i = 0; i < shape.Parameters.Count; i++) EmitCallParam(ctx, shape.Parameters[i], ref xIdx, ref vIdx, ref hfaStackOff);
+        var callLayout = Arm64NamedCall.Layout(!shape.IsStatic, shape.Parameters.Select(p => ArgShapeOf(p)).ToList());
+            for (var i = 0; i < shape.Parameters.Count; i++) EmitCallParam(ctx, shape.Parameters[i], callLayout[(shape.IsStatic ? 0 : 1) + i]);
 
         var curTd = (uint)_shape.MethodIndex < (uint)_sym.Metadata.Methods.Length
             ? _sym.Metadata.Methods[_shape.MethodIndex].DeclaringType : -1;
@@ -200,11 +211,11 @@ internal sealed partial class Arm64BlockTranslator
         return true;
     }
 
-    private void EmitCallParam(EmitContext ctx, TypeSignature pt, ref int xIdx, ref int vIdx, ref long hfaStackOff)
+    private void EmitCallParam(EmitContext ctx, TypeSignature pt, Arm64NamedCall.ArgAlloc alloc)
     {
         if (pt is ByReferenceTypeSignature br)
         {
-            var e = xIdx < 8 ? GetRegRaw(xIdx++) : new NativeExpr("byref");
+            var e = alloc.Place == Arm64NamedCall.ArgPlace.XReg ? GetRegRaw(alloc.Index) : LoadStackSlot(alloc.Index - _spDelta, 8, false);
             if (e is StackAddrPlaceholder sp)
             {
                 var loc = BindStackStruct(ctx, sp.Key, br.BaseType);
@@ -224,29 +235,38 @@ internal sealed partial class Arm64BlockTranslator
         }
         if (IsHfa(pt, out var count, out var isD))
         {
-            if (vIdx + count <= 8)
+            if (alloc.Place == Arm64NamedCall.ArgPlace.VReg)
             {
                 var lanes = new Expr[count];
-                for (var c = 0; c < count; c++) lanes[c] = GetRegRaw(32 + vIdx++);
+                for (var c = 0; c < count; c++) lanes[c] = GetRegRaw(32 + alloc.Index + c);
                 EmitStructFromLanes(ctx, pt, lanes, isD ? 8 : 4);
                 return;
             }
-            vIdx = 8;
-            var elemSize = isD ? 8 : 4;
-            hfaStackOff = (hfaStackOff + elemSize - 1) & ~(long)(elemSize - 1);
-            var baseSlot = hfaStackOff - _spDelta;
-            hfaStackOff = (hfaStackOff + count * elemSize + 7) & ~7L;
-            var loc = BindStackStruct(ctx, baseSlot, pt);
+            Counter("arm64-call:param-stack-hfa");
+            var loc = BindStackStruct(ctx, alloc.Index - _spDelta, pt);
             ctx.IL.Add(CilOpCodes.Ldloc, loc);
             return;
         }
         if (MethodShape.IsFloat(pt))
         {
-            var e = vIdx < 8 ? GetRegRaw(32 + vIdx++) : new FloatExpr(0, true);
+            if (alloc.Place == Arm64NamedCall.ArgPlace.Stack) Counter("arm64-call:param-stack-v");
+            var e = alloc.Place == Arm64NamedCall.ArgPlace.VReg
+                ? GetRegRaw(32 + alloc.Index)
+                : LoadStackSlot(alloc.Index - _spDelta, Expr.KindOf(pt) == ValueKind.R8 ? 8 : 4, true);
             Expr.EmitAs(ctx, e, pt);
             return;
         }
-        var x = xIdx < 8 ? GetRegRaw(xIdx++) : new ConstExpr(0, ValueKind.I8);
+        if (alloc.Place == Arm64NamedCall.ArgPlace.Stack && Expr.KindOf(pt) == ValueKind.Struct)
+        {
+            Counter("arm64-call:param-stack-struct");
+            var sloc = BindStackStruct(ctx, alloc.Index - _spDelta, pt);
+            ctx.IL.Add(CilOpCodes.Ldloc, sloc);
+            return;
+        }
+        if (alloc.Place == Arm64NamedCall.ArgPlace.Stack) Counter($"arm64-call:param-stack-x:kind{Expr.KindOf(pt)}");
+        var x = alloc.Place == Arm64NamedCall.ArgPlace.XReg
+            ? GetRegRaw(alloc.Index)
+            : LoadStackSlot(alloc.Index - _spDelta, Expr.KindOf(pt) == ValueKind.I4 ? 4 : 8, false);
         if (Expr.KindOf(pt) == ValueKind.Native && x is MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { } u } && FunctionPointer(u) is { } fn)
         {
             ctx.IL.Add(CilOpCodes.Ldftn, fn);
