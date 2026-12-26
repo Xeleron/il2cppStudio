@@ -23,13 +23,45 @@ public static class InterfaceRegistry
 {
     private static readonly ConcurrentDictionary<string, TypeSignature[]> Interfaces =
         new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, byte> Ambiguous =
+        new(StringComparer.Ordinal);
+    private static readonly Lock Gate = new();
 
-    public static void Reset() => Interfaces.Clear();
+    // Metadata model names join nested types with '+', signature full
+    // names with '/'. Registration arrives in model form and lookups
+    // in signature form, so both sides normalise to the signature
+    // form; without this a nested struct's interface list never
+    // matched its own definition at the consumer.
+    private static string Normalize(string fullName) => fullName.Replace('+', '/');
+
+    public static void Reset()
+    {
+        lock (Gate)
+        {
+            Interfaces.Clear();
+            Ambiguous.Clear();
+        }
+    }
 
     public static void Register(string definitionFullName, IReadOnlyList<TypeSignature> interfaces)
     {
         if (interfaces.Count == 0) return;
-        Interfaces[definitionFullName] = [.. interfaces];
+        var key = Normalize(definitionFullName);
+        lock (Gate)
+        {
+            if (Ambiguous.ContainsKey(key)) return;
+            if (Interfaces.TryGetValue(key, out var existing)
+                && !existing.Select(t => Normalize(t.FullName))
+                    .SequenceEqual(interfaces.Select(t => Normalize(t.FullName))))
+            {
+                // Two distinct definitions normalise to one key with
+                // different interface lists: neither may prove a box.
+                Interfaces.TryRemove(key, out _);
+                Ambiguous[key] = 0;
+                return;
+            }
+            Interfaces[key] = [.. interfaces];
+        }
     }
 
     /// <summary>
@@ -41,11 +73,12 @@ public static class InterfaceRegistry
     /// </summary>
     public static bool Implements(TypeSignature src, string targetFullName)
     {
+        targetFullName = Normalize(targetFullName);
         if (ShapeCounters.Enabled)
         {
-            var definitionName = src is GenericInstanceTypeSignature generic
+            var definitionName = Normalize(src is GenericInstanceTypeSignature generic
                 ? generic.GenericType.FullName
-                : src.FullName;
+                : src.FullName);
             ShapeCounters.Hit(
                 $"exact-box-registry:registered{(Interfaces.ContainsKey(definitionName) ? "yes" : "no")}"
                 + $":templates{(Interfaces.TryGetValue(definitionName, out var t) ? Math.Min(t.Length, 8) : 0)}"
@@ -68,8 +101,8 @@ public static class InterfaceRegistry
             while (queue0.Count > 0 && !defMatch)
             {
                 var iface = queue0.Dequeue();
-                if (!seen0.Add(iface.FullName)) continue;
-                defMatch = iface.FullName.Split('<')[0] == targetDef;
+                if (!seen0.Add(Normalize(iface.FullName))) continue;
+                defMatch = Normalize(iface.FullName).Split('<')[0] == targetDef;
                 EnqueueInterfacesOf(iface, queue0);
             }
             ShapeCounters.Hit($"exact-box-registry-defmatch:{(defMatch ? "yes" : "no")}");
@@ -80,8 +113,8 @@ public static class InterfaceRegistry
         while (queue.Count > 0)
         {
             var iface = queue.Dequeue();
-            if (!seen.Add(iface.FullName)) continue;
-            if (iface.FullName == targetFullName) return true;
+            if (!seen.Add(Normalize(iface.FullName))) continue;
+            if (Normalize(iface.FullName) == targetFullName) return true;
             EnqueueInterfacesOf(iface, queue);
         }
         return false;
@@ -89,9 +122,9 @@ public static class InterfaceRegistry
 
     private static void EnqueueInterfacesOf(TypeSignature type, Queue<TypeSignature> queue)
     {
-        var definitionName = type is GenericInstanceTypeSignature generic
+        var definitionName = Normalize(type is GenericInstanceTypeSignature generic
             ? generic.GenericType.FullName
-            : type.FullName;
+            : type.FullName);
         if (!Interfaces.TryGetValue(definitionName, out var templates)) return;
         foreach (var template in templates)
             queue.Enqueue(Expr.SubstituteSourceArgs(template, type));

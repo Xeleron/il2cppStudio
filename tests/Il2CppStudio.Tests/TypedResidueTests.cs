@@ -539,6 +539,53 @@ public sealed class TypedResidueTests
         }
     }
 
+    [Fact]
+    public void ExactBox_NestedStructRegisteredInModelNameForm_BoxesAndCasts()
+    {
+        var (ctx, il, module) = NewEmitContext();
+        var corlib = module.CorLibTypeFactory;
+        // A nested struct definition in another image: registration
+        // arrives in metadata model form (nested types joined with
+        // '+') while the consumer's signature full name joins them
+        // with '/'. The interface list must still prove the box, with
+        // the outer type argument substituted into the template.
+        var outerRef = new TypeReference(module, corlib.CorLibScope, "Synthetic", "Container`1");
+        var nestedRef = new TypeReference(module, outerRef, null, "Cursor");
+        var source = new GenericInstanceTypeSignature(nestedRef, true, [corlib.Int32]);
+        var equatable = new TypeReference(module, corlib.CorLibScope, "System", "IEquatable`1");
+        var template = new GenericInstanceTypeSignature(equatable, false,
+            [new GenericParameterSignature(GenericParameterType.Type, 0)]);
+        InterfaceRegistry.Register("Synthetic.Container`1+Cursor", [template]);
+        try
+        {
+            var target = new GenericInstanceTypeSignature(equatable, false, [corlib.Int32]);
+            Expr.EmitAs(ctx, new LocalExpr(new CilLocalVariable(source)), target);
+            Assert.Contains(il, i => i.OpCode.Code == CilCode.Box);
+            Assert.Contains(il, i => i.OpCode.Code == CilCode.Castclass);
+            Assert.DoesNotContain(il, i => i.OpCode.Code == CilCode.Call);
+
+            // A different generic argument is not the registered interface.
+            var other = NewEmitContext();
+            var wrong = new GenericInstanceTypeSignature(equatable, false,
+                [other.Module.CorLibTypeFactory.Int64]);
+            Expr.EmitAs(other.Ctx, new LocalExpr(new CilLocalVariable(source)), wrong);
+            Assert.Contains(other.Il, i => i.OpCode.Code == CilCode.Call);
+
+            // A conflicting registration under the other name form is
+            // ambiguous: neither list may prove a box afterwards.
+            var disposable = new TypeReference(module, corlib.CorLibScope, "System", "IDisposable")
+                .ToTypeSignature(false);
+            InterfaceRegistry.Register("Synthetic.Container`1/Cursor", [disposable]);
+            var ambiguous = NewEmitContext();
+            Expr.EmitAs(ambiguous.Ctx, new LocalExpr(new CilLocalVariable(source)), target);
+            Assert.Contains(ambiguous.Il, i => i.OpCode.Code == CilCode.Call);
+        }
+        finally
+        {
+            InterfaceRegistry.Reset();
+        }
+    }
+
     private sealed class TestImage : IBinaryImage
     {
         public string Path => "empty.dll";
