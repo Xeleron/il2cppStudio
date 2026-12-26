@@ -136,7 +136,10 @@ internal sealed partial class Arm64BlockTranslator
         if (!isCalleeReg) return false;
         var key = Arm64Lifter.RegKey(reg);
         if (_regs.ContainsKey(key)) return false;
-        var disp = acc.IsPreIncrement ? (long)extraDisp : (long)acc.Immediate + extraDisp;
+        // Slot key against the pre-instruction SP delta, matching the
+        // epilogue load's key: a pre-index store addresses SP+immediate,
+        // and the writeback moves SP only after the store.
+        var disp = (long)acc.Immediate + extraDisp;
         _calleeSaveSlots.Add((disp - _spDelta, key));
         return true;
     }

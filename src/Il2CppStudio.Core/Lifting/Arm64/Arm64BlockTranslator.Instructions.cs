@@ -650,23 +650,47 @@ internal sealed partial class Arm64BlockTranslator
                 var postImm = ins.OperandCount >= 3 && ins.GetOperand(2).Kind == Arm64OperandKind.Immediate ? ImmOp(ins, 2) : 0;
                 var dstKey = Arm64Lifter.RegKey(dst);
                 if (!IsEpilogueCalleeSaveLoad(memOp.Accessor, dst, 0))
-                    SetReg(dstKey, LoadMem(ctx, memOp.Accessor, size, dst.Value.Kind >= Arm64RegisterKind.V, dst));
+                    SetReg(dstKey, LoadMem(ctx, memOp.Accessor, size, dst.Value.Kind >= Arm64RegisterKind.V, dst,
+                        signExtend: m is Arm64Mnemonic.LDRSB or Arm64Mnemonic.LDRSH or Arm64Mnemonic.LDRSW
+                            or Arm64Mnemonic.LDURSB or Arm64Mnemonic.LDURSH or Arm64Mnemonic.LDURSW));
                 ApplyWriteback(memOp.Accessor, postImm, dstKey);
                 return;
             }
-            case Arm64Mnemonic.LDP:
+            case Arm64Mnemonic.LDP or Arm64Mnemonic.LDNP or Arm64Mnemonic.LDPSW:
             {
+                // Pair load (LDNP is the non-temporal spelling, LDPSW the
+                // sign-extending word pair): each half is a place only on
+                // its own exact proof. A pair is claimed as two places
+                // only when both halves resolve; a partial pair keeps the
+                // proven half and visible residue for the other, never a
+                // fabricated pair value.
                 var r1 = (Arm64RegisterOperand)ins.GetOperand(0);
                 var r2 = (Arm64RegisterOperand)ins.GetOperand(1);
                 var memOp = (Arm64MemoryOperand)ins.GetOperand(2);
                 var postImm = ins.OperandCount >= 4 && ins.GetOperand(3).Kind == Arm64OperandKind.Immediate ? ImmOp(ins, 3) : 0;
-                var size = LoadStoreSize(Arm64Mnemonic.LDR, r1);
+                var size = m == Arm64Mnemonic.LDPSW ? 4 : LoadStoreSize(Arm64Mnemonic.LDR, r1);
                 var k1 = Arm64Lifter.RegKey(r1);
                 var k2 = Arm64Lifter.RegKey(r2);
+                var sign = m == Arm64Mnemonic.LDPSW;
+                var firstExact = true;
+                var secondExact = true;
                 if (!IsEpilogueCalleeSaveLoad(memOp.Accessor, r1, 0))
-                    SetReg(k1, LoadMem(ctx, memOp.Accessor, size, r1.Value.Kind >= Arm64RegisterKind.V, r1));
+                {
+                    var v1 = LoadMem(ctx, memOp.Accessor, size, r1.Value.Kind >= Arm64RegisterKind.V, r1,
+                        signExtend: sign, pair: true);
+                    firstExact = v1 is not NativeExpr;
+                    SetReg(k1, v1);
+                }
                 if (!IsEpilogueCalleeSaveLoad(memOp.Accessor, r2, size))
-                    SetReg(k2, LoadMem(ctx, memOp.Accessor, size, r2.Value.Kind >= Arm64RegisterKind.V, r2, extraDisp: size));
+                {
+                    var v2 = LoadMem(ctx, memOp.Accessor, size, r2.Value.Kind >= Arm64RegisterKind.V, r2,
+                        extraDisp: size, signExtend: sign, pair: true);
+                    secondExact = v2 is not NativeExpr;
+                    SetReg(k2, v2);
+                }
+                ShapeCounters.Hit(
+                    $"arm64-place-pair:load:{Arm64PlaceAccess.ClassifyPair(firstExact, secondExact)}:size{size}"
+                    + $":float={(r1.Value.Kind >= Arm64RegisterKind.V ? "yes" : "no")}");
                 ApplyWriteback(memOp.Accessor, postImm, k1, k2);
                 return;
             }
@@ -675,38 +699,39 @@ internal sealed partial class Arm64BlockTranslator
                 var src = (Arm64RegisterOperand)ins.GetOperand(0);
                 var memOp = (Arm64MemoryOperand)ins.GetOperand(1);
                 var postImm = ins.OperandCount >= 3 && ins.GetOperand(2).Kind == Arm64OperandKind.Immediate ? ImmOp(ins, 2) : 0;
-                if (memOp.Accessor.BaseRegister.Kind == Arm64RegisterKind.SP && memOp.Accessor.IsPreIncrement)
-                    _spDelta -= memOp.Accessor.Immediate;
+                // Writeback mutation order: the store addresses through
+                // the pre-instruction base plus the immediate, and only
+                // then does the base move. Adjusting SP first would
+                // double-count the immediate in the slot key.
                 var storeSize = LoadStoreSize(m, src);
+                var srcValue = GetReg(src);
                 if (!IsPrologueCalleeSaveStore(memOp.Accessor, src, 0))
-                    StoreMem(ctx, ins, memOp.Accessor, storeSize, GetReg(src));
-                if (memOp.Accessor.BaseRegister.Kind == Arm64RegisterKind.SP)
-                {
-                    if (postImm != 0) _spDelta -= postImm;
-                }
-                else
-                    ApplyWriteback(memOp.Accessor, postImm);
+                    StoreMem(ctx, ins, memOp.Accessor, storeSize, srcValue);
+                ApplyWriteback(memOp.Accessor, postImm);
                 return;
             }
-            case Arm64Mnemonic.STP:
+            case Arm64Mnemonic.STP or Arm64Mnemonic.STNP:
             {
                 var r1 = (Arm64RegisterOperand)ins.GetOperand(0);
                 var r2 = (Arm64RegisterOperand)ins.GetOperand(1);
                 var memOp = (Arm64MemoryOperand)ins.GetOperand(2);
                 var postImm = ins.OperandCount >= 4 && ins.GetOperand(3).Kind == Arm64OperandKind.Immediate ? ImmOp(ins, 3) : 0;
-                if (memOp.Accessor.BaseRegister.Kind == Arm64RegisterKind.SP && memOp.Accessor.IsPreIncrement)
-                    _spDelta -= memOp.Accessor.Immediate;
                 var size = LoadStoreSize(Arm64Mnemonic.STR, r1);
+                // Both values are read before either store or the
+                // writeback moves the base: a value register that is also
+                // the base stores its pre-instruction value.
+                var v1 = GetReg(r1);
+                var v2 = GetReg(r2);
+                var firstExact = true;
+                var secondExact = true;
                 if (!IsPrologueCalleeSaveStore(memOp.Accessor, r1, 0))
-                    StoreMem(ctx, ins, memOp.Accessor, size, GetReg(r1));
+                    firstExact = StoreMem(ctx, ins, memOp.Accessor, size, v1, pair: true);
                 if (!IsPrologueCalleeSaveStore(memOp.Accessor, r2, size))
-                    StoreMem(ctx, ins, memOp.Accessor, size, GetReg(r2), extraDisp: size);
-                if (memOp.Accessor.BaseRegister.Kind == Arm64RegisterKind.SP)
-                {
-                    if (postImm != 0) _spDelta -= postImm;
-                }
-                else
-                    ApplyWriteback(memOp.Accessor, postImm);
+                    secondExact = StoreMem(ctx, ins, memOp.Accessor, size, v2, extraDisp: size, pair: true);
+                ShapeCounters.Hit(
+                    $"arm64-place-pair:store:{Arm64PlaceAccess.ClassifyPair(firstExact, secondExact)}:size{size}"
+                    + $":float={(r1.Value.Kind >= Arm64RegisterKind.V ? "yes" : "no")}");
+                ApplyWriteback(memOp.Accessor, postImm);
                 return;
             }
             case Arm64Mnemonic.BL:
@@ -746,6 +771,11 @@ internal sealed partial class Arm64BlockTranslator
                 _regs[0] = new LocalExpr(tmp);
                 return;
             }
+            case var atomicMnemonic when Arm64PlaceAccess.ClassifyAtomic(atomicMnemonic) != Arm64AtomicForm.None:
+            {
+                TranslateAtomic(ctx, ins, atomicMnemonic);
+                return;
+            }
             case Arm64Mnemonic.PRFM or Arm64Mnemonic.HINT or Arm64Mnemonic.BTI:
                 // Prefetch/hint/landing-pad instructions have no architectural effect to model.
                 return;
@@ -763,6 +793,7 @@ internal sealed partial class Arm64BlockTranslator
                 // any memory or ordering effect, so later uses degrade honestly instead of flowing
                 // a fabricated value into the reconstruction.
                 Unsupported++;
+                ShapeCounters.Hit($"arm64-unsupported:{m}");
                 _notes.Add($"unsupported instruction at 0x{pc - _sym.Registration.Reader.ImageBase:X}: {ins}");
                 ctx.IL.Add(CilOpCodes.Ldstr, ins.ToString());
                 ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
@@ -779,6 +810,153 @@ internal sealed partial class Arm64BlockTranslator
                 return;
             }
         }
+    }
+
+    /// <summary>
+    /// Atomic place access. LDAR/STLR name Volatile.Read/Write and the
+    /// LSE forms name Interlocked operations, but only under an exact
+    /// field-address proof (see TryResolveAtomicPlace); anything else,
+    /// and every exclusive load/store (whose loop is the semantics),
+    /// stays visible residue with its destinations clobbered.
+    /// </summary>
+    private void TranslateAtomic(EmitContext ctx, in Arm64Instruction ins, Arm64Mnemonic m)
+    {
+        var form = Arm64PlaceAccess.ClassifyAtomic(m);
+        var memIndex = ins.OperandCount - 1;
+        if (ins.GetOperand(memIndex).Kind != Arm64OperandKind.Memory)
+        {
+            DeclineAtomic(ctx, ins, form, "operand-shape");
+            return;
+        }
+        var memOp = (Arm64MemoryOperand)ins.GetOperand(memIndex);
+        var first = (Arm64RegisterOperand)ins.GetOperand(0);
+        var size = Arm64PlaceAccess.AtomicAccessSize(m, first.Value.Kind == Arm64RegisterKind.X);
+        if (form == Arm64AtomicForm.ExclusiveDecline)
+        {
+            DeclineAtomic(ctx, ins, form, "exclusive-loop");
+            return;
+        }
+        if (size < 4 && form != Arm64AtomicForm.VolatileRead && form != Arm64AtomicForm.VolatileWrite)
+        {
+            DeclineAtomic(ctx, ins, form, "narrow-no-overload");
+            return;
+        }
+        if (TryResolveAtomicPlace(memOp.Accessor, size, out var decline) is not { } place)
+        {
+            DeclineAtomic(ctx, ins, form, decline);
+            return;
+        }
+        var (address, type) = place;
+        var kind = Expr.KindOf(type);
+        bool Passable(Expr e) => e is ConstExpr { Value: 0 } && kind == ValueKind.Ref
+            || e is not (MarkerExpr or NativeExpr) && e.Kind == kind;
+
+        var threading = new TypeReference(ctx.Module, ctx.Module.CorLibTypeFactory.CorLibScope,
+            "System.Threading", form is Arm64AtomicForm.VolatileRead or Arm64AtomicForm.VolatileWrite
+                ? "Volatile" : "Interlocked");
+        IMethodDescriptor Method(string name, TypeSignature ret, params TypeSignature[] args)
+        {
+            if (kind == ValueKind.Ref)
+            {
+                var parameter = new GenericParameterSignature(GenericParameterType.Method, 0);
+                TypeSignature Map(TypeSignature t) => t is ByReferenceTypeSignature
+                    ? new ByReferenceTypeSignature(parameter) : parameter;
+                var signature = MethodSignature.CreateStatic(Map(ret), 1, args.Select(Map).ToArray());
+                return new MethodSpecification(new MemberReference(threading, name, signature),
+                    new GenericInstanceMethodSignature([type]));
+            }
+            return new MemberReference(threading, name, MethodSignature.CreateStatic(ret, args));
+        }
+        var byRef = new ByReferenceTypeSignature(type);
+
+        switch (form)
+        {
+            case Arm64AtomicForm.VolatileRead:
+            {
+                address.Emit(ctx);
+                ctx.IL.Add(CilOpCodes.Call, Method("Read", type, byRef));
+                var local = NewLocal(type);
+                ctx.IL.Add(CilOpCodes.Stloc, local);
+                SetReg(Arm64Lifter.RegKey(first), new LocalExpr(local));
+                break;
+            }
+            case Arm64AtomicForm.VolatileWrite:
+            {
+                var value = GetReg(first);
+                if (!Passable(value)) { DeclineAtomic(ctx, ins, form, "value"); return; }
+                address.Emit(ctx);
+                Expr.EmitAs(ctx, value, type);
+                ctx.IL.Add(CilOpCodes.Call, Method("Write", _f.Void, byRef, type));
+                break;
+            }
+            case Arm64AtomicForm.CompareExchange:
+            {
+                var comparand = GetReg(first);
+                var value = GetReg((Arm64RegisterOperand)ins.GetOperand(1));
+                if (!Passable(value) || !Passable(comparand))
+                {
+                    DeclineAtomic(ctx, ins, form, "operand");
+                    return;
+                }
+                address.Emit(ctx);
+                Expr.EmitAs(ctx, value, type);
+                Expr.EmitAs(ctx, comparand, type);
+                ctx.IL.Add(CilOpCodes.Call, Method("CompareExchange", type, byRef, type, type));
+                var local = NewLocal(type);
+                ctx.IL.Add(CilOpCodes.Stloc, local);
+                SetReg(Arm64Lifter.RegKey(first), new LocalExpr(local));
+                break;
+            }
+            case Arm64AtomicForm.Exchange or Arm64AtomicForm.Add:
+            {
+                var value = GetReg(first);
+                var dst = (Arm64RegisterOperand)ins.GetOperand(1);
+                if (!Passable(value) || form == Arm64AtomicForm.Add && kind == ValueKind.Ref)
+                {
+                    DeclineAtomic(ctx, ins, form, "operand");
+                    return;
+                }
+                address.Emit(ctx);
+                Expr.EmitAs(ctx, value, type);
+                ctx.IL.Add(CilOpCodes.Call,
+                    Method(form == Arm64AtomicForm.Exchange ? "Exchange" : "Add", type, byRef, type));
+                var local = NewLocal(type);
+                ctx.IL.Add(CilOpCodes.Stloc, local);
+                SetReg(Arm64Lifter.RegKey(dst), new LocalExpr(local));
+                break;
+            }
+        }
+        ShapeCounters.Hit($"arm64-place-atomic:{form}:size{size}:kind={kind}");
+    }
+
+    private void DeclineAtomic(EmitContext ctx, in Arm64Instruction ins, Arm64AtomicForm form, string reason)
+    {
+        Unsupported++;
+        ShapeCounters.Hit($"arm64-place-atomic-decline:{form}:{reason}");
+        ctx.IL.Add(CilOpCodes.Ldstr, ins.ToString());
+        ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+        for (var oi = 0; oi < ins.OperandCount; oi++)
+        {
+            if (ins.GetOperand(oi).Kind != Arm64OperandKind.Register) continue;
+            var rop = (Arm64RegisterOperand)ins.GetOperand(oi);
+            var dk = Arm64Lifter.RegKey(rop);
+            if (dk < 0 || dk == 99) continue;
+            // Only destinations are clobbered: the first operand of a
+            // compare-exchange / exclusive store, the second of an
+            // exchange/add, the sole operand of a load form. Source-only
+            // operands keep their proven values.
+            var isDestination = form switch
+            {
+                Arm64AtomicForm.VolatileRead or Arm64AtomicForm.CompareExchange => oi == 0,
+                Arm64AtomicForm.Exchange or Arm64AtomicForm.Add => oi == 1,
+                Arm64AtomicForm.ExclusiveDecline => oi == 0,
+                _ => false,
+            };
+            if (!isDestination) continue;
+            _regs[dk] = new NativeExpr($"unhandled:{ins.Mnemonic}",
+                rop.Value.Kind == Arm64RegisterKind.W ? ValueKind.I4 : ValueKind.I8);
+        }
+        SetFlagUnknown();
     }
 
     private void EmitCondSelect(EmitContext ctx, in Arm64RegisterOperand dst, Expr? condExpr, Expr vTrue, Expr vFalse)
@@ -837,6 +1015,21 @@ internal sealed partial class Arm64BlockTranslator
         }
         if (baseExpr is StackAddrPlaceholder sp) { SetReg(bk, new StackAddrPlaceholder(sp.Key + delta)); return; }
         if (_mem.ResolveFieldAddress(baseExpr, delta) is { } fa) { SetReg(bk, fa); return; }
+        // Fold the bump into an existing address sum instead of nesting
+        // it: (place + offset) + delta and (place + index) + delta keep
+        // the shape the next access's place proof recognises. Integer
+        // address arithmetic is associative here; nothing is reordered
+        // across the access itself, which already happened.
+        if (baseExpr is BinaryExpr { Op.Code: CilCode.Add, Left: var bl, Right: ConstExpr bc })
+        {
+            SetReg(bk, new BinaryExpr(CilOpCodes.Add, bl, new ConstExpr(bc.Value + delta, ValueKind.I8), ValueKind.I8));
+            return;
+        }
+        if (baseExpr is BinaryExpr { Op.Code: CilCode.Add, Left: ConstExpr bc2, Right: var br })
+        {
+            SetReg(bk, new BinaryExpr(CilOpCodes.Add, new ConstExpr(bc2.Value + delta, ValueKind.I8), br, ValueKind.I8));
+            return;
+        }
         SetReg(bk, new BinaryExpr(CilOpCodes.Add, baseExpr, new ConstExpr(delta, ValueKind.I8), ValueKind.I8));
     }
 

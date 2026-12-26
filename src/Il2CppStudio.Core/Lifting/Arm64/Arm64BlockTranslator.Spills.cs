@@ -341,6 +341,7 @@ internal sealed partial class Arm64BlockTranslator
             BinaryExpr be => ContainsReadOf(be.Left, fieldExpr, excludeExact) || ContainsReadOf(be.Right, fieldExpr, excludeExact),
             UnaryExpr ue => ContainsReadOf(ue.Operand, fieldExpr, excludeExact),
             ConvExpr ce => ContainsReadOf(ce.Operand, fieldExpr, excludeExact),
+            Arm64BitMoveExpr bm => ContainsReadOf(bm.Operand, fieldExpr, excludeExact),
             CompareExpr cmp => ContainsReadOf(cmp.Left, fieldExpr, excludeExact) || ContainsReadOf(cmp.Right, fieldExpr, excludeExact),
             CondSelectExpr cs => ContainsReadOf(cs.Cond, fieldExpr, excludeExact) || ContainsReadOf(cs.TrueVal, fieldExpr, excludeExact) || ContainsReadOf(cs.FalseVal, fieldExpr, excludeExact),
             MathCallExpr mc => mc.Args.Any(a => ContainsReadOf(a, fieldExpr, excludeExact)),
@@ -385,6 +386,7 @@ internal sealed partial class Arm64BlockTranslator
         BinaryExpr be => ContainsLocal(be.Left, local) || ContainsLocal(be.Right, local),
         UnaryExpr ue => ContainsLocal(ue.Operand, local),
         ConvExpr ce => ContainsLocal(ce.Operand, local),
+        Arm64BitMoveExpr bm => ContainsLocal(bm.Operand, local),
         CompareExpr cmp => ContainsLocal(cmp.Left, local) || ContainsLocal(cmp.Right, local),
         CondSelectExpr cs => ContainsLocal(cs.Cond, local) || ContainsLocal(cs.TrueVal, local) || ContainsLocal(cs.FalseVal, local),
         MathCallExpr mc => mc.Args.Any(a => ContainsLocal(a, local)),
@@ -440,6 +442,11 @@ internal sealed partial class Arm64BlockTranslator
             {
                 var no = fn(ce.Operand);
                 return ReferenceEquals(no, ce.Operand) ? ce : new ConvExpr(no, ce.Type);
+            }
+            case Arm64BitMoveExpr bm:
+            {
+                var no = fn(bm.Operand);
+                return ReferenceEquals(no, bm.Operand) ? bm : new Arm64BitMoveExpr(no, bm.Type);
             }
             case CompareExpr cmp:
             {

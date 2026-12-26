@@ -14,7 +14,8 @@ namespace Il2CppStudio.Core.Lifting.Arm64;
 
 internal sealed partial class Arm64BlockTranslator
 {
-    private Expr LoadMem(EmitContext ctx, in Arm64MemoryAccessorAny acc, int size, bool isFloat, in Arm64RegisterOperand dst, int extraDisp = 0)
+    private Expr LoadMem(EmitContext ctx, in Arm64MemoryAccessorAny acc, int size, bool isFloat, in Arm64RegisterOperand dst, int extraDisp = 0,
+        bool signExtend = false, bool pair = false)
     {
         var bk = Arm64Lifter.RawRegKey(acc.BaseRegister);
         var disp = (long)acc.Immediate + extraDisp;
@@ -53,10 +54,15 @@ internal sealed partial class Arm64BlockTranslator
 
         Expr? indexExpr = acc.HasIndexRegister ? GetRegRaw(Arm64Lifter.RawRegKey(acc.IndexRegister)) : null;
         int scale = acc.HasExtend && acc.Extend.Amount > 0 ? 1 << acc.Extend.Amount : 1;
-        if (baseExpr is ConstExpr cbArr && indexExpr is not null && disp == 0 && size is 4 or 8
+        if (indexExpr is not null && acc.HasExtend)
+            indexExpr = NormalizeIndexExtend(acc, indexExpr);
+        if (baseExpr is ConstExpr cbArr && indexExpr is not null && disp == 0 && size is 1 or 2 or 4 or 8
             && (scale == size || (scale == 1 && acc.HasExtend && acc.Extend.Amount == 0))
             && _activeBound is { } bnd && SameValue(UnwrapIntConvLocal(indexExpr), bnd.Index))
         {
+            // Read-only table cell: materialised only under a proven index
+            // bound, at the access width and extension. Without the bound
+            // the cell identity is unproven and the load declines below.
             var reader = _sym.Registration.Reader;
             var tblVa = unchecked((ulong)cbArr.Value);
             var totalBytes = (long)(bnd.MaxInc + 1) * size;
@@ -66,8 +72,15 @@ internal sealed partial class Arm64BlockTranslator
                 for (var vi = 0; vi < vals.Length; vi++)
                 {
                     var eva = tblVa + (ulong)(vi * size);
-                    vals[vi] = size == 4 ? reader.ReadI32(eva) : unchecked((long)reader.ReadU64(eva));
+                    vals[vi] = size switch
+                    {
+                        1 => signExtend ? unchecked((sbyte)reader.ReadU32(eva)) : reader.ReadU32(eva) & 0xFF,
+                        2 => signExtend ? unchecked((short)reader.ReadU32(eva)) : reader.ReadU32(eva) & 0xFFFF,
+                        4 => reader.ReadI32(eva),
+                        _ => unchecked((long)reader.ReadU64(eva)),
+                    };
                 }
+                ShapeCounters.Hit($"arm64-place-rodata-table:size{size}:ext={(signExtend ? "sign" : "zero")}");
                 return new RodataTableLookupExpr(bnd.Index, vals, size, isFloat, isFloat ? (size == 8 ? _f.Double : _f.Single) : (size == 8 ? _f.Int64 : _f.Int32), _body);
             }
         }
@@ -86,30 +99,252 @@ internal sealed partial class Arm64BlockTranslator
                 return GetRegRaw(Arm64Lifter.RegKey(dst));
             }
         }
-        return _mem.Load(baseExpr, indexExpr, scale, disp, size)
-               ?? new NativeExpr($"*({baseExpr.Describe()}+0x{disp:X})", isFloat ? (size == 8 ? ValueKind.R8 : ValueKind.R4) : (size == 4 ? ValueKind.I4 : ValueKind.I8));
+        // The access itself is place evidence: a float register load names a
+        // float place, an integer register load an integer place. Passing the
+        // kind lets the shared resolver separate overlapping fields by the
+        // access (place-typed selection) instead of declaration order.
+        ValueKind? desiredKind = isFloat
+            ? size == 4 ? ValueKind.R4 : size == 8 ? ValueKind.R8 : null
+            : size <= 4 ? ValueKind.I4 : size == 8 ? ValueKind.I8 : null;
+        var loaded = _mem.Load(baseExpr, indexExpr, scale, disp, size, desiredKind)
+            ?? TryLoadStructArrayByteOffset(baseExpr, indexExpr, scale, disp, size, desiredKind);
+        if (loaded is not null)
+        {
+            if (signExtend || size < 8)
+                ShapeCounters.Hit(
+                    $"arm64-place-load:ext={(signExtend ? "sign" : "zero")}:size{size}"
+                    + $":float={(isFloat ? "yes" : "no")}"
+                    + $":loaded={loaded.GetType().Name}/{loaded.Kind}"
+                    + $":loadedtype={_mem.TypeCategory(loaded.Type)}"
+                    + $":elem={(loaded.Type is null ? "none" : loaded.Type.ElementType.ToString())}"
+                    + $":pair={(pair ? "yes" : "no")}");
+            return ApplyLoadExtension(loaded, size, signExtend, isFloat);
+        }
+        ShapeCounters.Hit(
+            $"arm64-place-load-decline:base={baseExpr.GetType().Name}/{baseExpr.Kind}"
+            + $":basetype={_mem.SpecialTypeCategory(baseExpr.Type)}"
+            + $":disp{(disp is >= -0x80 and <= 0x400 ? disp.ToString("X") : disp < 0 ? "neg" : "large")}"
+            + $":size{size}:float={(isFloat ? "yes" : "no")}:ext={(signExtend ? "sign" : "zero")}"
+            + $":idx={(indexExpr is null ? "none" : indexExpr.GetType().Name + "/" + indexExpr.Kind)}"
+            + $":scale{(indexExpr is null ? 0 : scale)}:pair={(pair ? "yes" : "no")}"
+            + $":writeback={(acc.IsPreIncrement ? "pre" : "none")}"
+            + (baseExpr.Kind == ValueKind.Ref ? $":{_mem.FieldMapRelation(baseExpr.Type, disp, size)}" : "")
+            + (baseExpr is BinaryExpr bb
+                ? $":bin={bb.Op.Code}({bb.Left.GetType().Name}/{bb.Left.Kind}/{_mem.SpecialTypeCategory(bb.Left.Type)}"
+                  + $",{bb.Right.GetType().Name}/{bb.Right.Kind}/{_mem.SpecialTypeCategory(bb.Right.Type)})"
+                : ""));
+        return new NativeExpr($"*({baseExpr.Describe()}+0x{disp:X})",
+            isFloat ? (size == 8 ? ValueKind.R8 : ValueKind.R4)
+            : dst.Value.Kind == Arm64RegisterKind.X ? ValueKind.I8 : ValueKind.I4);
     }
 
-    private void StoreMem(EmitContext ctx, in Arm64Instruction ins, in Arm64MemoryAccessorAny acc, int size, Expr value, int extraDisp = 0)
+    /// <summary>
+    /// Adjusts a resolved place value to the exact load that read it: a
+    /// sign-extending load is a cast only when the place type is the signed
+    /// narrow type, a zero-extending load of a signed place masks, a narrow
+    /// access masks the low bytes, and a float/integer kind mismatch at the
+    /// same width is a bit move. Exact matches pass through untouched.
+    /// </summary>
+    private Expr ApplyLoadExtension(Expr loaded, int size, bool signExtend, bool isFloat)
+    {
+        var loadedSize = loaded.Type is null ? size : _mem.ValueSize(loaded.Type);
+        var action = Arm64PlaceAccess.ClassifyLoad(size, signExtend, isFloat,
+            loaded.Kind, loaded.Type?.ElementType, loadedSize);
+        if (action is Arm64LoadExtensionAction.Exact or Arm64LoadExtensionAction.Leave)
+            return loaded;
+        ShapeCounters.Hit($"arm64-place-load-extension:{action}:size{size}:ext={(signExtend ? "sign" : "zero")}");
+        return action switch
+        {
+            Arm64LoadExtensionAction.SignCast => new ConvExpr(loaded,
+                size == 1 ? _f.SByte : size == 2 ? _f.Int16 : _f.Int32),
+            Arm64LoadExtensionAction.ZeroMask or Arm64LoadExtensionAction.NarrowMask =>
+                new BinaryExpr(CilOpCodes.And, loaded,
+                    new ConstExpr(size >= 8 ? -1L : (1L << (size * 8)) - 1, loaded.Kind), loaded.Kind),
+            Arm64LoadExtensionAction.BitMove => new Arm64BitMoveExpr(loaded,
+                isFloat ? (size == 8 ? _f.Double : _f.Single) : (size == 8 ? _f.Int64 : _f.Int32)),
+            _ => loaded,
+        };
+    }
+
+    /// <summary>
+    /// Register-offset index extension at byte scale: SXTW/UXTW (and the
+    /// narrow forms) decide whether a negative index sign-extends or wraps
+    /// to a large unsigned offset, which is address arithmetic, not an
+    /// element index. At element scale the index is an exact int32 either
+    /// way and is left untouched so existing index proofs still match.
+    /// </summary>
+    private Expr NormalizeIndexExtend(in Arm64MemoryAccessorAny acc, Expr index)
+    {
+        if (acc.Extend.Amount > 0 || index is ConstExpr) return index;
+        var form = Arm64PlaceAccess.ClassifyIndexExtend(acc.Extend.Kind.ToString());
+        ShapeCounters.Hit($"arm64-place-index-extend:{form}");
+        return form switch
+        {
+            Arm64IndexExtend.SignExtend32 when index.Kind == ValueKind.I4 =>
+                new ConvExpr(index, _f.Int64),
+            Arm64IndexExtend.ZeroExtend32 when index.Kind == ValueKind.I4 =>
+                new BinaryExpr(CilOpCodes.And,
+                    new ConvExpr(index, _f.Int64), new ConstExpr(0xFFFFFFFFL, ValueKind.I8), ValueKind.I8),
+            Arm64IndexExtend.SignExtendNarrow =>
+                new ConvExpr(new ConvExpr(index,
+                    acc.Extend.Kind.ToString() == "SXTB" ? _f.SByte : _f.Int16), _f.Int64),
+            Arm64IndexExtend.ZeroExtendNarrow =>
+                new BinaryExpr(CilOpCodes.And, index,
+                    new ConstExpr(acc.Extend.Kind.ToString() == "UXTB" ? 0xFFL : 0xFFFFL, ValueKind.I4),
+                    ValueKind.I4),
+            _ => index,
+        };
+    }
+
+    /// <summary>
+    /// Struct-array element through a byte-offset induction value:
+    /// <c>arr + byteOffset</c> (or an indexed byte offset) with the
+    /// displacement naming a field inside the element. This is the same
+    /// strength-reduction proof the scalar byte-offset path already uses
+    /// (the offset includes the array header), extended to struct
+    /// elements whose field the displacement names exactly. Any other
+    /// displacement declines.
+    /// </summary>
+    private Expr? TryLoadStructArrayByteOffset(
+        Expr baseExpr, Expr? indexExpr, int scale, long disp, int size, ValueKind? desiredKind)
+    {
+        if (!TryStructArrayByteOffset(baseExpr, indexExpr, scale, disp, out var element))
+            return null;
+        var loaded = _mem.Load(new AddressExpr(element!), null, 1, disp, size, desiredKind);
+        if (loaded is not null)
+            ShapeCounters.Hit($"arm64-place-array-byte-offset:load:size{size}:disp{(disp <= 0x40 ? disp.ToString("X") : "other")}");
+        return loaded;
+    }
+
+    private bool TryStoreStructArrayByteOffset(
+        EmitContext ctx, Expr baseExpr, Expr? indexExpr, int scale, long disp, int size, Expr value)
+    {
+        if (!TryStructArrayByteOffset(baseExpr, indexExpr, scale, disp, out var element))
+            return false;
+        if (!_mem.Store(ctx, new AddressExpr(element!), null, 1, disp, size, value))
+            return false;
+        ShapeCounters.Hit($"arm64-place-array-byte-offset:store:size{size}:disp{(disp <= 0x40 ? disp.ToString("X") : "other")}");
+        return true;
+    }
+
+    private bool TryStructArrayByteOffset(
+        Expr baseExpr, Expr? indexExpr, int scale, long disp, out ArrayElementExpr? element)
+    {
+        element = null;
+        Expr? array = null;
+        Expr? byteIndex = null;
+        if (indexExpr is null && baseExpr is BinaryExpr { Op.Code: CilCode.Add } add)
+        {
+            if (add.Left.Type is SzArrayTypeSignature) { array = add.Left; byteIndex = add.Right; }
+            else if (add.Right.Type is SzArrayTypeSignature) { array = add.Right; byteIndex = add.Left; }
+        }
+        else if (indexExpr is not null && scale == 1 && baseExpr.Type is SzArrayTypeSignature)
+        {
+            array = baseExpr;
+            byteIndex = indexExpr;
+        }
+        if (array?.Type is not SzArrayTypeSignature arr
+            || Expr.KindOf(arr.BaseType) != ValueKind.Struct
+            || byteIndex is null or ConstExpr or MarkerExpr or NativeExpr
+            || byteIndex.Kind is not (ValueKind.I4 or ValueKind.I8))
+            return false;
+        var elemSize = _mem.ValueSize(arr.BaseType);
+        if (elemSize <= 1 || disp < 0 || disp >= elemSize) return false;
+        var kind = byteIndex.Kind;
+        var shifted = new BinaryExpr(CilOpCodes.Sub, byteIndex,
+            new ConstExpr(_mem.ArrayDataOffset, kind), kind);
+        var elemIndex = new BinaryExpr(CilOpCodes.Div, shifted,
+            new ConstExpr(elemSize, kind), kind);
+        element = new ArrayElementExpr(array, elemIndex, arr.BaseType);
+        return true;
+    }
+
+    private bool StoreMem(EmitContext ctx, in Arm64Instruction ins, in Arm64MemoryAccessorAny acc, int size, Expr value, int extraDisp = 0,
+        bool pair = false)
     {
         var bk = Arm64Lifter.RawRegKey(acc.BaseRegister);
         var disp = (long)acc.Immediate + extraDisp;
         if (bk == 99 && !acc.HasIndexRegister)
         {
-            StoreStackSlot(ctx, disp - _spDelta, size, value);
-            return;
+            StoreStackSlot(ctx, Arm64PlaceAccess.StackStoreSlotKey(acc.Immediate, extraDisp, _spDelta), size, value);
+            return true;
         }
         var baseExpr = bk < 0 ? new ConstExpr(0, ValueKind.I8) : GetRegRaw(bk);
-        if (baseExpr is ConstExpr) return;   // guard byte in .bss (s_Il2CppMethodInitialized)
-        if (baseExpr is StackAddrPlaceholder sp && !acc.HasIndexRegister) { StoreStackSlot(ctx, sp.Key + disp, size, value); return; }
+        if (baseExpr is ConstExpr && size == 1)
+        {
+            // Guard byte in .bss (s_Il2CppMethodInitialized): the one
+            // global-cell store that is runtime boilerplate. A wider store
+            // to a global cell is a real place with no proven identity, so
+            // it stays visible residue below instead of being elided.
+            ShapeCounters.Hit($"arm64-place-store-global-elided:size{size}:disp{(disp is >= 0 and <= 0x40 ? disp.ToString("X") : "other")}");
+            return true;
+        }
+        if (baseExpr is StackAddrPlaceholder sp && !acc.HasIndexRegister) { StoreStackSlot(ctx, sp.Key + disp, size, value); return true; }
         if (baseExpr is LocalExpr bl && !acc.HasIndexRegister && _byRefOffsetBias.TryGetValue(bl.Local, out var bias) && disp >= bias)
             disp -= bias;
         Expr? indexExpr = acc.HasIndexRegister ? GetRegRaw(Arm64Lifter.RawRegKey(acc.IndexRegister)) : null;
         int scale = acc.HasExtend && acc.Extend.Amount > 0 ? 1 << acc.Extend.Amount : 1;
-        if (_mem.Store(ctx, baseExpr, indexExpr, scale, disp, size, value)) return;
+        if (indexExpr is not null && acc.HasExtend)
+            indexExpr = NormalizeIndexExtend(acc, indexExpr);
+        if (_mem.Store(ctx, baseExpr, indexExpr, scale, disp, size, value)) return true;
+        if (TryStoreStructArrayByteOffset(ctx, baseExpr, indexExpr, scale, disp, size, value)) return true;
+        ShapeCounters.Hit(
+            $"arm64-place-store-decline:base={baseExpr.GetType().Name}/{baseExpr.Kind}"
+            + $":basetype={_mem.SpecialTypeCategory(baseExpr.Type)}"
+            + $":disp{(disp is >= -0x80 and <= 0x400 ? disp.ToString("X") : disp < 0 ? "neg" : "large")}"
+            + $":size{size}:value={value.GetType().Name}/{value.Kind}"
+            + $":idx={(indexExpr is null ? "none" : indexExpr.GetType().Name + "/" + indexExpr.Kind)}"
+            + $":scale{(indexExpr is null ? 0 : scale)}:pair={(pair ? "yes" : "no")}"
+            + $":writeback={(acc.IsPreIncrement ? "pre" : "none")}"
+            + (baseExpr.Kind == ValueKind.Ref ? $":{_mem.FieldMapRelation(baseExpr.Type, disp, size)}" : "")
+            + (baseExpr is BinaryExpr bb
+                ? $":bin={bb.Op.Code}({bb.Left.GetType().Name}/{bb.Left.Kind}/{_mem.SpecialTypeCategory(bb.Left.Type)}"
+                  + $",{bb.Right.GetType().Name}/{bb.Right.Kind}/{_mem.SpecialTypeCategory(bb.Right.Type)})"
+                : ""));
         Unsupported++;
         ctx.IL.Add(CilOpCodes.Ldstr, $"{ins} ; value = {value.Describe()}");
         ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+        return false;
+    }
+
+    /// <summary>
+    /// Field-address proof for an atomic access: the base plus displacement
+    /// must name exactly one field, static field or array element whose
+    /// type width equals the access width. A descriptor offset, a global
+    /// cell, a struct chunk or a width mismatch is not a place an
+    /// Interlocked/Volatile operation can honestly name, and declines.
+    /// </summary>
+    private (AddressExpr Address, TypeSignature Type)? TryResolveAtomicPlace(
+        in Arm64MemoryAccessorAny acc, int size, out string decline)
+    {
+        decline = "shape";
+        if (acc.HasIndexRegister) { decline = "indexed"; return null; }
+        var bk = Arm64Lifter.RawRegKey(acc.BaseRegister);
+        if (bk < 0 || bk == 99) { decline = "stack-or-none"; return null; }
+        var baseExpr = GetRegRaw(bk);
+        var disp = (long)acc.Immediate;
+        Expr? place = _mem.ResolveFieldAddress(baseExpr, disp)?.Target
+            ?? _mem.Load(baseExpr, null, 1, disp, size,
+                size <= 4 ? ValueKind.I4 : ValueKind.I8);
+        if (place is not (FieldExpr or StaticFieldExpr or ArrayElementExpr)
+            || place.Type is not { } type)
+        {
+            decline = place is null ? "no-place" : $"place-{place.GetType().Name}";
+            return null;
+        }
+        if (_mem.ValueSize(type) != size)
+        {
+            decline = "width";
+            return null;
+        }
+        if (Expr.KindOf(type) is not (ValueKind.Ref or ValueKind.I4 or ValueKind.I8
+                or ValueKind.R4 or ValueKind.R8))
+        {
+            decline = "kind";
+            return null;
+        }
+        decline = "";
+        return (new AddressExpr(place), type);
     }
 
     private Expr LoadStackSlot(long key, int size, bool isFloat)
