@@ -898,7 +898,7 @@ public static partial class CompileFixups
         _ => false,
     };
 
-    private static bool IsNullOrDefaultObject(Expression e)
+    private static bool IsNullOrDefaultObject(Expression? e)
     {
         if (e is null) return true;
         return UnwrapParens(e) switch

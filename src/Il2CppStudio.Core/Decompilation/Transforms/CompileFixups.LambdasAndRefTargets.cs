@@ -206,7 +206,7 @@ public static partial class CompileFixups
 
     private static bool IsReadonlyRooted(Expression expression, ICompilation? compilation)
     {
-        Expression current = UnwrapParens(expression);
+        Expression? current = UnwrapParens(expression);
         while (true)
         {
             switch (current)

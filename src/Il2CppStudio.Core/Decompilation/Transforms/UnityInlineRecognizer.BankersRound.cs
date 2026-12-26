@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.CSharp.Syntax.PatternMatching;
 using ICSharpCode.Decompiler.Semantics;
@@ -407,7 +408,8 @@ public static partial class UnityInlineRecognizer
         _ => false,
     };
 
-    private static Expression Unparen(Expression e)
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? Unparen(Expression? e)
     {
         while (e is ParenthesizedExpression p) e = p.Expression;
         return e;
@@ -425,7 +427,7 @@ public static partial class UnityInlineRecognizer
         }
     }
 
-    private static bool IsTrivialZeroInit(Expression init) =>
+    private static bool IsTrivialZeroInit(Expression? init) =>
         init is null || init is DefaultValueExpression or NullReferenceExpression
         || init is PrimitiveExpression { Value: 0 or 0L or 0u or 0UL or 0f or 0.0 or false };
 

@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
@@ -499,7 +500,8 @@ public static class PreIncrementSnapshotNormalizer
             ? new UnaryOperatorExpression(UnaryOperatorType.Minus, new PrimitiveExpression(-val))
             : new PrimitiveExpression(val);
 
-    private static Expression Unparen(Expression e)
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? Unparen(Expression? e)
     {
         while (e is ParenthesizedExpression p) e = p.Expression;
         return e;

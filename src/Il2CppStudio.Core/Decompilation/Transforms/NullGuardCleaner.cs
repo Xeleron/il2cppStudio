@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
@@ -222,9 +223,10 @@ public static class NullGuardCleaner
         return false;
     }
 
-    private static bool IsNullLiteral(Expression e) => Unparen(e) is NullReferenceExpression;
+    private static bool IsNullLiteral(Expression? e) => Unparen(e) is NullReferenceExpression;
 
-    private static Expression Unparen(Expression e)
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? Unparen(Expression? e)
     {
         while (e is ParenthesizedExpression p) e = p.Expression;
         return e;

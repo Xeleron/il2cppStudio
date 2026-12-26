@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
@@ -85,7 +86,7 @@ public static class ArrayIndexAndBoundsCleaner
         return cur as CastExpression;
     }
 
-    private static bool TryGetPowerOfTwoDivisor(Expression expr, out int shift, out bool isLong)
+    private static bool TryGetPowerOfTwoDivisor(Expression? expr, out int shift, out bool isLong)
     {
         shift = 0;
         if (!TryGetIntLiteral(expr, out var val, out isLong)) return false;
@@ -94,7 +95,7 @@ public static class ArrayIndexAndBoundsCleaner
         return true;
     }
 
-    private static bool TryGetIntLiteral(Expression expr, out ulong value, out bool isLong)
+    private static bool TryGetIntLiteral(Expression? expr, out ulong value, out bool isLong)
     {
         value = 0;
         isLong = false;
@@ -109,7 +110,8 @@ public static class ArrayIndexAndBoundsCleaner
         }
     }
 
-    private static Expression UnwrapParens(Expression expr)
+    [return: NotNullIfNotNull(nameof(expr))]
+    private static Expression? UnwrapParens(Expression? expr)
     {
         while (expr is ParenthesizedExpression p) expr = p.Expression;
         return expr;

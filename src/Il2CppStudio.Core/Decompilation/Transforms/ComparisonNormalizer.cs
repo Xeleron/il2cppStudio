@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
@@ -84,7 +85,8 @@ public static class ComparisonNormalizer
 
     private static bool StructurallyEqual(Expression a, Expression b) => a.ToString() == b.ToString();
 
-    private static Expression Unparenthesize(Expression e) =>
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? Unparenthesize(Expression? e) =>
         e is ParenthesizedExpression p ? Unparenthesize(p.Expression) : e;
 
     private static bool IsLiteral(Expression e) => e switch

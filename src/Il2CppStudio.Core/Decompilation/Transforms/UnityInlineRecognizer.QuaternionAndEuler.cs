@@ -165,7 +165,7 @@ public static partial class UnityInlineRecognizer
     }
 
     /// <summary><c>a * ((float)Math.PI / 180f)</c> → <c>a</c>.</summary>
-    private static Expression? StripDeg2Rad(Expression e)
+    private static Expression? StripDeg2Rad(Expression? e)
     {
         e = Unparen(e);
         if (e is PrimitiveExpression { Value: 0f or 0 }) return e;

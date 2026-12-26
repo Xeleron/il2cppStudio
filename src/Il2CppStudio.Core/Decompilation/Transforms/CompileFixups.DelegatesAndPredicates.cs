@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
@@ -30,7 +31,8 @@ public static partial class CompileFixups
         _ => e,
     };
 
-    internal static Expression UnwrapParens(Expression e) => e is ParenthesizedExpression p ? UnwrapParens(p.Expression) : e;
+    [return: NotNullIfNotNull(nameof(e))]
+    internal static Expression? UnwrapParens(Expression? e) => e is ParenthesizedExpression p ? UnwrapParens(p.Expression) : e;
 
     private static bool IsAddressOfCastChain(Expression e) => UnwrapParens(e) switch
     {

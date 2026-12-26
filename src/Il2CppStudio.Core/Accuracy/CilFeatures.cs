@@ -156,7 +156,7 @@ public static class CilFeatures
             IMethodDescriptor descriptor => descriptor,
             _ => null,
         };
-        if (method is null || !IntrinsicMethodNames.Contains(method.Name)) return false;
+        if (method is null || method.Name is not { } methodName || !IntrinsicMethodNames.Contains(methodName)) return false;
         var declaring = method.DeclaringType;
         if (declaring is null) return false;
         return string.IsNullOrEmpty(declaring.Namespace)

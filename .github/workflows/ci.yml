@@ -61,7 +61,7 @@ jobs:
       - name: Build Tests (Release)
         shell: pwsh
         run: |
-          $ceiling = 430
+          $ceiling = 390
           $output = dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj -c Release 2>&1
           $exit = $LASTEXITCODE
           $output | ForEach-Object { Write-Host $_ }

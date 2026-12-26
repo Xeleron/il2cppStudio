@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.CSharp.Syntax.PatternMatching;
 using ICSharpCode.Decompiler.Semantics;
@@ -15,7 +16,8 @@ public static partial class UnityInlineRecognizer
             && Unparen(sub.Right) is IdentifierExpression rid && rid.Identifier == truncVar;
     }
 
-    private static Expression StripDoubleCast(Expression e) =>
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? StripDoubleCast(Expression? e) =>
         Unparen(e) is CastExpression { Type: PrimitiveType { Keyword: "double" } } ce ? Unparen(ce.Expression) : Unparen(e);
 
     private static IfElseStatement? UnwrapSingleIf(Statement? stmt) => stmt switch
@@ -432,7 +434,7 @@ public static partial class UnityInlineRecognizer
         && ((Unparen(eq.Left) is IdentifierExpression l && l.Identifier == resVar && IsPosInfinityExpr(eq.Right))
             || (Unparen(eq.Right) is IdentifierExpression r && r.Identifier == resVar && IsPosInfinityExpr(eq.Left)));
 
-    private static bool IsPosInfinityExpr(Expression e) =>
+    private static bool IsPosInfinityExpr(Expression? e) =>
         Unparen(e) is MemberReferenceExpression
         {
             MemberName: "PositiveInfinity",

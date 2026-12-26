@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
@@ -1090,7 +1091,8 @@ public static class TemplateExtractor
         return $"S|{t.DeclaringTypeFullName}|{t.CalleeSignatureKey}|{fixedKey}|{stmtsKey}";
     }
 
-    private static Expression UnparenExpr(Expression e)
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? UnparenExpr(Expression? e)
     {
         while (e is ParenthesizedExpression p) e = p.Expression;
         return e;

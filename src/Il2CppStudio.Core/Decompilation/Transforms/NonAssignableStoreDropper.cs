@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
@@ -86,7 +87,8 @@ public static class NonAssignableStoreDropper
         is IdentifierExpression or MemberReferenceExpression or IndexerExpression or DirectionExpression
         or PointerReferenceExpression or ThisReferenceExpression;
 
-    private static Expression Unparenthesize(Expression expression)
+    [return: NotNullIfNotNull(nameof(expression))]
+    private static Expression? Unparenthesize(Expression? expression)
     {
         while (expression is ParenthesizedExpression parenthesized) expression = parenthesized.Expression;
         return expression;

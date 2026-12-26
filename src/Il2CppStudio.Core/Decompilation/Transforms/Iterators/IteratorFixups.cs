@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
@@ -11,7 +12,8 @@ namespace Il2CppStudio.Core.Decompilation.Transforms.Iterators;
 /// </summary>
 internal static class IteratorFixups
 {
-    private static Expression UnwrapParens(Expression e) =>
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? UnwrapParens(Expression? e) =>
         e is ParenthesizedExpression p ? UnwrapParens(p.Expression) : e;
 
     /// <summary>

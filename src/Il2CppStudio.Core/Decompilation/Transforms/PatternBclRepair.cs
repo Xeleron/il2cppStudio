@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
@@ -319,7 +320,8 @@ internal static class PatternBclRepair
             || targetType.GetAllBaseTypes().Any(bt => bt.Equals(decl) || bt.FullName == decl.FullName);
     }
 
-    private static Expression UnwrapParens(Expression e) => e is ParenthesizedExpression p ? UnwrapParens(p.Expression) : e;
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? UnwrapParens(Expression? e) => e is ParenthesizedExpression p ? UnwrapParens(p.Expression) : e;
 
     private static bool IsNullOrDefault(Expression e) => UnwrapParens(e) switch
     {

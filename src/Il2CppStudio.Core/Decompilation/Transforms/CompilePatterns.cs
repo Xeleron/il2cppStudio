@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
@@ -12,7 +13,8 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 /// </summary>
 internal static class CompilePatterns
 {
-    internal static Expression UnwrapParens(Expression e) =>
+    [return: NotNullIfNotNull(nameof(e))]
+    internal static Expression? UnwrapParens(Expression? e) =>
         e is ParenthesizedExpression p ? UnwrapParens(p.Expression) : e;
 
     internal static bool IsTypeNameInSet(HashSet<string> names, AstType type)

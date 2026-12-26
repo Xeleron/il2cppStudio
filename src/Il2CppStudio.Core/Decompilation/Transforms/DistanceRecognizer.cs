@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.CSharp.Syntax.PatternMatching;
 
@@ -502,7 +503,8 @@ public static class DistanceRecognizer
         return count;
     }
 
-    private static Expression Unparen(Expression e) => e is ParenthesizedExpression p ? Unparen(p.Expression) : e;
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? Unparen(Expression? e) => e is ParenthesizedExpression p ? Unparen(p.Expression) : e;
 
     private static VariableDeclarationStatement? Decl(BlockStatement body, string name) =>
         body.Descendants.OfType<VariableDeclarationStatement>().FirstOrDefault(d => d.Variables.Count == 1 && d.Variables.Single().Name == name);

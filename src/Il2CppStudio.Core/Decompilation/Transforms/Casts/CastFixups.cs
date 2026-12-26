@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
@@ -13,7 +14,8 @@ namespace Il2CppStudio.Core.Decompilation.Transforms.Casts;
 /// </summary>
 internal static class CastFixups
 {
-    private static Expression UnwrapParens(Expression e) =>
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? UnwrapParens(Expression? e) =>
         e is ParenthesizedExpression { Expression: { } inner } ? UnwrapParens(inner) : e;
 
     /// <summary>

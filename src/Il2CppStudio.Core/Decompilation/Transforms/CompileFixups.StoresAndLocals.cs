@@ -60,7 +60,7 @@ public static partial class CompileFixups
             }
         }
 
-        static bool IsBoolZeroOneConditional(Expression e, out Expression cond)
+        static bool IsBoolZeroOneConditional(Expression? e, out Expression cond)
         {
             if (e is ConditionalExpression ce && TryEvalConstInt(ce.TrueExpression, out var tv) && tv == 1
                 && TryEvalConstInt(ce.FalseExpression, out var fv) && fv == 0)
