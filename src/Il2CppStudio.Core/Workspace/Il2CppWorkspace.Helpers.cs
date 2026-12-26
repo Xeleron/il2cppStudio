@@ -1,4 +1,5 @@
 using Il2CppStudio.Core.Diagnostics;
+using Il2CppStudio.Core.Lifting.Arm64;
 using Il2CppStudio.Core.Lifting.Runtime;
 
 namespace Il2CppStudio.Core.Workspace;
@@ -90,6 +91,21 @@ public sealed partial class Il2CppWorkspace
         }
         AddressMap.AddAliases(aliases);
         Sink.Info(Diagnostics.DiagnosticCategory.Pdb, Diagnostics.DiagnosticCodes.InlineCopyMatched, $"PDB names resolved {aliases.Count} additional out-of-line method copies.");
+    }
+
+    /// <summary>
+    /// ARM64 trait census (census-only, no emission change): AAPCS64 call-site
+    /// trait candidates for non-metadata call targets, cross-checked against
+    /// body-shape/symbol anchors. Null when this is not an ARM64 binary with
+    /// recovered native code.
+    /// </summary>
+    public Arm64TraitCensusResult? Arm64TraitCensus()
+    {
+        if (Symbolizer is null || Binary?.Architecture != global::Il2CppStudio.Core.Binary.CpuArchitecture.Arm64) return null;
+        var names = new Dictionary<ulong, string>();
+        foreach (var (name, rva) in Binary.GetSymbols())
+            names.TryAdd(Binary.ImageBase + rva, name);
+        return Lifting.Arm64.Arm64TraitCensus.Scan(Symbolizer, names.Count > 0 ? names : null);
     }
 
     /// <summary>Non-metadata functions proven identical to managed method bodies (see <see cref="InlineCopyMatcher"/>).</summary>

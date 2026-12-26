@@ -163,6 +163,25 @@ internal static class InfoCommands
                 Console.WriteLine($"Named symbols (exports + PLT imports): {symbols.Count:N0}");
                 foreach (var s in symbols.OrderBy(s => s.Name, StringComparer.Ordinal))
                     Console.WriteLine($"sub_{s.Rva:X8}  {s.Name}");
+                if (ws.Arm64TraitCensus() is { } trait)
+                {
+                    Console.WriteLine();
+                    Console.WriteLine($"Trait census ({Core.Lifting.Arm64.Arm64TraitCensus.RuleSetVersion}, census-only, no emission change): " +
+                        $"{trait.Candidates.Count(c => !c.Ambiguous)} candidate(s) in {trait.CandidateKinds} kind(s), " +
+                        $"{trait.Candidates.Count(c => c.Ambiguous)} ambiguous (declined), " +
+                        $"{trait.CandidateSites:N0}/{trait.TotalSites:N0} call sites candidate-covered; " +
+                        $"anchor cross-check {trait.AnchorChecked} checked, {trait.WrongRole} wrong-role.");
+                    foreach (var c in trait.Candidates)
+                        Console.WriteLine($"sub_{c.Va - ws.Binary.ImageBase:X8}  {c.Kind,-16} {c.Sites,6} sites  " +
+                            $"{(c.AnchorConflict ? "anchor-conflict: " : c.Ambiguous ? "ambiguous: " : c.Singleton ? "singleton: " : "family: ")}{c.Evidence}");
+                    var candidateVas = trait.Candidates.Select(c => c.Va).ToHashSet();
+                    Console.WriteLine("Top non-candidate targets (trait raw counts):");
+                    foreach (var (va, s) in trait.Stats.Where(kv => !candidateVas.Contains(kv.Key))
+                                 .OrderByDescending(kv => kv.Value.Sites).Take(15))
+                        Console.WriteLine($"sub_{va - ws.Binary.ImageBase:X8}  {s.Sites,6} sites  store {s.StoreBefore} x0glob {s.X0FromGlobalLoad} " +
+                            $"x0addr {s.X0GlobalAddress} x0load {s.X0FromLoad} x1glob {s.X1FromGlobalLoad} x1set {s.X1SetBefore} guard {s.GuardBranch} trap {s.FollowedByTrap} " +
+                            $"resUsed {s.ResultUsedAfter} resDisc {s.ResultDiscarded} fp {s.FpArgBefore}");
+                }
                 return 0;
             }
             var rows = map.Helpers.OrderBy(h => h.Kind).ThenByDescending(h => h.CallSites).ToList();
