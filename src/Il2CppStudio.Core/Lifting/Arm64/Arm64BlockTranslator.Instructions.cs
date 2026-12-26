@@ -605,6 +605,15 @@ internal sealed partial class Arm64BlockTranslator
             {
                 var dst = RegOp(ins, 0);
                 var cond = ((Arm64EnumOperand)ins.GetOperand(1)).AsConditional;
+                // Inline sealed-type test: cset over exact descriptor
+                // equality is the isinst result as a boolean.
+                if (TryResolveExactKlassFlagCompare(cond, out var castObj, out var castTarget, out var castEqual))
+                {
+                    SetReg(dst, new CompareExpr(
+                        castEqual ? Condition.Ne : Condition.Eq,
+                        new IsInstExpr(castObj, castTarget), new ConstExpr(0, ValueKind.I4)));
+                    return;
+                }
                 SetReg(dst, BuildFlagCompare(cond));
                 return;
             }
@@ -632,6 +641,23 @@ internal sealed partial class Arm64BlockTranslator
                 if (m == Arm64Mnemonic.CSINC) vFalse = vFalse is ConstExpr fc ? new ConstExpr(fc.Value + 1, fc.Kind) : new BinaryExpr(CilOpCodes.Add, vFalse, new ConstExpr(1, vFalse.Kind == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4), vFalse.Kind == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4);
                 else if (m == Arm64Mnemonic.CSINV) vFalse = vFalse is ConstExpr fc2 ? new ConstExpr(~fc2.Value, fc2.Kind) : new UnaryExpr(CilOpCodes.Not, vFalse);
                 else if (m == Arm64Mnemonic.CSNEG) vFalse = vFalse is ConstExpr fc3 ? new ConstExpr(-fc3.Value, fc3.Kind) : new UnaryExpr(CilOpCodes.Neg, vFalse);
+                // Inline sealed-type test: selecting the object or null
+                // on exact descriptor equality is exactly `obj as T`.
+                if (m == Arm64Mnemonic.CSEL
+                    && TryResolveExactKlassFlagCompare(cond, out var castObj, out var castTarget, out var castEqual))
+                {
+                    var trueIsObj = MemoryResolver.SameCastValue(vTrue, castObj);
+                    var falseIsObj = MemoryResolver.SameCastValue(vFalse, castObj);
+                    var trueIsNull = vTrue is ConstExpr { Value: 0 };
+                    var falseIsNull = vFalse is ConstExpr { Value: 0 };
+                    if ((castEqual && trueIsObj && falseIsNull)
+                        || (!castEqual && trueIsNull && falseIsObj))
+                    {
+                        SetReg(Arm64Lifter.RegKey(dst), new IsInstExpr(castObj, castTarget));
+                        return;
+                    }
+                    ShapeCounters.Hit("arm64-exact-klass-cast-decline:csel-shape");
+                }
                 EmitCondSelect(ctx, dst, BuildFlagCompare(cond), vTrue, vFalse);
                 return;
             }

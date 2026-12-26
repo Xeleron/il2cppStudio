@@ -87,7 +87,8 @@ internal sealed partial class Arm64BlockTranslator
         Func<ulong, DiagnosticLocation> loc, IDiagnosticSink sink, List<string> notes, ulong funcStart, ulong funcEnd,
         ConcurrentDictionary<ulong, Arm64HelperKind>? helperCache = null,
         IReadOnlyDictionary<ulong, string>? symbolNames = null,
-        IcfCrossCallerProfile? icfProfile = null)
+        IcfCrossCallerProfile? icfProfile = null,
+        List<Arm64HierarchyTypeTest>? typeTests = null)
     {
         _sym = sym; _stubs = stubs; _module = module; _method = method; _shape = shape;
         _mem = mem; _body = body; _f = module.CorLibTypeFactory; _helpers = helpers;
@@ -95,6 +96,8 @@ internal sealed partial class Arm64BlockTranslator
         _helperCache = helperCache ?? new();
         _symbolNames = symbolNames;
         _icfProfile = icfProfile;
+        foreach (var test in typeTests ?? [])
+            _typeTestsByHeaderBranch[test.HeaderBranchIdx] = test;
         _mem.BeforeFieldStored = (ctx, val, fieldExpr) =>
         {
             _pendingFieldRewrite = null;
@@ -342,6 +345,21 @@ internal sealed partial class Arm64BlockTranslator
             if (b.InterfaceCall is { } ic && pc == ic.SkipLdpVa)
                 continue;
 
+            // Proven hierarchy type test: the header already emitted the
+            // whole test, so the second-stage walk is skipped.
+            if (_provenTypeTestSkip.Contains(i))
+            {
+                if (_provenTypeTestSuccess.TryGetValue(i, out var success))
+                    _regs[success.HierReg] = success.Target;
+                continue;
+            }
+            if (_typeTestsByHeaderBranch.TryGetValue(i, out var typeTest)
+                && TryEmitHierarchyTypeTest(ctx, b, typeTest, isLast, nextInEmit, emitted))
+            {
+                if (isLast) return;
+                continue;
+            }
+
             if (isLast && b.InterfaceRedirect is { } redir)
             {
                 SpillLiveOut(ctx, b);
@@ -540,6 +558,18 @@ internal sealed partial class Arm64BlockTranslator
         if (cond is null)
         {
             if (target != nextInEmit) ctx.IL.Add(CilOpCodes.Br, target.Label);
+            return true;
+        }
+        // Inline sealed-type test: exact descriptor equality is isinst.
+        if (m == Arm64Mnemonic.B && ins.OperandCount == 2
+            && TryResolveExactKlassFlagCompare(
+                ((Arm64EnumOperand)ins.GetOperand(0)).AsConditional,
+                out var castObj, out var castTarget, out var castEqual))
+        {
+            new IsInstExpr(castObj, castTarget).Emit(ctx);
+            ctx.IL.Add(castEqual ? CilOpCodes.Brtrue : CilOpCodes.Brfalse, target.Label);
+            if (fallthrough is not null && fallthrough != nextInEmit)
+                ctx.IL.Add(CilOpCodes.Br, fallthrough.Label);
             return true;
         }
         cond.Emit(ctx);

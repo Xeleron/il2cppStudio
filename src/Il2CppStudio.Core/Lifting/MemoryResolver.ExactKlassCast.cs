@@ -51,20 +51,68 @@ public sealed partial class MemoryResolver
                 ShapeCounters.Hit("exact-klass-cast-decline:not-sealed");
                 return null;
             }
-            // An open generic definition's descriptor is one specific
-            // instantiation; naming the definition would fabricate the
-            // type arguments. Only a resolved instantiation may proceed.
-            var sig = marker.ResolvedType
-                ?? (def.GenericContainerIndex < 0
-                    ? marker.Usage is { Kind: MetadataUsageKind.TypeInfo } usage
-                        ? _stubs.ToSig(_module, usage.Index)
-                        : _stubs.TypeRefFor(_module, marker.Index)?.ToTypeSignature(false)
-                    : null);
-            if (sig is null || sig is GenericParameterSignature) return null;
+            var sig = TypeTestTargetSignature(marker, def);
+            if (sig is null) return null;
             if (Expr.KindOf(sig) != ValueKind.Ref && !def.IsValueType) return null;
             ShapeCounters.Hit("exact-klass-cast:resolved");
             return (candidate, sig);
         }
+    }
+
+    /// <summary>
+    /// Resolves the target of a proven hierarchy type test: the type
+    /// side must carry exact descriptor identity for one named class.
+    /// An interface target declines — the hierarchy walk does not test
+    /// interface implementation — as does a value type, whose boxed
+    /// test is the exact descriptor compare, not a hierarchy walk.
+    /// </summary>
+    internal bool TryResolveHierarchyTypeTestTarget(Expr typeSide,
+        Func<Expr, MarkerExpr?> provenance, out TypeSignature target)
+    {
+        target = null!;
+        var marker = provenance(typeSide) ?? typeSide as MarkerExpr;
+        if (marker is null || marker.Index < 0) return false;
+        var exact = marker.Marker == MarkerKind.TypeInfo
+            || (marker.Marker == MarkerKind.Klass && HasExactKlassIdentity(marker));
+        if (!exact)
+        {
+            ShapeCounters.Hit("hierarchy-type-test-decline:target-identity");
+            return false;
+        }
+        if ((uint)marker.Index >= (uint)_md.TypeDefinitions.Length) return false;
+        var def = _md.TypeDefinitions[marker.Index];
+        if (def.IsInterface || def.IsValueType)
+        {
+            ShapeCounters.Hit(
+                $"hierarchy-type-test-decline:target-{(def.IsInterface ? "interface" : "value-type")}");
+            return false;
+        }
+        var sig = TypeTestTargetSignature(marker, def);
+        if (sig is null || Expr.KindOf(sig) != ValueKind.Ref)
+        {
+            ShapeCounters.Hit("hierarchy-type-test-decline:target-signature");
+            return false;
+        }
+        target = sig;
+        return true;
+    }
+
+    /// <summary>
+    /// Signature naming exactly the descriptor's type, or null. An open
+    /// generic definition's descriptor is one specific instantiation;
+    /// naming the definition would fabricate the type arguments, so
+    /// only a resolved instantiation may proceed.
+    /// </summary>
+    private TypeSignature? TypeTestTargetSignature(
+        MarkerExpr marker, Metadata.Il2CppTypeDefinition def)
+    {
+        var sig = marker.ResolvedType
+            ?? (def.GenericContainerIndex < 0
+                ? marker.Usage is { Kind: MetadataUsageKind.TypeInfo } usage
+                    ? _stubs.ToSig(_module, usage.Index)
+                    : _stubs.TypeRefFor(_module, marker.Index)?.ToTypeSignature(false)
+                : null);
+        return sig is null or GenericParameterSignature ? null : sig;
     }
 
     /// <summary>

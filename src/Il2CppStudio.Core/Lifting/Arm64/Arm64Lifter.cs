@@ -163,13 +163,16 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
 
             var blocks = BuildBlocks(insns, start, sym, _helperCache, symbolNames);
             ComputeLiveness(insns, blocks, start, end);
+            var typeTests = Arm64TypeTestRecovery.Annotate(insns, blocks,
+                (long)MemoryResolver.TypeHierarchyDepthOffset64For(md.Version.Major, sym.HasTypeObjectField),
+                (long)MemoryResolver.TypeHierarchyOffset64For(md.Version.Major));
 
             var body = new CilMethodBody { InitializeLocals = true };
             var notes = new List<string>();
             var ctx = new EmitContext(body.Instructions, stub.Module, stub.Intrinsics) { Log = notes.Add };
             var mem = new MemoryResolver(md, sym.Model, sym.Registration, sym.Names, stubs, stub.Module, _typeIndex, pointerSize: 8, hasTypeObjectField: sym.HasTypeObjectField);
             var shape = MethodShape.Create(md, sym.Registration, stubs, mem, stub.Module, methodIndex, -1);
-            var tr = new Arm64BlockTranslator(sym, stubs, stub.Module, method, shape, mem, body, helpers, loc, sink, notes, start, end, _helperCache, symbolNames, _icfProfile);
+            var tr = new Arm64BlockTranslator(sym, stubs, stub.Module, method, shape, mem, body, helpers, loc, sink, notes, start, end, _helperCache, symbolNames, _icfProfile, typeTests);
 
             var order = TopologicalOrder(blocks);
             var emitted = order.ToHashSet();
