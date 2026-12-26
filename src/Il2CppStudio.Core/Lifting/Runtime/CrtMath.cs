@@ -22,6 +22,10 @@ public static class CrtMath
         ["log10"] = ("Log10", 1, false), ["log10f"] = ("Log10", 1, true), ["floor"] = ("Floor", 1, false), ["floorf"] = ("Floor", 1, true),
         ["ceil"] = ("Ceiling", 1, false), ["ceilf"] = ("Ceiling", 1, true), ["fabs"] = ("Abs", 1, false), ["fabsf"] = ("Abs", 1, true),
         ["round"] = ("Round", 1, false), ["roundf"] = ("Round", 1, true),
+        // Not a CRT name: the ties-to-even rounding body discovery proves by
+        // its odd-bit test. BuildFromDoubleArgs leaves RoundAwayFromZero off
+        // for it, so it emits plain Math.Round (banker's), unlike roundf.
+        ["roundf_even"] = ("Round", 1, true),
         ["trunc"] = ("Truncate", 1, false), ["truncf"] = ("Truncate", 1, true),
         ["sinh"] = ("Sinh", 1, false), ["sinhf"] = ("Sinh", 1, true),
         ["cosh"] = ("Cosh", 1, false), ["coshf"] = ("Cosh", 1, true),
