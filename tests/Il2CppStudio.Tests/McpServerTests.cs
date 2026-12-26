@@ -247,4 +247,109 @@ public sealed class McpServerTests
         Assert.True(resp["result"]!["isError"]!.GetValue<bool>());
         Assert.Contains("No workspace loaded", resp["result"]!["content"]![0]!["text"]!.GetValue<string>());
     }
+
+    [Fact]
+    public void ToolsList_CarriesAnnotationsOutputSchemaAndParityTools()
+    {
+        using var server = new McpServer();
+        var raw = server.HandleMessage(
+            """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""");
+        var tools = ParseLine(raw!)["result"]!["tools"]!.AsArray()
+            .ToDictionary(t => t!["name"]!.GetValue<string>(), t => t!);
+        Assert.Contains("helpers", tools.Keys);
+        Assert.Contains("validate", tools.Keys);
+        foreach (var tool in tools.Values)
+        {
+            Assert.Equal("object", tool["outputSchema"]!["type"]!.GetValue<string>());
+            Assert.NotNull(tool["annotations"]!["readOnlyHint"]);
+            Assert.False(tool["annotations"]!["openWorldHint"]!.GetValue<bool>());
+        }
+        Assert.True(tools["census"]["annotations"]!["readOnlyHint"]!.GetValue<bool>());
+        Assert.True(tools["helpers"]["annotations"]!["readOnlyHint"]!.GetValue<bool>());
+        Assert.True(tools["validate"]["annotations"]!["readOnlyHint"]!.GetValue<bool>());
+        Assert.False(tools["apply_write"]["annotations"]!["readOnlyHint"]!.GetValue<bool>());
+        Assert.True(tools["apply_write"]["annotations"]!["destructiveHint"]!.GetValue<bool>());
+        Assert.NotNull(tools["search_types"]["inputSchema"]!["properties"]!["cursor"]);
+    }
+
+    [Fact]
+    public void ToolError_CarriesStructuredEnvelopeWithProvenance()
+    {
+        using var server = new McpServer();
+        var raw = server.HandleMessage(
+            """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"helpers","arguments":{}}}""");
+        var result = ParseLine(raw!)["result"]!;
+        Assert.True(result["isError"]!.GetValue<bool>());
+        var envelope = result["structuredContent"]!;
+        Assert.Null(envelope["data"]);
+        Assert.Null(envelope["pagination"]);
+        Assert.Contains("No workspace loaded", envelope["error"]!["message"]!.GetValue<string>());
+        Assert.False(envelope["truncation"]!["truncated"]!.GetValue<bool>());
+        Assert.False(envelope["provenance"]!["workspaceLoaded"]!.GetValue<bool>());
+        Assert.NotNull(envelope["provenance"]!["outputSha256"]);
+        Assert.NotNull(envelope["provenance"]!["nonDefaultSwitches"]);
+    }
+
+    [Fact]
+    public void ValidateTool_ReportsSyntaxVerdictAndConfinesPath()
+    {
+        var root = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), "mcp-validate-" + Guid.NewGuid().ToString("N")));
+        try
+        {
+            File.WriteAllText(Path.Combine(root.FullName, "Clean.cs"),
+                "public static class Clean { public static int Add(int a, int b) => a + b; }\n");
+            using var server = new McpServer(allowedRoots: [root.FullName]);
+            var req = new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 1,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "validate",
+                    ["arguments"] = new JsonObject { ["path"] = root.FullName, ["strict"] = true },
+                },
+            };
+            var result = ParseLine(server.HandleMessage(req.ToJsonString())!)["result"]!;
+            Assert.False(result["isError"]!.GetValue<bool>());
+            var data = result["structuredContent"]!["data"]!;
+            Assert.Equal(1, data["Files"]!.GetValue<int>());
+            Assert.Equal(0, data["SyntaxErrors"]!.GetValue<int>());
+            Assert.True(data["passed"]!.GetValue<bool>());
+            Assert.Contains("VALIDATE STRICT", data["verdict"]!.GetValue<string>());
+
+            var outside = new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 2,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "validate",
+                    ["arguments"] = new JsonObject { ["path"] = Path.GetTempPath() },
+                },
+            };
+            var denied = ParseLine(server.HandleMessage(outside.ToJsonString())!)["result"]!;
+            Assert.True(denied["isError"]!.GetValue<bool>());
+            Assert.Contains("outside the allowed roots",
+                denied["structuredContent"]!["error"]!["message"]!.GetValue<string>());
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void InvalidCursor_IsRejectedNotSilentlyRestarted()
+    {
+        using var server = new McpServer();
+        var raw = server.HandleMessage(
+            """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_types","arguments":{"query":"x","cursor":"bogus"}}}""");
+        var result = ParseLine(raw!)["result"]!;
+        Assert.True(result["isError"]!.GetValue<bool>());
+        Assert.Contains("Invalid cursor",
+            result["structuredContent"]!["error"]!["message"]!.GetValue<string>());
+    }
 }
