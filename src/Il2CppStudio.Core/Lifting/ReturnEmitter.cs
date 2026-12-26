@@ -73,11 +73,17 @@ public sealed class ReturnEmitter(MethodShape shape, RegisterTracker regs, Entry
         ctx.IL.Add(CilOpCodes.Ret);
     }
 
-    /// <summary>Safety net when control can fall off the end: return a default value.</summary>
-    public void EmitDefault(EmitContext ctx)
+    /// <summary>Safety net when control can fall off the end: return a default value.
+    /// The marker is omitted only when the end position is provably unreachable
+    /// (<see cref="CilEndReachability"/>): the default return is then dead code
+    /// completing the body, not a claim about lifted control flow.</summary>
+    public void EmitDefault(EmitContext ctx, bool marker = true)
     {
-        ctx.IL.Add(CilOpCodes.Ldstr, "unlifted-body: control reaches the end of the lifted body");
-        ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+        if (marker)
+        {
+            ctx.IL.Add(CilOpCodes.Ldstr, "unlifted-body: control reaches the end of the lifted body");
+            ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+        }
         var type = shape.ReturnType;
         if (type is ByReferenceTypeSignature byRef)
         {
