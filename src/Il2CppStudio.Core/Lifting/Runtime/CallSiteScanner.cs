@@ -239,15 +239,9 @@ public static class CallSiteScanner
             RecordWin32Args(s, ins, i, sym);
         }
 
-        var xmm0Seen = false;
-        var xmm1Seen = false;
-        for (var k = i - 1; k >= Math.Max(0, i - 6); k--)
-        {
-            if (ins[k].Op0Kind != OpKind.Register) continue;
-            var full = ins[k].Op0Register.GetFullRegister();
-            if (!xmm0Seen && full == Register.ZMM0) { s.Inc(ref s.Xmm0SetBefore); xmm0Seen = true; }
-            if (!xmm1Seen && full == Register.ZMM1) { s.Inc(ref s.Xmm1SetBefore); xmm1Seen = true; }
-        }
+        var (xmm0Seen, xmm1Seen) = XmmArgsSetBefore(ins, i);
+        if (xmm0Seen) s.Inc(ref s.Xmm0SetBefore);
+        if (xmm1Seen) s.Inc(ref s.Xmm1SetBefore);
 
         var flagCheckStart = i + 1;
         if (flagCheckStart < ins.Count && ins[flagCheckStart].Mnemonic == Mnemonic.Add
@@ -305,6 +299,30 @@ public static class CallSiteScanner
 
         if (a0 == Register.RCX && !isTailJmp)
             RecordUsePatterns(s, ins, i, sym, branchOrigins, resolveInternalCall);
+    }
+
+    /// <summary>
+    /// Whether XMM0 / XMM1 were written in the few instructions immediately
+    /// before the call at <paramref name="i"/>. The scan stops at any
+    /// control-flow instruction: a write before an intervening call set up
+    /// that call's argument, and the volatile register does not survive it,
+    /// so it is no evidence this call takes a second float argument (the
+    /// one-argument inverse-cosine shape after a two-argument minimum call
+    /// was misread as the two-argument arctangent).
+    /// </summary>
+    internal static (bool Xmm0, bool Xmm1) XmmArgsSetBefore(IReadOnlyList<Instruction> ins, int i)
+    {
+        var xmm0Seen = false;
+        var xmm1Seen = false;
+        for (var k = i - 1; k >= Math.Max(0, i - 6); k--)
+        {
+            if (ins[k].FlowControl != FlowControl.Next) break;
+            if (ins[k].Op0Kind != OpKind.Register) continue;
+            var full = ins[k].Op0Register.GetFullRegister();
+            if (full == Register.ZMM0) xmm0Seen = true;
+            if (full == Register.ZMM1) xmm1Seen = true;
+        }
+        return (xmm0Seen, xmm1Seen);
     }
 
     /// <summary>

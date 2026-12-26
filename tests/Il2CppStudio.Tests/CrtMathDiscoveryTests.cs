@@ -165,6 +165,32 @@ public sealed class CrtMathDiscoveryTests
             win32: false, out _));
     }
 
+    [Fact]
+    public void XmmArgsSetBefore_StopsAtInterveningCall()
+    {
+        // movss xmm1, [rip+0]; movaps xmm0, xmm6; call next; call target
+        // The xmm1 write set up the first call's second argument; the
+        // volatile register does not survive it, so it is no evidence
+        // the second call takes two float arguments.
+        var afterCall = Decode64(
+            0xF3, 0x0F, 0x10, 0x0D, 0x00, 0x00, 0x00, 0x00,
+            0x0F, 0x28, 0xC6,
+            0xE8, 0x00, 0x00, 0x00, 0x00,
+            0xE8, 0x00, 0x00, 0x00, 0x00);
+        var (xmm0, xmm1) = CallSiteScanner.XmmArgsSetBefore(afterCall, afterCall.Count - 1);
+        Assert.False(xmm0);
+        Assert.False(xmm1);
+
+        // Without the intervening call both writes are this call's setup.
+        var direct = Decode64(
+            0xF3, 0x0F, 0x10, 0x0D, 0x00, 0x00, 0x00, 0x00,
+            0x0F, 0x28, 0xC6,
+            0xE8, 0x00, 0x00, 0x00, 0x00);
+        var (direct0, direct1) = CallSiteScanner.XmmArgsSetBefore(direct, direct.Count - 1);
+        Assert.True(direct0);
+        Assert.True(direct1);
+    }
+
     [Theory]
     [InlineData("roundf_even", 2.5, 2.0)]
     [InlineData("roundf_even", 3.5, 4.0)]
