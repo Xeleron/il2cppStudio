@@ -86,6 +86,23 @@ internal static class InlinedTypeTestRecovery
             {
                 if (!indexOfVa.ContainsKey(failTarget)) continue;
 
+                // Shape A2: both successors carry the same flag/cmov tail
+                // (success sets the flag, fail clears it), so the whole
+                // sequence is one isinst result value, not a branch plus
+                // two residue tails.
+                if (TryMatchDuplicatedCmovTails(instructions, graph.Elided, incomingBranches, indexOfVa, factory,
+                        i0, i6, objReg, depthReg, idxReg, hierReg, targetReg, klassReg,
+                        out var tailCmovIdx, out var tailDstReg))
+                {
+                    var tailCaptureIdx = WritesBetween(instructions, graph.Elided, factory, i0, tailCmovIdx, objReg)
+                        ? klassLoadIdx : -1;
+                    if (tailCaptureIdx >= 0) graph.TypeTestCaptures[tailCaptureIdx] = objReg;
+                    graph.TypeTestResults[tailCmovIdx] = new TypeTestResult(tailDstReg, objReg, tailCaptureIdx, usage);
+                    recovered++;
+                    i0 = tailCmovIdx;
+                    continue;
+                }
+
                 var captureIdx = WritesBetween(instructions, graph.Elided, factory, i0, i6, objReg) ? klassLoadIdx : -1;
                 if (captureIdx >= 0) graph.TypeTestCaptures[captureIdx] = objReg;
                 graph.Elided.Add(i2);
@@ -354,6 +371,242 @@ internal static class InlinedTypeTestRecovery
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Shape A2: <c>jne fail</c> where the fallthrough (success) and fail
+    /// blocks each end in the same <c>xor dst,dst; mov/xor flag; test
+    /// flag,flag; cmovne dst,obj</c> tail, differing only in the flag value.
+    /// The flag is a compile-time constant on each path, so both tails are
+    /// the single value <c>obj as T</c>. On success the core, branch, and
+    /// both tails (except the success cmov, which carries the result) are
+    /// elided; any other predecessor, a live scratch register after either
+    /// tail, or a tail shape deviation declines to the branch form.
+    /// </summary>
+    private static bool TryMatchDuplicatedCmovTails(
+        IReadOnlyList<Instruction> instructions, HashSet<int> elided, Dictionary<int, List<int>> incoming,
+        Dictionary<ulong, int> indexOfVa, InstructionInfoFactory factory,
+        int i0, int jneIdx, Register objReg,
+        Register depthReg, Register idxReg, Register hierReg, Register targetReg, Register klassReg,
+        out int cmovIdx, out Register dstReg)
+    {
+        cmovIdx = -1;
+        dstReg = Register.None;
+        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_TYPETEST_DUP_TAIL") == "1") return false;
+        var failIdx = indexOfVa[instructions[jneIdx].NearBranchTarget];
+        // The fail block's only predecessors may be this jne and the
+        // core's depth jb, which targets the same fail block.
+        if (incoming.TryGetValue(failIdx, out var failPreds)
+            && failPreds.Any(p => p != jneIdx && p != i0 + 2))
+        {
+            ShapeCounters.Hit("type-test-dup-tail-decline:fail-preds");
+            return false;
+        }
+        // Joined form: success sets the flag and jumps to a shared
+        // test/cmov tail; fail clears the flag and falls (or jumps) into
+        // the same tail.
+        if (TryMatchJoinedCmovTail(instructions, elided, incoming, indexOfVa, factory,
+                i0, jneIdx, failIdx, objReg, depthReg, idxReg, hierReg, targetReg, klassReg,
+                out cmovIdx, out dstReg))
+            return true;
+        if (!TryMatchCmovTail(instructions, elided, incoming, jneIdx + 1, objReg, expectFlagSet: true,
+                out var succCmov, out var succDst, out var succFlag))
+        {
+            ShapeCounters.Hit("type-test-dup-tail-decline:succ-tail");
+            if (ShapeCounters.Enabled)
+                ShapeCounters.Hit("type-test-dup-tail-succ-shape:" + string.Join(",",
+                    Enumerable.Range(jneIdx + 1, 5).Select(k =>
+                        k < instructions.Count ? instructions[k].Mnemonic.ToString() : "end")));
+            return false;
+        }
+        if (!TryMatchCmovTail(instructions, elided, incoming, failIdx, objReg, expectFlagSet: false,
+                out var failCmov, out var failDst, out var failFlag))
+        {
+            ShapeCounters.Hit("type-test-dup-tail-decline:fail-tail");
+            if (ShapeCounters.Enabled)
+                ShapeCounters.Hit("type-test-dup-tail-fail-shape:" + string.Join(",",
+                    Enumerable.Range(failIdx, 5).Select(k =>
+                        k < instructions.Count ? instructions[k].Mnemonic.ToString() : "end")));
+            return false;
+        }
+        if (succDst != failDst || succFlag != failFlag || succDst == objReg
+            || succFlag == objReg || succFlag == succDst)
+        {
+            ShapeCounters.Hit("type-test-dup-tail-decline:reg-mismatch");
+            return false;
+        }
+
+        // Every scratch/flag register the sequence writes (other than the
+        // result) must be dead after both tails, or eliding would delete a
+        // value a successor still reads.
+        var scratch = new HashSet<Register> { succFlag, depthReg, idxReg, hierReg, targetReg, klassReg };
+        scratch.Remove(succDst);
+        foreach (var reg in scratch)
+            if (!IsDeadAfter(instructions, elided, indexOfVa, factory, succCmov + 1, reg,
+                    callKillsVolatile: true, maxSteps: 256)
+                || !IsDeadAfter(instructions, elided, indexOfVa, factory, failCmov + 1, reg,
+                    callKillsVolatile: true, maxSteps: 256))
+            {
+                ShapeCounters.Hit("type-test-dup-tail-decline:scratch-live");
+                return false;
+            }
+
+        for (var k = i0; k < succCmov; k++) elided.Add(k);
+        for (var k = failIdx; k <= failCmov; k++) elided.Add(k);
+        cmovIdx = succCmov;
+        dstReg = succDst;
+        ShapeCounters.Hit("type-test-dup-tail");
+        return true;
+    }
+
+    private static bool TryMatchJoinedCmovTail(
+        IReadOnlyList<Instruction> instructions, HashSet<int> elided, Dictionary<int, List<int>> incoming,
+        Dictionary<ulong, int> indexOfVa, InstructionInfoFactory factory,
+        int i0, int jneIdx, int failIdx, Register objReg,
+        Register depthReg, Register idxReg, Register hierReg, Register targetReg, Register klassReg,
+        out int cmovIdx, out Register dstReg)
+    {
+        cmovIdx = -1;
+        dstReg = Register.None;
+        var succIdx = jneIdx + 1;
+        if (succIdx + 1 >= instructions.Count || elided.Contains(succIdx) || elided.Contains(succIdx + 1)
+            || HasIncomingBranch(incoming, succIdx + 1))
+            return false;
+        // success: mov flag, 1; jmp join
+        var setFlag = instructions[succIdx];
+        if (setFlag is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register,
+                Op1Kind: OpKind.Immediate8 or OpKind.Immediate32 or OpKind.Immediate64 }
+            || !(setFlag.Op0Register.IsGPR8() || setFlag.Op0Register.IsGPR32() || setFlag.Op0Register.IsGPR64())
+            || setFlag.GetImmediate(1) != 1)
+            return false;
+        var flagReg = setFlag.Op0Register.GetFullRegister();
+        var jmp = instructions[succIdx + 1];
+        if (jmp.Mnemonic != Mnemonic.Jmp || !indexOfVa.TryGetValue(jmp.NearBranchTarget, out var joinIdx))
+            return false;
+        // fail: xor flag, flag; then fallthrough or jmp to the same join.
+        if (failIdx >= instructions.Count || elided.Contains(failIdx)
+            || !IsXorSelf(instructions[failIdx], flagReg))
+            return false;
+        var failEnd = failIdx;
+        if (failIdx + 1 != joinIdx)
+        {
+            if (failIdx + 1 >= instructions.Count || elided.Contains(failIdx + 1)
+                || HasIncomingBranch(incoming, failIdx + 1)
+                || instructions[failIdx + 1].Mnemonic != Mnemonic.Jmp
+                || instructions[failIdx + 1].NearBranchTarget != jmp.NearBranchTarget)
+                return false;
+            failEnd = failIdx + 1;
+        }
+        // The join's only predecessors are the success jump and the fail
+        // path (fallthrough is not a branch predecessor).
+        if (incoming.TryGetValue(joinIdx, out var joinPreds)
+            && joinPreds.Any(p => p != succIdx + 1 && p != failEnd))
+            return false;
+        // join tail: xor dst,dst and test flag,flag in either order, then
+        // cmovne dst,obj.
+        Register? dst = null;
+        var sawTest = false;
+        var k = joinIdx;
+        for (; k < Math.Min(instructions.Count, joinIdx + 3); k++)
+        {
+            if (elided.Contains(k) || (k > joinIdx && HasIncomingBranch(incoming, k))) return false;
+            var ins = instructions[k];
+            if (ins.Mnemonic == Mnemonic.Cmovne) break;
+            if (ins.Mnemonic == Mnemonic.Xor && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op0Register == ins.Op1Register
+                && (ins.Op0Register.IsGPR32() || ins.Op0Register.IsGPR64())
+                && dst is null)
+                dst = ins.Op0Register.GetFullRegister();
+            else if (ins is { Mnemonic: Mnemonic.Test, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                     && ins.Op0Register == ins.Op1Register
+                     && ins.Op0Register.GetFullRegister() == flagReg && !sawTest)
+                sawTest = true;
+            else return false;
+        }
+        if (dst is null || !sawTest || k >= instructions.Count) return false;
+        var cmov = instructions[k];
+        if (cmov is not { Mnemonic: Mnemonic.Cmovne, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+            || cmov.Op0Register.GetFullRegister() != dst.Value
+            || cmov.Op1Register.GetFullRegister() != objReg
+            || dst.Value == objReg || flagReg == objReg || flagReg == dst.Value)
+            return false;
+
+        var scratch = new HashSet<Register> { flagReg, depthReg, idxReg, hierReg, targetReg, klassReg };
+        scratch.Remove(dst.Value);
+        foreach (var reg in scratch)
+            if (!IsDeadAfter(instructions, elided, indexOfVa, factory, k + 1, reg,
+                    callKillsVolatile: true, maxSteps: 256))
+            {
+                ShapeCounters.Hit("type-test-joined-tail-decline:scratch-live");
+                return false;
+            }
+
+        for (var x = i0; x <= jneIdx; x++) elided.Add(x);
+        elided.Add(succIdx);
+        elided.Add(succIdx + 1);
+        for (var x = failIdx; x <= failEnd; x++) elided.Add(x);
+        for (var x = joinIdx; x < k; x++) elided.Add(x);
+        cmovIdx = k;
+        dstReg = dst.Value;
+        ShapeCounters.Hit("type-test-joined-tail");
+        return true;
+    }
+
+    private static bool TryMatchCmovTail(
+        IReadOnlyList<Instruction> instructions, HashSet<int> elided, Dictionary<int, List<int>> incoming,
+        int start, Register objReg, bool expectFlagSet,
+        out int cmovIdx, out Register dstReg, out Register flagReg)
+    {
+        cmovIdx = -1;
+        dstReg = Register.None;
+        flagReg = Register.None;
+        // xor dst,dst and the flag write are independent; either order.
+        for (var k = start; k < start + 4; k++)
+            if (k >= instructions.Count || elided.Contains(k) || (k > start && HasIncomingBranch(incoming, k)))
+                return false;
+        var a = instructions[start];
+        var b = instructions[start + 1];
+        Register? dst = null;
+        Register? flag = null;
+        foreach (var ins in new[] { a, b })
+        {
+            if (ins.Mnemonic == Mnemonic.Xor && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op0Register == ins.Op1Register
+                && (ins.Op0Register.IsGPR8() || ins.Op0Register.IsGPR32() || ins.Op0Register.IsGPR64()))
+            {
+                // xor flag,flag (fail) vs xor dst,dst: told apart by which
+                // register the test/cmov below consume; tentatively the
+                // first xor is dst, a second xor is the flag clear. A byte
+                // xor can only be the flag clear, never the result preset.
+                if (dst is null && !ins.Op0Register.IsGPR8()) dst = ins.Op0Register.GetFullRegister();
+                else if (flag is null && !expectFlagSet) flag = ins.Op0Register.GetFullRegister();
+                else return false;
+            }
+            else if (expectFlagSet && ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register,
+                         Op1Kind: OpKind.Immediate8 or OpKind.Immediate32 or OpKind.Immediate64 }
+                     && (ins.Op0Register.IsGPR8() || ins.Op0Register.IsGPR32() || ins.Op0Register.IsGPR64())
+                     && ins.GetImmediate(1) == 1)
+            {
+                if (flag is not null) return false;
+                flag = ins.Op0Register.GetFullRegister();
+            }
+            else return false;
+        }
+        if (dst is null || flag is null) return false;
+        var test = instructions[start + 2];
+        if (test is not { Mnemonic: Mnemonic.Test, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+            || test.Op0Register != test.Op1Register
+            || test.Op0Register.GetFullRegister() != flag.Value)
+            return false;
+        var cmov = instructions[start + 3];
+        if (cmov is not { Mnemonic: Mnemonic.Cmovne, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+            || cmov.Op0Register.GetFullRegister() != dst.Value
+            || cmov.Op1Register.GetFullRegister() != objReg)
+            return false;
+        cmovIdx = start + 3;
+        dstReg = dst.Value;
+        flagReg = flag.Value;
+        return true;
     }
 
     private static bool TryMatchCmovDiamond(

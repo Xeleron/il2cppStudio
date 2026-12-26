@@ -8,7 +8,8 @@ namespace Il2CppStudio.Core.Lifting;
 /// (NullCheck / bounds failures) are dropped, IL2CPP runtime checks are folded to the path that skips the
 /// initialization helper, and everything else becomes <c>cond; brtrue label</c>.
 /// </summary>
-public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, InstructionTranslators arith)
+public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, InstructionTranslators arith,
+    MemoryResolver? mem = null)
 {
     private FlagState _flags;
     private FlagState _fpuFlags;
@@ -223,6 +224,10 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
         }
     }
 
+    private MarkerExpr? ProvenanceMarkerOf(Expr expr) =>
+        regs.ProvenanceMarker(expr)
+        ?? (expr is LocalExpr local ? regs.GetSpillOrigin(local.Local) as MarkerExpr : null);
+
     /// <summary>Emits a conditional branch. <paramref name="isInitPath"/> identifies runtime-initialization blocks.</summary>
     public void EmitConditional(EmitContext ctx, in Instruction ins, NativeBlock target, NativeBlock? fallthrough, Func<NativeBlock, bool> isInitPath)
     {
@@ -240,6 +245,16 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
             // keep the branch as visible residue instead of silently taking the fallthrough.
             new NativeExpr(ins.ToString(), ValueKind.I4) { Producer = "branch-instruction" }.Emit(ctx);
             ctx.IL.Add(CilOpCodes.Brtrue, target.Label);
+            return;
+        }
+        // Inline sealed-type test: exact descriptor equality is isinst.
+        // This must precede the runtime-check elision below, which would
+        // otherwise drop the branch as descriptor boilerplate.
+        if (mem is not null && mem.TryResolveExactKlassCast(cond, ProvenanceMarkerOf,
+                out var castObj, out var castTarget, out var castEqual))
+        {
+            new IsInstExpr(castObj, castTarget).Emit(ctx);
+            ctx.IL.Add(castEqual ? CilOpCodes.Brtrue : CilOpCodes.Brfalse, target.Label);
             return;
         }
         if (ConditionMapper.IsRuntimeCheck(cond))
@@ -327,6 +342,14 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
     public void EmitSet(EmitContext ctx, in Instruction ins)
     {
         var cond = ConditionMapper.Map(_flags, ins.ConditionCode);
+        if (cond is not null && mem is not null && mem.TryResolveExactKlassCast(cond, ProvenanceMarkerOf,
+                out var castObj, out var castTarget, out var castEqual))
+        {
+            regs.Set(ins.Op0Register, new CompareExpr(
+                castEqual ? Condition.Ne : Condition.Eq,
+                new IsInstExpr(castObj, castTarget), new ConstExpr(0, ValueKind.I4)));
+            return;
+        }
         // Unresolved operands must not be duplicated into NaN tests; keep the whole
         // condition as residue in that case.
         if (cond is null || (IsNaNCondition(cond) && (ContainsNativeExpr(cond.Left) || ContainsNativeExpr(cond.Right))))
@@ -396,6 +419,22 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
         var cond = ConditionMapper.Map(_flags, ins.ConditionCode);
         var src = ops.Read(ins, 1);
         var old = regs.Get(ins.Op0Register);
+        // Inline sealed-type cast: cmove dst, obj over a null preset (or
+        // cmovne dst, null over the object) is exactly `obj as T`.
+        if (cond is not null && mem is not null && mem.TryResolveExactKlassCast(cond, ProvenanceMarkerOf,
+                out var castObj, out var castTarget, out var castEqual))
+        {
+            var srcIsObj = MemoryResolver.SameCastValue(src, castObj);
+            var oldIsObj = MemoryResolver.SameCastValue(old, castObj);
+            var srcIsNull = src is ConstExpr { Value: 0 };
+            var oldIsNull = old is ConstExpr { Value: 0 };
+            if ((castEqual && srcIsObj && oldIsNull) || (!castEqual && srcIsNull && oldIsObj))
+            {
+                regs.Set(ins.Op0Register, new IsInstExpr(castObj, castTarget));
+                return;
+            }
+            Diagnostics.ShapeCounters.Hit("exact-klass-cast-decline:cmov-shape");
+        }
         // Unresolved operands must not be duplicated into NaN tests; keep the whole
         // condition as residue in that case.
         if (cond is null || (IsNaNCondition(cond) && (ContainsNativeExpr(cond.Left) || ContainsNativeExpr(cond.Right))))

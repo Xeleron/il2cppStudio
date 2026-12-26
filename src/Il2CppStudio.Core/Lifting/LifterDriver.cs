@@ -284,7 +284,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             };
             var writer = new OperandWriter(regs, slots, mem);
             var arith = new InstructionTranslators(regs, ops, writer, f, new ScalarIdioms(regs, ops, writer, f, sym.Registration.Reader, mem));
-            var branch = new BranchTranslator(regs, ops, arith);
+            var branch = new BranchTranslator(regs, ops, arith, mem);
             writer.OnExprMaterialized = (old, rep) => branch.ReplaceExpr(old, rep);
             var binder = new StructBinder(regs, slots, mem);
             var emitter = new CallEmitter(md, sym.Registration, stubs, stub.Module, mem, regs, slots, binder) { CurrentTypeDef = md.Methods[methodIndex].DeclaringType };
