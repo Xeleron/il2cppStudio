@@ -503,7 +503,7 @@ public abstract class Expr
             case ValueKind.I4 when from is ValueKind.I8 or ValueKind.Native or ValueKind.R4 or ValueKind.R8:
                 il.Add(target.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.U4 ? CilOpCodes.Conv_U4 : CilOpCodes.Conv_I4); return;
             case ValueKind.I8 when from is ValueKind.I4 or ValueKind.Native or ValueKind.R4 or ValueKind.R8:
-                il.Add(CilOpCodes.Conv_I8); return;
+                il.Add(target.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.U8 ? CilOpCodes.Conv_U8 : CilOpCodes.Conv_I8); return;
             case ValueKind.R4 when from is ValueKind.I4 or ValueKind.I8 or ValueKind.R8 or ValueKind.Native:
                 il.Add(CilOpCodes.Conv_R4); return;
             case ValueKind.R8 when from is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.Native:

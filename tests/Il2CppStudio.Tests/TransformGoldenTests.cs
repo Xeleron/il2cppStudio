@@ -100,7 +100,7 @@ public sealed class TransformGoldenTests
 
         DefaultValueLiterals.Apply(tree);
 
-        Assert.Contains("count = 0;", Render(tree));
+        Assert.Equal(Golden("count = 0;"), Render(tree));
     }
 
     [Fact]
@@ -112,7 +112,7 @@ public sealed class TransformGoldenTests
 
         DefaultValueLiterals.Apply(tree);
 
-        Assert.Contains("default(object).ToString()", Render(tree));
+        Assert.Equal(Golden("default(object).ToString();"), Render(tree));
     }
 
     [Fact]
@@ -127,8 +127,8 @@ public sealed class TransformGoldenTests
         DefaultValueLiterals.Apply(assigned);
         DefaultValueLiterals.Apply(passed);
 
-        Assert.Contains("text = null;", Render(assigned));
-        Assert.Contains("Use(default(string))", Render(passed));
+        Assert.Equal(Golden("text = null;"), Render(assigned));
+        Assert.Equal(Golden("Use(default(string));"), Render(passed));
     }
 
     [Fact]
@@ -140,7 +140,7 @@ public sealed class TransformGoldenTests
 
         DefaultValueLiterals.Apply(tree);
 
-        Assert.Contains("default(Vector3)", Render(tree));
+        Assert.Equal(Golden("value = default(Vector3);"), Render(tree));
     }
 
     [Fact]
@@ -173,9 +173,8 @@ public sealed class TransformGoldenTests
         var tree = TreeWith(bridge);
         BridgeCastRecovery.Apply(tree);
 
-        var output = Render(tree);
-        Assert.Contains("(a + b);", output);
-        Assert.DoesNotContain("(object)", output);
+        // Exact golden: the bridge cast is gone and the composite operand keeps its parentheses.
+        Assert.Equal(Golden("(a + b);"), Render(tree));
     }
 
     [Fact]
@@ -186,7 +185,7 @@ public sealed class TransformGoldenTests
 
         LiteralComparisonFolder.Apply(tree);
 
-        Assert.Contains("false", Render(tree));
+        Assert.Equal(Golden("false;"), Render(tree));
     }
 
     [Fact]
@@ -199,9 +198,7 @@ public sealed class TransformGoldenTests
 
         LiteralComparisonFolder.Apply(tree);
 
-        var output = Render(tree);
-        Assert.Contains("value = b;", output);
-        Assert.DoesNotContain(" a", output);
+        Assert.Equal(Golden("value = b;"), Render(tree));
     }
 
     [Fact]
@@ -444,6 +441,10 @@ public sealed class TransformGoldenTests
         foreach (var statement in statements) body.Statements.Add(statement);
         return TreeWithBody(body);
     }
+
+    /// <summary>The exact Allman rendering of a single statement inside Target.Run.</summary>
+    private static string Golden(string statement) =>
+        "class Target\n{\n\tvoid Run()\n\t{\n\t\t" + statement + "\n\t}\n}\n";
 
     private static string Render(SyntaxTree tree)
     {
