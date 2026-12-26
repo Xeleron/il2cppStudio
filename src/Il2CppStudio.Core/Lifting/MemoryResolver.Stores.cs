@@ -55,10 +55,8 @@ public sealed partial class MemoryResolver
         if (size is < 1 or > 8 || value.Kind is ValueKind.R4 or ValueKind.R8 && size != valueSize)
             return false;
         var temp = ctx.NewLocal(target);
-        if (FieldsOf(td, target).Where(x => !x.IsStatic).ToList() is [{ Offset: 0 } onlyField]
+        if (CoveringField(td, target, size) is { } onlyField
             && FieldType(onlyField, target) is var fieldType
-            && ValueSize(fieldType) == size
-            && Expr.KindOf(fieldType) is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8
             && FieldRef(onlyField, target) is { } fieldRef)
         {
             Diagnostics.ShapeCounters.Hit($"single-field-struct-value:size{size}:value={value.Kind}");
@@ -153,12 +151,10 @@ public sealed partial class MemoryResolver
             else if (targetSize == 4 && size == 8) ctx.IL.Add(CilOpCodes.Conv_I4);
             return true;
         }
-        if (FieldsOf(td, sourceType).Where(x => !x.IsStatic).ToList() is [{ Offset: 0 } onlyField]
-            && FieldType(onlyField, sourceType) is var fieldType
-            && ValueSize(fieldType) == readSize
-            && Expr.KindOf(fieldType) is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8
-            && StructField(value, td, 0, desiredSize: readSize) is { } field)
+        if (CoveringField(td, sourceType, readSize, requireAllWithin: false) is { } onlyField
+            && FieldRef(onlyField, sourceType) is { } onlyRef)
         {
+            var field = new FieldExpr(value, onlyRef, FieldType(onlyField, sourceType));
             Diagnostics.ShapeCounters.Hit($"struct-field-value:size{size}:target={Expr.KindOf(target)}");
             Expr.EmitAs(ctx, field, target);
             return true;
@@ -180,6 +176,35 @@ public sealed partial class MemoryResolver
             $"struct-packed-value:size{size}:lanes{lanes.Count}:target={Expr.KindOf(target)}");
         Expr.EmitAs(ctx, new PackedChunkExpr(lanes, readSize), target);
         return true;
+    }
+
+    /// <summary>
+    /// The unique primitive field at offset 0 covering exactly
+    /// <paramref name="size"/> bytes, or null. Explicit-layout unions carry
+    /// narrower lanes over the same bytes; the covering field still sets (or
+    /// reads) every byte, so construction through it is exact provided every
+    /// other field lies inside the covered range. Two covering fields of the
+    /// same width are ambiguous — which one the source named is unknowable —
+    /// and decline.
+    /// </summary>
+    private ResolvedField? CoveringField(int typeDef, TypeSignature ownerType, int size,
+        bool requireAllWithin = true)
+    {
+        ResolvedField? match = null;
+        foreach (var f in FieldsOf(typeDef, ownerType).Where(x => !x.IsStatic))
+        {
+            var fieldType = FieldType(f, ownerType);
+            var fieldSize = ValueSize(fieldType);
+            if (requireAllWithin && (f.Offset < 0 || f.Offset + fieldSize > size))
+                return null;
+            if (f.Offset != 0 || fieldSize != size
+                || Expr.KindOf(fieldType) is not (ValueKind.I4 or ValueKind.I8
+                    or ValueKind.R4 or ValueKind.R8))
+                continue;
+            if (match is not null) return null;
+            match = f;
+        }
+        return match;
     }
 
     /// <summary>

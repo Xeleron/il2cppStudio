@@ -43,6 +43,13 @@ public sealed class EmitContext(CilInstructionCollection il, ModuleDefinition mo
     /// </summary>
     public Func<EmitContext, Expr, TypeSignature, bool>? TryEmitStructFieldValue { get; set; }
 
+    /// <summary>
+    /// Emits the exact primitive field a struct chunk's low bytes provably
+    /// are, for a primitive consumer narrower than the chunk. False emits
+    /// nothing.
+    /// </summary>
+    public Func<EmitContext, StructChunkExpr, TypeSignature, bool>? TryEmitChunkFieldValue { get; set; }
+
     /// <summary>Generic upstream shape of a boxing producer, for exact-box decline counting.</summary>
     public Func<Expr, TypeSignature, string>? BoxProducerShape { get; set; }
 
@@ -57,6 +64,23 @@ public sealed class EmitContext(CilInstructionCollection il, ModuleDefinition mo
     public CilInstructionCollection IL => il;
     public ModuleDefinition Module => module;
     public NativeIntrinsics Intrinsics => intrinsics;
+
+    /// <summary>A context emitting into a temporary instruction list (spill /
+    /// phi splices) with every proof delegate of this context preserved:
+    /// dropping them would turn proven field/struct forms back into native
+    /// residue at exactly the join points that splice them in.</summary>
+    public EmitContext CloneFor(CilInstructionCollection target) => new(target, module, intrinsics)
+    {
+        Log = Log,
+        InfoLog = InfoLog,
+        AllocatedAtStart = AllocatedAtStart,
+        BudgetBytes = BudgetBytes,
+        NewLocal = NewLocal,
+        TryEmitSingleFieldStruct = TryEmitSingleFieldStruct,
+        TryEmitStructFieldValue = TryEmitStructFieldValue,
+        TryEmitChunkFieldValue = TryEmitChunkFieldValue,
+        BoxProducerShape = BoxProducerShape,
+    };
 
     public void Native(string text)
     {
@@ -204,6 +228,13 @@ public abstract class Expr
                 EmitAs(ctx, packed, target, numeric);
                 return;
             }
+            // A primitive consumer narrower than the chunk reads its low
+            // bytes: when those bytes are exactly one proven field of the
+            // whole struct (lane 0 of a 16-byte value, a nullable flag),
+            // emit that field instead of the chunk residue.
+            if (!match && target is not ByReferenceTypeSignature
+                && ctx.TryEmitChunkFieldValue?.Invoke(ctx, chunk, target) == true)
+                return;
         }
         var tk = KindOf(target);
         // A ref-like struct flowing into a numeric slot is passed by its native address,
@@ -1026,15 +1057,24 @@ public sealed class BinaryExpr(CilOpCode op, Expr left, Expr right, ValueKind ki
     }
     private void EmitOperand(EmitContext ctx, Expr e)
     {
+        var target = kind switch
+        {
+            ValueKind.I4 => ctx.Module.CorLibTypeFactory.Int32,
+            ValueKind.R4 => ctx.Module.CorLibTypeFactory.Single,
+            ValueKind.R8 => ctx.Module.CorLibTypeFactory.Double,
+            _ => ctx.Module.CorLibTypeFactory.Int64,
+        };
+        // A struct chunk operand's low bytes may be a proven field of the
+        // whole struct; EmitAs owns that proof, direct emission would leave
+        // the chunk as native residue.
+        if (e is StructChunkExpr)
+        {
+            EmitAs(ctx, e, target);
+            return;
+        }
         e.Emit(ctx);
         if (e.Kind != kind)
-            Convert(ctx, e.Kind, kind, kind switch
-            {
-                ValueKind.I4 => ctx.Module.CorLibTypeFactory.Int32,
-                ValueKind.R4 => ctx.Module.CorLibTypeFactory.Single,
-                ValueKind.R8 => ctx.Module.CorLibTypeFactory.Double,
-                _ => ctx.Module.CorLibTypeFactory.Int64,
-            });
+            Convert(ctx, e.Kind, kind, target);
     }
 }
 

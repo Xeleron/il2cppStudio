@@ -639,21 +639,36 @@ public sealed partial class MemoryResolver
         }
         // An add-adjusted base (`add rcx, fieldOffset` before a store through
         // [rcx]) folds back to the unadjusted base plus the total displacement,
-        // including at disp 0 where the whole offset lives in the add. The inner
-        // base must be a proven object reference or struct lvalue address;
-        // anything else stays an unproven native address.
-        if (baseExpr is BinaryExpr { Op.Code: CilCode.Add, Left: var inner, Right: ConstExpr c }
-            && (inner.Kind == ValueKind.Ref
-                || inner is AddressExpr { Target.Kind: ValueKind.Struct }
-                || inner is IndirectStructExpr))
+        // including at disp 0 where the whole offset lives in the add. The
+        // subtract form (`sub rcx, -fieldOffset`, the encoding compilers pick
+        // for some offsets) and a conversion-wrapped base are the same proven
+        // address arithmetic. The inner base must be a proven object reference
+        // or struct lvalue address; anything else stays an unproven native
+        // address.
+        if (baseExpr is BinaryExpr binary
+            && AdjustedOffset(binary) is { } adjusted)
         {
-            rebasedBase = inner;
-            rebasedDisp = disp + c.Value;
-            return true;
+            var inner = adjusted.Inner is ConvExpr conv ? conv.Operand : adjusted.Inner;
+            if (inner.Kind == ValueKind.Ref
+                || inner is AddressExpr { Target.Kind: ValueKind.Struct }
+                || inner is IndirectStructExpr)
+            {
+                rebasedBase = inner;
+                rebasedDisp = disp + adjusted.Offset;
+                return true;
+            }
         }
         rebasedBase = baseExpr;
         rebasedDisp = disp;
         return false;
+
+        static (Expr Inner, long Offset)? AdjustedOffset(BinaryExpr binary) => binary switch
+        {
+            { Op.Code: CilCode.Add, Left: var left, Right: ConstExpr c } => (left, c.Value),
+            { Op.Code: CilCode.Add, Left: ConstExpr c, Right: var right } => (right, c.Value),
+            { Op.Code: CilCode.Sub, Left: var left, Right: ConstExpr c } => (left, -c.Value),
+            _ => null,
+        };
     }
 
 }

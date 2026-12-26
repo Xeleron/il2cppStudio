@@ -392,11 +392,7 @@ public sealed partial class RegisterTracker
                     var rec = recs[i];
                     if (rec.Local == unifiedLocal) continue;
                     var tempBody = new CilMethodBody();
-                    var tempCtx = new EmitContext(tempBody.Instructions, srcCtx.Module, srcCtx.Intrinsics)
-                    {
-                        Log = srcCtx.Log,
-                        InfoLog = srcCtx.InfoLog,
-                    };
+                    var tempCtx = srcCtx.CloneFor(tempBody.Instructions);
                     JoinPhiHelpers.EmitPhiValue(tempCtx, new LocalExpr(rec.Local), unifiedLocal.VariableType);
                     tempBody.Instructions.Add(PhiStoreInstruction(unifiedLocal));
                     InsertAfter(rec.Instructions, rec.Stloc ?? rec.Anchor, [.. tempBody.Instructions]);

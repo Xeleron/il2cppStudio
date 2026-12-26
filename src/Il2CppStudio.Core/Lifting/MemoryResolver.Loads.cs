@@ -361,6 +361,80 @@ public sealed partial class MemoryResolver
     }
 
     /// <summary>
+    /// A sub-register read of a struct chunk held in a register: the low
+    /// <paramref name="width"/> bytes of the chunk are exactly one primitive
+    /// field of the proven whole struct (the byte test of a nullable's
+    /// has-value flag after the value moved through XMM/GPR is the common
+    /// shape). The chunk must provably be the whole typed struct value (or
+    /// carry a typed struct source), the field must start at the chunk
+    /// offset, match the read width exactly, and be the only field of that
+    /// width at that offset — a union overlap of the same width declines
+    /// instead of guessing which field the source named.
+    /// </summary>
+    internal Expr? TryReadChunkField(StructChunkExpr chunk, int width)
+    {
+        if (width < 1 || width > chunk.Size || chunk.Offset < 0) return null;
+        var value = chunk.Coverage == "whole" ? chunk.ProvenValue : null;
+        value ??= chunk.ProvenValue is null ? chunk.Source : null;
+        if (value?.Type is not { IsValueType: true } structType
+            || TypeDefOf(structType) is not (var td and >= 0))
+            return null;
+        FieldExpr? match = null;
+        foreach (var f in FieldsOf(td, structType).Where(f => !f.IsStatic))
+        {
+            if (f.Offset != chunk.Offset) continue;
+            var fieldType = FieldType(f, structType);
+            if (ValueSize(fieldType) != width
+                || Expr.KindOf(fieldType) is not (ValueKind.I4 or ValueKind.I8
+                    or ValueKind.R4 or ValueKind.R8))
+                continue;
+            if (match is not null) return null;
+            if (FieldRef(f, structType) is not { } fieldRef) return null;
+            match = new FieldExpr(value, fieldRef, fieldType);
+        }
+        if (match is not null)
+            ShapeCounters.Hit($"struct-chunk-field-read:width{width}:offset{(chunk.Offset == 0 ? "0" : "other")}");
+        return match;
+    }
+
+    /// <summary>Emits a chunk's proven low field into a primitive slot of the
+    /// field's exact width (see <see cref="TryReadChunkField"/>).</summary>
+    internal bool TryEmitChunkFieldValue(EmitContext ctx, StructChunkExpr chunk, TypeSignature target)
+    {
+        var width = target.ElementType switch
+        {
+            AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Boolean
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I1
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.U1 => 1,
+            AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Char
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I2
+                or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.U2 => 2,
+            _ => Expr.KindOf(target) switch
+            {
+                ValueKind.I4 or ValueKind.R4 => 4,
+                ValueKind.I8 or ValueKind.R8 or ValueKind.Native => _ptr,
+                _ => 0,
+            },
+        };
+        if (width == 0 || TryReadChunkField(chunk, width) is not { } field)
+            return false;
+        var targetKind = Expr.KindOf(target);
+        var fieldIsFloat = field.Kind is ValueKind.R4 or ValueKind.R8;
+        var targetIsFloat = targetKind is ValueKind.R4 or ValueKind.R8;
+        if (fieldIsFloat != targetIsFloat)
+        {
+            // The register held the field's raw bits; a float consumer of an
+            // integer field (or the reverse) is a bit move, not a numeric
+            // conversion.
+            field.Emit(ctx);
+            Expr.EmitBitReinterpret(ctx, field.Kind, targetKind);
+            return true;
+        }
+        Expr.EmitAs(ctx, field, target);
+        return true;
+    }
+
+    /// <summary>
     /// Field-wise packed-bits proof for a chunk of at most eight bytes: every
     /// byte in [offset, offset+size) must be covered exactly once by a scalar
     /// field (integral/enum/bool/char/float, nested structs recursed), with no

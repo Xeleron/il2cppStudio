@@ -241,11 +241,7 @@ public sealed partial class RegisterTracker
             return;
         }
         var tempBody = new CilMethodBody();
-        var tempCtx = new EmitContext(tempBody.Instructions, pe.Ctx.Module, pe.Ctx.Intrinsics)
-        {
-            Log = pe.Ctx.Log,
-            InfoLog = pe.Ctx.InfoLog,
-        };
+        var tempCtx = pe.Ctx.CloneFor(tempBody.Instructions);
         var mat = pe.Pending.MaterializeInto(tempCtx, target);
         if (tempBody.Instructions.Count > 0)
             InsertAfter(pe.Ctx.IL, pe.Anchor, [.. tempBody.Instructions]);
@@ -510,11 +506,7 @@ public sealed partial class RegisterTracker
     private List<CilInstruction> SpliceSlotPhiStore(SlotExitRecord rec, Expr val, CilLocalVariable phiLocal)
     {
         var tempBody = new CilMethodBody();
-        var tempCtx = new EmitContext(tempBody.Instructions, rec.Ctx.Module, rec.Ctx.Intrinsics)
-        {
-            Log = rec.Ctx.Log,
-            InfoLog = rec.Ctx.InfoLog,
-        };
+        var tempCtx = rec.Ctx.CloneFor(tempBody.Instructions);
         EmitSlotPhiValue(tempCtx, val, phiLocal.VariableType);
         tempBody.Instructions.Add(CilOpCodes.Stloc, phiLocal); NotePhiStore(phiLocal);
         var instrs = tempBody.Instructions.ToArray();

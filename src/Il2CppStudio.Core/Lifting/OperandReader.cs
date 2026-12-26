@@ -78,6 +78,9 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                         if (addrTarget is ThisStructExpr) return new ConvExpr(v, corlib.Int32);
                         inner = addrTarget;
                     }
+                    if (inner is StructChunkExpr chunk
+                        && mem.TryReadChunkField(chunk, width) is { } chunkField)
+                        return chunkField;
                     if (inner.Kind == ValueKind.Struct && inner.Type is not null && mem.TypeDefOf(inner.Type) is var std and >= 0)
                     {
                         if (mem.StructField(inner, std, 0, desiredSize: width) is { Type: not null } f0

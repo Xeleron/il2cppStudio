@@ -278,6 +278,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             ctx.BoxProducerShape = regs.BoxProducerShape;
             ctx.TryEmitSingleFieldStruct = mem.TryEmitSingleFieldStructValue;
             ctx.TryEmitStructFieldValue = mem.TryEmitStructFieldValue;
+            ctx.TryEmitChunkFieldValue = mem.TryEmitChunkFieldValue;
             var ops = new OperandReader(regs, slots, mem, sym, f)
             {
                 InternalCallCache = icallScan?.CacheGlobals,
@@ -690,9 +691,12 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                         + $":lastcil={last}:ret={Expr.KindOf(shape.ReturnType)}"
                         + $":succ{Math.Min(lastBlock.Successors.Count, 4)}");
                 }
+                var endReachable = CilEndReachability.IsEndReachable(body);
+                Diagnostics.ShapeCounters.Hit(
+                    $"fallthrough-end:end-reachable-{(endReachable ? "yes" : "no")}:lastcil={last}");
                 sink.Debug(DiagnosticCategory.Lifting, DiagnosticCodes.UnliftedReturn,
                     "Control reaches the end of the lifted body. A default return was emitted.", loc(va));
-                returns.EmitDefault(ctx);
+                returns.EmitDefault(ctx, marker: endReachable);
             }
 
             ConstantArithmeticFolder.Apply(body);

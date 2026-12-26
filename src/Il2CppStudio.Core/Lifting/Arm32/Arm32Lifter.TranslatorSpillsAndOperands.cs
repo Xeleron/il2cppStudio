@@ -55,11 +55,7 @@ public sealed partial class Arm32Lifter
         private void SpliceArm32PhiStore(EmitContext ctx, Block pred, Expr val, CilLocalVariable phiLocal)
         {
             var tempBody = new CilMethodBody();
-            var tempCtx = new EmitContext(tempBody.Instructions, ctx.Module, ctx.Intrinsics)
-            {
-                Log = ctx.Log,
-                InfoLog = ctx.InfoLog,
-            };
+            var tempCtx = ctx.CloneFor(tempBody.Instructions);
             JoinPhiHelpers.EmitPhiValue(tempCtx, val, phiLocal.VariableType);
             tempBody.Instructions.Add(CilOpCodes.Stloc, phiLocal);
             var insList = tempBody.Instructions.ToArray();
