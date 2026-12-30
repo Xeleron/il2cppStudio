@@ -24,6 +24,16 @@ namespace Il2CppStudio.Tests;
 /// 32-bit+ <see cref="StructChunkExpr"/> shifts in <see cref="InstructionTranslators"/>,
 /// and Win64/Win32 <c>IsInst</c> thunk unwrapping in <see cref="RuntimeHelperMap"/>.
 /// </summary>
+// BlockGraph guard elision reads the process-global ABI (first argument
+// register, pointer size); parallel tests mutating it would flip the
+// proof. Run this class non-parallel and pin the ABI in the test.
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class ParetoWave1Collection
+{
+    public const string Name = nameof(ParetoWave1Tests);
+}
+
+[Collection(ParetoWave1Collection.Name)]
 public sealed class ParetoWave1Tests
 {
     private const ulong BaseVa = 0x180001000UL;
