@@ -85,6 +85,20 @@ public sealed class CensusGateTests
     }
 
     [Fact]
+    public void CensusReportStampsBuildIdentityOutsideDeterminismBundle()
+    {
+        // A census number without its head cannot be attributed. The
+        // report and summary carry the build identity; the determinism
+        // bundle excludes it so the double-run hash stays corpus-only.
+        var report = SyntheticCorpus.BuildReport();
+        Assert.NotEqual("", report.BuildIdentity);
+        Assert.Contains(report.BuildIdentity, report.SummaryText());
+        Assert.DoesNotContain(report.BuildIdentity, CensusGate.BundleJson(report));
+        var other = report with { BuildIdentity = "0.0.0+other" };
+        Assert.Equal(CensusGate.BundleJson(report), CensusGate.BundleJson(other));
+    }
+
+    [Fact]
     public void CompileGateSeparatesSyntaxFromBindingErrors()
     {
         var syntax = CompileGate.Check(new Dictionary<string, string>

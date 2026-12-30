@@ -102,14 +102,16 @@ public static class CensusGate
 
     /// <summary>
     /// Serializes the determinism bundle: the census content with process-environment
-    /// provenance (<see cref="CensusReport.NonDefaultSwitches"/>) excluded. The switches
+    /// provenance (<see cref="CensusReport.NonDefaultSwitches"/> and
+    /// <see cref="CensusReport.BuildIdentity"/>) excluded. The switches
     /// describe the process that ran the census, not the corpus, so they must not drift
     /// the double-run bytes or the bundle hash when a switch is toggled between the two
     /// generations. They stay on the report itself: the summary names them, and the
     /// exported census.json (serialized from the report directly) keeps them.
     /// </summary>
     public static string BundleJson(CensusReport report) =>
-        JsonSerializer.Serialize(report with { NonDefaultSwitches = [] },
+        JsonSerializer.Serialize(
+            report with { NonDefaultSwitches = [], BuildIdentity = "" },
             WorkspaceSerializer.JsonContext.CensusReport);
 
     /// <summary>Runs the full gate over the synthetic corpus.</summary>

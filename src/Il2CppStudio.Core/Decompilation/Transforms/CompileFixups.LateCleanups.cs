@@ -395,7 +395,10 @@ public static partial class CompileFixups
                 && cast.Type.ToString().EndsWith("System.Type", StringComparison.Ordinal)
                 && UnwrapParens(cast.Expression) is NullReferenceExpression
                     or PrimitiveExpression { Value: null })
+            {
                 inv.Arguments.First().Remove();
+                FixupCounters.RecordApplied("ErasedPlaceholderDrop.TypeSlot");
+            }
             // An erased generic placeholder cast around null spells the
             // shared-body instantiation (List<object>) where the call
             // needs the concrete one (List<Widget>, CS1503). When the
@@ -414,9 +417,15 @@ public static partial class CompileFixups
                         or PrimitiveExpression { Value: null }
                     && erasedCast.Type.DescendantsAndSelf.OfType<AstType>()
                         .Any(t => t.ToString() is "object" or "System.Object")
-                    && erasedCast.Type.ToString().Contains('<')
-                    && IsProvenErasedPlaceholder(resolved, arg, argIndex, erasedCast))
+                    && erasedCast.Type.ToString().Contains('<'))
                 {
+                    if (!IsProvenErasedPlaceholder(resolved, arg, argIndex, erasedCast))
+                    {
+                        FixupCounters.RecordDeclined(
+                            "ErasedPlaceholderDrop.Generic", FixupDeclineReason.NoWitness);
+                        continue;
+                    }
+                    FixupCounters.RecordApplied("ErasedPlaceholderDrop.Generic");
                     if (inv.Parent is not ExpressionStatement
                         && arg is not NamedArgumentExpression
                         && (argIndex >= resolved!.Parameters.Count

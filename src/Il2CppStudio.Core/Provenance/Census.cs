@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text;
 
 namespace Il2CppStudio.Core.Provenance;
@@ -136,6 +137,12 @@ public sealed record CensusReport(
     /// ran, names only. A bisected run is self-identifying; empty for a default run.</summary>
     public IReadOnlyList<string> NonDefaultSwitches { get; init; } = [];
 
+    /// <summary>Build identity of the tool that produced this census
+    /// (informational version, including the source revision when the
+    /// build carries one). A census number without its head cannot be
+    /// attributed or bisected; empty only for hand-built reports.</summary>
+    public string BuildIdentity { get; init; } = "";
+
     /// <summary>Methods that needed promotion (everything except legit-empty).</summary>
     public int PromotionDenominator =>
         Methods - CategoryCounts.GetValueOrDefault("legit-empty");
@@ -227,6 +234,8 @@ public sealed record CensusReport(
         if (ReasonCounts.Count > 0)
             sb.AppendLine(FormattableString.Invariant(
                 $"  reasons: {string.Join(", ", ReasonCounts.Select(kv => $"{kv.Key} {kv.Value:N0}"))}"));
+        if (BuildIdentity.Length > 0)
+            sb.AppendLine($"  build: {BuildIdentity}");
         if (NonDefaultSwitches.Count > 0)
             sb.AppendLine(
                 $"  non-default switches: {string.Join(", ", NonDefaultSwitches)} (output is not comparable to a default run)");
@@ -393,6 +402,9 @@ public static class CensusClassifier
             assemblies)
         {
             NonDefaultSwitches = EnvSwitches.NonDefaultNames(),
+            BuildIdentity = typeof(CensusReport).Assembly
+                .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+                ?.InformationalVersion ?? "",
         };
     }
 
