@@ -544,7 +544,8 @@ public sealed class PackageAndParityTests
             var monoShim = File.ReadAllText(Path.Combine(tmp, "Il2CppStudio.Native.cs"));
             Assert.DoesNotContain("allows ref struct", monoShim);
 
-            ProjectFileWriter.Write(tmp, "Assembly-CSharp", [typeof(object).Assembly.Location]);
+            ProjectFileWriter.Write(tmp, "Assembly-CSharp", [typeof(object).Assembly.Location],
+                languageVersion: ICSharpCode.Decompiler.CSharp.LanguageVersion.Latest);
             var coreClrShim = File.ReadAllText(Path.Combine(tmp, "Il2CppStudio.Native.cs"));
             Assert.Contains("allows ref struct", coreClrShim);
         }

@@ -27,7 +27,7 @@ public static class ProjectFileWriter
         bool defineUnscopedRef = false,
         IReadOnlyList<string>? projectReferencePaths = null,
         IReadOnlyList<string>? internalsVisibleTo = null,
-        ICSharpCode.Decompiler.CSharp.LanguageVersion languageVersion = ICSharpCode.Decompiler.CSharp.LanguageVersion.Latest)
+        ICSharpCode.Decompiler.CSharp.LanguageVersion languageVersion = ICSharpCode.Decompiler.CSharp.LanguageVersion.CSharp9_0)
     {
         var normalizedLang = Decompilation.CSharpLanguageVersions.Normalize(languageVersion);
         var roslynLang = Decompilation.CSharpLanguageVersions.GetOption(languageVersion).RoslynLangVersion;

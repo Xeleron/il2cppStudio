@@ -102,16 +102,19 @@ internal static class SignatureCommands
         var resume = new Option<bool>("--resume") { Description = "Skip assemblies whose checkpoint fingerprint and tree hash verify." };
         var signatures = SignaturesOption();
         var closest = ClosestOption();
-        var csharp = new Option<string?>("--csharp") { Description = $"Target C# language version ({CSharpLanguageVersions.SupportedValuesText}). Default: latest." };
+        var csharp = new Option<string?>("--csharp") { Description = $"Target C# language version ({CSharpLanguageVersions.SupportedValuesText}). Default: derived from the game Unity version." };
         var sanitizeNames = new Option<bool>("--sanitize-names") { Description = "Rewrite illegal/obfuscated C# identifiers deterministically in exported source and emit name-map.tsv." };
         var cmd = new Command("decompile",
             "Decompile to C# + IL + stub DLLs with census bundle (alias of load --export-all; --checkpoint/--resume for whole-game).")
             { path, output, only, checkpoint, resume, signatures, closest, csharp, sanitizeNames };
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
-            var langVersion = CSharpLanguageVersions.Default;
-            if (pr.GetValue(csharp) is { Length: > 0 } csRaw && !CSharpLanguageVersions.TryParse(csRaw, out langVersion))
-            { Console.Error.WriteLine($"Invalid --csharp value '{csRaw}'. Supported: {CSharpLanguageVersions.SupportedValuesText}."); return 2; }
+            ICSharpCode.Decompiler.CSharp.LanguageVersion? langVersion = null;
+            if (pr.GetValue(csharp) is { Length: > 0 } csRaw
+                && CSharpLanguageVersions.TryParse(csRaw, out var parsedLang))
+                langVersion = parsedLang;
+            else if (pr.GetValue(csharp) is { Length: > 0 } badRaw)
+            { Console.Error.WriteLine($"Invalid --csharp value '{badRaw}'. Supported: {CSharpLanguageVersions.SupportedValuesText}."); return 2; }
             using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: false,
                 relaxInlinedAccess: true,
                 signaturesPath: pr.GetValue(signatures), signaturesClosest: pr.GetValue(closest),

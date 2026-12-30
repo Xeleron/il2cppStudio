@@ -30,7 +30,7 @@ public sealed partial class Il2CppWorkspace
         {
             BodyProvider = BodyProvider,
             RelaxInlinedAccess = Options.RelaxInlinedAccess,
-            LanguageVersion = Options.CSharpLanguageVersion,
+            LanguageVersion = EffectiveCSharpLanguageVersion,
         };
         d.Annotations = new AnnotationContext
         {
@@ -88,10 +88,16 @@ public sealed partial class Il2CppWorkspace
         set => Decompiler.RelaxInlinedAccess = value;
     }
 
+    /// <summary>Explicit version when set, otherwise derived from the
+    /// game's Unity version (unknown falls back to C# 9.0).</summary>
+    public ICSharpCode.Decompiler.CSharp.LanguageVersion EffectiveCSharpLanguageVersion =>
+        Options.CSharpLanguageVersion
+        ?? Decompilation.CSharpLanguageVersions.ForUnityVersion(Environment.UnityVersion);
+
     /// <summary>Target C# language version for decompilation and export. Changing it affects subsequent renders.</summary>
     public ICSharpCode.Decompiler.CSharp.LanguageVersion CSharpLanguageVersion
     {
-        get => _decompiler?.LanguageVersion ?? Options.CSharpLanguageVersion;
+        get => _decompiler?.LanguageVersion ?? EffectiveCSharpLanguageVersion;
         set => Decompiler.LanguageVersion = value;
     }
 

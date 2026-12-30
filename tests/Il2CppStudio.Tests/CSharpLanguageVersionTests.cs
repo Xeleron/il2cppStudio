@@ -30,6 +30,15 @@ public sealed class CSharpLanguageVersionTests
         Assert.Equal("C# 14.0 / VS 2026", all[16].DisplayName);
         Assert.Equal("C# 15.0 / VS 202x.yy", all[17].DisplayName);
         Assert.DoesNotContain(all, o => o.Version == LanguageVersion.Latest);
+        // Default stays at the newest Unity-recompilable version.
+        Assert.Equal(LanguageVersion.CSharp9_0, CSharpLanguageVersions.Default);
+        // Derived from the game's Unity version; unknown falls back to 9.0.
+        Assert.Equal(LanguageVersion.CSharp8_0, CSharpLanguageVersions.ForUnityVersion("2020.3.49f1"));
+        Assert.Equal(LanguageVersion.CSharp9_0, CSharpLanguageVersions.ForUnityVersion("2022.3.62f2"));
+        Assert.Equal(LanguageVersion.CSharp9_0, CSharpLanguageVersions.ForUnityVersion("6000.0.58f2"));
+        Assert.Equal(LanguageVersion.CSharp7_3, CSharpLanguageVersions.ForUnityVersion("2019.4.40f1"));
+        Assert.Equal(LanguageVersion.CSharp9_0, CSharpLanguageVersions.ForUnityVersion(null));
+        Assert.Equal(LanguageVersion.CSharp9_0, CSharpLanguageVersions.ForUnityVersion("unknown"));
 
         for (var i = 1; i < all.Count; i++)
             Assert.True((int)all[i].Version > (int)all[i - 1].Version, $"Order broken at index {i}");
@@ -158,7 +167,7 @@ public sealed class CSharpLanguageVersionTests
     }
 
     [Fact]
-    public void MainViewModel_DefaultsToHighestVersionAndTracksCSharpTabAndSwitch()
+    public void MainViewModel_DefaultsToUnityVersionAndTracksCSharpTabAndSwitch()
     {
         using var vm = new MainViewModel { PersistUserSettings = false };
         Assert.Equal(18, vm.CSharpLanguageVersions.Count);
@@ -169,6 +178,9 @@ public sealed class CSharpLanguageVersionTests
         vm.SelectedCodeTabIndex = 2;
         Assert.True(vm.IsCSharpTabSelected);
 
+        Assert.Equal(LanguageVersion.CSharp9_0, vm.SelectedCSharpLanguageVersion.Version);
+        var cs8 = vm.CSharpLanguageVersions.Single(o => o.Version == LanguageVersion.CSharp8_0);
+        vm.SelectedCSharpLanguageVersion = cs8;
         var cs9 = vm.CSharpLanguageVersions.Single(o => o.Version == LanguageVersion.CSharp9_0);
         vm.SelectedCSharpLanguageVersion = cs9;
         Assert.Equal(LanguageVersion.CSharp9_0, vm.SelectedCSharpLanguageVersion.Version);

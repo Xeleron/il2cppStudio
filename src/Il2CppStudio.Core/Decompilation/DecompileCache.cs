@@ -42,7 +42,7 @@ internal static class DecompileCache
         bool showTokens,
         string? bclRefDir,
         bool relaxInlinedAccess = false,
-        ICSharpCode.Decompiler.CSharp.LanguageVersion languageVersion = ICSharpCode.Decompiler.CSharp.LanguageVersion.Latest,
+        ICSharpCode.Decompiler.CSharp.LanguageVersion languageVersion = ICSharpCode.Decompiler.CSharp.LanguageVersion.CSharp9_0,
         bool sanitizeNames = false)
     {
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);

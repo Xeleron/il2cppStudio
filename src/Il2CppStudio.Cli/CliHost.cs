@@ -110,7 +110,7 @@ internal static class CliHost
     public static Il2CppWorkspace Load(string path, DiagnosticCollector sink, bool substituteBcl, string? bclDir = null, string? switchKeysetPath = null, string? ps4Passcode = null, bool useBuildBackup = true, string? metadataXorKey = null, bool relaxInlinedAccess = false,
         bool isMemoryDump = false, ulong? imageBaseOverride = null, CpuArchitecture archOverride = CpuArchitecture.Unknown, ulong? codeRegVa = null, ulong? metaRegVa = null,
         string? signaturesPath = null, bool signaturesClosest = false,
-        ICSharpCode.Decompiler.CSharp.LanguageVersion csharpLanguageVersion = ICSharpCode.Decompiler.CSharp.LanguageVersion.Latest)
+        ICSharpCode.Decompiler.CSharp.LanguageVersion? csharpLanguageVersion = null)
     {
         Core.Lifting.Runtime.HelperSignatureLibrary? signatures = null;
         if (signaturesPath is { Length: > 0 })

@@ -42,7 +42,43 @@ public static class CSharpLanguageVersions
         new(LanguageVersion.CSharp15_0, "C# 15.0 / VS 202x.yy","15.0", "latest"),
     ];
 
-    public static LanguageVersion Default => LanguageVersion.Latest;
+    /// <summary>
+    /// Default output language version: C# 9.0, the newest version Unity
+    /// recompiles. A higher default silently emits syntax the target
+    /// toolchain cannot build; newer versions stay selectable explicitly.
+    /// </summary>
+    public static LanguageVersion Default => LanguageVersion.CSharp9_0;
+
+    /// <summary>
+    /// The C# version the game's Unity version recompiles, derived from
+    /// the detected Unity version: Unity 2021.2+ and Unity 6 (6000.x)
+    /// use C# 9.0, 2020.2-2021.1 use C# 8.0, 2018.3-2020.1 use
+    /// C# 7.3, 2017.1-2018.2 use C# 6.0, older uses C# 4.0. An unknown
+    /// or unparsable Unity version falls back to <see cref="Default"/>
+    /// (C# 9.0), stated rather than silently assuming the latest.
+    /// </summary>
+    public static LanguageVersion ForUnityVersion(string? unityVersion)
+    {
+        if (unityVersion is null) return Default;
+        var parts = unityVersion.Split('.');
+        if (parts.Length < 2
+            || !int.TryParse(parts[0], out var major)
+            || !int.TryParse(new string(parts[1].TakeWhile(char.IsDigit).ToArray()), out var minor))
+            return Default;
+        if (major >= 6000) return LanguageVersion.CSharp9_0;
+        return (major, minor) switch
+        {
+            (>= 2022, _) => LanguageVersion.CSharp9_0,
+            (2021, >= 2) => LanguageVersion.CSharp9_0,
+            (>= 2021, _) => LanguageVersion.CSharp8_0,
+            (2020, >= 2) => LanguageVersion.CSharp8_0,
+            (>= 2019, _) => LanguageVersion.CSharp7_3,
+            (2018, >= 3) => LanguageVersion.CSharp7_3,
+            (>= 2018, _) => LanguageVersion.CSharp6,
+            (>= 2017, _) => LanguageVersion.CSharp6,
+            _ => LanguageVersion.CSharp4,
+        };
+    }
 
     public static LanguageVersion HighestConcrete => LanguageVersion.CSharp15_0;
 

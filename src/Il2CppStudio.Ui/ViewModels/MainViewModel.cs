@@ -88,7 +88,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (!string.IsNullOrWhiteSpace(saved)
             && Core.Decompilation.CSharpLanguageVersions.TryParse(saved, out var parsed))
             return Core.Decompilation.CSharpLanguageVersions.GetOption(parsed);
-        return Core.Decompilation.CSharpLanguageVersions.All[^1];
+        return Core.Decompilation.CSharpLanguageVersions.GetOption(
+            Core.Decompilation.CSharpLanguageVersions.Default);
     }
     [ObservableProperty] private int _selectedBottomTabIndex;
     [ObservableProperty] private string _usagesSummary = "Right-click a type, method, field, or string literal and choose Find Usages.";

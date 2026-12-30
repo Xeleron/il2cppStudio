@@ -71,8 +71,10 @@ public sealed record WorkspaceOptions
     /// </summary>
     public bool HelperSignaturesClosestFallback { get; init; }
 
-    /// <summary>Target C# language version used when decompiling types/methods and generating projects.</summary>
-    public ICSharpCode.Decompiler.CSharp.LanguageVersion CSharpLanguageVersion { get; init; } = Decompilation.CSharpLanguageVersions.Default;
+    /// <summary>Explicit target C# language version; null derives it
+    /// from the game's detected Unity version (unknown falls back to
+    /// C# 9.0).</summary>
+    public ICSharpCode.Decompiler.CSharp.LanguageVersion? CSharpLanguageVersion { get; init; }
 }
 
 /// <summary>

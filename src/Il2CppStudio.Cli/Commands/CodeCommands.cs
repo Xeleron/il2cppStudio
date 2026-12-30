@@ -34,7 +34,7 @@ internal static class CodeCommands
         var interop = new Option<bool>("--interop") { Description = "With --export-all: also write script.json, static-fields.json and headers/." };
         var signatures = new Option<string?>("--signatures") { Description = "User-generated helper signature library (generate-signatures output)." };
         var signaturesClosest = new Option<bool>("--signatures-closest") { Description = "Explicit closest-Unity-version signature fallback (stated, never silent)." };
-        var csharp = new Option<string?>("--csharp") { Description = $"Target C# language version ({CSharpLanguageVersions.SupportedValuesText}). Default: latest." };
+        var csharp = new Option<string?>("--csharp") { Description = $"Target C# language version ({CSharpLanguageVersions.SupportedValuesText}). Default: derived from the game Unity version." };
         var sanitizeNames = new Option<bool>("--sanitize-names") { Description = "With --export-all: rewrite illegal/obfuscated C# identifiers deterministically in exported source and emit name-map.tsv." };
 
         var cmd = new Command("load", "Load a game folder, report the workspace and optionally export everything.") { path, exportAll, bcl, bclDir, noIl, exportScripts, exportHeader, only, withRefs, keyset, passcode, noBackup, xorKey, checkpoint, resume, diffSplit, interop, signatures, signaturesClosest, csharp, sanitizeNames };
@@ -43,9 +43,12 @@ internal static class CodeCommands
         {
             if (!binOv.TryParse(pr, out var isDump, out var imgBase, out var arch, out var codeReg, out var metaReg, out var parseErr))
             { Console.Error.WriteLine(parseErr); return 2; }
-            var langVersion = CSharpLanguageVersions.Default;
-            if (pr.GetValue(csharp) is { Length: > 0 } csRaw && !CSharpLanguageVersions.TryParse(csRaw, out langVersion))
-            { Console.Error.WriteLine($"Invalid --csharp value '{csRaw}'. Supported: {CSharpLanguageVersions.SupportedValuesText}."); return 2; }
+            ICSharpCode.Decompiler.CSharp.LanguageVersion? langVersion = null;
+            if (pr.GetValue(csharp) is { Length: > 0 } csRaw
+                && CSharpLanguageVersions.TryParse(csRaw, out var parsedLang))
+                langVersion = parsedLang;
+            else if (pr.GetValue(csharp) is { Length: > 0 } badRaw)
+            { Console.Error.WriteLine($"Invalid --csharp value '{badRaw}'. Supported: {CSharpLanguageVersions.SupportedValuesText}."); return 2; }
             // An export is a compile-only reconstruction: IL inlines private/protected accesses that no faithful
             // C# declaration can express, so widen exactly those members when a project is generated.
             using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl), pr.GetValue(bclDir), pr.GetValue(keyset), pr.GetValue(passcode), !pr.GetValue(noBackup), pr.GetValue(xorKey), relaxInlinedAccess: pr.GetValue(exportAll) is not null,
@@ -126,7 +129,7 @@ internal static class CodeCommands
         var passcode = new Option<string?>("--passcode") { Description = "64-hex EKPFS key or 32-char passcode for encrypted PS4 .pkg files." };
         var noBackup = new Option<bool>("--no-backup") { Description = "Ignore any detected build backup folder (force pure native lifting)." };
         var xorKey = new Option<string?>("--metadata-xor-key") { Description = "Hex XOR key to decrypt obfuscated global-metadata.dat (e.g. 5A or DEADBEEF)." };
-        var csharp = new Option<string?>("--csharp") { Description = $"Target C# language version ({CSharpLanguageVersions.SupportedValuesText}). Default: latest." };
+        var csharp = new Option<string?>("--csharp") { Description = $"Target C# language version ({CSharpLanguageVersions.SupportedValuesText}). Default: derived from the game Unity version." };
         var binOv = BinaryOverrideOptions.Create();
 
         var cmd = new Command("inspect", "Show the C/C++, IL and/or C# view of a class or method.") { path, type, method, view, bcl, keyset, passcode, noBackup, xorKey, csharp };
@@ -135,9 +138,12 @@ internal static class CodeCommands
         {
             if (!binOv.TryParse(pr, out var isDump, out var imgBase, out var arch, out var codeReg, out var metaReg, out var parseErr))
             { Console.Error.WriteLine(parseErr); return 2; }
-            var langVersion = CSharpLanguageVersions.Default;
-            if (pr.GetValue(csharp) is { Length: > 0 } csRaw && !CSharpLanguageVersions.TryParse(csRaw, out langVersion))
-            { Console.Error.WriteLine($"Invalid --csharp value '{csRaw}'. Supported: {CSharpLanguageVersions.SupportedValuesText}."); return 2; }
+            ICSharpCode.Decompiler.CSharp.LanguageVersion? langVersion = null;
+            if (pr.GetValue(csharp) is { Length: > 0 } csRaw
+                && CSharpLanguageVersions.TryParse(csRaw, out var parsedLang))
+                langVersion = parsedLang;
+            else if (pr.GetValue(csharp) is { Length: > 0 } badRaw)
+            { Console.Error.WriteLine($"Invalid --csharp value '{badRaw}'. Supported: {CSharpLanguageVersions.SupportedValuesText}."); return 2; }
             using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl), switchKeysetPath: pr.GetValue(keyset), ps4Passcode: pr.GetValue(passcode), useBuildBackup: !pr.GetValue(noBackup), metadataXorKey: pr.GetValue(xorKey),
                 isMemoryDump: isDump, imageBaseOverride: imgBase, archOverride: arch, codeRegVa: codeReg, metaRegVa: metaReg,
                 csharpLanguageVersion: langVersion);

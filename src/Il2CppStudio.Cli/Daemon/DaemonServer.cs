@@ -392,7 +392,9 @@ internal sealed class DaemonServer : IDisposable
 
             Field("daemon-options-v3");
             Field(switchIdentity);
-            Field(Core.Decompilation.CSharpLanguageVersions.Normalize(options.CSharpLanguageVersion).ToString());
+            Field(options.CSharpLanguageVersion is { } explicitLang
+                ? Core.Decompilation.CSharpLanguageVersions.Normalize(explicitLang).ToString()
+                : "unity-derived");
             Bool(options.SubstituteBcl);
             PathIdentity(options.BclReferenceDirectory);
             Bool(options.UseBuildBackup);
