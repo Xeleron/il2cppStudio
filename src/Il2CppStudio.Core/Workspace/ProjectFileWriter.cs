@@ -27,7 +27,8 @@ public static class ProjectFileWriter
         bool defineUnscopedRef = false,
         IReadOnlyList<string>? projectReferencePaths = null,
         IReadOnlyList<string>? internalsVisibleTo = null,
-        ICSharpCode.Decompiler.CSharp.LanguageVersion languageVersion = ICSharpCode.Decompiler.CSharp.LanguageVersion.CSharp9_0)
+        ICSharpCode.Decompiler.CSharp.LanguageVersion languageVersion = ICSharpCode.Decompiler.CSharp.LanguageVersion.CSharp9_0,
+        bool usesCorlibPolyfills = false)
     {
         var normalizedLang = Decompilation.CSharpLanguageVersions.Normalize(languageVersion);
         var roslynLang = Decompilation.CSharpLanguageVersions.GetOption(languageVersion).RoslynLangVersion;
@@ -106,13 +107,16 @@ public static class ProjectFileWriter
         var hasDoubleToInt64 = ReferenceDefinesMethod(refList, "System", "BitConverter", "DoubleToInt64Bits");
         var hasInt64ToDouble = ReferenceDefinesMethod(refList, "System", "BitConverter", "Int64BitsToDouble");
         var hasGetUninitialized = ReferenceDefinesMethod(refList, "System.Runtime.CompilerServices", "RuntimeHelpers", "GetUninitializedObject");
-        if (!hasSingleToInt32 || !hasInt32ToSingle || !hasDoubleToInt64 || !hasInt64ToDouble || !hasGetUninitialized)
+        // Usage in exported source is the source of truth: the rewrite
+        // decides from the stripped stub compilation, references here are
+        // pristine, and the two populations can disagree.
+        if (usesCorlibPolyfills || !hasSingleToInt32 || !hasInt32ToSingle || !hasDoubleToInt64 || !hasInt64ToDouble || !hasGetUninitialized)
         {
-            var hasFormatterUninit = !hasGetUninitialized
-                && ReferenceDefinesMethod(refList, "System.Runtime.Serialization", "FormatterServices", "GetUninitializedObject");
+            var hasFormatterUninit = ReferenceDefinesMethod(refList, "System.Runtime.Serialization", "FormatterServices", "GetUninitializedObject");
             shim += Environment.NewLine + BuildCorlibPolyfills(
-                !hasSingleToInt32, !hasInt32ToSingle, !hasDoubleToInt64, !hasInt64ToDouble,
-                !hasGetUninitialized, hasFormatterUninit);
+                usesCorlibPolyfills || !hasSingleToInt32, usesCorlibPolyfills || !hasInt32ToSingle,
+                usesCorlibPolyfills || !hasDoubleToInt64, usesCorlibPolyfills || !hasInt64ToDouble,
+                usesCorlibPolyfills || !hasGetUninitialized, hasFormatterUninit);
         }
         if (internalsVisibleTo is { Count: > 0 })
         {
@@ -333,6 +337,7 @@ public static class ProjectFileWriter
     }
 
     internal const string UnscopedRefUsage = "global::System.Diagnostics.CodeAnalysis.UnscopedRef";
+    internal const string CorlibPolyfillsUsage = "Il2CppStudio.Native.CorlibPolyfills";
 
     private const string MethodImplDefinition = """
         namespace System.Runtime.CompilerServices

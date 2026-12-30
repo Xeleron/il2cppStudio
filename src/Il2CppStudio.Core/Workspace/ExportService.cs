@@ -81,6 +81,7 @@ public static class ExportService
         public string? StubPath;
         public string? CppPath;
         public bool UsesUnscopedRef;
+        public bool UsesCorlibPolyfills;
     }
 
     private static bool NeedsUnscopedRefDefinition(Il2CppWorkspace ws) =>
@@ -390,6 +391,7 @@ public static class ExportService
                         }
                     }
                     if (cs.Contains(ProjectFileWriter.UnscopedRefUsage, StringComparison.Ordinal)) Volatile.Write(ref plan.UsesUnscopedRef, true);
+                    if (cs.Contains(ProjectFileWriter.CorlibPolyfillsUsage, StringComparison.Ordinal)) Volatile.Write(ref plan.UsesCorlibPolyfills, true);
                     if (!plan.Substituted)
                     {
                         var isUnityScript = (uint)type.Index < (uint)unityScripts.Length && unityScripts[type.Index];
@@ -413,7 +415,7 @@ public static class ExportService
                     var links = projectLinks.GetValueOrDefault(p.Asm.Name, ExportProjectGraph.Links.None);
                     ProjectFileWriter.Write(p.Dir, p.Asm.Name, DropProjectReferencedStubs(refs, links),
                         p.UsesUnscopedRef && NeedsUnscopedRefDefinition(ws),
-                        links.ProjectReferencePaths, links.InternalsVisibleTo, activeLangVersion);
+                        links.ProjectReferencePaths, links.InternalsVisibleTo, activeLangVersion, p.UsesCorlibPolyfills);
                     ExportProfiler.RecordProjectRefs(tRefs);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -815,6 +817,7 @@ public static class ExportService
             }
 
             var usesUnscopedRef = false;
+            var usesCorlibPolyfills = false;
             var usedRelByType = sanitizeCtx is not null ? new Dictionary<int, string>() : null;
             var usedRelPaths = sanitizeCtx is not null ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
             var decompileWatch = Stopwatch.StartNew();
@@ -846,6 +849,7 @@ public static class ExportService
                 }
                 var tIo = ExportProfiler.Start();
                 if (cs.Contains(ProjectFileWriter.UnscopedRefUsage, StringComparison.Ordinal)) Volatile.Write(ref usesUnscopedRef, true);
+                if (cs.Contains(ProjectFileWriter.CorlibPolyfillsUsage, StringComparison.Ordinal)) Volatile.Write(ref usesCorlibPolyfills, true);
                 File.WriteAllText(Path.Combine(csDir, rel + ".cs"), cs);
                 if (il.Length > 0) File.WriteAllText(Path.Combine(ilDir, rel + ".il"), il);
                 ExportProfiler.RecordFileWrite(tIo);
@@ -860,7 +864,7 @@ public static class ExportService
                     var links = projectLinks ?? ExportProjectGraph.Links.None;
                     ProjectFileWriter.Write(dir, asm.Name, DropProjectReferencedStubs(refs, links),
                         usesUnscopedRef && NeedsUnscopedRefDefinition(ws),
-                        links.ProjectReferencePaths, links.InternalsVisibleTo, ws.Decompiler.LanguageVersion);
+                        links.ProjectReferencePaths, links.InternalsVisibleTo, ws.Decompiler.LanguageVersion, usesCorlibPolyfills);
                     ExportProfiler.RecordProjectRefs(tRefs);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
