@@ -42,6 +42,7 @@ public static class DefiniteAssignment
             foreach (var ctor in structCtors)
             {
                 if (ctor.Initializer is not null || ctor.Body is null) continue;
+                if (ctor.Modifiers.HasFlag(Modifiers.Static)) continue;
                 // Field initializers run before the body; this = default
                 // would wipe them.
                 if (ctor.Parent is TypeDeclaration structType
