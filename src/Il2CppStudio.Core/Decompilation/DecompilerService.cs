@@ -365,7 +365,7 @@ public sealed class DecompilerService : IDisposable
             ExportProfiler.RecordHygFixups(tSub);
 
             tSub = ExportProfiler.Start();
-            if (Transforms.PassSwitch.IsEnabled("DefiniteAssignment.Apply")) Transforms.DefiniteAssignment.Apply(tree, in flags);
+            if (Transforms.PassSwitch.IsEnabled("DefiniteAssignment.Apply")) Transforms.DefiniteAssignment.Apply(tree, in flags, LanguageVersion);
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.SinkRefAssignTargetLocals")) Transforms.CompileFixups.SinkRefAssignTargetLocals(tree);
             if (Transforms.PassSwitch.IsEnabled("StructPropertyStoreHoister.Apply")) Transforms.StructPropertyStoreHoister.Apply(tree);
             if (Transforms.PassSwitch.IsEnabled("LocalDeclarationCleaner.Apply")) Transforms.LocalDeclarationCleaner.Apply(tree);

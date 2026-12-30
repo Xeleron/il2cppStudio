@@ -2,6 +2,8 @@ using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
+using Il2CppStudio.Core.Diagnostics;
+
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
@@ -14,12 +16,13 @@ public static class DefiniteAssignment
 {
     public static void Apply(SyntaxTree tree) => Apply(tree, AstWalk.ScanFlags(tree));
 
-    internal static void Apply(SyntaxTree tree, in TreeFlags flags)
+    internal static void Apply(SyntaxTree tree, in TreeFlags flags, LanguageVersion languageVersion = LanguageVersion.CSharp9_0)
     {
         if (!flags.HasBodies) return;
         var decls = new List<VariableDeclarationStatement>();
         var blocks = new List<BlockStatement>();
         var methods = new List<MethodDeclaration>();
+        var structCtors = new List<ConstructorDeclaration>();
         AstWalk.ForEachNode(tree, n =>
         {
             switch (n)
@@ -27,8 +30,27 @@ public static class DefiniteAssignment
                 case VariableDeclarationStatement vds: decls.Add(vds); break;
                 case BlockStatement bs: blocks.Add(bs); break;
                 case MethodDeclaration md: methods.Add(md); break;
+                case ConstructorDeclaration cd when cd.Parent is TypeDeclaration { ClassType: ClassType.Struct }: structCtors.Add(cd); break;
             }
         });
+
+        // Struct auto-default is C# 11: below it, a constructor that does
+        // not assign every field needs explicit this = default first,
+        // which is exactly the auto-default semantics.
+        if (CSharpLanguageVersions.Normalize(languageVersion) < LanguageVersion.CSharp11_0)
+        {
+            foreach (var ctor in structCtors)
+            {
+                if (ctor.Initializer is not null || ctor.Body is null) continue;
+                if (ctor.Body.Statements.FirstOrDefault() is ExpressionStatement
+                    { Expression: AssignmentExpression { Left: ThisReferenceExpression, Right: DefaultValueExpression } })
+                    continue;
+                ctor.Body.Statements.InsertBefore(ctor.Body.Statements.FirstOrDefault(),
+                    new ExpressionStatement(new AssignmentExpression(
+                        new ThisReferenceExpression(), new DefaultValueExpression())));
+                ShapeCounters.Hit("langversion-emission:struct-auto-default");
+            }
+        }
 
         foreach (var decl in decls)
         {
