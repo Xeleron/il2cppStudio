@@ -24,6 +24,8 @@ public static class AnonymousMethodToLambda
             if (!AstWalk.IsAttachedTo(method, root)) continue;
             if (method.Parameters.Count == 0) continue;
             var lambda = new LambdaExpression { Body = method.Body.Detach() };
+            var anyModifier = method.Parameters.Any(p =>
+                p.ParameterModifier != ReferenceKind.None || p.IsScopedRef);
             foreach (var parameter in method.Parameters)
             {
                 var copy = (ParameterDeclaration)parameter.Clone();
@@ -32,9 +34,8 @@ public static class AnonymousMethodToLambda
                 // as a call argument keeps its parameter types.
                 // Untyped lambda parameters with modifiers are C# 12;
                 // keep the type when a modifier is present at any version.
-                if (!PassedAsArgument(method)
-                    && parameter.ParameterModifier == ReferenceKind.None
-                    && !parameter.IsScopedRef)
+                // All explicit or all implicit: one modifier keeps every type.
+                if (!PassedAsArgument(method) && !anyModifier)
                     copy.Type = null;
                 lambda.Parameters.Add(copy);
             }

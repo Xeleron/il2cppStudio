@@ -116,7 +116,7 @@ public static class ProjectFileWriter
             shim += Environment.NewLine + BuildCorlibPolyfills(
                 usesCorlibPolyfills || !hasSingleToInt32, usesCorlibPolyfills || !hasInt32ToSingle,
                 usesCorlibPolyfills || !hasDoubleToInt64, usesCorlibPolyfills || !hasInt64ToDouble,
-                usesCorlibPolyfills || !hasGetUninitialized, hasFormatterUninit);
+                usesCorlibPolyfills || !hasGetUninitialized, hasFormatterUninit, hasGetUninitialized);
         }
         if (internalsVisibleTo is { Count: > 0 })
         {
@@ -309,7 +309,7 @@ public static class ProjectFileWriter
 
     private static string BuildCorlibPolyfills(
         bool needSingleToInt32, bool needInt32ToSingle, bool needDoubleToInt64, bool needInt64ToDouble,
-        bool needGetUninitialized, bool hasFormatterUninit)
+        bool needGetUninitialized, bool hasFormatterUninit, bool hasRuntimeHelpersUninit = false)
     {
         var sb = new StringBuilder();
         sb.AppendLine("namespace Il2CppStudio.Native");
@@ -326,10 +326,12 @@ public static class ProjectFileWriter
             sb.AppendLine("        public static unsafe double Int64BitsToDouble(long value) => *(double*)&value;");
         if (needGetUninitialized)
         {
-            var body = hasFormatterUninit
-                ? "System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type)"
-                : "throw new System.NotSupportedException(\"GetUninitializedObject\")";
-            sb.AppendLine($"        public static object GetUninitializedObject(System.Type type) => {body};");
+            var body = hasRuntimeHelpersUninit
+                ? "global::System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type)"
+                : hasFormatterUninit
+                    ? "global::System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type)"
+                    : "throw new global::System.NotSupportedException(\"GetUninitializedObject\")";
+            sb.AppendLine($"        public static object GetUninitializedObject(global::System.Type type) => {body};");
         }
         sb.AppendLine("    }");
         sb.Append('}');

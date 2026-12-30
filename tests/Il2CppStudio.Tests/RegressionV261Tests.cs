@@ -98,13 +98,13 @@ public sealed class RegressionV261Tests
             Assert.Contains("Int32BitsToSingle(int value)", legacyShim, StringComparison.Ordinal);
             Assert.Contains("DoubleToInt64Bits(double value)", legacyShim, StringComparison.Ordinal);
             Assert.Contains("Int64BitsToDouble(long value)", legacyShim, StringComparison.Ordinal);
-            Assert.Contains("System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type)", legacyShim, StringComparison.Ordinal);
+            Assert.Contains("global::System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type)", legacyShim, StringComparison.Ordinal);
 
             var noFmtDir = Path.Combine(root, "nofmt");
             var noFmtRef = WriteSyntheticCorlib(Path.Combine(noFmtDir, "_refs"), "mscorlib.dll", includeModernApis: false, includeFormatterServices: false);
             ProjectFileWriter.Write(noFmtDir, "TestAsm", [noFmtRef]);
             var noFmtShim = File.ReadAllText(Path.Combine(noFmtDir, "Il2CppStudio.Native.cs"));
-            Assert.Contains("throw new System.NotSupportedException(\"GetUninitializedObject\")", noFmtShim, StringComparison.Ordinal);
+            Assert.Contains("throw new global::System.NotSupportedException(\"GetUninitializedObject\")", noFmtShim, StringComparison.Ordinal);
 
             var modernDir = Path.Combine(root, "modern");
             var modernRef = WriteSyntheticCorlib(Path.Combine(modernDir, "_refs"), "mscorlib.dll", includeModernApis: true, includeFormatterServices: true);

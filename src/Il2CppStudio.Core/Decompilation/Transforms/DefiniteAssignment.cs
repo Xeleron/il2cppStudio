@@ -42,6 +42,12 @@ public static class DefiniteAssignment
             foreach (var ctor in structCtors)
             {
                 if (ctor.Initializer is not null || ctor.Body is null) continue;
+                // Field initializers run before the body; this = default
+                // would wipe them.
+                if (ctor.Parent is TypeDeclaration structType
+                    && structType.Members.OfType<FieldDeclaration>()
+                        .Any(f => f.Variables.Any(v => v.Initializer is not null)))
+                    continue;
                 if (ctor.Body.Statements.FirstOrDefault() is ExpressionStatement
                     { Expression: AssignmentExpression { Left: ThisReferenceExpression, Right: DefaultValueExpression } })
                     continue;
