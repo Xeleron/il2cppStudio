@@ -1,5 +1,6 @@
 using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
+using Il2CppStudio.Core.Config;
 using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Core.Lifting;
@@ -275,7 +276,7 @@ public sealed class BlockGraph
             or Mnemonic.Mulss or Mnemonic.Mulsd or Mnemonic.Divss or Mnemonic.Divsd
             or Mnemonic.Minss or Mnemonic.Maxss or Mnemonic.Minsd or Mnemonic.Maxsd;
 
-    private int FindBranchAfterCmp(int cmpIndex, ulong flag)
+    private int FindBranchAfterCmp(int cmpIndex, ulong flag, Register flagReg = Register.None)
     {
         var limit = Math.Min(Instructions.Count, cmpIndex + 32);
         for (var b = cmpIndex + 1; b < limit; b++)
@@ -285,6 +286,19 @@ public sealed class BlockGraph
                 return ins.Mnemonic is Mnemonic.Jne or Mnemonic.Je ? b : -1;
             if (!CanSkipBetweenCmpAndBranch(ins, flag))
                 return -1;
+            // Kept-verbatim interleaved instructions must not touch the
+            // flag register: a write overwrites the proven value, a read
+            // observes the elided load. The one exception is the
+            // mov reg8, 1 definition, kept verbatim by design.
+            if (flagReg != Register.None && InstructionTouchesReg(ins, flagReg)
+                && !(ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register
+                    && ins.Op0Register.GetFullRegister() == flagReg
+                    && ins.GetOpKind(1) is OpKind.Immediate8 or OpKind.Immediate8to32
+                    && ins.GetImmediate(1) == 1))
+            {
+                Diagnostics.ShapeCounters.Hit("init-guard-decline:interleaved-touch");
+                return -1;
+            }
         }
         return -1;
     }
@@ -753,6 +767,12 @@ public sealed class BlockGraph
                 && load.Op1Kind == OpKind.Memory && load.IsIPRelativeMemoryOperand
                 && reg.MetadataUsages.ContainsKey(DirectGlobalAddr(load)))
             {
+                if (store.Op1Kind == OpKind.Register
+                    && load.Op0Register.GetFullRegister() == store.Op1Register.GetFullRegister())
+                {
+                    Diagnostics.ShapeCounters.Hit("init-guard-decline:usage-load-clobber");
+                    return false;
+                }
                 keep.Add(i);
                 i++;
                 continue;
@@ -792,6 +812,7 @@ public sealed class BlockGraph
     /// </summary>
     private bool TryElidePairedInitFlagGuards(Il2CppRegistration reg, int loadIndex, int test1Index, int br1Index, ulong flag)
     {
+        if (EnvSwitches.IsOn(EnvSwitches.NoPairedInitGuard)) return false;
         var load = Instructions[loadIndex];
         var fullReg = load.Op0Register.GetFullRegister();
         var br1 = Instructions[br1Index];
@@ -807,7 +828,7 @@ public sealed class BlockGraph
         if (!TryProveFlagRegisterOneNoLiveness(fullReg, loadIndex, end1, out var flagDef1))
             return false;
         var keep1 = new List<int>();
-        if (!TryProvePureInitArm(reg, br1Index + 1, end1 - 1, flagDef1, flag, keep1))
+        if (!TryProvePureInitArm(reg, br1Index + 1, end1 - 1, flagDef1, flag, keep1, fullReg))
             return false;
 
         // Scan forward from end1 (bounded window) for Guard #2 testing the same unmodified register.
@@ -836,7 +857,7 @@ public sealed class BlockGraph
         }
         if (test2Index < 0) return false;
 
-        var br2Index = FindBranchAfterCmp(test2Index, flag);
+        var br2Index = FindBranchAfterCmp(test2Index, flag, fullReg);
         if (br2Index < 0) return false;
         var br2 = Instructions[br2Index];
         if (br2.Mnemonic != Mnemonic.Jne || !_indexOfVa.TryGetValue(br2.NearBranchTarget, out var end2)
@@ -856,7 +877,7 @@ public sealed class BlockGraph
             return false;
 
         var keep2 = new List<int>();
-        if (!TryProvePureInitArm(reg, br2Index + 1, end2 - 1, flagDef2, flag, keep2))
+        if (!TryProvePureInitArm(reg, br2Index + 1, end2 - 1, flagDef2, flag, keep2, fullReg))
             return false;
 
         // Require fullReg to be dead (overwritten before read, or clobbered by a call if volatile) after end2.
@@ -875,7 +896,7 @@ public sealed class BlockGraph
         return true;
     }
 
-    private bool TryProvePureInitArm(Il2CppRegistration reg, int from, int toExclusive, int flagDef, ulong flag, List<int> keep)
+    private bool TryProvePureInitArm(Il2CppRegistration reg, int from, int toExclusive, int flagDef, ulong flag, List<int> keep, Register flagReg = Register.None)
     {
         var pairs = 0;
         var i = from;
@@ -891,6 +912,13 @@ public sealed class BlockGraph
                 && load.Op1Kind == OpKind.Memory && load.IsIPRelativeMemoryOperand
                 && reg.MetadataUsages.ContainsKey(DirectGlobalAddr(load)))
             {
+                // A kept load into the flag register clobbers the proven
+                // 1 before the flag store / second guard test.
+                if (flagReg != Register.None && load.Op0Register.GetFullRegister() == flagReg)
+                {
+                    Diagnostics.ShapeCounters.Hit("init-guard-decline:usage-load-clobber");
+                    return false;
+                }
                 keep.Add(i);
                 i++;
                 continue;
@@ -951,7 +979,18 @@ public sealed class BlockGraph
         {
             var x = Instructions[j];
             if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                // A call implicitly reads the argument registers (and
+                // ECX as thiscall this on Win32): an elided definition
+                // in one would leave a stale live argument.
+                if (ArgumentLocations.AllArgRegisters(ArgumentLocations.Abi).Contains(full)
+                    || (ArgumentLocations.Abi == NativeAbi.Win32 && full == Register.RCX))
+                {
+                    Diagnostics.ShapeCounters.Hit("init-guard-decline:arg-reg-live");
+                    return false;
+                }
                 return volatileReg && !InstructionReadsReg(x, full);
+            }
             if (x.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch)
                 return false;
             var reads = false;
@@ -972,7 +1011,16 @@ public sealed class BlockGraph
             }
             if (reads) return false;
             if (writes) return true;
-            if (x.FlowControl == FlowControl.Return) return true;
+            if (x.FlowControl == FlowControl.Return)
+            {
+                // RAX/XMM0 carry the return value.
+                if (full is Register.RAX or Register.XMM0)
+                {
+                    Diagnostics.ShapeCounters.Hit("init-guard-decline:return-live");
+                    return false;
+                }
+                return true;
+            }
         }
         return true;
     }
@@ -1065,7 +1113,16 @@ public sealed class BlockGraph
             }
             if (reads) return false;
             if (writes) return true;
-            if (x.FlowControl == FlowControl.Return) return true;
+            if (x.FlowControl == FlowControl.Return)
+            {
+                // RAX/XMM0 carry the return value.
+                if (full is Register.RAX or Register.XMM0)
+                {
+                    Diagnostics.ShapeCounters.Hit("init-guard-decline:return-live");
+                    return false;
+                }
+                return true;
+            }
             // A branch before any rewrite can reach a read this linear
             // scan would order after a fallthrough rewrite: decline.
             if (x.FlowControl is FlowControl.ConditionalBranch

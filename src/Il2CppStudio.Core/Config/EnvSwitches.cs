@@ -103,6 +103,7 @@ public static class EnvSwitches
     public const string NoMultiClauseViability = "IL2CPPSTUDIO_NO_MULTI_CLAUSE_VIABILITY";
     public const string NoOrphanSlot = "IL2CPPSTUDIO_NO_ORPHAN_SLOT";
     public const string NoPackedLanesEmit = "IL2CPPSTUDIO_NO_PACKED_LANES_EMIT";
+    public const string NoPairedInitGuard = "IL2CPPSTUDIO_NO_PAIRED_INIT_GUARD";
     public const string NoPlaceTyped = "IL2CPPSTUDIO_NO_PLACE_TYPED";
     public const string NoPointerCas = "IL2CPPSTUDIO_NO_POINTER_CAS";
     public const string NoPointerLoad = "IL2CPPSTUDIO_NO_POINTER_LOAD";
@@ -185,6 +186,7 @@ public static class EnvSwitches
         new(NoMultiClauseViability, EnvSwitchKind.KillSwitch, "Disable multi-clause handler viability assessment.", "mechanism enabled", "Lifting", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoOrphanSlot, EnvSwitchKind.KillSwitch, "Disable orphan-slot recovery.", "mechanism enabled", "Register tracking", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoPackedLanesEmit, EnvSwitchKind.KillSwitch, "Disable packed-lane emission recovery.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoPairedInitGuard, EnvSwitchKind.KillSwitch, "Disable paired init-flag guard elision.", "mechanism enabled", "Lifting", "paired init guard", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoPlaceTyped, EnvSwitchKind.KillSwitch, "Disable place-typed load/store recovery.", "mechanism enabled", "Memory resolution", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoPointerCas, EnvSwitchKind.KillSwitch, "Disable pointer compare-and-swap recovery.", "mechanism enabled", "Instruction translation", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoPointerLoad, EnvSwitchKind.KillSwitch, "Disable pointer-load recovery.", "mechanism enabled", "Operand reading", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
