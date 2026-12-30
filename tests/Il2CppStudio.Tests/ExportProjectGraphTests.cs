@@ -98,7 +98,10 @@ public sealed class ExportProjectGraphTests
 
             var shim = File.ReadAllText(Path.Combine(tmp, "Il2CppStudio.Native.cs"));
             Assert.Contains(
-                "[assembly: System.Runtime.CompilerServices.InternalsVisibleTo(\"Gamma\")]", shim);
+                "[assembly: global::System.Runtime.CompilerServices.InternalsVisibleTo(\"Gamma\")]", shim);
+            // Assembly attributes must precede namespace declarations (CS1730).
+            Assert.True(shim.IndexOf("InternalsVisibleTo", StringComparison.Ordinal)
+                < shim.IndexOf("namespace", StringComparison.Ordinal));
             Assert.Contains("InternalsVisibleTo(\"Evil\\\"\\\\Name\")", shim);
         }
         finally

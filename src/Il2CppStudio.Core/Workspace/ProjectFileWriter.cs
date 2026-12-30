@@ -120,8 +120,9 @@ public static class ProjectFileWriter
             ivt.AppendLine("// Consumers bound against the publicized stub DLL could name internal types;");
             ivt.AppendLine("// grant the same access now that they reference this project instead.");
             foreach (var friend in internalsVisibleTo)
-                ivt.AppendLine($"[assembly: System.Runtime.CompilerServices.InternalsVisibleTo({QuoteStringLiteral(friend)})]");
-            shim += Environment.NewLine + ivt.ToString().TrimEnd();
+                ivt.AppendLine($"[assembly: global::System.Runtime.CompilerServices.InternalsVisibleTo({QuoteStringLiteral(friend)})]");
+            // Assembly attributes must precede namespace/type declarations (CS1730).
+            shim = ivt.ToString() + Environment.NewLine + shim;
         }
         File.WriteAllText(Path.Combine(assemblyDir, "Il2CppStudio.Native.cs"), shim);
         return path;
