@@ -116,7 +116,10 @@ internal static class DemandedBits
     /// </summary>
     internal static bool IsPure(Expr expr) => expr switch
     {
-        ConstExpr or FloatExpr or LocalExpr or ArgExpr or CompareExpr => true,
+        ConstExpr or FloatExpr or LocalExpr or ArgExpr => true,
+        // A compare is only as pure as its operands: a field load
+        // wrapped in a comparison must not drop with the dead bits.
+        CompareExpr cmp => IsPure(cmp.Left) && IsPure(cmp.Right),
         NativeExpr { Producer: "unknown-register" or "unhandled-instruction" or "branch-instruction" or "packed-lane" } => true,
         NativeExpr => false,
         BinaryExpr b => IsPure(b.Left) && IsPure(b.Right),

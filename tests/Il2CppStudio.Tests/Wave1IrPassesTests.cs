@@ -107,6 +107,11 @@ public sealed class Wave1IrPassesTests
         var maskedLoad = new BinaryExpr(CilOpCodes.And, load, new ConstExpr(0, ValueKind.I4), ValueKind.I4);
         Assert.Same(maskedLoad, DemandedBits.Simplify(maskedLoad, 0xFFUL));
         Assert.Same(load, DemandedBits.Simplify(load, 0UL));
+        // A compare wrapping the load is equally impure.
+        var compareLoad = new CompareExpr(Condition.Eq, load, new ConstExpr(0, ValueKind.I4));
+        Assert.Same(compareLoad, DemandedBits.Simplify(compareLoad, 0UL));
+        var maskedCompare = new BinaryExpr(CilOpCodes.And, compareLoad, new ConstExpr(0, ValueKind.I4), ValueKind.I4);
+        Assert.Same(maskedCompare, DemandedBits.Simplify(maskedCompare, 0xFFUL));
     }
 
     [Fact]
