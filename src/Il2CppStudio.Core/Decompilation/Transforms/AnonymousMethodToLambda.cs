@@ -1,4 +1,5 @@
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
@@ -29,7 +30,12 @@ public static class AnonymousMethodToLambda
                 // Passing an untyped lambda to a generic method loses the argument its type parameter was inferred
                 // from (`SendPacketCallback<Res>(packet, result => …)` cannot infer `Res`), so a type that is passed
                 // as a call argument keeps its parameter types.
-                if (!PassedAsArgument(method)) copy.Type = null;
+                // Untyped lambda parameters with modifiers are C# 12;
+                // keep the type when a modifier is present at any version.
+                if (!PassedAsArgument(method)
+                    && parameter.ParameterModifier == ReferenceKind.None
+                    && !parameter.IsScopedRef)
+                    copy.Type = null;
                 lambda.Parameters.Add(copy);
             }
             method.ReplaceWith(lambda);

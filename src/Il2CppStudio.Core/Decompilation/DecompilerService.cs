@@ -405,8 +405,8 @@ public sealed class DecompilerService : IDisposable
         if (annotate)
         {
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.RestoreBaseConstructorInitializers")) Transforms.CompileFixups.RestoreBaseConstructorInitializers(tree);
-            if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.MarkReturnedOutParameters")) Transforms.CallBindingRepair.MarkReturnedOutParameters(tree);
-            if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.MarkValueOnlyRefParameters")) Transforms.CallBindingRepair.MarkValueOnlyRefParameters(tree);
+            if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.MarkReturnedOutParameters")) Transforms.CallBindingRepair.MarkReturnedOutParameters(tree, LanguageVersion);
+            if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.MarkValueOnlyRefParameters")) Transforms.CallBindingRepair.MarkValueOnlyRefParameters(tree, LanguageVersion);
             if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.RestoreDelegateReceivers")) Transforms.CallBindingRepair.RestoreDelegateReceivers(tree);
             if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.DropRedundantRefWrappers")) Transforms.CallBindingRepair.DropRedundantRefWrappers(tree);
         }

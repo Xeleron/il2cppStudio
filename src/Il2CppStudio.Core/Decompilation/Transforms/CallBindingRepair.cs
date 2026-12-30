@@ -99,8 +99,10 @@ internal static class CallBindingRepair
 
     // Older metadata predates C# 11's implicit scoped lifetime on out parameters.
     // A method returning that very parameter by reference exposes its caller's storage.
-    internal static void MarkReturnedOutParameters(SyntaxTree tree)
+    internal static void MarkReturnedOutParameters(SyntaxTree tree, LanguageVersion languageVersion = LanguageVersion.Latest)
     {
+        // [UnscopedRef] only has meaning from C# 11 implicit scoped out.
+        if (CSharpLanguageVersions.Normalize(languageVersion) < LanguageVersion.CSharp11_0) return;
         var candidates = AstWalk.Collect<MethodDeclaration>(tree)
             .Where(m => m.ReturnType is ComposedType { HasRefSpecifier: true }
                 && m.Parameters.Any(p => p.ParameterModifier == ReferenceKind.Out))
@@ -161,8 +163,11 @@ internal static class CallBindingRepair
     // scalar refs scoped when the body only loads or stores their values.
     // In particular, a ref offset updated while slicing a span cannot become
     // part of the returned span.
-    internal static void MarkValueOnlyRefParameters(SyntaxTree tree)
+    internal static void MarkValueOnlyRefParameters(SyntaxTree tree, LanguageVersion languageVersion = LanguageVersion.Latest)
     {
+        // scoped ref parameters are C# 11; dropping scoped below that
+        // widens lifetime permissively and is sound for value-only use.
+        if (CSharpLanguageVersions.Normalize(languageVersion) < LanguageVersion.CSharp11_0) return;
         foreach (var method in AstWalk.Collect<MethodDeclaration>(tree))
         {
             if (method.GetSymbol() is not IMethod
