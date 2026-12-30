@@ -8,6 +8,8 @@ using Il2CppStudio.Core.Disassembly;
 using Il2CppStudio.Core.Metadata;
 using ElementType = AsmResolver.PE.DotNet.Metadata.Tables.ElementType;
 
+using Il2CppStudio.Core.Config;
+
 namespace Il2CppStudio.Core.Lifting;
 
 public sealed partial class CallDispatcher
@@ -559,17 +561,65 @@ public sealed partial class CallDispatcher
         return false;
     }
 
-    private bool TryElideEmptyInitCtorCall(ulong target, bool? returnValueUsed)
+    private bool TryElideEmptyInitCtorCall(ulong target, bool? returnValueUsed, bool isCall)
     {
-        if (returnValueUsed == true || helperMap is null) return false;
+        // Elision is a deletion: identity proof first, body shape second.
+        // Unknown return use is not unused.
+        if (!isCall || returnValueUsed != false || helperMap is null) return false;
+        if (EnvSwitches.IsOn(EnvSwitches.NoEmptyCtorElide)) return false;
         if (ArgumentLocations.Abi is not (NativeAbi.Win64 or NativeAbi.Win32)) return false;
         var recv = ArgumentLocations.Abi == NativeAbi.Win32 ? emitter.Win32ThisCandidate() : regs.Get(ArgumentLocations.IntArg(0));
         var isFresh = recv is NewObjExpr
             || recv is LocalExpr freshLocal && regs.FreshAllocationType(freshLocal.Local) is not null
             || InConstructor && recv is ArgExpr { Parameter.Index: -1 };
         if (!isFresh) return false;
+        // Every folded candidate must be a parameterless instance
+        // constructor on a strict ancestor of the receiver type: kind
+        // identity is proven despite ambiguity of which candidate.
+        var receiverTd = InConstructor && recv is ArgExpr { Parameter.Index: -1 }
+            ? emitter.CurrentTypeDef
+            : emitter.ReceiverTypeDef();
+        var candidates = sym.Map.CandidatesAt(target);
+        if (receiverTd < 0 || candidates.Count == 0)
+        {
+            Diagnostics.ShapeCounters.Hit("empty-ctor-elide-decline:no-candidates");
+            return false;
+        }
+        foreach (var candidate in candidates)
+        {
+            var methodIndex = candidate.MethodIndex;
+            if (candidate.MethodSpecIndex >= 0
+                && (uint)candidate.MethodSpecIndex < (uint)sym.Registration.MethodSpecs.Count)
+                methodIndex = sym.Registration.MethodSpecs[candidate.MethodSpecIndex].MethodDefinitionIndex;
+            if ((uint)methodIndex >= (uint)sym.Metadata.Methods.Length)
+            {
+                Diagnostics.ShapeCounters.Hit("empty-ctor-elide-decline:non-ctor-candidate");
+                return false;
+            }
+            var mdef = sym.Metadata.Methods[methodIndex];
+            var decl = mdef.DeclaringType;
+            if (sym.Metadata.GetString(mdef.NameIndex) != ".ctor"
+                || mdef.ParameterCount != 0
+                || (mdef.Flags & 0x0010) != 0
+                || (uint)decl >= (uint)sym.Metadata.TypeDefinitions.Length
+                || sym.Metadata.TypeDefinitions[decl].GenericContainerIndex >= 0)
+            {
+                Diagnostics.ShapeCounters.Hit("empty-ctor-elide-decline:non-ctor-candidate");
+                return false;
+            }
+            if (decl == receiverTd || !emitter.Mem.IsStrictDerivedFrom(receiverTd, decl))
+            {
+                Diagnostics.ShapeCounters.Hit("empty-ctor-elide-decline:unrelated-declaring-type");
+                return false;
+            }
+        }
         var disasm = new X64Disassembler(sym);
-        if (!IsPureInitAndRet(disasm, target, helperMap.KindOf)) return false;
+        if (!IsPureInitAndRet(disasm, target, helperMap.KindOf))
+        {
+            Diagnostics.ShapeCounters.Hit("empty-ctor-elide-decline:body");
+            return false;
+        }
+        Diagnostics.ShapeCounters.Hit("empty-ctor-elide:applied");
         regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
         Elided++;
         return true;
@@ -592,7 +642,7 @@ public sealed partial class CallDispatcher
     private bool HandleUnknown(EmitContext ctx, ulong target, ulong ip, bool resultNullTested, ValueKind? tailFloatKind, bool isCall, bool stelemProven = false, bool? returnValueUsed = null)
     {
         if (TryElideEmptyVoidRetCall(target, isCall, tailFloatKind, returnValueUsed)) return false;
-        if (TryElideEmptyInitCtorCall(target, returnValueUsed)) return false;
+        if (TryElideEmptyInitCtorCall(target, returnValueUsed, isCall)) return false;
         if (isCall && TryEmitDelegateCtorFusion(ctx, target)) return false;
         if (helperMap?.InterfaceTailArity(target) is >= 0 and var arity
             && (arity < 2 || isCall && (!IsIteratorMoveNext || arity == 2)) && TryEmitInterfaceTailCall(ctx, arity, target))

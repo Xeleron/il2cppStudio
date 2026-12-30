@@ -86,6 +86,7 @@ public static class EnvSwitches
     public const string NoDelegateReturnBuffer = "IL2CPPSTUDIO_NO_DELEGATE_RETURN_BUFFER";
     public const string NoDelegateScalarForward = "IL2CPPSTUDIO_NO_DELEGATE_SCALAR_FORWARD";
     public const string NoErasedPlaceholderDrop = "IL2CPPSTUDIO_NO_ERASED_PLACEHOLDER_DROP";
+    public const string NoEmptyCtorElide = "IL2CPPSTUDIO_NO_EMPTY_CTOR_ELIDE";
     public const string NoEvidenceShadow = "IL2CPPSTUDIO_NO_EVIDENCE_SHADOW";
     public const string NoExactBox = "IL2CPPSTUDIO_NO_EXACT_BOX";
     public const string NoExactKlassCast = "IL2CPPSTUDIO_NO_EXACT_KLASS_CAST";
@@ -170,6 +171,7 @@ public static class EnvSwitches
         new(NoDelegateGenericScope, EnvSwitchKind.KillSwitch, "Disable delegate generic-scope recovery.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoDelegateReturnBuffer, EnvSwitchKind.KillSwitch, "Disable delegate return-buffer recovery.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoDelegateScalarForward, EnvSwitchKind.KillSwitch, "Disable delegate scalar forwarding.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoEmptyCtorElide, EnvSwitchKind.KillSwitch, "Disable empty init-constructor call elision.", "mechanism enabled", "Lifting", "empty ctor elide", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoErasedPlaceholderDrop, EnvSwitchKind.KillSwitch, "Disable erased generic placeholder argument dropping.", "mechanism enabled", "Decompilation", "erased placeholder drop", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoEvidenceShadow, EnvSwitchKind.KillSwitch, "Force-disable shared-evidence shadow fact production and decision differ even when IL2CPPSTUDIO_EVIDENCE_SHADOW is set.", "shadow off by default", "Evidence layer", "shared-evidence batches 0-3", "Remove once place binding, call dispatch and helper roles decide from facts and the shadow differ is retired for those families.", false),
         new(NoExactBox, EnvSwitchKind.KillSwitch, "Disable exact-box recovery.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
