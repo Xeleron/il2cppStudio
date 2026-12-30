@@ -1,10 +1,14 @@
 using AsmResolver.DotNet.Signatures;
 using Iced.Intel;
+using Il2CppStudio.Core.Config;
 
 namespace Il2CppStudio.Core.Lifting;
 
 /// <summary>Architecture-neutral memory event following a candidate wide store.</summary>
-internal readonly record struct MemEvent(int Offset, int Size, bool IsWrite, bool SameBase, bool IsBarrier);
+internal readonly record struct MemEvent(int Offset, int Size, bool IsWrite, bool SameBase, bool IsBarrier, MemAccess Access = MemAccess.None)
+{
+    public bool IsRead => Access != MemAccess.None ? Access.HasFlag(MemAccess.Read) : !IsWrite;
+}
 
 /// <summary>Exact contiguous byte slice of a wide store that survives subsequent overwrites.</summary>
 internal readonly record struct SurvivingSlice(int ByteOffset, int ByteLength, bool FullyOverwritten);
@@ -42,11 +46,12 @@ internal static class OverwrittenBytesAnalyzer
             var overlap = ComputeOverlapMask(storeOffset, storeSize, ev.Offset, ev.Size);
             if (overlap == 0) continue;
 
-            if (!ev.IsWrite)
+            if (ev.IsRead)
             {
+                // Read leg first: an RMW observes its own bytes.
                 observedMask |= overlap;
             }
-            else
+            if (ev.IsWrite)
             {
                 // Only bytes not yet observed by a preceding read can be trimmed.
                 var kill = (ushort)(overlap & ~observedMask);
@@ -75,6 +80,7 @@ internal static class OverwrittenBytesAnalyzer
     /// </summary>
     internal static SurvivingSlice? AnalyzeStore(BlockGraph graph, NativeBlock block, int storeIndex)
     {
+        if (EnvSwitches.IsOn(EnvSwitches.NoOverwrittenBytes)) return null;
         if (storeIndex < block.Start || storeIndex >= block.End) return null;
         var store = graph.Instructions[storeIndex];
         if (store.Op0Kind != OpKind.Memory || store.IsIPRelativeMemoryOperand
@@ -89,8 +95,14 @@ internal static class OverwrittenBytesAnalyzer
         var storeDisp = SignDisp(store);
         var fullMask = storeSize == 16 ? (ushort)0xFFFF : (ushort)((1 << storeSize) - 1);
 
-        var events = new List<MemEvent>(MaxLookahead);
         var factory = new InstructionInfoFactory();
+        // The candidate must be a pure store: an RMW/cmp through operand
+        // 0 is not trimmable.
+        if (!MemoryAccessClassifier.TryClassify(factory, store, out var storeEntries)
+            || storeEntries.Count != 1
+            || storeEntries[0].Access != MemAccess.Write)
+            return null;
+        var events = new List<MemEvent>(MaxLookahead);
         var steps = 0;
         for (var i = storeIndex + 1; i < block.End && steps < MaxLookahead; i++)
         {
@@ -113,24 +125,27 @@ internal static class OverwrittenBytesAnalyzer
 
             if (ins.Mnemonic == Mnemonic.Lea) continue;
 
-            if (ins.Op0Kind == OpKind.Memory)
+            // Every used-memory entry is an event with its true
+            // direction, including implicit push/pop/string accesses;
+            // an entry on another base may alias and barriers.
+            if (!MemoryAccessClassifier.TryClassify(factory, ins, out var entries))
             {
-                var same = !ins.IsIPRelativeMemoryOperand
-                    && ins.MemoryIndex == Register.None
-                    && BlockGraph.Normalize(ins.MemoryBase) == baseReg;
-                var delta = same ? unchecked((int)(SignDisp(ins) - storeDisp)) : 0;
-                events.Add(new MemEvent(delta, Math.Max(1, ins.MemorySize.GetSize()), IsWrite: true, SameBase: same, IsBarrier: false));
-                if (!same) break;
+                events.Add(new MemEvent(0, 0, false, false, IsBarrier: true));
+                break;
             }
-            else if (ins.Op1Kind == OpKind.Memory)
+            var aliased = false;
+            foreach (var entry in entries)
             {
-                var same = !ins.IsIPRelativeMemoryOperand
-                    && ins.MemoryIndex == Register.None
-                    && BlockGraph.Normalize(ins.MemoryBase) == baseReg;
-                var delta = same ? unchecked((int)(SignDisp(ins) - storeDisp)) : 0;
-                events.Add(new MemEvent(delta, Math.Max(1, ins.MemorySize.GetSize()), IsWrite: false, SameBase: same, IsBarrier: false));
-                if (!same) break;
+                var same = entry.Index == Register.None
+                    && BlockGraph.Normalize(entry.Base) == baseReg
+                    && !entry.Access.HasFlag(MemAccess.Conditional);
+                var delta = same ? unchecked((int)(entry.Displacement - storeDisp)) : 0;
+                events.Add(new MemEvent(delta, Math.Max(1, entry.Size),
+                    IsWrite: entry.Access.HasFlag(MemAccess.Write),
+                    SameBase: same, IsBarrier: false, Access: entry.Access));
+                if (!same) { aliased = true; break; }
             }
+            if (aliased) break;
         }
 
         if (events.Count == 0) return null;

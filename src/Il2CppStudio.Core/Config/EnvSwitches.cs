@@ -102,6 +102,7 @@ public static class EnvSwitches
     public const string NoLocalDominance = "IL2CPPSTUDIO_NO_LOCAL_DOMINANCE";
     public const string NoMultiClauseViability = "IL2CPPSTUDIO_NO_MULTI_CLAUSE_VIABILITY";
     public const string NoOrphanSlot = "IL2CPPSTUDIO_NO_ORPHAN_SLOT";
+    public const string NoOverwrittenBytes = "IL2CPPSTUDIO_NO_OVERWRITTEN_BYTES";
     public const string NoPackedLanesEmit = "IL2CPPSTUDIO_NO_PACKED_LANES_EMIT";
     public const string NoPairedInitGuard = "IL2CPPSTUDIO_NO_PAIRED_INIT_GUARD";
     public const string NoPlaceTyped = "IL2CPPSTUDIO_NO_PLACE_TYPED";
@@ -114,6 +115,7 @@ public static class EnvSwitches
     public const string NoSharedSetter = "IL2CPPSTUDIO_NO_SHARED_SETTER";
     public const string NoSlotWitness = "IL2CPPSTUDIO_NO_SLOT_WITNESS";
     public const string NoStaticClassKlassPlace = "IL2CPPSTUDIO_NO_STATIC_CLASS_KLASS_PLACE";
+    public const string NoStackSplitting = "IL2CPPSTUDIO_NO_STACK_SPLITTING";
     public const string NoStructCopy = "IL2CPPSTUDIO_NO_STRUCT_COPY";
     public const string NoStructFullCoverage = "IL2CPPSTUDIO_NO_STRUCT_FULL_COVERAGE";
     public const string NoStructPackedChunk = "IL2CPPSTUDIO_NO_STRUCT_PACKED_CHUNK";
@@ -185,6 +187,7 @@ public static class EnvSwitches
         new(NoLocalDominance, EnvSwitchKind.KillSwitch, "Disable local-dominance slot recovery.", "mechanism enabled", "Register tracking", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoMultiClauseViability, EnvSwitchKind.KillSwitch, "Disable multi-clause handler viability assessment.", "mechanism enabled", "Lifting", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoOrphanSlot, EnvSwitchKind.KillSwitch, "Disable orphan-slot recovery.", "mechanism enabled", "Register tracking", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoOverwrittenBytes, EnvSwitchKind.KillSwitch, "Disable overwritten-bytes store slicing.", "mechanism enabled", "Lifting", "overwritten bytes", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoPackedLanesEmit, EnvSwitchKind.KillSwitch, "Disable packed-lane emission recovery.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoPairedInitGuard, EnvSwitchKind.KillSwitch, "Disable paired init-flag guard elision.", "mechanism enabled", "Lifting", "paired init guard", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoPlaceTyped, EnvSwitchKind.KillSwitch, "Disable place-typed load/store recovery.", "mechanism enabled", "Memory resolution", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
@@ -196,6 +199,7 @@ public static class EnvSwitches
         new(NoRgctxStackMarker, EnvSwitchKind.KillSwitch, "Disable rgctx stack-marker recovery.", "mechanism enabled", "Call dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoSharedSetter, EnvSwitchKind.KillSwitch, "Disable shared field-store recovery for folded setter bodies.", "mechanism enabled", "Call dispatch", "shared setter", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoSlotWitness, EnvSwitchKind.KillSwitch, "Disable slot-witness propagation over proven producers on ARM64.", "mechanism enabled", "ARM64 lifting", "slot witness propagation", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoStackSplitting, EnvSwitchKind.KillSwitch, "Disable stack-slot lifetime-web splitting.", "mechanism enabled", "Lifting", "stack splitting", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoStaticClassKlassPlace, EnvSwitchKind.KillSwitch, "Disable static-class descriptor static-fields place recovery.", "mechanism enabled", "lifting", "static-class klass place", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoStructCopy, EnvSwitchKind.KillSwitch, "Disable struct-copy recovery in runtime-helper mapping.", "mechanism enabled", "Runtime helper mapping", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoStructFullCoverage, EnvSwitchKind.KillSwitch, "Disable full-coverage struct reconstruction.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),

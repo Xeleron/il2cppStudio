@@ -1,3 +1,4 @@
+using Il2CppStudio.Core.Config;
 using Iced.Intel;
 
 namespace Il2CppStudio.Core.Lifting;
@@ -5,7 +6,10 @@ namespace Il2CppStudio.Core.Lifting;
 /// <summary>
 /// Architecture-neutral stack frame access descriptor for reaching-definition lifetime-web splitting.
 /// </summary>
-internal readonly record struct SlotAccess(int BlockId, int AccessId, long Offset, int Size, bool IsWrite, bool IsAddressTaken);
+internal readonly record struct SlotAccess(int BlockId, int AccessId, long Offset, int Size, bool IsWrite, bool IsAddressTaken, MemAccess Access = MemAccess.None)
+{
+    public bool IsRead => Access != MemAccess.None ? Access.HasFlag(MemAccess.Read) : !IsWrite;
+}
 
 /// <summary>
 /// Clean-room reaching-definition lifetime-web partitioner for reused native stack slots.
@@ -48,6 +52,7 @@ internal sealed class StackSlotWebMap
     /// </summary>
     public static StackSlotWebMap Analyze(BlockGraph graph, int pointerSize)
     {
+        if (EnvSwitches.IsOn(EnvSwitches.NoStackSplitting)) return Empty;
         var blocks = graph.Blocks;
         if (blocks.Count == 0 || graph.Instructions.Count == 0) return Empty;
 
@@ -60,6 +65,7 @@ internal sealed class StackSlotWebMap
         var blockRspDelta = new Dictionary<int, long> { [0] = 0 };
         var framePtrDelta = new Dictionary<int, long?>();
         var visited = new HashSet<int>();
+        var factory = new InstructionInfoFactory();
 
         // Lightweight linear propagation of RSP delta across reachable blocks.
         var queue = new Queue<int>();
@@ -89,8 +95,22 @@ internal sealed class StackSlotWebMap
                 }
                 if (m == Mnemonic.Pop)
                 {
+                    // Pop reads the stack slot before adjusting.
+                    if (accesses.Count >= MaxTrackedAccesses) return Empty;
+                    accesses.Add(new SlotAccess(bi, idx, -rspDelta, pointerSize,
+                        IsWrite: false, IsAddressTaken: false, MemAccess.Read));
                     rspDelta -= pointerSize;
                     continue;
+                }
+                if (m is Mnemonic.Movsb or Mnemonic.Movsw or Mnemonic.Movsd or Mnemonic.Movsq
+                    or Mnemonic.Stosb or Mnemonic.Stosw or Mnemonic.Stosd or Mnemonic.Stosq
+                    or Mnemonic.Lodsb or Mnemonic.Lodsw or Mnemonic.Lodsd or Mnemonic.Lodsq
+                    or Mnemonic.Scasb or Mnemonic.Scasw or Mnemonic.Scasd or Mnemonic.Scasq
+                    or Mnemonic.Cmpsb or Mnemonic.Cmpsw or Mnemonic.Cmpsd or Mnemonic.Cmpsq)
+                {
+                    // Implicit RSI/RDI accesses may alias the frame without
+                    // a lea; decline rather than split across them.
+                    return Empty;
                 }
                 if (m is Mnemonic.Sub or Mnemonic.Add && ins.Op0Kind == OpKind.Register
                     && ins.Op0Register is Register.RSP or Register.ESP)
@@ -136,7 +156,7 @@ internal sealed class StackSlotWebMap
                 }
 
                 // Collect direct stack/frame accesses.
-                if (!TryGetFrameAccess(ins, pointerSize, rspDelta, fpDelta, out var key, out var size, out var isWrite, out var isAddrTaken))
+                if (!TryGetFrameAccess(factory, ins, pointerSize, rspDelta, fpDelta, out var key, out var size, out var isWrite, out var isAddrTaken, out var access))
                 {
                     // Bail out only if an indexed RSP/ESP/frame-pointer access could alias local slots.
                     if (ins.MemoryIndex != Register.None
@@ -151,7 +171,7 @@ internal sealed class StackSlotWebMap
                 if (key < 0)
                 {
                     if (accesses.Count >= MaxTrackedAccesses) return Empty;
-                    accesses.Add(new SlotAccess(bi, idx, key, size, isWrite, isAddrTaken));
+                    accesses.Add(new SlotAccess(bi, idx, key, size, isWrite, isAddrTaken, access));
                 }
             }
 
@@ -184,10 +204,10 @@ internal sealed class StackSlotWebMap
     }
 
     private static bool TryGetFrameAccess(
-        in Instruction ins, int pointerSize, long rspDelta, long? fpDelta,
-        out long key, out int size, out bool isWrite, out bool isAddrTaken)
+        InstructionInfoFactory factory, in Instruction ins, int pointerSize, long rspDelta, long? fpDelta,
+        out long key, out int size, out bool isWrite, out bool isAddrTaken, out MemAccess access)
     {
-        key = 0; size = 0; isWrite = false; isAddrTaken = false;
+        key = 0; size = 0; isWrite = false; isAddrTaken = false; access = MemAccess.None;
         if (ins.IsIPRelativeMemoryOperand || ins.MemoryIndex != Register.None) return false;
 
         long baseDelta;
@@ -204,18 +224,22 @@ internal sealed class StackSlotWebMap
             return true;
         }
 
-        if (ins.Op0Kind == OpKind.Memory)
+        // Direction comes from used-memory analysis, not operand
+        // position: cmp/test read through operand 0, RMW reads and
+        // writes. Conditional writes may leave the old value, so they
+        // count as read+write.
+        if (!MemoryAccessClassifier.TryClassify(factory, ins, out var entries))
+            return false;
+        foreach (var entry in entries)
         {
+            if (entry.Base != ins.MemoryBase || entry.Index != Register.None)
+                continue;
             key = SignExtendDisp(ins, pointerSize) - baseDelta;
-            size = Math.Max(1, ins.MemorySize.GetSize());
-            isWrite = true;
-            return true;
-        }
-        if (ins.Op1Kind == OpKind.Memory)
-        {
-            key = SignExtendDisp(ins, pointerSize) - baseDelta;
-            size = Math.Max(1, ins.MemorySize.GetSize());
-            isWrite = false;
+            size = Math.Max(1, entry.Size);
+            access = entry.Access.HasFlag(MemAccess.Conditional)
+                ? MemAccess.Read | MemAccess.Write
+                : entry.Access;
+            isWrite = access.HasFlag(MemAccess.Write);
             return true;
         }
         return false;
@@ -400,6 +424,29 @@ internal sealed class StackSlotWebMap
                 var aStart = acc.Offset;
                 var aEnd = acc.Offset + Math.Max(1, acc.Size);
 
+                if (acc.IsRead)
+                {
+                    // Read leg first (RMW observes the prior value):
+                    // union with every reaching def overlapping the range.
+                    var matchedDef = false;
+                    for (var d = 0; d < numDefs; d++)
+                    {
+                        var word = d >> 6;
+                        var bit = 1UL << (d & 63);
+                        if ((work[word] & bit) == 0) continue;
+                        var dIdx = writeIds[d];
+                        var da = tracked[dIdx];
+                        var dStart = da.Offset;
+                        var dEnd = da.Offset + Math.Max(1, da.Size);
+                        if (aStart < dEnd && dStart < aEnd)
+                        {
+                            Union(ti, dIdx);
+                            matchedDef = true;
+                        }
+                    }
+                    if (!matchedDef && !acc.IsAddressTaken)
+                        uninitReads.Add(ti);
+                }
                 if (acc.IsWrite)
                 {
                     // Kill covered defs; merge with partially overlapping live defs!
@@ -424,28 +471,6 @@ internal sealed class StackSlotWebMap
                     }
                     var myBit = defBitOf[ti];
                     work[myBit >> 6] |= 1UL << (myBit & 63);
-                }
-                else
-                {
-                    // Read: union with every reaching def overlapping [aStart, aEnd).
-                    var matchedDef = false;
-                    for (var d = 0; d < numDefs; d++)
-                    {
-                        var word = d >> 6;
-                        var bit = 1UL << (d & 63);
-                        if ((work[word] & bit) == 0) continue;
-                        var dIdx = writeIds[d];
-                        var da = tracked[dIdx];
-                        var dStart = da.Offset;
-                        var dEnd = da.Offset + Math.Max(1, da.Size);
-                        if (aStart < dEnd && dStart < aEnd)
-                        {
-                            Union(ti, dIdx);
-                            matchedDef = true;
-                        }
-                    }
-                    if (!matchedDef)
-                        uninitReads.Add(ti);
                 }
             }
         }
@@ -524,7 +549,7 @@ internal sealed class StackSlotWebMap
                 {
                     if (uninitReads.Contains(mi)) { clusterSafe = false; break; }
                     if (tracked[mi].IsWrite) hasWrite = true;
-                    else hasRead = true;
+                    if (tracked[mi].IsRead) hasRead = true;
                 }
                 if (!clusterSafe || !hasWrite || !hasRead) { clusterSafe = false; break; }
             }
