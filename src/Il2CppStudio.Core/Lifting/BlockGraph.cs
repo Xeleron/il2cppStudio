@@ -346,7 +346,7 @@ public sealed class BlockGraph
                 }
                 if (testIdx >= 0)
                 {
-                    var loadBrIndex = FindBranchAfterCmp(testIdx, loadFlag);
+                    var loadBrIndex = FindBranchAfterCmp(testIdx, loadFlag, flagReg);
                     Diagnostics.ShapeCounters.Hit(
                         $"init-guard-loadtest:branch{(loadBrIndex >= 0 ? Instructions[loadBrIndex].Mnemonic.ToString() : "none")}");
                     if (loadBrIndex >= 0 && TryElideMetadataGuardToBranchTarget(reg, i, loadBrIndex, loadFlag))
