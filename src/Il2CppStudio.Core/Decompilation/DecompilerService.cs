@@ -362,6 +362,7 @@ public sealed class DecompilerService : IDisposable
             ExportProfiler.RecordFixQualification(tFixPass);
             if (Transforms.PassSwitch.IsEnabled("StructLambdaThisCopier.Apply")) Transforms.StructLambdaThisCopier.Apply(tree);
             if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.CleanNullComparisonCasts")) Transforms.NullGuardCleaner.CleanNullComparisonCasts(tree);
+            Transforms.NullGuardCleaner.RespellNotPatterns(tree, LanguageVersion);
             ExportProfiler.RecordHygFixups(tSub);
 
             tSub = ExportProfiler.Start();

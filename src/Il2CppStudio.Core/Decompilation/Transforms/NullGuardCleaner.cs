@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
+using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
@@ -64,6 +65,25 @@ public static class NullGuardCleaner
 
             if (rr is not null) replacement.AddAnnotation(rr);
             bin.ReplaceWith(replacement);
+        }
+    }
+
+    /// <summary>
+    /// Below C# 9, <c>x is not null</c> respells to <c>!(x is null)</c>:
+    /// exact, subject evaluated once, no user-defined equality binds.
+    /// </summary>
+    public static void RespellNotPatterns(SyntaxTree tree, LanguageVersion languageVersion)
+    {
+        if (CSharpLanguageVersions.Normalize(languageVersion) >= LanguageVersion.CSharp9_0) return;
+        foreach (var bin in AstWalk.Collect<BinaryOperatorExpression>(tree, static b =>
+            b.Operator == BinaryOperatorType.IsPattern
+            && b.Right is UnaryOperatorExpression { Operator: UnaryOperatorType.PatternNot, Expression: NullReferenceExpression }))
+        {
+            if (bin.Parent is null) continue;
+            var subject = bin.Left.Detach();
+            var isNull = new BinaryOperatorExpression(subject, BinaryOperatorType.IsPattern, new NullReferenceExpression());
+            bin.ReplaceWith(new UnaryOperatorExpression(UnaryOperatorType.Not,
+                new ParenthesizedExpression(isNull)));
         }
     }
 
