@@ -460,6 +460,67 @@ public sealed class Wave2StackAndStoreTests
         finally { ArgumentLocations.Abi = prev; }
     }
 
+    [Fact]
+    public void OperandAccess_CmpReadAndRmw_KeepWebsMerged_AndBlockTrimming()
+    {
+        var prev = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            // cmp reads through operand 0: the second write must not
+            // split away from the value cmp observed.
+            var cmpIns = Assemble(64, a =>
+            {
+                a.sub(rsp, 0x38);
+                a.mov(__dword_ptr[rsp + 0x20], eax);
+                a.cmp(__dword_ptr[rsp + 0x20], 0);
+                a.mov(__dword_ptr[rsp + 0x20], ecx);
+                a.mov(eax, __dword_ptr[rsp + 0x20]);
+                a.add(rsp, 0x38);
+                a.ret();
+            });
+            var cmpMap = StackSlotWebMap.Analyze(MakeGraph(64, cmpIns), 8);
+            // cmp (idx 2) reads web 1: same key as first write (idx 1),
+            // different from the second lifetime (idx 3/4).
+            Assert.Equal(cmpMap.RemapKey(1, -0x18), cmpMap.RemapKey(2, -0x18));
+            Assert.NotEqual(cmpMap.RemapKey(2, -0x18), cmpMap.RemapKey(3, -0x18));
+
+            // Read-modify-write reads the old web before writing.
+            var rmwIns = Assemble(64, a =>
+            {
+                a.sub(rsp, 0x38);
+                a.mov(__dword_ptr[rsp + 0x20], eax);
+                a.add(__dword_ptr[rsp + 0x20], 1);
+                a.mov(ecx, __dword_ptr[rsp + 0x20]);
+                a.add(rsp, 0x38);
+                a.ret();
+            });
+            Assert.False(StackSlotWebMap.Analyze(MakeGraph(64, rmwIns), 8).HasSplits);
+
+            // cmp between store and overwrite observes trailing bytes.
+            var cmpStore = Assemble(64, a =>
+            {
+                a.movups(__[rcx + 0x10], xmm0);
+                a.cmp(__dword_ptr[rcx + 0x1C], 0);
+                a.mov(__dword_ptr[rcx + 0x1C], eax);
+                a.ret();
+            });
+            var gCmp = MakeGraph(64, cmpStore);
+            Assert.Null(OverwrittenBytesAnalyzer.AnalyzeStore(gCmp, gCmp.Blocks[0], 0));
+
+            // RMW candidate is not a pure store.
+            var rmwStore = Assemble(64, a =>
+            {
+                a.add(__qword_ptr[rcx + 0x10], rax);
+                a.mov(__dword_ptr[rcx + 0x14], edx);
+                a.ret();
+            });
+            var gRmw = MakeGraph(64, rmwStore);
+            Assert.Null(OverwrittenBytesAnalyzer.AnalyzeStore(gRmw, gRmw.Blocks[0], 0));
+        }
+        finally { ArgumentLocations.Abi = prev; }
+    }
+
     private sealed class EmptyImage(bool is32) : IBinaryImage
     {
         public string Path => is32 ? "empty32.dll" : "empty64.dll";
