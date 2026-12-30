@@ -149,6 +149,51 @@ public sealed class BindingAndSignatureTests
     }
 
     [Fact]
+    public void StrippedBclMethodsRestoreOnExistingStubTypesOnly()
+    {
+        // Reconstructed bodies name Monitor.TryEnter(object, int) and
+        // DateTimeOffset comparison operators whose managed declarations
+        // are stripped from metadata. Restoration adds them to existing
+        // stub types only, matches full parameter shape (an existing
+        // TryEnter(object, ref bool) must not suppress the int overload),
+        // and is idempotent.
+        var module = new ModuleDefinition("mscorlib.dll");
+        var assembly = new AssemblyDefinition("mscorlib", new Version(4, 0, 0, 0));
+        assembly.Modules.Add(module);
+        var f = module.CorLibTypeFactory;
+        var monitor = new TypeDefinition("System.Threading", "Monitor",
+            TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        var refBool = new MethodDefinition("TryEnter",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(f.Void,
+                [f.Object, f.Boolean.MakeByReferenceType()]));
+        monitor.Methods.Add(refBool);
+        module.TopLevelTypes.Add(monitor);
+        var offset = new TypeDefinition("System", "DateTimeOffset",
+            TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        module.TopLevelTypes.Add(offset);
+
+        StubAssemblyBuilder.EnsureCompilerBclMembers(
+            module, declareDefaultInterfaceImplementations: false);
+        StubAssemblyBuilder.EnsureCompilerBclMembers(
+            module, declareDefaultInterfaceImplementations: false);
+
+        Assert.Single(monitor.Methods, m => m.Name == "TryEnter"
+            && m.Parameters.Count == 2
+            && m.Parameters[1].ParameterType.FullName == "System.Int32");
+        Assert.Single(monitor.Methods, m => m.Name == "Enter");
+        Assert.Single(monitor.Methods, m => m.Name == "Exit");
+        foreach (var op in new[]
+                 {
+                     "op_LessThan", "op_GreaterThan", "op_LessThanOrEqual",
+                     "op_GreaterThanOrEqual", "op_Equality", "op_Inequality",
+                 })
+            Assert.Single(offset.Methods, m => m.Name == op);
+        // No stub type is invented for absent types.
+        Assert.DoesNotContain(module.TopLevelTypes, t => t.Name == "BitConverter");
+    }
+
+    [Fact]
     public void StubCorlibDeclaringDefaultInterfaceImplementationsUnmasksBodyErrors()
     {
         // A default interface implementation against a corlib stub without

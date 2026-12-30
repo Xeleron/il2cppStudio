@@ -414,6 +414,12 @@ public sealed class CompilePatternTests
         Assert.True(CompilePatterns.TryRemapInaccessibleBinding(numericInv, numericMr, tryInsert, dictionaryTd));
         Assert.Contains("map.Add", numericStmt.ToString());
 
+        // A non-numeric constant behaviour declines without throwing:
+        // deriving a numeric value from it must not fail the whole type.
+        var (textInv, textMr) = Make(new PrimitiveExpression("behaviour"));
+        _ = new ExpressionStatement(textInv);
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(textInv, textMr, tryInsert, dictionaryTd));
+
         var (computedInv, computedMr) = Make(new IdentifierExpression("behaviour"));
         _ = new ExpressionStatement(computedInv);
         Assert.False(CompilePatterns.TryRemapInaccessibleBinding(computedInv, computedMr, tryInsert, dictionaryTd));
