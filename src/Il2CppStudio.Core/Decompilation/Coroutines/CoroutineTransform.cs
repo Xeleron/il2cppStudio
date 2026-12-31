@@ -1,7 +1,9 @@
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
+using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Decompilation.Transforms;
+using Il2CppStudio.Core.Diagnostics;
 
 namespace Il2CppStudio.Core.Decompilation.Coroutines;
 
@@ -17,8 +19,12 @@ public static class CoroutineTransform
     public static int Apply(SyntaxTree tree, Action<string, string>? report = null) =>
         Apply(tree, AstWalk.ScanFlags(tree), report);
 
+    public static int Apply(SyntaxTree tree, LanguageVersion languageVersion, Action<string, string>? report = null) =>
+        Apply(tree, AstWalk.ScanFlags(tree), report, null, languageVersion);
+
     internal static int Apply(SyntaxTree tree, in TreeFlags flags, Action<string, string>? report = null,
-        IReadOnlySet<string>? referencedElsewhere = null)
+        IReadOnlySet<string>? referencedElsewhere = null,
+        LanguageVersion languageVersion = LanguageVersion.Latest)
     {
         if (!flags.HasCompilerGeneratedTypes) return 0;
         var rebuilt = 0;
@@ -83,6 +89,24 @@ public static class CoroutineTransform
                 continue;
             }
 
+            if (CSharpLanguageVersions.Normalize(languageVersion) < LanguageVersion.CSharp13_0
+                && !EnvSwitches.IsOn(EnvSwitches.NoIteratorLangVersionGate))
+                RespellIteratorShapes(newBody);
+            // Ref/unsafe in an iterator is C# 13. Below that, reconstructing would
+            // emit source that cannot compile at the resolved version; keeping the
+            // state machine is honest and its MoveNext may use unsafe freely.
+            if (CSharpLanguageVersions.Normalize(languageVersion) < LanguageVersion.CSharp13_0
+                && !EnvSwitches.IsOn(EnvSwitches.NoIteratorLangVersionGate))
+            {
+                if (IteratorRefUnsafeShape(factory, newBody) is { } shape)
+                {
+                    ShapeCounters.Hit($"iterator-langversion:declined:{shape}");
+                    report?.Invoke(type.Name, $"iterator body needs C# 13 ref/unsafe ({shape})");
+                    continue;
+                }
+                ShapeCounters.Hit("iterator-langversion:applied");
+            }
+
             factory.Body = newBody;
             ThisQualifier.Simplify(factory);
             foreach (var m in outer.Members.OfType<MethodDeclaration>().Where(m => m != factory && m.Body is not null))
@@ -99,6 +123,86 @@ public static class CoroutineTransform
             rebuilt++;
         }
         return rebuilt;
+    }
+
+    /// <summary>First ref/unsafe shape in the iterator's own scope, or null. Nested
+    /// lambda/local-function bodies are excluded: unsafe/ref is legal there below C# 13.</summary>
+    private static string? IteratorRefUnsafeShape(MethodDeclaration factory, BlockStatement body)
+    {
+        if (factory.Modifiers.HasFlag(Modifiers.Unsafe)
+            || factory.Parameters.Any(p => p.Type is ComposedType { PointerRank: > 0 } or ComposedType { HasRefSpecifier: true }))
+            return "unsafe-signature";
+        foreach (var node in OwnScope(body))
+        {
+            switch (node)
+            {
+                case UnsafeStatement: return "unsafe-block";
+                case FixedStatement: return "fixed";
+                case ComposedType { PointerRank: > 0 }: return "pointer-type";
+                case ComposedType { HasRefSpecifier: true }: return "ref-local";
+                case PointerReferenceExpression: return "pointer-type";
+                case UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference or UnaryOperatorType.AddressOf }:
+                    return "pointer-type";
+                // Accessing a pointer-typed field needs an unsafe context even
+                // when no pointer syntax is spelled in the body.
+                case Expression expression
+                    when expression.Annotation<ResolveResult>()?.Type.Kind == TypeKind.Pointer:
+                    return "pointer-field";
+            }
+        }
+        return null;
+    }
+
+    private static IEnumerable<AstNode> OwnScope(AstNode root)
+    {
+        foreach (var child in root.Children)
+        {
+            if (child is LambdaExpression or AnonymousMethodExpression or LocalFunctionDeclarationStatement)
+                continue;
+            yield return child;
+            foreach (var descendant in OwnScope(child))
+                yield return descendant;
+        }
+    }
+
+
+    /// <summary>Exact respells that keep a reconstructed iterator legal below C# 13:
+    /// managed-only unsafe blocks unwrap, and a write-only ref alias becomes direct
+    /// assignment to its target. Anything else is left for the gate to decline.</summary>
+    private static void RespellIteratorShapes(BlockStatement body)
+    {
+        foreach (var unsafeBlock in OwnScope(body).OfType<UnsafeStatement>().ToList())
+        {
+            if (unsafeBlock.Parent is not BlockStatement parent) continue;
+            if (OwnScope(unsafeBlock).Any(n => n is ComposedType { PointerRank: > 0 } or ComposedType { HasRefSpecifier: true }
+                    or PointerReferenceExpression or FixedStatement
+                    || n is UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference or UnaryOperatorType.AddressOf }
+                    || n is Expression e && e.Annotation<ResolveResult>()?.Type.Kind == TypeKind.Pointer))
+                continue;
+            foreach (var statement in unsafeBlock.Body.Statements.ToList())
+            {
+                statement.Remove();
+                parent.Statements.InsertBefore(unsafeBlock, statement);
+            }
+            unsafeBlock.Remove();
+            ShapeCounters.Hit("iterator-langversion:respell:redundant-unsafe");
+        }
+        foreach (var decl in OwnScope(body).OfType<VariableDeclarationStatement>().ToList())
+        {
+            if (decl.Type is not ComposedType { HasRefSpecifier: true } || decl.Variables.Count != 1) continue;
+            var variable = decl.Variables.Single();
+            if (variable.Initializer is not DirectionExpression { FieldDirection: FieldDirection.Ref } direction) continue;
+            if (direction.Expression is not (IdentifierExpression or MemberReferenceExpression or IndexerExpression)) continue;
+            var uses = OwnScope(body).OfType<IdentifierExpression>()
+                .Where(id => id.Identifier == variable.Name).ToList();
+            if (uses.Count == 0 || uses.Any(id => id.Parent is not AssignmentExpression assign || assign.Left != id
+                    || assign.Operator != AssignmentOperatorType.Assign))
+                continue;
+            foreach (var use in uses)
+                use.ReplaceWith(direction.Expression.Clone());
+            decl.Remove();
+            ShapeCounters.Hit("iterator-langversion:respell:ref-alias");
+        }
     }
 
     private static void NormalizeThisAliases(BlockStatement body, TypeDeclaration type, ICSharpCode.Decompiler.TypeSystem.ISymbol machineType)

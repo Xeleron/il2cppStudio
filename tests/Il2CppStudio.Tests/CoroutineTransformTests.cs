@@ -1,3 +1,4 @@
+using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using Il2CppStudio.Core.Decompilation.Coroutines;
@@ -1625,5 +1626,127 @@ public sealed class CoroutineTransformTests
         var cloned = (BlockStatement)body.Clone();
         YieldRewriter.NormalizeBoolResultReturn(cloned);
         Assert.True(rebuilt == 1 && reasons.Count == 0, $"rebuilt={rebuilt} reasons=[{string.Join("; ", reasons)}]\nAFTER_NORM:\n{cloned}");
+    }
+
+    private static SyntaxTree IteratorTree(Statement? extra)
+    {
+        var case0 = new SwitchSection
+        {
+            CaseLabels = { new CaseLabel(new PrimitiveExpression(0)) },
+            Statements =
+            {
+                new ExpressionStatement(new AssignmentExpression(
+                    new IdentifierExpression("<>1__state"), new PrimitiveExpression(-1))),
+            },
+        };
+        if (extra is not null) case0.Statements.Add(extra);
+        case0.Statements.Add(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("<>2__current"), new PrimitiveExpression(1))));
+        case0.Statements.Add(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("<>1__state"), new PrimitiveExpression(1))));
+        case0.Statements.Add(new BreakStatement());
+        var machine = new TypeDeclaration
+        {
+            Name = "<Run>d__0",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new FieldDeclaration { ReturnType = new PrimitiveType("int"), Variables = { new VariableInitializer("<>1__state") } },
+                new FieldDeclaration { ReturnType = new PrimitiveType("object"), Variables = { new VariableInitializer("<>2__current") } },
+                new MethodDeclaration
+                {
+                    Name = "MoveNext",
+                    ReturnType = new PrimitiveType("bool"),
+                    Body = new BlockStatement
+                    {
+                        new VariableDeclarationStatement(new PrimitiveType("int"), "num",
+                            new IdentifierExpression("<>1__state")),
+                        new SwitchStatement
+                        {
+                            Expression = new IdentifierExpression("num"),
+                            SwitchSections = { case0 },
+                        },
+                        new ReturnStatement(new BinaryOperatorExpression(
+                            new IdentifierExpression("num"), BinaryOperatorType.Equality,
+                            new PrimitiveExpression(0))),
+                    },
+                },
+            },
+        };
+        var outer = new TypeDeclaration
+        {
+            Name = "Widget",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                machine,
+                new MethodDeclaration
+                {
+                    Name = "Run",
+                    ReturnType = new SimpleType("IEnumerator"),
+                    Body = new BlockStatement
+                    {
+                        new ReturnStatement(new ObjectCreateExpression(
+                            new SimpleType("<Run>d__0"), new PrimitiveExpression(0))),
+                    },
+                },
+            },
+        };
+        return new SyntaxTree { Members = { outer } };
+    }
+
+    [Fact]
+    public void IteratorGate_CleanBody_ReconstructsBelowCSharp13()
+    {
+        var tree = IteratorTree(null);
+        var reasons = new List<string>();
+        Assert.Equal(1, CoroutineTransform.Apply(tree, LanguageVersion.CSharp9_0, (t, r) => reasons.Add(r)));
+        Assert.Empty(reasons);
+    }
+
+    [Theory]
+    [InlineData("unsafe-block")]
+    [InlineData("pointer-type")]
+        public void IteratorGate_RefUnsafeBody_DeclinesBelowCSharp13(string shape)
+    {
+        Statement extra = shape switch
+        {
+            "unsafe-block" => new UnsafeStatement
+            {
+                Body = new BlockStatement
+                {
+                    new ExpressionStatement(new CastExpression(
+                        new ComposedType { BaseType = new PrimitiveType("int"), PointerRank = 1 },
+                        new PrimitiveExpression(0))),
+                },
+            },
+            "pointer-type" => new ExpressionStatement(new CastExpression(
+                new ComposedType { BaseType = new PrimitiveType("int"), PointerRank = 1 },
+                new PrimitiveExpression(0))),
+            _ => new VariableDeclarationStatement(
+                new ComposedType { BaseType = new PrimitiveType("int"), HasRefSpecifier = true },
+                "alias", new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("num"))),
+        };
+        var tree = IteratorTree(extra);
+        var reasons = new List<string>();
+        Assert.Equal(0, CoroutineTransform.Apply(tree, LanguageVersion.CSharp9_0, (t, r) => reasons.Add(r)));
+        Assert.Contains(reasons, r => r.Contains("C# 13 ref/unsafe") && r.Contains(shape));
+        // Machine retained exactly as decompiled.
+        Assert.Contains("class <Run>d__0", RenderTree(tree));
+    }
+
+    [Fact]
+    public void IteratorGate_RefUnsafeBody_ReconstructsAtCSharp13()
+    {
+        var tree = IteratorTree(new UnsafeStatement
+        {
+            Body = new BlockStatement
+            {
+                new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Touch"))),
+            },
+        });
+        var reasons = new List<string>();
+        Assert.Equal(1, CoroutineTransform.Apply(tree, LanguageVersion.CSharp13_0, (t, r) => reasons.Add(r)));
+        Assert.Empty(reasons);
     }
 }

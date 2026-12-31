@@ -31,7 +31,7 @@ public static partial class CompileFixups
     /// compiles against. Without it, a member that the decompiler sees as private/internal in another assembly is
     /// replaced by a native call even though the publicized reference makes it callable.
     /// </param>
-    internal static void Apply(SyntaxTree tree, in TreeFlags flags, Func<IMember, bool>? visibleInReference, ICompilation? compilation = null, Il2CppStudio.Core.Metadata.MetadataModel? model = null, bool is64Bit = true)
+    internal static void Apply(SyntaxTree tree, in TreeFlags flags, Func<IMember, bool>? visibleInReference, ICompilation? compilation = null, Il2CppStudio.Core.Metadata.MetadataModel? model = null, bool is64Bit = true, LanguageVersion languageVersion = LanguageVersion.Latest)
     {
         // ILSpy bridges an instantiation it could not resolve with (X<object>)(object)expr; that cast exists in no IL.
         var flagsCopy = flags;
@@ -293,7 +293,7 @@ public static partial class CompileFixups
         Pass("RepairUndeclaredSiblingLocals", () => RepairUndeclaredSiblingLocals(tree, compilation));
         Pass("RemoveUnbindableStructLayoutAttributes", () => RemoveUnbindableStructLayoutAttributes(tree, compilation));
         Pass("EmptyIfRemover.Apply", () => EmptyIfRemover.Apply(tree));
-        Pass("CompileHygiene.RefreshUnsafe", () => CompileHygiene.RefreshUnsafe(tree));
+        Pass("CompileHygiene.RefreshUnsafe", () => CompileHygiene.RefreshUnsafe(tree, languageVersion));
     }
 
 }

@@ -19,14 +19,15 @@ public static class CompileHygiene
 {
     public static void Apply(SyntaxTree tree) => Apply(tree, AstWalk.ScanFlags(tree));
 
-    internal static void Apply(SyntaxTree tree, in TreeFlags flags)
+    internal static void Apply(SyntaxTree tree, in TreeFlags flags,
+        LanguageVersion languageVersion = LanguageVersion.Latest)
     {
         InteropTypeRepair.Apply(tree);
         PrimaryConstructorMerge.Apply(tree);
         DuplicateSignatureRemoval.Apply(tree);
         if (flags.HasBodies)
             CleanSelfAssignsAndParentheses(tree);
-        MarkUnsafe(tree, flags);
+        MarkUnsafe(tree, flags, languageVersion);
         if (flags.HasUsingDeclarations)
             QualifyAmbiguous(tree);
     }
@@ -89,7 +90,8 @@ public static class CompileHygiene
         }
     }
 
-    private static void MarkUnsafe(SyntaxTree tree, in TreeFlags flags)
+    private static void MarkUnsafe(SyntaxTree tree, in TreeFlags flags,
+        LanguageVersion languageVersion = LanguageVersion.Latest)
     {
         var members = AstWalk.Collect<EntityDeclaration>(tree);
         if (members.Count == 0) return;
@@ -121,7 +123,8 @@ public static class CompileHygiene
 
             if (flags.HasYield && AstWalk.HasAny(member, static n => n is YieldReturnStatement or YieldBreakStatement))
             {
-                SafeIteratorReads(member);
+                SafeIteratorReads(member, CSharpLanguageVersions.Normalize(languageVersion) < LanguageVersion.CSharp13_0
+                    && !EnvSwitches.IsOn(EnvSwitches.NoIteratorLangVersionGate));
                 continue;
             }
 
@@ -139,7 +142,8 @@ public static class CompileHygiene
         }
     }
 
-    public static void RefreshUnsafe(SyntaxTree tree) => MarkUnsafe(tree, AstWalk.ScanFlags(tree));
+    public static void RefreshUnsafe(SyntaxTree tree, LanguageVersion languageVersion = LanguageVersion.Latest) =>
+        MarkUnsafe(tree, AstWalk.ScanFlags(tree), languageVersion);
 
     private static bool UsesPointers(AstNode member, HashSet<string>? ptrFields)
     {
@@ -153,9 +157,30 @@ public static class CompileHygiene
     }
 
     /// <summary><c>((T*)a)-&gt;f</c> → <c>NativeIntrinsics.Reinterpret&lt;T&gt;(a).f</c>; <c>*(T*)a</c> (read) → <c>NativeIntrinsics.Reinterpret&lt;T&gt;(a)</c>.</summary>
-    private static void SafeIteratorReads(EntityDeclaration member)
+    private static void SafeIteratorReads(EntityDeclaration member, bool belowCSharp13 = false)
     {
         member.Modifiers &= ~Modifiers.Unsafe;
+        if (belowCSharp13)
+        {
+            // An unsafe block whose body uses no pointer syntax is redundant
+            // and illegal in an iterator below C# 13; unwrap it. Blocks that
+            // do use pointers stay visible for the compiler to report.
+            foreach (var unsafeBlock in AstWalk.Collect<UnsafeStatement>(member))
+            {
+                if (unsafeBlock.Parent is not BlockStatement parent
+                    || unsafeBlock.GetParent<LambdaExpression>() is not null
+                    || unsafeBlock.GetParent<LocalFunctionDeclarationStatement>() is not null
+                    || UsesPointers(unsafeBlock.Body, null))
+                    continue;
+                foreach (var statement in unsafeBlock.Body.Statements.ToList())
+                {
+                    statement.Remove();
+                    parent.Statements.InsertBefore(unsafeBlock, statement);
+                }
+                unsafeBlock.Remove();
+                Diagnostics.ShapeCounters.Hit("iterator-langversion:respell:redundant-unsafe-late");
+            }
+        }
         var ptrRefs = AstWalk.Collect<PointerReferenceExpression>(member);
         foreach (var p in ptrRefs)
             if (Unwrap(p.Target) is CastExpression { Type: ComposedType { PointerRank: 1 } ct } cast)
@@ -168,6 +193,9 @@ public static class CompileHygiene
                 u.ReplaceWith(Reinterpret(ct, cast.Expression.Detach()));
         foreach (var statement in AstWalk.Collect<Statement>(member, s => s is ExpressionStatement or ReturnStatement or VariableDeclarationStatement))
         {
+            // Unsafe blocks in iterators are C# 13; below that wrapping only
+            // trades one compile error for another. Leave the shape visible.
+            if (belowCSharp13) break;
             if (statement.Parent is not BlockStatement block || statement.GetParent<UnsafeStatement>() is not null
                 || !UsesPointers(statement, null))
                 continue;
@@ -195,14 +223,19 @@ public static class CompileHygiene
                 statement.Remove();
                 continue;
             }
-            // C# allows isolated unsafe blocks in iterators. Keep the pointer operation within the
+            // C# 13 allows isolated unsafe blocks in iterators. Keep the pointer operation within the
             // statement, with any yields and locals referenced by a resume arm in their existing scope.
             var unsafeBlock = new UnsafeStatement { Body = new BlockStatement() };
             block.Statements.InsertBefore(statement, unsafeBlock);
             unsafeBlock.Body.Add(statement.Detach());
         }
         if (AstWalk.HasAny(member, static n => n is ComposedType { PointerRank: > 0 }))
-            member.Modifiers |= Modifiers.Unsafe;   // remaining pointer syntax (writes / out args): report via the compiler, unchanged
+        {
+            if (belowCSharp13)
+                Diagnostics.ShapeCounters.Hit("iterator-langversion:late-mint");
+            else
+                member.Modifiers |= Modifiers.Unsafe;   // remaining pointer syntax (writes / out args): report via the compiler, unchanged
+        }
     }
 
     private static Expression Unwrap(Expression e) => e is ParenthesizedExpression p ? Unwrap(p.Expression) : e;

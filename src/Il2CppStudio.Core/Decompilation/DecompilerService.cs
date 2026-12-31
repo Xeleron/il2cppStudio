@@ -303,7 +303,7 @@ public sealed class DecompilerService : IDisposable
                 try { memberName = mt.MemberName; } catch (NullReferenceException) { /* unset token */ }
                 if (memberName is null) mt.MemberName = "";
             }
-            if (Transforms.PassSwitch.IsEnabled("CompileHygiene.Apply")) Transforms.CompileHygiene.Apply(tree, in flags);
+            if (Transforms.PassSwitch.IsEnabled("CompileHygiene.Apply")) Transforms.CompileHygiene.Apply(tree, in flags, LanguageVersion);
             ExportProfiler.RecordHygCore(tSub);
 
             tSub = ExportProfiler.Start();
@@ -348,7 +348,7 @@ public sealed class DecompilerService : IDisposable
             // qualification passes below and the late AmbiguousTypeQualification call in Finish qualify them.
             var tFixPass = ExportProfiler.Start();
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.Apply")) Transforms.CompileFixups.Apply(tree, in flags,
-                IsVisibleInReference, compilation, _model, _is64Bit);
+                IsVisibleInReference, compilation, _model, _is64Bit, LanguageVersion);
             ExportProfiler.RecordFixCompileFixups(tFixPass);
             // A `value:` label can only come from a property setter the lifter resolved the call through (CS1739).
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.DropUnmatchedArgumentLabels")) Transforms.CompileFixups.DropUnmatchedArgumentLabels(tree);
@@ -470,7 +470,7 @@ public sealed class DecompilerService : IDisposable
         {
             if (recordErrorLog)
                 ErrorLog.Add(_stubs.ImageName(image), "CoroutineNotReconstructed", type, null, reason, "State machine class kept as decompiled.");
-        }, referencedStateMachines);
+        }, referencedStateMachines, LanguageVersion);
         if (Transforms.PassSwitch.IsEnabled("LiteralComparisonFolder.Apply")) Transforms.LiteralComparisonFolder.Apply(tree);
         if (Transforms.PassSwitch.IsEnabled("EmptyIfRemover.Apply")) Transforms.EmptyIfRemover.Apply(tree);
         if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.Apply")) Transforms.NullGuardCleaner.Apply(tree);
