@@ -18,6 +18,86 @@ public static class NullGuardCleaner
             UnwrapNullGuards(tree);
         CleanNullComparisonCasts(tree);
         CastNullReceivers(tree);
+        RespellNullConditionalAssignments(tree);
+        // RespellVarNullOutLocals runs only at print time: hoisting an
+        // out-var declaration mints an invalid temp initializer.
+    }
+
+    /// <summary>Null-conditional assignment (<c>a?["k"] = v</c>) is C# 14; the
+    /// explicit null check is the same statement at every version. Only a
+    /// side-effect-free receiver chain is duplicated.</summary>
+    public static void RespellNullConditionalAssignments(SyntaxTree tree)
+    {
+        foreach (var statement in AstWalk.Collect<ExpressionStatement>(tree))
+        {
+            if (statement.Expression is not AssignmentExpression
+                { Operator: AssignmentOperatorType.Assign } assign) continue;
+            Expression? receiver = assign.Left switch
+            {
+                IndexerExpression { Target: UnaryOperatorExpression
+                    { Operator: UnaryOperatorType.NullConditional } conditional } => conditional.Expression,
+                MemberReferenceExpression { Target: UnaryOperatorExpression
+                    { Operator: UnaryOperatorType.NullConditional } conditional } => conditional.Expression,
+                _ => null,
+            };
+            if (receiver is null || !IsSideEffectFreeChain(receiver)) continue;
+            if (statement.Parent is not BlockStatement) continue;
+            var target = (Expression)assign.Left.Clone();
+            switch (target)
+            {
+                case IndexerExpression indexer:
+                    indexer.Target = ((UnaryOperatorExpression)indexer.Target!).Expression.Detach();
+                    break;
+                case MemberReferenceExpression member:
+                    member.Target = ((UnaryOperatorExpression)member.Target!).Expression.Detach();
+                    break;
+            }
+            var guarded = new IfElseStatement
+            {
+                Condition = new BinaryOperatorExpression(receiver.Clone(),
+                    BinaryOperatorType.InEquality, new NullReferenceExpression()),
+                TrueStatement = new BlockStatement
+                {
+                    new ExpressionStatement(new AssignmentExpression(target, assign.Right.Clone())),
+                },
+            };
+            statement.ReplaceWith(guarded);
+            Diagnostics.ShapeCounters.Hit("null-conditional-assignment:explicit-check");
+        }
+    }
+
+    private static bool IsSideEffectFreeChain(Expression expression) => expression switch
+    {
+        IdentifierExpression or ThisReferenceExpression => true,
+        MemberReferenceExpression member => IsSideEffectFreeChain(member.Target),
+        ParenthesizedExpression paren => IsSideEffectFreeChain(paren.Expression),
+        _ => false,
+    };
+
+    /// <summary><c>var x = null;</c> whose only use is an <c>out</c> argument
+    /// (CS0815): the declaration moves to the call as <c>out var x</c>, which
+    /// is what the source shape proves.</summary>
+    public static void RespellVarNullOutLocals(SyntaxTree tree)
+    {
+        foreach (var decl in AstWalk.Collect<VariableDeclarationStatement>(tree))
+        {
+            if (decl.Type is not SimpleType { Identifier: "var" }
+                || decl.Variables.Count != 1) continue;
+            var variable = decl.Variables.Single();
+            if (variable.Initializer is not NullReferenceExpression) continue;
+            var scope = decl.GetParent<BlockStatement>();
+            if (scope is null) continue;
+            var uses = AstWalk.Collect<IdentifierExpression>(scope)
+                .Where(id => id.Identifier == variable.Name).ToList();
+            if (uses.Count != 1) continue;
+            var use = uses[0];
+            if (use.Parent is not DirectionExpression { FieldDirection: FieldDirection.Out } direction)
+                continue;
+            direction.ReplaceWith(new OutVarDeclarationExpression(
+                new SimpleType("var"), variable.Name));
+            decl.Remove();
+            Diagnostics.ShapeCounters.Hit("var-null:out-var");
+        }
     }
 
     /// <summary>A lost receiver spelled <c>null.member</c> does not bind (CS0023).

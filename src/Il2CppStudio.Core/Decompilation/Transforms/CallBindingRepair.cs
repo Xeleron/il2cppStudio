@@ -206,6 +206,58 @@ internal static class CallBindingRepair
     public static void RestoreDelegateReceivers(SyntaxTree tree)
     {
         var typeBuilder = new TypeSystemAstBuilder { AlwaysUseGlobal = true };
+        // A method group stored into an object slot (CS0428) needs the
+        // concrete delegate conversion the original code used; the method
+        // signature proves Action/Func shape.
+        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree))
+        {
+            if (assign.Operator != AssignmentOperatorType.Assign) continue;
+            var slotType = assign.Left.Annotation<ResolveResult>()?.Type;
+            var objectSlot = slotType?.IsKnownType(KnownTypeCode.Object) == true
+                || assign.Left is IndexerExpression indexer
+                    && indexer.Target.Annotation<ResolveResult>()?.Type is { } dictType
+                    && dictType.FullName.StartsWith("System.Collections.Generic.Dictionary", StringComparison.Ordinal)
+                    && dictType.TypeArguments.Count == 2
+                    && dictType.TypeArguments[1].IsKnownType(KnownTypeCode.Object);
+            if (!objectSlot) continue;
+            List<AstType> typeArgs;
+            bool isVoid;
+            if (assign.Right.Annotation<MethodGroupResolveResult>()?.Methods.FirstOrDefault()
+                is { } method)
+            {
+                if (method.Parameters.Any(p => p.ReferenceKind != ReferenceKind.None)) continue;
+                isVoid = method.ReturnType.IsKnownType(KnownTypeCode.Void);
+                typeArgs = method.Parameters.Select(p => typeBuilder.ConvertType(p.Type)).ToList();
+                if (!isVoid) typeArgs.Add(typeBuilder.ConvertType(method.ReturnType));
+            }
+            else
+            {
+                // Annotations may already be gone; a unique same-named method
+                // on the enclosing type proves the signature from the AST.
+                var name = assign.Right switch
+                {
+                    IdentifierExpression id => id.Identifier,
+                    MemberReferenceExpression { Target: ThisReferenceExpression } mr => mr.MemberName,
+                    _ => null,
+                };
+                if (name is null) continue;
+                var candidates = assign.GetParent<TypeDeclaration>()?.Members
+                    .OfType<MethodDeclaration>().Where(m => m.Name == name).ToList();
+                if (candidates is not { Count: 1 }) continue;
+                var decl = candidates[0];
+                if (decl.Parameters.Any(p => p.ParameterModifier != ReferenceKind.None)) continue;
+                isVoid = decl.ReturnType is ICSharpCode.Decompiler.CSharp.Syntax.PrimitiveType { Keyword: "void" };
+                typeArgs = decl.Parameters.Select(p => (AstType)p.Type.Clone()).ToList();
+                if (!isVoid) typeArgs.Add((AstType)decl.ReturnType.Clone());
+            }
+            var delegateName = isVoid ? "Action" : "Func";
+            var systemType = new MemberType(new SimpleType("global"), "System") { IsDoubleColon = true };
+            AstType delegateType = typeArgs.Count == 0
+                ? new MemberType(systemType, delegateName)
+                : new MemberType(systemType, delegateName, typeArgs);
+            assign.Right.ReplaceWith(new CastExpression(delegateType, assign.Right.Clone()));
+            Diagnostics.ShapeCounters.Hit("method-group:explicit-delegate-cast-object-slot");
+        }
         foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
         {
             // Delegate.Combine/Remove take System.Delegate, which a method group

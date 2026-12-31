@@ -659,6 +659,44 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
         Assert.Contains("if (u is not null)", output);
     }
 
+    [Fact]
+    public void NullGuardCleaner_RespellsNullConditionalAssignmentAndVarNullOut()
+    {
+        var method = new MethodDeclaration
+        {
+            Name = "M",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new ExpressionStatement(new AssignmentExpression(
+                    new IndexerExpression(
+                        new UnaryOperatorExpression(UnaryOperatorType.NullConditional,
+                            new IdentifierExpression("args")),
+                        new PrimitiveExpression("key")),
+                    new PrimitiveExpression(1))),
+                new VariableDeclarationStatement(new SimpleType("var"), "value",
+                    new NullReferenceExpression()),
+                new ExpressionStatement(new InvocationExpression(
+                    new MemberReferenceExpression(new IdentifierExpression("map"), "TryGetValue"),
+                    new PrimitiveExpression(0),
+                    new DirectionExpression(FieldDirection.Out, new IdentifierExpression("value")))),
+            },
+        };
+        var tree = new SyntaxTree { Members = { method } };
+
+        NullGuardCleaner.Apply(tree);
+        NullGuardCleaner.RespellVarNullOutLocals(tree);
+
+        var sw = new StringWriter();
+        tree.AcceptVisitor(new CSharpOutputVisitor(sw, FormattingOptionsFactory.CreateAllman()));
+        var output = sw.ToString();
+        Assert.Contains("if (args != null)", output);
+        Assert.Contains("args[\"key\"] = 1;", output);
+        Assert.DoesNotContain("args?[", output);
+        Assert.Contains("out var value", output);
+        Assert.DoesNotContain("var value = null", output);
+    }
+
     private sealed class StaticTemplateProvider(Dictionary<string, IReadOnlyList<CalleeTemplate>> map)
         : IInlinedCallTemplateProvider
     {

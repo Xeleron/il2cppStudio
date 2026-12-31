@@ -363,6 +363,11 @@ public sealed class DecompilerService : IDisposable
             if (Transforms.PassSwitch.IsEnabled("StructLambdaThisCopier.Apply")) Transforms.StructLambdaThisCopier.Apply(tree);
             if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.CleanNullComparisonCasts")) Transforms.NullGuardCleaner.CleanNullComparisonCasts(tree);
             Transforms.NullGuardCleaner.RespellNotPatterns(tree, LanguageVersion);
+            // CompileFixups can mint these shapes after the core-stage
+            // NullGuardCleaner run; respell them on the hygiene tree too.
+            if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.RespellNullConditionalAssignments")) Transforms.NullGuardCleaner.RespellNullConditionalAssignments(tree);
+            if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.CastNullReceivers")) Transforms.NullGuardCleaner.CastNullReceivers(tree);
+            if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.RestoreDelegateReceivers")) Transforms.CallBindingRepair.RestoreDelegateReceivers(tree);
             ExportProfiler.RecordHygFixups(tSub);
 
             tSub = ExportProfiler.Start();
@@ -427,6 +432,10 @@ public sealed class DecompilerService : IDisposable
         }
         if (SanitizationContext is { } sanitizeCtxLate)
             Transforms.ExportIdentifierSanitizer.Apply(tree, sanitizeCtxLate, declaringTypeFullName ?? "");
+        // Final word on shapes late hoisting/materialization can re-mint.
+        if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.RespellNullConditionalAssignments")) Transforms.NullGuardCleaner.RespellNullConditionalAssignments(tree);
+        if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.RespellVarNullOutLocals")) Transforms.NullGuardCleaner.RespellVarNullOutLocals(tree);
+        if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.CastNullReceivers")) Transforms.NullGuardCleaner.CastNullReceivers(tree);
         var writer = new StringWriter();
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.InsertParenthesesVisitor { InsertParenthesesForReadability = true });
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.CSharpOutputVisitor(
