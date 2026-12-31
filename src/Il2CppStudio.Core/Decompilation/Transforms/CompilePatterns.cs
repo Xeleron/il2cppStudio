@@ -427,9 +427,9 @@ internal static class CompilePatterns
             && findEntry.ReturnType.IsKnownType(KnownTypeCode.Int32)
             && parentInv.Arguments.Count == 1
             && mr.TypeArguments.Count == 0
-            && parentInv.Parent is BinaryOperatorExpression comparison
-            && SignTestPolarity(comparison, parentInv) is { } found)
+            && FindEntryComparison(parentInv) is { } signTest)
         {
+            var (comparison, found, declToRemove) = signTest;
             var containsKey = declTd.GetMethods(m => m.Name == "ContainsKey"
                 && !m.IsStatic && m.Parameters.Count == 1
                 && m.ReturnType.IsKnownType(KnownTypeCode.Boolean)
@@ -445,11 +445,58 @@ internal static class CompilePatterns
             comparison.ReplaceWith(found
                 ? parentInv
                 : new UnaryOperatorExpression(UnaryOperatorType.Not, parentInv));
+            declToRemove?.Remove();
             Diagnostics.ShapeCounters.Hit("dictionary-wrapper:findentry-containskey");
             return true;
         }
 
-        static bool? SignTestPolarity(BinaryOperatorExpression comparison, InvocationExpression inv)
+        // Inline sign test, or an assigned local whose sole read is the
+        // sign test in the immediately following statement.
+        static (BinaryOperatorExpression Comparison, bool Found, Statement? Decl)? FindEntryComparison(
+            InvocationExpression inv)
+        {
+            if (inv.Parent is BinaryOperatorExpression inline
+                && SignTestPolarity(inline, inv) is { } inlineFound)
+                return (inline, inlineFound, null);
+            if (inv.Parent is not VariableInitializer variable
+                || variable.Parent is not VariableDeclarationStatement decl
+                || decl.Variables.Count != 1
+                || decl.Parent is not BlockStatement block)
+                return null;
+            var statements = block.Statements.ToList();
+            var index = statements.IndexOf(decl);
+            if (index < 0 || index + 1 >= statements.Count) return null;
+            var next = statements[index + 1];
+            var comparisons = next.Descendants.OfType<BinaryOperatorExpression>()
+                .Where(c => (c.Left is IdentifierExpression li && li.Identifier == variable.Name)
+                    || (c.Right is IdentifierExpression ri && ri.Identifier == variable.Name))
+                .ToList();
+            if (comparisons.Count != 1) return null;
+            var comparison = comparisons[0];
+            var operand = comparison.Left is IdentifierExpression ? comparison.Left : comparison.Right;
+            if (SignTestPolarity(comparison, operand) is not { } found) return null;
+            // The call was unconditional; it must not become conditional.
+            for (AstNode? n = comparison; n is not null && n != next; n = n.Parent)
+            {
+                if (n.Parent is BinaryOperatorExpression { Operator: BinaryOperatorType.ConditionalAnd
+                        or BinaryOperatorType.ConditionalOr } conditional
+                    && conditional.Right == n)
+                    return null;
+                if (n.Parent is ConditionalExpression conditionalExpr
+                    && conditionalExpr.Condition != n)
+                    return null;
+            }
+            // Sole read of the local in the enclosing method body.
+            var methodBody = inv.GetParent<MethodDeclaration>()?.Body
+                ?? inv.GetParent<ConstructorDeclaration>()?.Body;
+            if (methodBody is null) return null;
+            var reads = methodBody.Descendants.OfType<IdentifierExpression>()
+                .Where(id => id.Identifier == variable.Name).ToList();
+            if (reads.Count != 1 || reads[0] != operand) return null;
+            return (comparison, found, decl);
+        }
+
+        static bool? SignTestPolarity(BinaryOperatorExpression comparison, Expression inv)
         {
             var (other, mirrored) = comparison.Left == inv
                 ? (comparison.Right, false)

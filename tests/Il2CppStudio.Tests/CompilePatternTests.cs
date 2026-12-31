@@ -521,6 +521,27 @@ public sealed class CompilePatternTests
         Assert.True(CompilePatterns.TryRemapInaccessibleBinding(missingInv, missingMr, findEntry, dictionaryTd));
         Assert.Contains("!map.ContainsKey", missingStmt.ToString());
 
+        // Assigned local with sole adjacent sign test.
+        var assignedMr = new MemberReferenceExpression(new IdentifierExpression("map"), "FindEntry");
+        var assignedInv = new InvocationExpression(assignedMr, new IdentifierExpression("key"));
+        var assignedDecl = new VariableDeclarationStatement(
+            new PrimitiveType("int"), "index", assignedInv);
+        var assignedIf = new IfElseStatement(
+            new BinaryOperatorExpression(
+                new IdentifierExpression("index"),
+                BinaryOperatorType.GreaterThanOrEqual,
+                new PrimitiveExpression(0)),
+            new BlockStatement());
+        var assignedMethod = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement(assignedDecl, assignedIf),
+        };
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(assignedInv, assignedMr, findEntry, dictionaryTd));
+        Assert.Contains("map.ContainsKey", assignedMethod.ToString());
+        Assert.DoesNotContain("index", assignedMethod.ToString());
+
         // Entry 0 is a valid index: != 0 is not ContainsKey polarity.
         var (zeroCmp, zeroInv, zeroMr) = Make(BinaryOperatorType.InEquality, 0);
         var zeroStmt = new ExpressionStatement(zeroCmp);
