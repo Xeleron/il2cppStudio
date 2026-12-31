@@ -43,18 +43,24 @@ public static class DefiniteAssignment
             {
                 if (ctor.Initializer is not null || ctor.Body is null) continue;
                 if (ctor.Modifiers.HasFlag(Modifiers.Static)) continue;
-                // Field initializers run before the body; this = default
-                // would wipe them.
+                // Instance field initializers run before the body; this = default
+                // would wipe them. Const/static initializers are not instance
+                // state and must not suppress the auto-default.
                 if (ctor.Parent is TypeDeclaration structType
                     && structType.Members.OfType<FieldDeclaration>()
-                        .Any(f => f.Variables.Any(v => v.Initializer is not null)))
+                        .Any(f => !f.Modifiers.HasFlag(Modifiers.Static)
+                            && !f.Modifiers.HasFlag(Modifiers.Const)
+                            && f.Variables.Any(v => v.Initializer is not null)))
                     continue;
                 if (ctor.Body.Statements.FirstOrDefault() is ExpressionStatement
                     { Expression: AssignmentExpression { Left: ThisReferenceExpression, Right: DefaultValueExpression } })
                     continue;
-                ctor.Body.Statements.InsertBefore(ctor.Body.Statements.FirstOrDefault(),
-                    new ExpressionStatement(new AssignmentExpression(
-                        new ThisReferenceExpression(), new DefaultValueExpression())));
+                var autoDefault = new ExpressionStatement(new AssignmentExpression(
+                    new ThisReferenceExpression(), new DefaultValueExpression()));
+                if (ctor.Body.Statements.FirstOrDefault() is { } firstStatement)
+                    ctor.Body.Statements.InsertBefore(firstStatement, autoDefault);
+                else
+                    ctor.Body.Statements.Add(autoDefault);
                 ShapeCounters.Hit("langversion-emission:struct-auto-default");
             }
         }

@@ -724,6 +724,54 @@ public sealed class TransformHelperTests
     }
 
     [Fact]
+    public void DefiniteAssignment_StructAutoDefault_NotSuppressedByConstOrStaticInitializers()
+    {
+        var ctor = new ConstructorDeclaration
+        {
+            Name = "Widget",
+            Body = new BlockStatement
+            {
+                new ExpressionStatement(new AssignmentExpression(
+                    new IdentifierExpression("other"), new PrimitiveExpression(1))),
+            },
+        };
+        var type = new TypeDeclaration
+        {
+            Name = "Widget",
+            ClassType = ClassType.Struct,
+            Members =
+            {
+                new FieldDeclaration
+                {
+                    Modifiers = Modifiers.Const,
+                    ReturnType = new PrimitiveType("int"),
+                    Variables = { new VariableInitializer("Limit", new PrimitiveExpression(3)) },
+                },
+                new FieldDeclaration
+                {
+                    Modifiers = Modifiers.Static,
+                    ReturnType = new PrimitiveType("int"),
+                    Variables = { new VariableInitializer("Count", new PrimitiveExpression(1)) },
+                },
+                new FieldDeclaration
+                {
+                    ReturnType = new PrimitiveType("int"),
+                    Variables = { new VariableInitializer("value") },
+                },
+                ctor,
+            },
+        };
+        var tree = new SyntaxTree { Members = { type } };
+
+        DefiniteAssignment.Apply(tree);
+
+        var first = Assert.IsType<ExpressionStatement>(ctor.Body.Statements.First());
+        var assign = Assert.IsType<AssignmentExpression>(first.Expression);
+        Assert.IsType<ThisReferenceExpression>(assign.Left);
+        Assert.IsType<DefaultValueExpression>(assign.Right);
+    }
+
+    [Fact]
     public void SelfAliasAndTailSink_ReplacesSelfAliasAndSinksTailStatement()
     {
         var block = new BlockStatement();
