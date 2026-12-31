@@ -106,16 +106,8 @@ public static class NullGuardCleaner
                 if (field is not null)
                 {
                     var slotText = NormalizeTypeText(field.ReturnType);
-                    var chain = assign.Right;
                     var matches = false;
-                    while (chain is CastExpression or ParenthesizedExpression)
-                    {
-                        if (chain is ParenthesizedExpression cp) { chain = cp.Expression; continue; }
-                        var c = (CastExpression)chain;
-                        if (NormalizeTypeText(c.Type) == slotText) matches = true;
-                        chain = c.Expression;
-                    }
-                    if (!matches && expr is IdentifierExpression innerId)
+                    if (expr is IdentifierExpression innerId)
                     {
                         // The inner identifier is a parameter spelled with
                         // exactly the slot type: identity again.
@@ -135,10 +127,12 @@ public static class NullGuardCleaner
                     }
                 }
             }
+            // Annotation path only for identifiers: a literal's annotation
+            // can carry the expected slot type, not its own.
+            if (expr is not IdentifierExpression) continue;
             var innerType = expr.Annotation<ResolveResult>()?.Type;
-            if (innerType is null) continue;
-            if (slotType is not null && !innerType.Equals(slotType)) continue;
-            if (slotType is null && !castTypes.Any(t => t.Equals(innerType))) continue;
+            if (innerType is null || slotType is null) continue;
+            if (!innerType.Equals(slotType)) continue;
             assign.Right.ReplaceWith(expr.Clone());
             Diagnostics.ShapeCounters.Hit("cast-chain:object-identity-collapse");
         }
