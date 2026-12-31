@@ -1820,6 +1820,18 @@ public static partial class CompileFixups
                 if (fromType.ToString() == toType.ToString()
                     && (fromAnnotated is null || toAnnotated is null || fromAnnotated.Equals(toAnnotated)))
                     call.ReplaceWith(slot.Detach());
+                // Unsafe.As<Struct, FieldType>(ref slot) reads the field at
+                // offset zero when the struct's first declared field has
+                // exactly the destination type; spell the field access.
+                else if (fromAnnotated?.GetDefinition() is { Kind: TypeKind.Struct } structDef
+                    && toAnnotated is not null
+                    && structDef.Fields.FirstOrDefault(f => !f.IsStatic) is { } firstField
+                    && firstField.Type.Equals(toAnnotated)
+                    && firstField.Accessibility == Accessibility.Public)
+                {
+                    call.ReplaceWith(new MemberReferenceExpression(slot.Detach(), firstField.Name));
+                    Diagnostics.ShapeCounters.Hit("unsafe-as:first-field");
+                }
                 continue;
             }
 
