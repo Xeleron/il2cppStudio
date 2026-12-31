@@ -91,6 +91,7 @@ public static class EnvSwitches
     public const string NoEvidenceShadow = "IL2CPPSTUDIO_NO_EVIDENCE_SHADOW";
     public const string NoExactBox = "IL2CPPSTUDIO_NO_EXACT_BOX";
     public const string NoExactKlassCast = "IL2CPPSTUDIO_NO_EXACT_KLASS_CAST";
+    public const string NoFindEntryWrapper = "IL2CPPSTUDIO_NO_FINDENTRY_WRAPPER";
     public const string NoGenericMarkerOnly = "IL2CPPSTUDIO_NO_GENERIC_MARKER_ONLY";
     public const string NoGenericSpecCopy = "IL2CPPSTUDIO_NO_GENERIC_SPEC_COPY";
     public const string NoGenericSpecNorm = "IL2CPPSTUDIO_NO_GENERIC_SPEC_NORM";
@@ -183,6 +184,7 @@ public static class EnvSwitches
         new(NoEvidenceShadow, EnvSwitchKind.KillSwitch, "Force-disable shared-evidence shadow fact production and decision differ even when IL2CPPSTUDIO_EVIDENCE_SHADOW is set.", "shadow off by default", "Evidence layer", "shared-evidence batches 0-3", "Remove once place binding, call dispatch and helper roles decide from facts and the shadow differ is retired for those families.", false),
         new(NoExactBox, EnvSwitchKind.KillSwitch, "Disable exact-box recovery.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoExactKlassCast, EnvSwitchKind.KillSwitch, "Disable exact class-cast recovery.", "mechanism enabled", "Memory resolution", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoFindEntryWrapper, EnvSwitchKind.KillSwitch, "Disable dictionary FindEntry-to-ContainsKey wrapper recovery.", "mechanism enabled", "Decompilation", "dictionary wrapper recovery", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoGenericMarkerOnly, EnvSwitchKind.KillSwitch, "Disable marker-only generic-spec attribution.", "mechanism enabled", "Generic-spec matching", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoGenericSpecCopy, EnvSwitchKind.KillSwitch, "Disable inline generic-spec copy matching.", "mechanism enabled", "Generic-spec matching", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoGenericSpecNorm, EnvSwitchKind.KillSwitch, "Disable generic-spec normalization in copy matching.", "mechanism enabled", "Generic-spec matching", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),

@@ -156,7 +156,7 @@ internal static class PatternBclRepair
             // reconstruction, not accessibility repair, so it runs
             // regardless of the member's printed accessibility.
             if (crossAsm && parentInv is not null
-                && member is IMethod { Name: "TryInsert" }
+                && member is IMethod { Name: "TryInsert" or "FindEntry" }
                 && CompilePatterns.TryRemapInaccessibleBinding(parentInv, mr, member, declTd))
                 continue;
             var lockedProtectedOverride = member.Accessibility == Accessibility.Protected && member.IsOverride

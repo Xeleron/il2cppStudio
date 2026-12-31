@@ -490,6 +490,43 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void FindEntrySignTestRecoversContainsKey()
+    {
+        using var pe = new PEFile(typeof(DisposableFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new DecompilerTypeSystem(pe, resolver);
+        var dictionary = ts.FindType(typeof(Dictionary<string, object>));
+        var dictionaryTd = dictionary.GetDefinition()!;
+        var findEntry = dictionaryTd.Methods.Single(m => m.Name == "FindEntry");
+
+        (BinaryOperatorExpression Comparison, InvocationExpression Inv, MemberReferenceExpression Mr) Make(
+            BinaryOperatorType op, int constant)
+        {
+            var mr = new MemberReferenceExpression(new IdentifierExpression("map"), "FindEntry");
+            var inv = new InvocationExpression(mr, new IdentifierExpression("key"));
+            return (new BinaryOperatorExpression(inv, op, new PrimitiveExpression(constant)), inv, mr);
+        }
+
+        var (foundCmp, foundInv, foundMr) = Make(BinaryOperatorType.GreaterThanOrEqual, 0);
+        var foundStmt = new ExpressionStatement(foundCmp);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(foundInv, foundMr, findEntry, dictionaryTd));
+        Assert.Contains("map.ContainsKey", foundStmt.ToString());
+        Assert.DoesNotContain("FindEntry", foundStmt.ToString());
+
+        var (missingCmp, missingInv, missingMr) = Make(BinaryOperatorType.LessThan, 0);
+        var missingStmt = new ExpressionStatement(missingCmp);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(missingInv, missingMr, findEntry, dictionaryTd));
+        Assert.Contains("!map.ContainsKey", missingStmt.ToString());
+
+        // Entry 0 is a valid index: != 0 is not ContainsKey polarity.
+        var (zeroCmp, zeroInv, zeroMr) = Make(BinaryOperatorType.InEquality, 0);
+        var zeroStmt = new ExpressionStatement(zeroCmp);
+        var before = zeroStmt.ToString();
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(zeroInv, zeroMr, findEntry, dictionaryTd));
+        Assert.Equal(before, zeroStmt.ToString());
+    }
+
+    [Fact]
     public void TryRemapInaccessibleBindingDoesNotInferObjectFromPointerSetterNamespace()
     {
         using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(UnityEngine.UnmarshalBindingFixture).Assembly.Location);

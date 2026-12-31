@@ -416,6 +416,68 @@ internal static class CompilePatterns
             return true;
         }
 
+        // Dictionary.FindEntry(key) sign-tested inline is the internal
+        // spelling of ContainsKey: >= 0 / > -1 / != -1 is found,
+        // < 0 / == -1 / <= -1 is missing. Other comparisons decline.
+        if (member is IMethod { Name: "FindEntry", IsStatic: false } findEntry
+            && !EnvSwitches.IsOn(EnvSwitches.NoFindEntryWrapper)
+            && declTd.Name == "Dictionary" && declTd.TypeArguments.Count == 2
+            && declTd.Namespace == "System.Collections.Generic"
+            && findEntry.Parameters.Count == 1
+            && findEntry.ReturnType.IsKnownType(KnownTypeCode.Int32)
+            && parentInv.Arguments.Count == 1
+            && mr.TypeArguments.Count == 0
+            && parentInv.Parent is BinaryOperatorExpression comparison
+            && SignTestPolarity(comparison, parentInv) is { } found)
+        {
+            var containsKey = declTd.GetMethods(m => m.Name == "ContainsKey"
+                && !m.IsStatic && m.Parameters.Count == 1
+                && m.ReturnType.IsKnownType(KnownTypeCode.Boolean)
+                && m.Accessibility == Accessibility.Public).FirstOrDefault();
+            if (containsKey is null) return false;
+            if (parentInv.Arguments.First() is NamedArgumentExpression named
+                && named.Name != containsKey.Parameters[0].Name)
+                return false;
+            mr.MemberName = "ContainsKey";
+            mr.RemoveAnnotations<MemberResolveResult>();
+            parentInv.RemoveAnnotations<InvocationResolveResult>();
+            parentInv.Detach();
+            comparison.ReplaceWith(found
+                ? parentInv
+                : new UnaryOperatorExpression(UnaryOperatorType.Not, parentInv));
+            Diagnostics.ShapeCounters.Hit("dictionary-wrapper:findentry-containskey");
+            return true;
+        }
+
+        static bool? SignTestPolarity(BinaryOperatorExpression comparison, InvocationExpression inv)
+        {
+            var (other, mirrored) = comparison.Left == inv
+                ? (comparison.Right, false)
+                : comparison.Right == inv ? (comparison.Left, true) : (null, false);
+            if (other is null || UnwrapParens(other) is not PrimitiveExpression { Value: int constant })
+                return null;
+            var op = comparison.Operator;
+            if (mirrored)
+                op = op switch
+                {
+                    BinaryOperatorType.GreaterThan => BinaryOperatorType.LessThan,
+                    BinaryOperatorType.GreaterThanOrEqual => BinaryOperatorType.LessThanOrEqual,
+                    BinaryOperatorType.LessThan => BinaryOperatorType.GreaterThan,
+                    BinaryOperatorType.LessThanOrEqual => BinaryOperatorType.GreaterThanOrEqual,
+                    _ => op,
+                };
+            return (op, constant) switch
+            {
+                (BinaryOperatorType.GreaterThanOrEqual, 0) => true,
+                (BinaryOperatorType.GreaterThan, -1) => true,
+                (BinaryOperatorType.InEquality, -1) => true,
+                (BinaryOperatorType.LessThan, 0) => false,
+                (BinaryOperatorType.Equality, -1) => false,
+                (BinaryOperatorType.LessThanOrEqual, -1) => false,
+                _ => null,
+            };
+        }
+
         // Dictionary.TryInsert(key, value, behaviour) is the internal
         // spelling an inlined public wrapper leaves behind. The literal
         // behaviour is the discriminator: ThrowOnExisting is Add,
