@@ -7,6 +7,7 @@ using Il2CppStudio.Core.Decompilation.Transforms.ErasedArguments;
 using Il2CppStudio.Core.Decompilation.Transforms.ExplicitInterfaces;
 using Il2CppStudio.Core.Decompilation.Transforms.Iterators;
 using Il2CppStudio.Core.Decompilation.Transforms.Reinterprets;
+using Il2CppStudio.Core.Config;
 using Il2CppStudio.Core.Workspace;
 using CallInstruction = ICSharpCode.Decompiler.IL.CallInstruction;
 using static Il2CppStudio.Core.Decompilation.Transforms.ErasedArguments.ErasedArgumentWitnesses;
@@ -363,13 +364,71 @@ public static partial class CompileFixups
                     IProperty p => p.ReturnType,
                     _ => null,
                 };
-            if (type is null) continue;
-            if (type.FullName == "System.Exception"
-                || type.GetAllBaseTypes().Any(bt => bt.FullName == "System.Exception"))
+            var provenException = type is not null
+                && (type.FullName == "System.Exception"
+                    || type.GetAllBaseTypes().Any(bt => bt.FullName == "System.Exception"));
+            if (provenException) continue;
+            // An illegal operand after a proven native throw is never
+            // evaluated: respelling it to null keeps the statement and
+            // invents nothing. A reachable throw keeps its operand.
+            if (!EnvSwitches.IsOn(EnvSwitches.NoThrowNullRespell)
+                && IsUnreachableAfterNativeThrow(ts)
+                && IsIllegalThrowOperand(operand, type)
+                && !operand.Descendants.OfType<OutVarDeclarationExpression>().Any())
+            {
+                ts.Expression = new NullReferenceExpression();
+                Diagnostics.ShapeCounters.Hit("throw-null:unreachable-illegal-operand");
                 continue;
+            }
+            if (type is null) continue;
             var exceptionType = new MemberType(new SimpleType("System"), "Exception");
             ts.Expression = NativeIntrinsicsAst.Reinterpret(exceptionType, ts.Expression.Detach());
         }
+    }
+
+    private static bool IsUnreachableAfterNativeThrow(ThrowStatement ts)
+    {
+        if (ts.Parent is not BlockStatement block) return false;
+        var statements = block.Statements.ToList();
+        var index = statements.IndexOf(ts);
+        if (index <= 0) return false;
+        return statements[index - 1] switch
+        {
+            ExpressionStatement { Expression: InvocationExpression inv }
+                when inv.Target is MemberReferenceExpression { MemberName: "CallNative" } mr
+                    && IsNativeIntrinsicsTarget(mr.Target)
+                    && inv.Arguments.FirstOrNull() is PrimitiveExpression { Value: string fn }
+                    && fn.StartsWith("sub_", StringComparison.Ordinal) => true,
+            _ => false,
+        };
+
+        static bool IsNativeIntrinsicsTarget(Expression target) => target switch
+        {
+            IdentifierExpression { Identifier: "NativeIntrinsics" } => true,
+            MemberReferenceExpression { MemberName: "NativeIntrinsics" } => true,
+            TypeReferenceExpression { Type: SimpleType { Identifier: "NativeIntrinsics" } } => true,
+            TypeReferenceExpression { Type: MemberType { MemberName: "NativeIntrinsics" } } => true,
+            _ => false,
+        };
+    }
+
+    private static bool IsIllegalThrowOperand(Expression operand, IType? type)
+    {
+        if (type is not null) return true;
+        // A cast to a type not spelled as an exception cannot bind as a
+        // throw operand; a cast to an exception type stays untouched.
+        if (operand is CastExpression cast)
+        {
+            var name = cast.Type switch
+            {
+                SimpleType simple => simple.Identifier,
+                MemberType member => member.MemberName,
+                PrimitiveType primitive => primitive.Keyword,
+                _ => null,
+            };
+            return name is not null && !name.EndsWith("Exception", StringComparison.Ordinal);
+        }
+        return false;
     }
 
     // `0L as Widget` / `(Widget)0L`: no reference conversion exists from a numeric

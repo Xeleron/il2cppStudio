@@ -124,6 +124,7 @@ public static class EnvSwitches
     public const string NoStructPackedChunk = "IL2CPPSTUDIO_NO_STRUCT_PACKED_CHUNK";
     public const string NoStructPhiCopy = "IL2CPPSTUDIO_NO_STRUCT_PHI_COPY";
     public const string NoTailFrame = "IL2CPPSTUDIO_NO_TAIL_FRAME";
+    public const string NoThrowNullRespell = "IL2CPPSTUDIO_NO_THROW_NULL_RESPELL";
     public const string NoTypetestCoreElide = "IL2CPPSTUDIO_NO_TYPETEST_CORE_ELIDE";
     public const string NoTypetestDupTail = "IL2CPPSTUDIO_NO_TYPETEST_DUP_TAIL";
     public const string Pdbutil = "IL2CPPSTUDIO_PDBUTIL";
@@ -212,6 +213,7 @@ public static class EnvSwitches
         new(NoStructPackedChunk, EnvSwitchKind.KillSwitch, "Disable packed-chunk struct reconstruction.", "mechanism enabled", "Memory resolution", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoStructPhiCopy, EnvSwitchKind.KillSwitch, "Disable phi-copy struct-slot binding at joins.", "mechanism enabled", "Register tracking", "phi-copy struct-slot binding", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoTailFrame, EnvSwitchKind.KillSwitch, "Disable tail-frame dispatch recovery.", "mechanism enabled", "Lifting", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoThrowNullRespell, EnvSwitchKind.KillSwitch, "Disable respelling unreachable illegal throw operands to null after a proven native throw.", "mechanism enabled", "Decompilation", "throw null respell", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoTypetestCoreElide, EnvSwitchKind.KillSwitch, "Disable type-test core elision.", "mechanism enabled", "Type-test recovery", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoTypetestDupTail, EnvSwitchKind.KillSwitch, "Disable type-test duplicate-tail recovery.", "mechanism enabled", "Type-test recovery", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(Pdbutil, EnvSwitchKind.Operational, "Path to the PDB utility executable used for public-symbol extraction.", "well-known install paths", "Backup symbols", "pre-registry", null, true),

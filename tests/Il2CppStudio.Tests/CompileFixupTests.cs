@@ -202,6 +202,27 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void WrapThrowOperands_UnreachableIllegalOperandAfterNativeThrow_RespellsToNull()
+    {
+        var nativeThrow = new ExpressionStatement(new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "CallNative"),
+            new PrimitiveExpression("sub_1234")));
+        var illegal = new ThrowStatement(new CastExpression(
+            new SimpleType("Widget"), new PrimitiveExpression(0)));
+        var reachable = new ThrowStatement(new CastExpression(
+            new SimpleType("Widget"), new PrimitiveExpression(0)));
+        var tree = Tree(nativeThrow, illegal, reachable);
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("throw null;", output);
+        // Only the throw after the native trap respells; the following
+        // throw keeps its operand visible.
+        Assert.Contains("(Widget)0", output);
+    }
+
+    [Fact]
     public void FixNumericReferenceCasts_KeepsIdentityAndReinterpretsUnknown()
     {
         using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
@@ -3422,6 +3443,26 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void RepairErasedArguments_AmbiguousBoolOverload_DeclinesRespell()
+    {
+        using var pe = new PEFile(typeof(ErasedArgumentsFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var fixture = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(ErasedArgumentsFixture));
+        var setLevel = fixture.GetMethods(m => m.Name == nameof(ErasedArgumentsFixture.SetLevel)
+            && m.Parameters[0].Type.IsKnownType(KnownTypeCode.Boolean)).Single();
+        var target = new MemberReferenceExpression(
+            new TypeReferenceExpression(new SimpleType("ErasedArgumentsFixture")), "SetLevel");
+        target.AddAnnotation(new MemberResolveResult(null, setLevel));
+        var tree = Tree(new ExpressionStatement(
+            new InvocationExpression(target, new PrimitiveExpression(1))));
+
+        CompileFixups.RepairErasedArguments(tree, compilation);
+
+        Assert.Contains("SetLevel(1)", Render(tree));
+    }
+
+    [Fact]
     public void RepairErasedArguments_ResolvesPointerFieldReceiverAndCastsErasedArgument()
     {
         using var pe = new PEFile(typeof(ErasedPointerFieldFixture).Assembly.Location);
@@ -5113,6 +5154,8 @@ public sealed class CompileFixupTests
         public static void TryInsert<K, V>(Dictionary<K, V> dict, K key, V value, bool behavior) where K : notnull { }
         public static bool TryGet(int key, out int value) { value = 0; return true; }
         public static void SetFlag(bool flag) { }
+        public static void SetLevel(bool level) { }
+        public static void SetLevel(int level) { }
         public static bool Setup<T>(List<T> items, Action<T> callback) => true;
         public static void Recycle<T>(List<T> pool, T value) { }
         public static void ReturnToPool<T>(ConstrainedPool<T> pool, T value) where T : IReusable { }
