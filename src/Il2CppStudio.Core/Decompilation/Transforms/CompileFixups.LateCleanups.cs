@@ -1815,8 +1815,12 @@ public static partial class CompileFixups
                 // Identity only when the printed types match and the annotations,
                 // where both exist, agree — a same-named type from another scope
                 // is a genuine reinterpretation and stays visible.
-                var fromAnnotated = fromType.Annotation<TypeResolveResult>()?.Type;
-                var toAnnotated = toType.Annotation<TypeResolveResult>()?.Type;
+                var fromAnnotated = fromType.Annotation<TypeResolveResult>()?.Type
+                    ?? (compilation is null ? null : TypeFromPrinted(fromType, compilation,
+                        call.GetParent<NamespaceDeclaration>()?.Name ?? ""));
+                var toAnnotated = toType.Annotation<TypeResolveResult>()?.Type
+                    ?? (compilation is null ? null : TypeFromPrinted(toType, compilation,
+                        call.GetParent<NamespaceDeclaration>()?.Name ?? ""));
                 if (fromType.ToString() == toType.ToString()
                     && (fromAnnotated is null || toAnnotated is null || fromAnnotated.Equals(toAnnotated)))
                     call.ReplaceWith(slot.Detach());
