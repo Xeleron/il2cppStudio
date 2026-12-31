@@ -385,7 +385,8 @@ public static partial class CompileFixups
                 // 0/1 spelling; the bool literal is the same value.
                 if (elementType is not null && elementType.IsKnownType(KnownTypeCode.Boolean)
                     && !EnvSwitches.IsOn(EnvSwitches.NoBoolArgumentRespell)
-                    && dir is null
+                    && dir is null && method is not null
+                    && BoolSlotUnambiguous(method, paramIndex, inv.Arguments.Count)
                     && inner is PrimitiveExpression { Value: int boolLiteral and (0 or 1) })
                 {
                     var boolReplacement = new PrimitiveExpression(boolLiteral != 0);
@@ -578,7 +579,9 @@ public static partial class CompileFixups
                         .Any(m => !Equals(m.MemberDefinition, method.MemberDefinition));
                 var boolFromIntegral = elementType.IsKnownType(KnownTypeCode.Boolean)
                     && !EnvSwitches.IsOn(EnvSwitches.NoBoolArgumentRespell)
-                    && dir is null && IsIntegral(argType);
+                    && dir is null && IsIntegral(argType)
+                    && BoolSlotUnambiguous(method, paramIndex, inv.Arguments.Count)
+                    && !OperandBoolShaped(inner);
                 if (!erased && !floatToIntegral && !boolFromIntegral && !(IsIntegral(argType) && IsIntegral(elementType)) && !layoutCast) continue;
                 var elementAst = printedElemAst ?? new TypeSystemAstBuilder().ConvertType(elementType);
                 // Drop the erased (object) layer itself: a later pass strips outer casts
@@ -642,4 +645,37 @@ public static partial class CompileFixups
         ErasedCollectionRepairs.RepairErasedGenericInference(invocations);
 
     }
+    // A bool respell is only safe when no sibling overload could take
+    // the integral spelling at this position: fallback resolution can
+    // name the bool overload while the printed call binds an integral
+    // one, and respelling then breaks a call that bound.
+    private static bool BoolSlotUnambiguous(IMethod method, int paramIndex, int argumentCount)
+    {
+        if (method.DeclaringType is null) return false;
+        foreach (var sibling in method.DeclaringType.GetMethods(m => m.Name == method.Name
+                     && m.IsStatic == method.IsStatic
+                     && m.Parameters.Count >= argumentCount
+                     && m.Parameters.Skip(argumentCount).All(p => p.IsOptional)))
+        {
+            if (Equals(sibling.MemberDefinition, method.MemberDefinition)) continue;
+            if (paramIndex >= sibling.Parameters.Count) return false;
+            var siblingType = sibling.Parameters[paramIndex].Type;
+            if (siblingType is ByReferenceType byRef) siblingType = byRef.ElementType;
+            if (!siblingType.IsKnownType(KnownTypeCode.Boolean)) return false;
+        }
+        return true;
+    }
+
+    private static bool OperandBoolShaped(Expression inner) => UnwrapParens(inner) switch
+    {
+        PrimitiveExpression { Value: bool } => true,
+        BinaryOperatorExpression { Operator: BinaryOperatorType.Equality or BinaryOperatorType.InEquality
+            or BinaryOperatorType.LessThan or BinaryOperatorType.LessThanOrEqual
+            or BinaryOperatorType.GreaterThan or BinaryOperatorType.GreaterThanOrEqual
+            or BinaryOperatorType.ConditionalAnd or BinaryOperatorType.ConditionalOr } => true,
+        UnaryOperatorExpression { Operator: UnaryOperatorType.Not } => true,
+        CastExpression { Type: PrimitiveType { Keyword: "bool" } } => true,
+        _ => false,
+    };
+
 }
