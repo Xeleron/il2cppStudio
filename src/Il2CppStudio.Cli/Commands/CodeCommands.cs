@@ -112,6 +112,7 @@ internal static class CodeCommands
                 }
             }
             else if (pr.GetValue(json)) CliHost.WriteJson(new CliLoadOutput(ws.ModeLabel, CliGameFiles.From(ws.Files), s, ws.Environment, ws.Toolchain), CliHost.JsonContext.CliLoadOutput);
+            ShapeCounters.DumpToStderr();
             return sink.HasErrors ? 1 : 0;
         }));
         return cmd;
