@@ -101,6 +101,7 @@ public static class EnvSwitches
     public const string NoIcfArgEvidence = "IL2CPPSTUDIO_NO_ICF_ARG_EVIDENCE";
     public const string NoIfaceTailParam1 = "IL2CPPSTUDIO_NO_IFACE_TAIL_PARAM1";
     public const string NoIfaceTailParam2 = "IL2CPPSTUDIO_NO_IFACE_TAIL_PARAM2";
+    public const string NoIteratorExtraction = "IL2CPPSTUDIO_NO_ITERATOR_EXTRACTION";
     public const string NoIteratorLangVersionGate = "IL2CPPSTUDIO_NO_ITERATOR_LANGVERSION_GATE";
     public const string NoLocalDominance = "IL2CPPSTUDIO_NO_LOCAL_DOMINANCE";
     public const string NoMultiClauseViability = "IL2CPPSTUDIO_NO_MULTI_CLAUSE_VIABILITY";
@@ -192,6 +193,7 @@ public static class EnvSwitches
         new(NoIcfArgEvidence, EnvSwitchKind.KillSwitch, "Disable identical-code-folding argument evidence.", "mechanism enabled", "Call dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoIfaceTailParam1, EnvSwitchKind.KillSwitch, "Disable one-parameter interface tail-call recovery.", "mechanism enabled", "Call dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoIfaceTailParam2, EnvSwitchKind.KillSwitch, "Disable two-parameter interface tail-call recovery.", "mechanism enabled", "Call dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoIteratorExtraction, EnvSwitchKind.KillSwitch, "Disable extracting ref/unsafe iterator segments into a non-iterator helper below C# 13.", "mechanism enabled", "Decompilation", "iterator extraction", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoIteratorLangVersionGate, EnvSwitchKind.KillSwitch, "Disable declining iterator reconstruction whose body needs C# 13 ref/unsafe at a lower resolved language version.", "mechanism enabled", "Decompilation", "iterator langversion gate", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoLocalDominance, EnvSwitchKind.KillSwitch, "Disable local-dominance slot recovery.", "mechanism enabled", "Register tracking", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoMultiClauseViability, EnvSwitchKind.KillSwitch, "Disable multi-clause handler viability assessment.", "mechanism enabled", "Lifting", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),

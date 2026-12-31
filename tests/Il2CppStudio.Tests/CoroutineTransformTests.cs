@@ -1706,7 +1706,6 @@ public sealed class CoroutineTransformTests
 
     [Theory]
     [InlineData("unsafe-block")]
-    [InlineData("pointer-type")]
     [InlineData("byref-like-local")]
         public void IteratorGate_RefUnsafeBody_DeclinesBelowCSharp13(string shape)
     {
@@ -1737,6 +1736,21 @@ public sealed class CoroutineTransformTests
         Assert.Contains(reasons, r => r.Contains("C# 13 ref/unsafe") && r.Contains(shape));
         // Machine retained exactly as decompiled.
         Assert.Contains("class <Run>d__0", RenderTree(tree));
+    }
+
+    [Fact]
+    public void IteratorExtraction_PointerSegment_ReconstructsBelowCSharp13()
+    {
+        var tree = IteratorTree(new ExpressionStatement(new CastExpression(
+            new ComposedType { BaseType = new PrimitiveType("int"), PointerRank = 1 },
+            new PrimitiveExpression(0))));
+        var reasons = new List<string>();
+
+        Assert.Equal(1, CoroutineTransform.Apply(tree, LanguageVersion.CSharp9_0, (t, r) => reasons.Add(r)));
+        Assert.Empty(reasons);
+        var output = RenderTree(tree);
+        Assert.Contains("IteratorUnsafeSegment0", output);
+        Assert.Contains("yield return", output);
     }
 
     [Fact]

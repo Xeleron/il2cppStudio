@@ -92,6 +92,10 @@ public static class CoroutineTransform
             if (CSharpLanguageVersions.Normalize(languageVersion) < LanguageVersion.CSharp13_0
                 && !EnvSwitches.IsOn(EnvSwitches.NoIteratorLangVersionGate))
                 RespellIteratorShapes(newBody);
+            if (CSharpLanguageVersions.Normalize(languageVersion) < LanguageVersion.CSharp13_0
+                && !EnvSwitches.IsOn(EnvSwitches.NoIteratorLangVersionGate)
+                && !EnvSwitches.IsOn(EnvSwitches.NoIteratorExtraction))
+                ExtractIteratorUnsafeSegments(outer, factory, newBody);
             // Ref/unsafe in an iterator is C# 13. Below that, reconstructing would
             // emit source that cannot compile at the resolved version; keeping the
             // state machine is honest and its MoveNext may use unsafe freely.
@@ -157,6 +161,127 @@ public static class CoroutineTransform
             }
         }
         return null;
+    }
+
+    // Move a simple statement carrying a ref/unsafe shape into a private
+    // non-iterator helper so the factory can reconstruct below C# 13.
+    // Locals cross by ref with their declared types; anything whose
+    // capture or control flow cannot be proven declines and the gate
+    // below keeps the state machine.
+    private static void ExtractIteratorUnsafeSegments(
+        TypeDeclaration outer, MethodDeclaration factory, BlockStatement body)
+    {
+        if (outer.TypeParameters.Count > 0 || factory.TypeParameters.Count > 0) return;
+        for (var round = 0; round < 16; round++)
+        {
+            if (IteratorRefUnsafeShape(factory, body) is null) return;
+            var candidate = OwnScope(body).OfType<Statement>()
+                .Where(st => st.Parent is BlockStatement
+                    && st is ExpressionStatement or VariableDeclarationStatement
+                    && StatementHasRefUnsafeShape(st)
+                    && !OwnScope(st).Any(n => n is YieldReturnStatement or YieldBreakStatement
+                        or ReturnStatement or GotoStatement or BreakStatement or ContinueStatement
+                        or LambdaExpression or AnonymousMethodExpression
+                        or LocalFunctionDeclarationStatement))
+                .OrderBy(st => OwnScope(st).Count())
+                .FirstOrDefault();
+            if (candidate is null)
+            {
+                ShapeCounters.Hit("iterator-langversion:extract:declined=no-simple-segment");
+                return;
+            }
+            if (!TryExtractSegment(outer, factory, body, candidate))
+            {
+                ShapeCounters.Hit("iterator-langversion:extract:declined=capture");
+                return;
+            }
+            ShapeCounters.Hit("iterator-langversion:extract:applied");
+        }
+    }
+
+    private static bool StatementHasRefUnsafeShape(Statement st) =>
+        OwnScope(st).Any(n => n is UnsafeStatement or FixedStatement
+            or ComposedType { PointerRank: > 0 } or ComposedType { HasRefSpecifier: true }
+            or PointerReferenceExpression
+            || n is UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference or UnaryOperatorType.AddressOf }
+            || n is Expression e && e.Annotation<ResolveResult>()?.Type.Kind == TypeKind.Pointer
+            || n is VariableDeclarationStatement decl && IsByRefLikeType(decl.Type));
+
+    private static bool TryExtractSegment(
+        TypeDeclaration outer, MethodDeclaration factory, BlockStatement body, Statement segment)
+    {
+        var usesThis = OwnScope(segment).Any(n => n is ThisReferenceExpression or BaseReferenceExpression);
+        if (usesThis && factory.Modifiers.HasFlag(Modifiers.Static)) return false;
+
+        var declaredInSegment = OwnScope(segment).OfType<VariableDeclarationStatement>()
+            .SelectMany(d => d.Variables.Select(v => v.Name)).ToHashSet(StringComparer.Ordinal);
+        var usedNames = OwnScope(segment).OfType<IdentifierExpression>()
+            .Select(id => id.Identifier).Distinct(StringComparer.Ordinal).ToList();
+        // A local declared in the segment and used outside it cannot
+        // cross the helper boundary in this slice.
+        foreach (var name in declaredInSegment)
+            if (OwnScope(body).OfType<IdentifierExpression>()
+                    .Any(id => id.Identifier == name && !segment.Ancestors.Contains(id)
+                        && !OwnScope(segment).Contains(id)))
+                return false;
+
+        var captures = new List<(string Name, AstType Type)>();
+        foreach (var name in usedNames)
+        {
+            if (declaredInSegment.Contains(name)) continue;
+            var decl = OwnScope(body).OfType<VariableDeclarationStatement>()
+                .Where(d => d.Variables.Any(v => v.Name == name)).ToList();
+            if (decl.Count == 1)
+            {
+                if (IsByRefLikeType(decl[0].Type)) return false;
+                captures.Add((name, decl[0].Type.Clone()));
+                continue;
+            }
+            if (decl.Count > 1) return false;
+            var param = factory.Parameters.FirstOrDefault(p => p.Name == name);
+            if (param is not null)
+            {
+                if (param.Type is ComposedType { HasRefSpecifier: true } or ComposedType { PointerRank: > 0 })
+                    return false;
+                captures.Add((name, param.Type.Clone()));
+            }
+            // Otherwise the name is a member or type name, resolved the
+            // same inside a helper on the same outer type.
+        }
+
+        var ordinal = 0;
+        string helperName;
+        do { helperName = $"IteratorUnsafeSegment{ordinal++}"; }
+        while (outer.Members.Any(m => m.Name == helperName));
+
+        var helper = new MethodDeclaration
+        {
+            Name = helperName,
+            ReturnType = new PrimitiveType("void"),
+            Modifiers = Modifiers.Private | Modifiers.Unsafe
+                | (factory.Modifiers.HasFlag(Modifiers.Static) ? Modifiers.Static : Modifiers.None),
+            Body = new BlockStatement(),
+        };
+        foreach (var (name, type) in captures)
+            helper.Parameters.Add(new ParameterDeclaration
+            {
+                Name = name,
+                Type = type,
+                ParameterModifier = ReferenceKind.Ref,
+            });
+        var parent = (BlockStatement)segment.Parent!;
+        var index = parent.Statements.ToList().IndexOf(segment);
+        segment.Remove();
+        helper.Body.Statements.Add(segment);
+        outer.Members.Add(helper);
+
+        var call = new InvocationExpression(new IdentifierExpression(helperName));
+        foreach (var (name, _) in captures)
+            call.Arguments.Add(new DirectionExpression(FieldDirection.Ref, new IdentifierExpression(name)));
+        var callStatement = new ExpressionStatement(call);
+        if (index >= parent.Statements.Count) parent.Statements.Add(callStatement);
+        else parent.Statements.InsertBefore(parent.Statements.ElementAt(index), callStatement);
+        return true;
     }
 
     private static bool IsByRefLikeType(AstType type)
