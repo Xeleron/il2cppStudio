@@ -22,7 +22,7 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 /// </summary>
 public static class LocalTypeNarrowing
 {
-    public static void Apply(SyntaxTree tree)
+    public static void Apply(SyntaxTree tree, ICompilation? compilation = null)
     {
         var enumeratorMachines = EnumeratorMachineTypes(tree);
         foreach (var type in AstWalk.Collect<TypeDeclaration>(tree))
@@ -40,6 +40,7 @@ public static class LocalTypeNarrowing
                 {
                     ApplyToBody(method, memberNames);
                     WidenEnumeratorLocals(method, enumeratorMachines);
+                    RetypePlaceholderLocals(method, compilation);
                 }
         }
     }
@@ -87,6 +88,81 @@ public static class LocalTypeNarrowing
             foreach (var method in AstWalk.Collect<EntityDeclaration>(type))
                 if (method is MethodDeclaration or ConstructorDeclaration or DestructorDeclaration)
                     WidenEnumeratorLocals(method, enumeratorMachines);
+    }
+
+    /// <summary>
+    /// A placeholder local (<c>T x = Reinterpret&lt;T&gt;(Asm(…))</c>) whose every use is a
+    /// member access the annotation proves belongs to another type: the lifter typed
+    /// the slot from a same-named proxy type. Retype the declaration and the
+    /// reinterpret to the members' declaring type.
+    /// </summary>
+    private static void RetypePlaceholderLocals(EntityDeclaration method, ICompilation? compilation)
+    {
+        var body = (method as MethodDeclaration)?.Body
+            ?? (method as ConstructorDeclaration)?.Body
+            ?? (method as DestructorDeclaration)?.Body;
+        if (body is null) return;
+        foreach (var statement in AstWalk.Collect<VariableDeclarationStatement>(body))
+        {
+            if (statement.Variables.Count != 1) continue;
+            var variable = statement.Variables.Single();
+            if (variable.Initializer is not InvocationExpression
+                {
+                    Target: MemberReferenceExpression { MemberName: "Reinterpret" } reinterpret
+                } || reinterpret.TypeArguments.Count != 1)
+                continue;
+            if (!AstWalk.HasAny(variable.Initializer,
+                    static n => n is MemberReferenceExpression { MemberName: "Asm" }))
+                continue;
+            var declaredType = statement.Type.Annotation<ResolveResult>()?.Type;
+            IType? candidate = null;
+            var memberNames = new HashSet<string>(StringComparer.Ordinal);
+            var uses = 0;
+            var proven = true;
+            foreach (var id in AstWalk.Collect<IdentifierExpression>(body))
+            {
+                if (id.Identifier != variable.Name) continue;
+                uses++;
+                if (id.Parent is not MemberReferenceExpression member
+                    || !ReferenceEquals(member.Target, id))
+                {
+                    proven = false;
+                    break;
+                }
+                memberNames.Add(member.MemberName);
+                if (member.Annotation<MemberResolveResult>()?.Member?.DeclaringType is { } declaring)
+                {
+                    if (candidate is null) candidate = declaring;
+                    else if (!candidate.Equals(declaring)) { proven = false; break; }
+                }
+            }
+            if (!proven || uses == 0) continue;
+            if (candidate is null && compilation is not null && variable.Name.Length > 0)
+            {
+                // The member did not bind on the proxy type, so no annotation
+                // survives. The slot name is the evidence: a unique type of
+                // that name (capitalized) carrying every used member, while
+                // the declared proxy type carries none of them.
+                var typeName = char.ToUpperInvariant(variable.Name[0]) + variable.Name[1..];
+                var matches = compilation.Modules
+                    .SelectMany(m => m.TypeDefinitions)
+                    .Where(t => t.Name == typeName
+                        && memberNames.All(n => t.GetMembers(m => m.Name == n).Any()))
+                    .Take(2).ToList();
+                if (matches.Count == 1
+                    && (declaredType is null
+                        || !memberNames.Any(n => declaredType.GetMembers(m => m.Name == n).Any())))
+                    candidate = matches[0];
+            }
+            if (candidate is null
+                || (declaredType is not null && candidate.Equals(declaredType)))
+                continue;
+            var typeBuilder = new TypeSystemAstBuilder { AlwaysUseGlobal = true };
+            statement.Type = typeBuilder.ConvertType(candidate);
+            reinterpret.TypeArguments.Clear();
+            reinterpret.TypeArguments.Add(typeBuilder.ConvertType(candidate));
+            Diagnostics.ShapeCounters.Hit("placeholder-local:retype-declaring-type");
+        }
     }
 
     /// <summary>

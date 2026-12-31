@@ -17,6 +17,24 @@ public static class NullGuardCleaner
         if (AstWalk.HasAny<ThrowStatement>(tree))
             UnwrapNullGuards(tree);
         CleanNullComparisonCasts(tree);
+        CastNullReceivers(tree);
+    }
+
+    /// <summary>A lost receiver spelled <c>null.member</c> does not bind (CS0023).
+    /// Casting the placeholder to the member's declaring type keeps the loss
+    /// visible while letting the source compile.</summary>
+    public static void CastNullReceivers(SyntaxTree tree)
+    {
+        var typeBuilder = new TypeSystemAstBuilder { AlwaysUseGlobal = true };
+        foreach (var member in AstWalk.Collect<MemberReferenceExpression>(tree,
+                     static m => m.Target is NullReferenceExpression))
+        {
+            var declaring = member.Annotation<MemberResolveResult>()?.Member?.DeclaringType;
+            if (declaring is not { IsReferenceType: true }) continue;
+            member.Target.ReplaceWith(new CastExpression(
+                typeBuilder.ConvertType(declaring), new NullReferenceExpression()));
+            Diagnostics.ShapeCounters.Hit("null-receiver:cast-declaring-type");
+        }
     }
 
     /// <summary>Rewrites <c>(object)x == null</c> / <c>(object)x != null</c> across the tree without disturbing UnityEngine.Object equality.</summary>
@@ -26,6 +44,22 @@ public static class NullGuardCleaner
             b.Operator is BinaryOperatorType.Equality or BinaryOperatorType.InEquality))
         {
             if (bin.Parent is null) continue;
+            // struct == (object)nullableStruct does not bind (CS0019); the
+            // lifted equality struct == nullableStruct is the same comparison.
+            foreach (var (castSide, otherSide) in new[] { (bin.Left, bin.Right), (bin.Right, bin.Left) })
+            {
+                if (Unparen(castSide) is not CastExpression { Type: PrimitiveType { Keyword: "object" } } objectCast) continue;
+                var castInnerType = objectCast.Expression.Annotation<ResolveResult>()?.Type;
+                var otherType = Unparen(otherSide)?.Annotation<ResolveResult>()?.Type;
+                if (castInnerType is null || otherType is null) continue;
+                var nullable = NullableType.IsNullable(castInnerType) ? castInnerType
+                    : NullableType.IsNullable(otherType) ? otherType : null;
+                var plain = NullableType.IsNullable(castInnerType) ? otherType : castInnerType;
+                if (nullable is null || nullable.TypeArguments.Count != 1 || !nullable.TypeArguments[0].Equals(plain)) continue;
+                objectCast.ReplaceWith(objectCast.Expression.Detach());
+                Diagnostics.ShapeCounters.Hit("equality:object-cast-nullable-struct");
+                break;
+            }
             CastExpression? cast;
             if (IsNullLiteral(bin.Right))
                 cast = Unparen(bin.Left) as CastExpression;

@@ -21,10 +21,27 @@ public static class InterfaceImplementationWidener
 {
     private const Modifiers Access = Modifiers.Private | Modifiers.Protected | Modifiers.Internal | Modifiers.Public;
 
-    public static void Apply(SyntaxTree tree)
+    public static void Apply(SyntaxTree tree, LanguageVersion languageVersion = LanguageVersion.Latest)
     {
         var types = AstWalk.Collect<TypeDeclaration>(tree);
         if (types.Count == 0) return;
+
+        // Non-public interface members are C# 10 (CS8704 below it). Widening
+        // the declaration keeps the public implementations callable.
+        if (CSharpLanguageVersions.Normalize(languageVersion) < LanguageVersion.CSharp10_0)
+        {
+            foreach (var td in types.Where(t => t.ClassType == ClassType.Interface))
+            foreach (var decl in td.Members)
+            {
+                if (decl is not (MethodDeclaration or PropertyDeclaration or IndexerDeclaration or EventDeclaration)) continue;
+                if (decl.Modifiers.HasFlag(Modifiers.Public)) continue;
+                decl.Modifiers = (decl.Modifiers & ~Access) | Modifiers.Public;
+                if (decl is PropertyDeclaration or IndexerDeclaration or EventDeclaration)
+                    foreach (var acc in decl.Children.OfType<Accessor>())
+                        acc.Modifiers &= ~Access;
+                Diagnostics.ShapeCounters.Hit("langversion-emission:interface-member-widen");
+            }
+        }
 
         var widened = new List<IMember>();
         foreach (var td in types)

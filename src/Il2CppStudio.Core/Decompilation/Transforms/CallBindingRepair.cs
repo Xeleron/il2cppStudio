@@ -208,6 +208,28 @@ internal static class CallBindingRepair
         var typeBuilder = new TypeSystemAstBuilder { AlwaysUseGlobal = true };
         foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
         {
+            // Delegate.Combine/Remove take System.Delegate, which a method group
+            // cannot convert to. The first argument's concrete delegate type is
+            // the conversion the original code used; restore it explicitly.
+            if (call.Target is MemberReferenceExpression { MemberName: "Combine" or "Remove" } combine
+                && combine.Target.Annotation<ResolveResult>()?.Type.FullName == "System.Delegate"
+                && call.Arguments.Count == 2)
+            {
+                var first = call.Arguments.First();
+                var second = call.Arguments.Last();
+                var combineDelegateType = first.Annotation<ResolveResult>()?.Type;
+                if (combineDelegateType is { Kind: TypeKind.Delegate }
+                    && second.Annotation<MethodGroupResolveResult>() is not null)
+                {
+                    var conversion = new ObjectCreateExpression(
+                        typeBuilder.ConvertType(combineDelegateType), new NullReferenceExpression());
+                    second.ReplaceWith(conversion);
+                    conversion.Arguments.Clear();
+                    conversion.Arguments.Add(second);
+                    Diagnostics.ShapeCounters.Hit("delegate-combine:explicit-construction");
+                    continue;
+                }
+            }
             if (call.Target is MemberReferenceExpression { MemberName: "Invoke",
                     Target: UnaryOperatorExpression { Operator: UnaryOperatorType.NullConditional } conditional }
                 && conditional.Expression.Annotation<MethodGroupResolveResult>() is not null

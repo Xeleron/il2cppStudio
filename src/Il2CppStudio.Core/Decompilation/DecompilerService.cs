@@ -338,7 +338,7 @@ public sealed class DecompilerService : IDisposable
             // implementation must be public, and a non-public one costs CS0737 - a declaration-phase error that
             // stops Roslyn before it binds any body, hiding every body error behind it.
             tSub = ExportProfiler.Start();
-            if (Transforms.PassSwitch.IsEnabled("InterfaceImplementationWidener.Apply")) Transforms.InterfaceImplementationWidener.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("InterfaceImplementationWidener.Apply")) Transforms.InterfaceImplementationWidener.Apply(tree, LanguageVersion);
             ExportProfiler.RecordHygAccessRelax(tSub);
 
             tSub = ExportProfiler.Start();
@@ -353,7 +353,7 @@ public sealed class DecompilerService : IDisposable
             // A `value:` label can only come from a property setter the lifter resolved the call through (CS1739).
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.DropUnmatchedArgumentLabels")) Transforms.CompileFixups.DropUnmatchedArgumentLabels(tree);
             if (Transforms.PassSwitch.IsEnabled("SharedGenericRecovery.Apply")) Transforms.SharedGenericRecovery.Apply(tree, compilation);
-            if (Transforms.PassSwitch.IsEnabled("LocalTypeNarrowing.Apply")) Transforms.LocalTypeNarrowing.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("LocalTypeNarrowing.Apply")) Transforms.LocalTypeNarrowing.Apply(tree, compilation);
             if (Transforms.PassSwitch.IsEnabled("NestedTypeQualification.Apply")) Transforms.NestedTypeQualification.Apply(tree);
             if (Transforms.PassSwitch.IsEnabled("KeywordNestedTypeQualification.Apply")) Transforms.KeywordNestedTypeQualification.Apply(tree);
             tFixPass = ExportProfiler.Start();
