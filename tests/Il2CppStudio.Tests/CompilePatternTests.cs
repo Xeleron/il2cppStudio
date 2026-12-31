@@ -3,6 +3,7 @@ using System.Text;
 using ICSharpCode.Decompiler.Metadata;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
+using ICSharpCode.Decompiler.TypeSystem.Implementation;
 using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using Il2CppStudio.Core.Decompilation.Transforms;
@@ -497,7 +498,9 @@ public sealed class CompilePatternTests
         var ts = new DecompilerTypeSystem(pe, resolver);
         var dictionary = ts.FindType(typeof(Dictionary<string, object>));
         var dictionaryTd = dictionary.GetDefinition()!;
-        var findEntry = dictionaryTd.Methods.Single(m => m.Name == "FindEntry");
+        var findEntry = FindEntryProxy.Create(
+            ts.FindType(KnownTypeCode.Int32),
+            new DefaultParameter(ts.FindType(KnownTypeCode.String), "key"));
 
         (BinaryOperatorExpression Comparison, InvocationExpression Inv, MemberReferenceExpression Mr) Make(
             BinaryOperatorType op, int constant)
@@ -2527,5 +2530,33 @@ public sealed class CompilePatternTests
         var writer = new StringWriter();
         tree.AcceptVisitor(new CSharpOutputVisitor(writer, FormattingOptionsFactory.CreateAllman()));
         return writer.ToString();
+    }
+    // The reference profile's Dictionary has no FindEntry member to bind
+    // against; the proxy supplies exactly the identity the branch reads.
+    private class FindEntryProxy : DispatchProxy
+    {
+        private IType _returnType = null!;
+        private IParameter _parameter = null!;
+
+        public static IMethod Create(IType returnType, IParameter parameter)
+        {
+            var proxy = Create<IMethod, FindEntryProxy>();
+            var self = (FindEntryProxy)(object)proxy;
+            self._returnType = returnType;
+            self._parameter = parameter;
+            return proxy;
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
+            targetMethod?.Name switch
+            {
+                "get_Name" => "FindEntry",
+                "get_IsStatic" => false,
+                "get_ReturnType" => _returnType,
+                "get_Parameters" => new[] { _parameter },
+                _ => targetMethod?.ReturnType.IsValueType == true
+                    ? Activator.CreateInstance(targetMethod.ReturnType)
+                    : null,
+            };
     }
 }
