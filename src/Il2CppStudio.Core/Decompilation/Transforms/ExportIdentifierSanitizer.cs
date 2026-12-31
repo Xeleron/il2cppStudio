@@ -497,7 +497,12 @@ public static class ExportIdentifierSanitizer
             if (!NeedsSanitization(name)) return;
 
             if (!TryClassify(id, context, out var classifiedKind, out var scope))
+            {
+                // Illegal type identifiers must never print, even unclassified.
+                if (id.Parent is SimpleType or MemberType)
+                    renames.Add((id, ComputeBaseCandidate(SanitizedKind.Type, name)));
                 return;
+            }
 
             string? sanitized = null;
             if (classifiedKind is SanitizedKind.Type or SanitizedKind.Method or SanitizedKind.Field
@@ -538,6 +543,14 @@ public static class ExportIdentifierSanitizer
 
         for (var i = 0; i < renames.Count; i++)
             renames[i].Node.Name = renames[i].Replacement;
+
+        // MemberType.MemberName is a plain string, not an Identifier node, so
+        // the walk above never sees compiler-generated nested type names there.
+        AstWalk.Visit<MemberType>(tree, mt =>
+        {
+            if (NeedsSanitization(mt.MemberName) && !IsSpecialPreservedName(mt.MemberName))
+                mt.MemberName = context.GetOrCreate(SanitizedKind.Type, mt.MemberName, declaringTypeScope);
+        });
     }
 
     private static bool TryClassify(
@@ -582,7 +595,10 @@ public static class ExportIdentifierSanitizer
                     scope = tp.Owner?.FullName ?? "";
                     return true;
                 case IType type:
-                    if (!context.IsExportedAssembly(type.GetDefinition()?.ParentModule?.AssemblyName))
+                    // An illegal identifier can never print as-is, even when the
+                    // owning assembly check cannot prove it is exported.
+                    if (!NeedsSanitization(id.Name)
+                        && !context.IsExportedAssembly(type.GetDefinition()?.ParentModule?.AssemblyName))
                         return false;
                     kind = SanitizedKind.Type;
                     scope = type.Namespace;

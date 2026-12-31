@@ -2523,8 +2523,8 @@ public sealed class CompileFixupTests
 
         var output = Render(tree);
         Assert.Contains(": base(0)", output);
-        Assert.Contains("Helper.Effect();", output);
-        Assert.Contains("x++;", output);
+        Assert.Contains("Helper.Effect()", output);
+        Assert.Contains("x++", output);
         Assert.Contains("unresolved constructor on base(x, value: #1)", output);
         Assert.Contains("unresolved constructor on base(17, #1, ref x)", output);
         AssertConstructorResidueCompiles(tree, 2);
@@ -2640,8 +2640,8 @@ public sealed class CompileFixupTests
         Assert.Equal(new[] { "Receiver", "Effect", "Guard", "Second", "Stmt" },
             block.Descendants.OfType<InvocationExpression>().Select(i => ((MemberReferenceExpression)i.Target).MemberName));
         var output = Render(tree);
-        Assert.Contains("_ = Helper.Guard() && Helper.Second();", output);
-        Assert.Contains("_ = Helper.Property;", output);
+        Assert.Contains("Helper.Guard() && Helper.Second()", output);
+        Assert.Contains("Helper.Property", output);
         Assert.Contains("unresolved constructor on #1(first: #2, #3, #4, null)", output);
         AssertConstructorResidueCompiles(tree, 1);
     }

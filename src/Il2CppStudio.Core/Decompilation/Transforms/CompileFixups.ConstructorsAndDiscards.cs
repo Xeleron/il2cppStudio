@@ -59,7 +59,7 @@ public static partial class CompileFixups
         CountCtorReceiver($"decline={reason}", call);
         // Stmt takes a single string and throws. Evaluate the receiver and operands
         // first, once in source order, without extracting calls from lazy expressions.
-        var evaluations = new List<ExpressionStatement>();
+        var evaluations = new List<Statement>();
         var receiver = Operand(target.Target, isReceiver: true);
         var arguments = call.Arguments.ToArray().Select(a => Operand(a)).ToArray();
         var marker = new InvocationExpression(NativeIntrinsicsAst.Member("Stmt"),
@@ -101,11 +101,28 @@ public static partial class CompileFixups
                 return value.ToString();
 
             var expression = value.Detach();
-            if (expression is not (InvocationExpression or ObjectCreateExpression or AssignmentExpression
-                or UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement
-                    or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement or UnaryOperatorType.Await }))
-                expression = new AssignmentExpression(new IdentifierExpression("_"), expression);
-            var evaluation = new ExpressionStatement(expression);
+            // Compiler-generated type names (e.g. <>c) are not legal C# identifiers;
+            // the declaration prints sanitized (__c), so respell residue types the same way.
+            foreach (var type in AstWalk.Collect<AstType>(expression))
+            {
+                switch (type)
+                {
+                    case SimpleType simple when simple.Identifier.Contains('<') || simple.Identifier.Contains('>'):
+                        simple.Identifier = SanitizeGeneratedName(simple.Identifier);
+                        break;
+                    case MemberType member when member.MemberName.Contains('<') || member.MemberName.Contains('>'):
+                        member.MemberName = SanitizeGeneratedName(member.MemberName);
+                        break;
+                }
+            }
+            static string SanitizeGeneratedName(string name) =>
+                name.Replace("<>", "__").Replace("<", "_").Replace(">", "_");
+            Statement evaluation = expression is AssignmentExpression
+                ? new ExpressionStatement(expression)
+                : new VariableDeclarationStatement(new SimpleType("var"),
+                    $"_ctorResidue{(statement.GetParent<SyntaxTree>() is { } root
+                        ? AstWalk.Collect<VariableInitializer>(root).Count(v => v.Name.StartsWith("_ctorResidue", StringComparison.Ordinal))
+                        : 0) + evaluations.Count + 1}", expression);
             evaluation.AddAnnotation(new ConstructorResidue());
             evaluations.Add(evaluation);
             return $"#{evaluations.Count}";

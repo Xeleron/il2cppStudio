@@ -442,6 +442,10 @@ public sealed class DecompilerService : IDisposable
         if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.DeclineDuplicateSwitchCases")) Transforms.NullGuardCleaner.DeclineDuplicateSwitchCases(tree);
         if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.CollapseObjectCastChains")) Transforms.NullGuardCleaner.CollapseObjectCastChains(tree);
         if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.RepairArgumentSlotShapes")) Transforms.NullGuardCleaner.RepairArgumentSlotShapes(tree);
+        // Late passes can mint declarations carrying raw compiler-generated type
+        // names; illegal identifiers must never reach the printer.
+        if (SanitizationContext is { } sanitizeCtxFinal)
+            Transforms.ExportIdentifierSanitizer.Apply(tree, sanitizeCtxFinal, declaringTypeFullName ?? "");
         var writer = new StringWriter();
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.InsertParenthesesVisitor { InsertParenthesesForReadability = true });
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.CSharpOutputVisitor(

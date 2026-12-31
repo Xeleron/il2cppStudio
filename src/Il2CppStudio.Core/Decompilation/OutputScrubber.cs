@@ -67,8 +67,15 @@ public static partial class OutputScrubber
         return code;
     }
 
+    [GeneratedRegex(@"(?<=\.)<>(?=[A-Za-z_])")]
+    private static partial Regex GeneratedNestedTypeName();
+
     public static string Scrub(string code, string assembly, DecompilationErrorLog? log)
     {
+        // Compiler-generated nested types print sanitized at declaration (__c);
+        // a late-minted reference can still carry the raw <>c spelling.
+        if (code.Contains(".<>", StringComparison.Ordinal))
+            code = GeneratedNestedTypeName().Replace(code, "__");
         code = SuppressObsoleteErrorUses(code);
         if (!code.Contains("IL_", StringComparison.Ordinal) && !code.Contains("/*", StringComparison.Ordinal))
             return CompactPrintedOutput(code);
