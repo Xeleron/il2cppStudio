@@ -23,6 +23,15 @@ namespace Il2CppStudio.Tests;
 /// <summary>
 /// Pure-synthetic unit tests for Wave 5 correctness fixes (zero external fixtures, zero skips).
 /// </summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class ParetoWave5TestsCollection
+{
+    public const string Name = nameof(ParetoWave5Tests);
+}
+
+// These tests pin the process-global ABI; parallel tests mutating it
+// would flip the proofs under test.
+[Collection(ParetoWave5TestsCollection.Name)]
 public sealed class ParetoWave5Tests
 {
     private const ulong BaseVa = 0x180001000;

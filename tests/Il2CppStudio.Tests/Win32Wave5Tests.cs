@@ -17,6 +17,15 @@ using static Iced.Intel.AssemblerRegisters;
 
 namespace Il2CppStudio.Tests;
 
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class Win32Wave5TestsCollection
+{
+    public const string Name = nameof(Win32Wave5Tests);
+}
+
+// These tests pin the process-global ABI; parallel tests mutating it
+// would flip the proofs under test.
+[Collection(Win32Wave5TestsCollection.Name)]
 public sealed class Win32Wave5Tests
 {
     private const ulong BaseVa = 0x10001000;
