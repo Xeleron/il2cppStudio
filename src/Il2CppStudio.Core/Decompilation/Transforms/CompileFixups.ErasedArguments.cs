@@ -7,6 +7,7 @@ using Il2CppStudio.Core.Decompilation.Transforms.ErasedArguments;
 using Il2CppStudio.Core.Decompilation.Transforms.ExplicitInterfaces;
 using Il2CppStudio.Core.Decompilation.Transforms.Iterators;
 using Il2CppStudio.Core.Decompilation.Transforms.Reinterprets;
+using Il2CppStudio.Core.Config;
 using Il2CppStudio.Core.Workspace;
 using CallInstruction = ICSharpCode.Decompiler.IL.CallInstruction;
 using static Il2CppStudio.Core.Decompilation.Transforms.ErasedArguments.ErasedArgumentWitnesses;
@@ -380,6 +381,19 @@ public static partial class CompileFixups
                     elementType = paramType is ByReferenceType br ? br.ElementType : paramType;
                 }
                 else elementType = argType!;
+                // An integral literal in a proven bool slot is the erased
+                // 0/1 spelling; the bool literal is the same value.
+                if (elementType is not null && elementType.IsKnownType(KnownTypeCode.Boolean)
+                    && !EnvSwitches.IsOn(EnvSwitches.NoBoolArgumentRespell)
+                    && dir is null
+                    && inner is PrimitiveExpression { Value: int boolLiteral and (0 or 1) })
+                {
+                    var boolReplacement = new PrimitiveExpression(boolLiteral != 0);
+                    if (named is not null) named.Expression = boolReplacement;
+                    else arg.ReplaceWith(boolReplacement);
+                    Diagnostics.ShapeCounters.Hit("bool-argument:literal-respell");
+                    continue;
+                }
                 if (elementType is not null && elementType.Kind == TypeKind.TypeParameter)
                 {
                     // Fallback resolution returns the generic definition; the printed
@@ -562,7 +576,10 @@ public static partial class CompileFixups
                         && m.Parameters.Count >= inv.Arguments.Count
                         && m.Parameters.Skip(inv.Arguments.Count).All(p => p.IsOptional))
                         .Any(m => !Equals(m.MemberDefinition, method.MemberDefinition));
-                if (!erased && !floatToIntegral && !(IsIntegral(argType) && IsIntegral(elementType)) && !layoutCast) continue;
+                var boolFromIntegral = elementType.IsKnownType(KnownTypeCode.Boolean)
+                    && !EnvSwitches.IsOn(EnvSwitches.NoBoolArgumentRespell)
+                    && dir is null && IsIntegral(argType);
+                if (!erased && !floatToIntegral && !boolFromIntegral && !(IsIntegral(argType) && IsIntegral(elementType)) && !layoutCast) continue;
                 var elementAst = printedElemAst ?? new TypeSystemAstBuilder().ConvertType(elementType);
                 // Drop the erased (object) layer itself: a later pass strips outer casts
                 // around (object) operands back to the erased form.

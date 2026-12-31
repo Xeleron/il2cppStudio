@@ -3393,6 +3393,35 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void RepairErasedArguments_RespellsIntegralArgumentsInBoolSlots()
+    {
+        using var pe = new PEFile(typeof(ErasedArgumentsFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var fixture = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(ErasedArgumentsFixture));
+        var setFlag = fixture.GetMethods(m => m.Name == nameof(ErasedArgumentsFixture.SetFlag)).Single();
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+
+        InvocationExpression Call(Expression argument)
+        {
+            var target = new MemberReferenceExpression(
+                new TypeReferenceExpression(new SimpleType("ErasedArgumentsFixture")), "SetFlag");
+            target.AddAnnotation(new MemberResolveResult(null, setFlag));
+            return new InvocationExpression(target, argument);
+        }
+
+        var literalTree = Tree(new ExpressionStatement(Call(new PrimitiveExpression(1))));
+        CompileFixups.RepairErasedArguments(literalTree, compilation);
+        Assert.Contains("SetFlag(true)", Render(literalTree));
+
+        var flagId = new IdentifierExpression("flag");
+        flagId.AddAnnotation(new ResolveResult(intType));
+        var integralTree = Tree(new ExpressionStatement(Call(flagId)));
+        CompileFixups.RepairErasedArguments(integralTree, compilation);
+        Assert.Contains("SetFlag(flag != 0)", Render(integralTree));
+    }
+
+    [Fact]
     public void RepairErasedArguments_ResolvesPointerFieldReceiverAndCastsErasedArgument()
     {
         using var pe = new PEFile(typeof(ErasedPointerFieldFixture).Assembly.Location);
@@ -5083,6 +5112,7 @@ public sealed class CompileFixupTests
     {
         public static void TryInsert<K, V>(Dictionary<K, V> dict, K key, V value, bool behavior) where K : notnull { }
         public static bool TryGet(int key, out int value) { value = 0; return true; }
+        public static void SetFlag(bool flag) { }
         public static bool Setup<T>(List<T> items, Action<T> callback) => true;
         public static void Recycle<T>(List<T> pool, T value) { }
         public static void ReturnToPool<T>(ConstrainedPool<T> pool, T value) where T : IReusable { }

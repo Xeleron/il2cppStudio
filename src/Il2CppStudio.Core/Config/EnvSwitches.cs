@@ -77,6 +77,7 @@ public static class EnvSwitches
     public const string NoArm64TypeTest = "IL2CPPSTUDIO_NO_ARM64_TYPE_TEST";
     public const string NoAstTransforms = "IL2CPPSTUDIO_NO_AST_TRANSFORMS";
     public const string NoBarrierGenericAddress = "IL2CPPSTUDIO_NO_BARRIER_GENERIC_ADDRESS";
+    public const string NoBoolArgumentRespell = "IL2CPPSTUDIO_NO_BOOL_ARGUMENT_RESPELL";
     public const string NoCache = "IL2CPPSTUDIO_NO_CACHE";
     public const string NoCastDepth = "IL2CPPSTUDIO_NO_CAST_DEPTH";
     public const string NoClassinitReturns = "IL2CPPSTUDIO_NO_CLASSINIT_RETURNS";
@@ -164,6 +165,7 @@ public static class EnvSwitches
         new(NoArm64TypeTest, EnvSwitchKind.KillSwitch, "Disable ARM64 inlined type-test recovery.", "mechanism enabled", "ARM64 lifting", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoAstTransforms, EnvSwitchKind.KillSwitch, "Print the raw syntax tree without AST transforms.", "mechanism enabled", "Decompilation", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoBarrierGenericAddress, EnvSwitchKind.KillSwitch, "Disable generic-address write-barrier elision.", "mechanism enabled", "Lifting write barrier", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoBoolArgumentRespell, EnvSwitchKind.KillSwitch, "Disable respelling integral arguments in proven bool parameter slots.", "mechanism enabled", "Decompilation", "bool argument respell", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoCache, EnvSwitchKind.Cache, "Disable all derived-data caches (cold measurement).", "caches enabled", "Derived-data caches", "pre-registry", null, true),
         new(NoCastDepth, EnvSwitchKind.KillSwitch, "Disable cast-depth recovery in runtime-helper mapping.", "mechanism enabled", "Runtime helper mapping", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoClassinitReturns, EnvSwitchKind.KillSwitch, "Disable class-initializer return recovery.", "mechanism enabled", "Runtime helper mapping", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
