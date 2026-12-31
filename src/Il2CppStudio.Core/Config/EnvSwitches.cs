@@ -98,6 +98,7 @@ public static class EnvSwitches
     public const string NoGenericSpecRebind = "IL2CPPSTUDIO_NO_GENERIC_SPEC_REBIND";
     public const string NoGenericSpecRgctxChain = "IL2CPPSTUDIO_NO_GENERIC_SPEC_RGCTX_CHAIN";
     public const string NoGenericSpecSelf = "IL2CPPSTUDIO_NO_GENERIC_SPEC_SELF";
+    public const string NoGlobalShortening = "IL2CPPSTUDIO_NO_GLOBAL_SHORTENING";
     public const string NoHandlerEmission = "IL2CPPSTUDIO_NO_HANDLER_EMISSION";
     public const string NoIcfArgEvidence = "IL2CPPSTUDIO_NO_ICF_ARG_EVIDENCE";
     public const string NoIfaceTailParam1 = "IL2CPPSTUDIO_NO_IFACE_TAIL_PARAM1";
@@ -191,6 +192,7 @@ public static class EnvSwitches
         new(NoGenericSpecRebind, EnvSwitchKind.KillSwitch, "Disable call-site rebinding in generic-spec copy matching.", "mechanism enabled", "Generic-spec matching", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoGenericSpecRgctxChain, EnvSwitchKind.KillSwitch, "Disable rgctx-chain generic-spec attribution.", "mechanism enabled", "Generic-spec matching", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoGenericSpecSelf, EnvSwitchKind.KillSwitch, "Disable self-spec generic attribution.", "mechanism enabled", "Generic-spec matching", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoGlobalShortening, EnvSwitchKind.KillSwitch, "Disable dropping redundant global:: qualification.", "mechanism enabled", "Decompilation", "global qualification shortening", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoHandlerEmission, EnvSwitchKind.KillSwitch, "Disable exception-handler region emission recovery.", "mechanism enabled", "Lifting", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoIcfArgEvidence, EnvSwitchKind.KillSwitch, "Disable identical-code-folding argument evidence.", "mechanism enabled", "Call dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoIfaceTailParam1, EnvSwitchKind.KillSwitch, "Disable one-parameter interface tail-call recovery.", "mechanism enabled", "Call dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),

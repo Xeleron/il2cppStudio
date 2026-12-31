@@ -2530,6 +2530,50 @@ public sealed class CompilePatternTests
         Assert.Contains(")null", output);
     }
 
+    [Fact]
+    public void ShortenGlobalQualificationDropsRootUnlessShadowed()
+    {
+        static SyntaxTree MakeTree(bool shadow)
+        {
+            var spec = new MemberType
+            {
+                Target = new MemberType
+                {
+                    Target = new MemberType
+                    {
+                        Target = new SimpleType("global"),
+                        IsDoubleColon = true,
+                        MemberName = "System",
+                    },
+                    MemberName = "Collections",
+                },
+                MemberName = "IEnumerator",
+            };
+            var tree = new SyntaxTree();
+            var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+            type.Members.Add(new PropertyDeclaration
+            {
+                Name = "Current",
+                ReturnType = new PrimitiveType("object"),
+                PrivateImplementationType = spec,
+                Getter = new Accessor { Body = new BlockStatement(new ReturnStatement(new NullReferenceExpression())) },
+            });
+            tree.Members.Add(type);
+            if (shadow)
+                tree.Members.Add(new TypeDeclaration { Name = "System", ClassType = ClassType.Class });
+            return tree;
+        }
+
+        var shortened = MakeTree(shadow: false);
+        CompileFixups.ShortenGlobalQualification(shortened);
+        Assert.Contains("System.Collections.IEnumerator.Current", Render(shortened));
+        Assert.DoesNotContain("global::", Render(shortened));
+
+        var shadowed = MakeTree(shadow: true);
+        CompileFixups.ShortenGlobalQualification(shadowed);
+        Assert.Contains("global::System.Collections.IEnumerator.Current", Render(shadowed));
+    }
+
     private static SyntaxTree Tree(params Statement[] statements)
     {
         var body = new BlockStatement();
