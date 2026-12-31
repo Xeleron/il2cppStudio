@@ -23,7 +23,7 @@ public static class CompileHygiene
         LanguageVersion languageVersion = LanguageVersion.Latest)
     {
         InteropTypeRepair.Apply(tree);
-        PrimaryConstructorMerge.Apply(tree);
+        PrimaryConstructorMerge.Apply(tree, languageVersion);
         DuplicateSignatureRemoval.Apply(tree);
         if (flags.HasBodies)
             CleanSelfAssignsAndParentheses(tree);

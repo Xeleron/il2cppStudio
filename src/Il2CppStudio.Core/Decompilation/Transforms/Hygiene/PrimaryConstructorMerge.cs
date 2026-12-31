@@ -4,7 +4,9 @@ using ICSharpCode.Decompiler.IL;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
+using Il2CppStudio.Core.Config;
 using Il2CppStudio.Core.Decompilation.Transforms;
+using Il2CppStudio.Core.Diagnostics;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms.Hygiene;
 
@@ -17,8 +19,9 @@ internal static class PrimaryConstructorMerge
     /// assignments would then also run for every instance). When no other member captures the header parameters, the
     /// split assignments are moved back into that constructor and the header form is dropped, restoring one constructor.
     /// </summary>
-    public static void Apply(SyntaxTree tree)
+    public static void Apply(SyntaxTree tree, LanguageVersion languageVersion = LanguageVersion.Latest)
     {
+        var below12 = CSharpLanguageVersions.Normalize(languageVersion) < LanguageVersion.CSharp12_0;
         foreach (var type in AstWalk.Collect<TypeDeclaration>(tree))
         {
             if (type.PrimaryConstructorParameters.Count == 0)
@@ -26,36 +29,97 @@ internal static class PrimaryConstructorMerge
                 RestoreParameterInitializers(type);
                 continue;
             }
+            if (EnvSwitches.IsOn(EnvSwitches.NoPrimaryCtorMerge)) continue;
             var signature = HygieneNodes.JoinTypes(type.PrimaryConstructorParameters);
-            var ctor = type.Members.OfType<ConstructorDeclaration>()
-                .FirstOrDefault(c => !c.Modifiers.HasFlag(Modifiers.Static) && HygieneNodes.JoinTypes(c.Parameters) == signature);
-            if (ctor?.Body is not BlockStatement body) continue;
-
-            var paramNames = type.PrimaryConstructorParameters.Select(p => p.Name)
+            var matches = type.Members.OfType<ConstructorDeclaration>()
+                .Where(c => !c.Modifiers.HasFlag(Modifiers.Static) && HygieneNodes.JoinTypes(c.Parameters) == signature)
+                .ToList();
+            if (matches.Count == 0)
+            {
+                // At C# 12+ a header with no duplicate is legal output;
+                // below that it stays visible as counted residue.
+                ShapeCounters.Hit(below12 ? "primary-ctor:decline=no-ctor" : "primary-ctor:latest-kept");
+                continue;
+            }
+            if (matches.Count != 1 || matches[0].Body is not BlockStatement body)
+            {
+                ShapeCounters.Hit("primary-ctor:decline=signature");
+                continue;
+            }
+            var ctor = matches[0];
+            var headerParams = type.PrimaryConstructorParameters.ToList();
+            var ctorParams = ctor.Parameters.ToList();
+            if (headerParams.Count != ctorParams.Count
+                || headerParams.Zip(ctorParams).Any(pair => pair.First.Name != pair.Second.Name
+                    || pair.First.ParameterModifier != pair.Second.ParameterModifier))
+            {
+                ShapeCounters.Hit("primary-ctor:decline=signature");
+                continue;
+            }
+            var paramNames = headerParams.Select(p => p.Name)
                 .Where(n => !string.IsNullOrEmpty(n)).ToHashSet(StringComparer.Ordinal);
-            if (paramNames.Count == 0) continue;
+            if (paramNames.Count == 0)
+            {
+                ShapeCounters.Hit("primary-ctor:decline=signature");
+                continue;
+            }
+            // Base-call arguments on the header would be lost by clearing it.
+            if (type.BaseTypes.Any(bt => AstWalk.Collect<IdentifierExpression>(bt)
+                    .Any(id => paramNames.Contains(id.Identifier))))
+            {
+                ShapeCounters.Hit("primary-ctor:decline=base-call");
+                continue;
+            }
+            // Another ctor without a this(...) initializer would implicitly
+            // call a parameterless ctor the merge removes.
+            var required = ctorParams.Count > 0;
+            if (required && type.Members.OfType<ConstructorDeclaration>()
+                    .Any(c => c != ctor && !c.Modifiers.HasFlag(Modifiers.Static)
+                        && c.Initializer is null))
+            {
+                ShapeCounters.Hit("primary-ctor:decline=ctor-chain");
+                continue;
+            }
 
             var splits = new List<(FieldDeclaration Field, VariableInitializer Variable)>();
+            var initializerDecline = false;
             foreach (var field in type.Members.OfType<FieldDeclaration>())
             {
-                if (field.Modifiers.HasFlag(Modifiers.Static)) continue;
                 foreach (var v in field.Variables)
                 {
                     if (v.Initializer is null) continue;
-                    if (AstWalk.Collect<IdentifierExpression>(v).Any(id => paramNames.Contains(id.Identifier)))
-                        splits.Add((field, v));
+                    var usesParam = AstWalk.Collect<IdentifierExpression>(v)
+                        .Any(id => paramNames.Contains(id.Identifier));
+                    if (!usesParam) continue;
+                    if (field.Modifiers.HasFlag(Modifiers.Static) || field.Modifiers.HasFlag(Modifiers.Const))
+                        initializerDecline = true;
+                    else splits.Add((field, v));
                 }
             }
-            if (splits.Count == 0) continue;
+            if (initializerDecline)
+            {
+                ShapeCounters.Hit("primary-ctor:decline=initializer-this");
+                continue;
+            }
+            // A readonly split field already assigned in the ctor body
+            // would be assigned twice.
+            if (splits.Any(s => s.Field.Modifiers.HasFlag(Modifiers.Readonly)
+                    && AstWalk.Collect<AssignmentExpression>(body).Any(a =>
+                        a.Left is MemberReferenceExpression { Target: ThisReferenceExpression } mr
+                        && mr.MemberName == s.Variable.Name)))
+            {
+                ShapeCounters.Hit("primary-ctor:decline=readonly-duplicate");
+                continue;
+            }
 
-            // A member body that reads a header parameter is reading the field the constructor assigns it to: the
-            // parameter only exists in the constructor, so a name used elsewhere has to be the member. Each such use is
-            // rebound to that field; only an unambiguous field (one name, one owner) is accepted.
+            // Captured uses rebind only from instance member bodies; a use
+            // in a static member, initializer or nested type declines the
+            // whole type before any mutation.
             var capturedUses = new List<IdentifierExpression>();
+            var captureDecline = false;
             foreach (var member in type.Members)
             {
                 if (member is FieldDeclaration field && splits.Any(s => s.Field == field)) continue;
-                // The same name may be a parameter or local of this member, which then means that value, not the header.
                 var shadowed = new HashSet<string>(member switch
                 {
                     MethodDeclaration m => m.Parameters.Select(p => p.Name).OfType<string>(),
@@ -65,12 +129,36 @@ internal static class PrimaryConstructorMerge
                     _ => Enumerable.Empty<string>(),
                 }, StringComparer.Ordinal);
                 foreach (var v in AstWalk.Collect<VariableInitializer>(member)) shadowed.Add(v.Name);
-                capturedUses.AddRange(AstWalk.Collect<IdentifierExpression>(member)
-                    .Where(id => paramNames.Contains(id.Identifier) && !shadowed.Contains(id.Identifier)));
+                var uses = AstWalk.Collect<IdentifierExpression>(member)
+                    .Where(id => paramNames.Contains(id.Identifier) && !shadowed.Contains(id.Identifier))
+                    .ToList();
+                if (uses.Count == 0) continue;
+                var instanceBody = member switch
+                {
+                    MethodDeclaration m => !m.Modifiers.HasFlag(Modifiers.Static) && m.Body is not null,
+                    ConstructorDeclaration c => c != ctor && !c.Modifiers.HasFlag(Modifiers.Static),
+                    OperatorDeclaration o => o.Body is not null,
+                    IndexerDeclaration => true,
+                    PropertyDeclaration => true,
+                    EventDeclaration => true,
+                    _ => false,
+                };
+                // The duplicate ctor itself reads its own parameters.
+                if (member == ctor) continue;
+                if (!instanceBody) { captureDecline = true; break; }
+                capturedUses.AddRange(uses);
             }
-            if (capturedUses.Count > 0 && !RebindCapturedParameters(type, capturedUses)) continue;
+            if (captureDecline)
+            {
+                ShapeCounters.Hit("primary-ctor:decline=capture-context");
+                continue;
+            }
+            if (capturedUses.Count > 0 && !RebindCapturedParameters(type, capturedUses))
+            {
+                ShapeCounters.Hit("primary-ctor:decline=capture-ambiguous");
+                continue;
+            }
 
-            if (splits.Any(s => s.Variable.Initializer is null)) continue;
             var hoisted = new List<Statement>(splits.Count);
             foreach (var (_, v) in splits)
             {
@@ -84,6 +172,7 @@ internal static class PrimaryConstructorMerge
             body.Statements.Clear();
             foreach (var statement in hoisted.Concat(original)) body.Statements.Add(statement);
             type.PrimaryConstructorParameters.Clear();
+            ShapeCounters.Hit("primary-ctor:merged");
         }
     }
 

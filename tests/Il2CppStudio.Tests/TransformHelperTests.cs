@@ -4,6 +4,7 @@ using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using AsmResolver.PE.DotNet.Metadata.Tables;
 using ICSharpCode.Decompiler.CSharp.OutputVisitor;
+using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Metadata;
 using ICSharpCode.Decompiler.Semantics;
@@ -914,6 +915,50 @@ public sealed class TransformHelperTests
         var baseCall = Assert.IsType<InvocationExpression>(
             Assert.IsType<ExpressionStatement>(ctor.Body.Statements.Last()).Expression);
         Assert.Equal("Base", Assert.IsType<IdentifierExpression>(baseCall.Target).Identifier);
+    }
+
+    [Fact]
+    public void PrimaryConstructorMerge_LatestHeaderWithoutDuplicate_IsKept()
+    {
+        var type = new TypeDeclaration { Name = "Widget", ClassType = ClassType.Class };
+        type.PrimaryConstructorParameters.Add(new ParameterDeclaration
+        {
+            Type = new PrimitiveType("int"), Name = "size",
+        });
+        var tree = new SyntaxTree { Members = { type } };
+
+        PrimaryConstructorMerge.Apply(tree, LanguageVersion.Latest);
+
+        Assert.Single(type.PrimaryConstructorParameters);
+    }
+
+    [Fact]
+    public void PrimaryConstructorMerge_StaticCapture_DeclinesWithoutMutation()
+    {
+        var type = new TypeDeclaration { Name = "Widget", ClassType = ClassType.Class };
+        type.PrimaryConstructorParameters.Add(new ParameterDeclaration
+        {
+            Type = new PrimitiveType("int"), Name = "size",
+        });
+        var field = new FieldDeclaration();
+        field.Variables.Add(new VariableInitializer("mSize", new IdentifierExpression("size")));
+        type.Members.Add(field);
+        var ctor = new ConstructorDeclaration { Name = "Widget", Body = new BlockStatement() };
+        ctor.Parameters.Add(new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "size" });
+        type.Members.Add(ctor);
+        var staticMethod = new MethodDeclaration
+        {
+            Name = "Read", ReturnType = new PrimitiveType("int"), Modifiers = Modifiers.Static,
+            Body = new BlockStatement { new ReturnStatement(new IdentifierExpression("size")) },
+        };
+        type.Members.Add(staticMethod);
+        var tree = new SyntaxTree { Members = { type } };
+
+        PrimaryConstructorMerge.Apply(tree, LanguageVersion.Latest);
+
+        Assert.Single(type.PrimaryConstructorParameters);
+        Assert.NotNull(field.Variables.Single().Initializer);
+        Assert.Empty(ctor.Body.Statements);
     }
 
     [Fact]
