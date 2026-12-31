@@ -821,7 +821,8 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
         tree.AcceptVisitor(new CSharpOutputVisitor(sw, FormattingOptionsFactory.CreateAllman()));
         var output = sw.ToString();
         Assert.Contains("_act(_holder, map);", output);
-        Assert.Contains("object code = 0;", output);
+        // A printed Dictionary name alone cannot prove the value slot.
+        Assert.Contains("int code = 0;", output);
         Assert.Contains("GetComponentsInChildren<Item>(includeInactive: false);", output);
         Assert.DoesNotContain("Reinterpret", output);
     }

@@ -77,55 +77,18 @@ public static partial class CompileFixups
     }
 
 
-    /// <summary>
-    /// Shorten only where lookup goes directly to the global namespace.
-    /// Even an apparently empty enclosing namespace can acquire a child
-    /// with the root's name from another file or a reference.
-    /// </summary>
+    // This pass sees a single output tree and the input metadata. Neither
+    // resolves both spellings in the complete emitted compilation (including
+    // global aliases from sibling files). Keep the explicit root.
     internal static void ShortenGlobalQualification(SyntaxTree tree)
     {
-        if (EnvSwitches.IsOn(EnvSwitches.NoGlobalShortening)) return;
-        // Exclude namespaces, imports, aliases and re-rooted member views.
-        if (tree.Members.Any(m => m is not TypeDeclaration)) return;
-        var declaredNames = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var type in tree.Members.OfType<TypeDeclaration>())
+        if (!Diagnostics.ShapeCounters.Enabled || EnvSwitches.IsOn(EnvSwitches.NoGlobalShortening)) return;
+        AstWalk.ForEachNode(tree, static node =>
         {
-            declaredNames.Add(type.Name);
-            foreach (var nested in type.Members)
-                if (nested is TypeDeclaration or DelegateDeclaration) declaredNames.Add(nested.Name);
-        }
-
-        bool RootSafe(AstType node, string? root)
-        {
-            if (string.IsNullOrEmpty(root) || declaredNames.Contains(root) || IdentifierEscaper.Escape(root) != root)
-                return false;
-            while (node.Parent is AstType outer) node = outer;
-            // Only type positions in a complete top-level declaration. Bodies,
-            // base types and partial declarations introduce other lookup scopes.
-            return node.Parent is (FieldDeclaration or PropertyDeclaration or MethodDeclaration { TypeParameters.Count: 0 })
-                && node.Parent.Parent is TypeDeclaration { Parent: SyntaxTree, BaseTypes.Count: 0, TypeParameters.Count: 0 } owner
-                && (owner.Modifiers & Modifiers.Partial) == 0;
-        }
-        foreach (var member in AstWalk.Collect<MemberType>(tree))
-        {
-            if (!member.IsDoubleColon || member.TypeArguments.Count != 0
-                || member.Target is not SimpleType { Identifier: "global", TypeArguments.Count: 0 }
-                || member.Parent is not MemberType { IsDoubleColon: false } parent || parent.Target != member) continue;
-            if (!RootSafe(member, member.MemberName)) continue;
-            member.ReplaceWith(new SimpleType(member.MemberName));
-            Diagnostics.ShapeCounters.Hit("global-shortening:applied");
-        }
-        foreach (var simple in AstWalk.Collect<SimpleType>(tree))
-        {
-            const string prefix = "global::";
-            if (simple.Identifier is not { } identifier || !identifier.StartsWith(prefix, StringComparison.Ordinal)) continue;
-            var rest = identifier[prefix.Length..];
-            var dot = rest.IndexOf('.');
-            if (dot <= 0 || dot == rest.Length - 1) continue;
-            if (!RootSafe(simple, rest[..dot])) continue;
-            simple.Identifier = rest;
-            Diagnostics.ShapeCounters.Hit("global-shortening:applied");
-        }
+            if (node is MemberType { IsDoubleColon: true, Target: SimpleType { Identifier: "global" } }
+                || node is SimpleType { Identifier: { } text } && text.StartsWith("global::", StringComparison.Ordinal))
+                Diagnostics.ShapeCounters.Hit("global-shortening:decline=unproven-binding");
+        });
     }
 
     /// <summary>
@@ -1479,6 +1442,35 @@ public static partial class CompileFixups
         }
     }
 
+    internal static void RetypeErasedOutVars(SyntaxTree tree)
+    {
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (DictionaryLookups.OutSlot(inv, countDeclines: true) is not { } proof
+                || proof.Value.IsKnownType(KnownTypeCode.Object)
+                || inv.GetParent<MethodDeclaration>()?.Body is not { } body) continue;
+            var (type, name, declaration) = proof.Slot switch
+            {
+                OutVarDeclarationExpression v => (v.Type, v.Variable.Name, (AstNode)v.Variable),
+                DeclarationExpression { Designation: SingleVariableDesignation d } v => (v.Type, d.Identifier, d),
+                _ => default,
+            };
+            if (type is null || !IsPrintedObjectType(type)) continue;
+            // Never split a name across scopes. An observed value must have the
+            // same local identity and the exact slot type before changing its type.
+            var local = declaration.Annotation<ILVariableResolveResult>()?.Variable;
+            if (body.Descendants.OfType<IdentifierExpression>().Any(id => id.Identifier == name
+                && (local is null || !local.Type.Equals(proof.Value)
+                    || !ReferenceEquals(local, id.Annotation<ILVariableResolveResult>()?.Variable))))
+            {
+                Diagnostics.ShapeCounters.Hit("dictionary-out:decline=uses");
+                continue;
+            }
+            type.ReplaceWith(new SimpleType("var"));
+            Diagnostics.ShapeCounters.Hit("dictionary-out:erased-declaration");
+        }
+    }
+
     /// <summary>
     /// <c>value &amp; TryGet(key, out var value)</c> uses the out variable before
     /// its declaration point (CS0841). For a commutative operator whose left
@@ -1488,87 +1480,6 @@ public static partial class CompileFixups
     /// operators swap the same way: the call demonstrably ran before the read,
     /// so it was not short-circuited by the read.
     /// </summary>
-    // `Dictionary<string, T> d; d.TryGetValue(k, out object v)` does not
-    // bind: the slot local was erased to object while the receiver kept
-    // its type parameter. Retype the out-var to the receiver's value type
-    // argument, renaming it when a later out use of the same name needs
-    // its own object local.
-    internal static void RetypeErasedOutVars(SyntaxTree tree)
-    {
-        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
-        {
-            if (inv.Parent is null) continue;
-            if (inv.Target is not MemberReferenceExpression { MemberName: "TryGetValue" } member) continue;
-            if (UnwrapParens(member.Target) is not IdentifierExpression receiver) continue;
-            var methodDecl = inv.GetParent<MethodDeclaration>();
-            if (methodDecl?.Body is null) continue;
-            var receiverDecl = methodDecl.Body.Descendants.OfType<VariableDeclarationStatement>()
-                .FirstOrDefault(v => v.Variables.Any(x => x.Name == receiver.Identifier));
-            var receiverType = receiverDecl?.Type;
-            var typeArgs = receiverType switch
-            {
-                SimpleType simple => simple.TypeArguments,
-                MemberType memberType => memberType.TypeArguments,
-                _ => null,
-            };
-            if (typeArgs is null || typeArgs.Count < 2) continue;
-            var valueArg = typeArgs.Last();
-            if (valueArg is not SimpleType { TypeArguments.Count: 0 } parameter
-                || parameter.Identifier is not { Length: >= 1 and <= 2 } parameterName
-                || !char.IsUpper(parameterName[0])) continue;
-            if (inv.GetParent<TypeDeclaration>()?.TypeParameters
-                    .All(p => p.Name != parameterName) != false) continue;
-            foreach (var argument in inv.Arguments)
-            {
-                var node = argument is NamedArgumentExpression named ? named.Expression : argument;
-                if (node is DirectionExpression { FieldDirection: FieldDirection.Out } dir)
-                    node = dir.Expression;
-                AstType? printedType;
-                string name;
-                Action<AstType> setType;
-                Action<string> setName;
-                switch (node)
-                {
-                    case OutVarDeclarationExpression outVar:
-                        printedType = outVar.Type;
-                        name = outVar.Variable.Name;
-                        setType = t => outVar.Type = t;
-                        setName = n => outVar.Variable.Name = n;
-                        break;
-                    case DeclarationExpression declaration
-                        when declaration.Designation is SingleVariableDesignation designation:
-                        printedType = declaration.Type;
-                        name = designation.Identifier;
-                        setType = t => declaration.Type = t;
-                        setName = n => designation.Identifier = n;
-                        break;
-                    default:
-                        continue;
-                }
-                if (printedType?.ToString() is not ("object" or "System.Object")) continue;
-                var enclosing = inv.Ancestors.OfType<Statement>()
-                    .FirstOrDefault(s => s.Parent is BlockStatement);
-                var outside = methodDecl.Body.Descendants.OfType<IdentifierExpression>()
-                    .Any(id => id.Identifier == name
-                        && (enclosing is null || !id.Ancestors.Contains(enclosing)));
-                if (outside)
-                {
-                    if (enclosing is null) continue;
-                    var fresh = name + "_typed";
-                    var suffix = 1;
-                    var taken = methodDecl.Body.Descendants.OfType<IdentifierExpression>()
-                        .Select(id => id.Identifier).ToHashSet(StringComparer.Ordinal);
-                    while (taken.Contains(fresh)) fresh = name + "_typed" + suffix++;
-                    foreach (var id in enclosing.Descendants.OfType<IdentifierExpression>()
-                                 .Where(id => id.Identifier == name))
-                        id.Identifier = fresh;
-                    setName(fresh);
-                }
-                setType((AstType)valueArg.Clone());
-            }
-        }
-    }
-
     internal static void RepairOutVarUseBeforeDeclaration(SyntaxTree tree)
     {
         foreach (var bin in AstWalk.Collect<BinaryOperatorExpression>(tree))

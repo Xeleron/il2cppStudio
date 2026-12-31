@@ -494,61 +494,277 @@ public sealed class CompilePatternTests
     [Fact]
     public void FindEntrySignTestRecoversContainsKey()
     {
-        using var pe = new PEFile(typeof(DisposableFixture).Assembly.Location);
-        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
-        var ts = new DecompilerTypeSystem(pe, resolver);
+        using var pe = new PEFile(typeof(CompilePatternTests).Assembly.Location);
+        var ts = new DecompilerTypeSystem(pe, new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
         var dictionary = ts.FindType(typeof(Dictionary<string, object>));
-        var dictionaryTd = dictionary.GetDefinition()!;
-        var findEntry = FindEntryProxy.Create(
-            ts.FindType(KnownTypeCode.Int32),
-            new DefaultParameter(ts.FindType(KnownTypeCode.String), "key"));
-
-        (BinaryOperatorExpression Comparison, InvocationExpression Inv, MemberReferenceExpression Mr) Make(
-            BinaryOperatorType op, int constant)
+        var find = FindEntryProxy.Create(dictionary, ts.FindType(KnownTypeCode.Int32));
+        var cases = new (BinaryOperatorType Op, int Constant, bool? Found)[]
         {
-            var mr = new MemberReferenceExpression(new IdentifierExpression("map"), "FindEntry");
-            var inv = new InvocationExpression(mr, new IdentifierExpression("key"));
-            return (new BinaryOperatorExpression(inv, op, new PrimitiveExpression(constant)), inv, mr);
-        }
-
-        var (foundCmp, foundInv, foundMr) = Make(BinaryOperatorType.GreaterThanOrEqual, 0);
-        var foundStmt = new ExpressionStatement(foundCmp);
-        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(foundInv, foundMr, findEntry, dictionaryTd));
-        Assert.Contains("map.ContainsKey", foundStmt.ToString());
-        Assert.DoesNotContain("FindEntry", foundStmt.ToString());
-
-        var (missingCmp, missingInv, missingMr) = Make(BinaryOperatorType.LessThan, 0);
-        var missingStmt = new ExpressionStatement(missingCmp);
-        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(missingInv, missingMr, findEntry, dictionaryTd));
-        Assert.Contains("!map.ContainsKey", missingStmt.ToString());
-
-        // Assigned local with sole adjacent sign test.
-        var assignedMr = new MemberReferenceExpression(new IdentifierExpression("map"), "FindEntry");
-        var assignedInv = new InvocationExpression(assignedMr, new IdentifierExpression("key"));
-        var assignedDecl = new VariableDeclarationStatement(
-            new PrimitiveType("int"), "index", assignedInv);
-        var assignedIf = new IfElseStatement(
-            new BinaryOperatorExpression(
-                new IdentifierExpression("index"),
-                BinaryOperatorType.GreaterThanOrEqual,
-                new PrimitiveExpression(0)),
-            new BlockStatement());
-        var assignedMethod = new MethodDeclaration
-        {
-            Name = "Run",
-            ReturnType = new PrimitiveType("void"),
-            Body = new BlockStatement(assignedDecl, assignedIf),
+            (BinaryOperatorType.GreaterThanOrEqual, 0, true),
+            (BinaryOperatorType.GreaterThan, -1, true),
+            (BinaryOperatorType.InEquality, -1, true),
+            (BinaryOperatorType.LessThan, 0, false),
+            (BinaryOperatorType.Equality, -1, false),
+            (BinaryOperatorType.LessThanOrEqual, -1, false),
+            (BinaryOperatorType.InEquality, 0, null),
+            (BinaryOperatorType.Equality, 0, null),
+            (BinaryOperatorType.GreaterThan, 0, null),
+            (BinaryOperatorType.LessThanOrEqual, 0, null),
+            (BinaryOperatorType.GreaterThanOrEqual, -1, null),
         };
-        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(assignedInv, assignedMr, findEntry, dictionaryTd));
-        Assert.Contains("map.ContainsKey", assignedMethod.ToString());
-        Assert.DoesNotContain("index", assignedMethod.ToString());
+        foreach (var (op, constant, found) in cases)
+        {
+            var receiver = new IdentifierExpression("map");
+            receiver.AddAnnotation(new ResolveResult(dictionary));
+            var target = new MemberReferenceExpression(receiver, "FindEntry");
+            var call = new InvocationExpression(target, new IdentifierExpression("key"));
+            var ret = new ReturnStatement(new BinaryOperatorExpression(call, op, new PrimitiveExpression(constant)));
+            var before = ret.ToString();
+            Assert.Equal(found.HasValue, CompilePatterns.TryRemapInaccessibleBinding(call, target, find, dictionary.GetDefinition()!));
+            if (found is null) Assert.Equal(before, ret.ToString());
+            else
+            {
+                Assert.Equal("ContainsKey", target.MemberName);
+                if (found.Value) Assert.Same(call, ret.Expression);
+                else Assert.True(ret.Expression is UnaryOperatorExpression { Operator: UnaryOperatorType.Not } negation
+                    && negation.Expression == call);
+            }
+        }
+    }
 
-        // Entry 0 is a valid index: != 0 is not ContainsKey polarity.
-        var (zeroCmp, zeroInv, zeroMr) = Make(BinaryOperatorType.InEquality, 0);
-        var zeroStmt = new ExpressionStatement(zeroCmp);
-        var before = zeroStmt.ToString();
-        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(zeroInv, zeroMr, findEntry, dictionaryTd));
-        Assert.Equal(before, zeroStmt.ToString());
+    [Fact]
+    public void FindEntryDeclinePreservesInaccessibleCallAndItsEffects()
+    {
+        using var pe = new PEFile(typeof(CompilePatternTests).Assembly.Location);
+        var ts = new DecompilerTypeSystem(pe, new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        var dictionary = ts.FindType(typeof(Dictionary<string, object>));
+        var find = FindEntryProxy.Create(dictionary, ts.FindType(KnownTypeCode.Int32));
+        foreach (var constant in new[] { -1, 0 })
+        {
+            var receiver = new IdentifierExpression("map");
+            receiver.AddAnnotation(new ResolveResult(dictionary));
+            var target = new MemberReferenceExpression(receiver, "FindEntry");
+            var call = new InvocationExpression(target, new InvocationExpression(new IdentifierExpression("NextKey")));
+            call.AddAnnotation(new InvocationResolveResult(new ResolveResult(dictionary), find));
+            var tree = Tree(new ReturnStatement(new BinaryOperatorExpression(call, BinaryOperatorType.InEquality,
+                new PrimitiveExpression(constant))));
+            tree.Members.Single().AddAnnotation(new TypeResolveResult(ts.FindType(typeof(CompilePatternTests))));
+            var before = Render(tree);
+
+            CompilePatterns.Apply(tree, default, null);
+
+            if (constant == 0) Assert.Equal(before, Render(tree));
+            else Assert.Contains("return map.ContainsKey(NextKey());", Render(tree));
+        }
+    }
+
+    [Fact]
+    public void FindEntryLocalRequiresOneImmediateUnconditionalReadOfTheSameSlot()
+    {
+        using var pe = new PEFile(typeof(CompilePatternTests).Assembly.Location);
+        var ts = new DecompilerTypeSystem(pe, new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        var dictionary = ts.FindType(typeof(Dictionary<string, object>));
+        var integer = ts.FindType(KnownTypeCode.Int32);
+        var find = FindEntryProxy.Create(dictionary, integer);
+        foreach (var shape in new[] { "declaration", "split", "unbound", "shadow", "reuse", "alias", "loop",
+                     "branch", "order", "write", "unknown-receiver", "wrong-receiver", "wrong-key", "wrong-result" })
+        {
+            var receiver = new IdentifierExpression("map");
+            if (shape != "unknown-receiver")
+                receiver.AddAnnotation(new ResolveResult(shape == "wrong-receiver" ? ts.FindType(typeof(Dictionary<int, object>)) : dictionary));
+            var target = new MemberReferenceExpression(receiver, "FindEntry");
+            var call = new InvocationExpression(target, new IdentifierExpression("key"));
+            var slot = new ILVariableResolveResult(new ICSharpCode.Decompiler.IL.ILVariable(ICSharpCode.Decompiler.IL.VariableKind.Local, integer));
+            var read = new IdentifierExpression("index");
+            if (shape != "unbound")
+                read.AddAnnotation(shape == "shadow" ? new ILVariableResolveResult(
+                    new ICSharpCode.Decompiler.IL.ILVariable(ICSharpCode.Decompiler.IL.VariableKind.Local, integer)) : slot);
+            var declaration = new VariableDeclarationStatement(new PrimitiveType("int"), "index");
+            declaration.Variables.Single().AddAnnotation(slot);
+            var tree = Tree(declaration);
+            var body = (BlockStatement)declaration.Parent!;
+            if (shape is "split" or "write")
+            {
+                var write = new IdentifierExpression("index");
+                if (shape != "write") write.AddAnnotation(slot);
+                body.Add(new ExpressionStatement(new AssignmentExpression(write, call)));
+            }
+            else declaration.Variables.Single().Initializer = new ParenthesizedExpression(call);
+            var comparison = new BinaryOperatorExpression(
+                new UnaryOperatorExpression(UnaryOperatorType.Minus, new PrimitiveExpression(1)),
+                BinaryOperatorType.LessThan, new ParenthesizedExpression(read));
+            var sideEffect = new InvocationExpression(new IdentifierExpression("Other"));
+            body.Add(shape switch
+            {
+                "loop" => new WhileStatement { Condition = comparison, EmbeddedStatement = new BlockStatement() },
+                "branch" => new IfElseStatement(sideEffect, new ReturnStatement(comparison)),
+                "order" => new ReturnStatement(new BinaryOperatorExpression(sideEffect, BinaryOperatorType.BitwiseAnd, comparison)),
+                "split" => new ReturnStatement(comparison),
+                _ => new IfElseStatement(comparison, new BlockStatement()),
+            });
+            if (shape is "reuse" or "alias")
+            {
+                var extra = new IdentifierExpression(shape == "alias" ? "other" : "index");
+                extra.AddAnnotation(slot);
+                body.Add(new ReturnStatement(extra));
+            }
+            var method = shape switch
+            {
+                "wrong-key" => FindEntryProxy.Create(dictionary, integer, integer),
+                "wrong-result" => FindEntryProxy.Create(dictionary, ts.FindType(KnownTypeCode.Boolean)),
+                _ => find,
+            };
+            var before = Render(tree);
+            var applied = CompilePatterns.TryRemapInaccessibleBinding(call, target, method, dictionary.GetDefinition()!);
+            Assert.Equal(shape is "declaration" or "split", applied);
+            if (!applied) Assert.Equal(before, Render(tree));
+            else
+            {
+                var output = Render(tree);
+                Assert.DoesNotContain("index", output);
+                Assert.DoesNotContain("FindEntry", output);
+                Assert.Contains("map.ContainsKey(key)", output);
+                if (shape == "split")
+                {
+                    var gate = CompileGate.Check(new Dictionary<string, string>
+                    {
+                        ["Lookup.cs"] = $"class Lookup {{ bool Has(System.Collections.Generic.Dictionary<string, object> map, string key) {body} }}",
+                    }, [typeof(Dictionary<,>).Assembly.Location]);
+                    Assert.True(gate.Passed, string.Join("\n", gate.Diagnostics.Prepend(gate.Note)));
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void TryGetValueOnlyRetypesAnExplicitOutSlotOnTheResolvedDictionary()
+    {
+        using var pe = new PEFile(typeof(CompilePatternTests).Assembly.Location);
+        var ts = new DecompilerTypeSystem(pe, new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        var dictionary = ts.FindType(typeof(Dictionary<string, int>));
+        var method = dictionary.GetMethods(m => m.Name == "TryGetValue").Single();
+        foreach (var shape in new[] { "standard", "no-out", "one", "three", "unknown", "unknown-receiver",
+                     "other-receiver", "other-declaration", "conflict", "other-target", "extra-use", "wrong-label" })
+        {
+            var receiver = new IdentifierExpression("map");
+            if (shape != "unknown-receiver")
+                receiver.AddAnnotation(new ResolveResult(shape == "other-receiver" ? ts.FindType(typeof(Dictionary<string, long>)) : dictionary));
+            var target = new MemberReferenceExpression(receiver, "TryGetValue");
+            var call = new InvocationExpression(target, new PrimitiveExpression("key"));
+            var variable = new OutVarDeclarationExpression(new PrimitiveType("object"), "value");
+            if (shape != "one") call.Arguments.Add(shape switch
+            {
+                "no-out" => new IdentifierExpression("value"),
+                "wrong-label" => new NamedArgumentExpression("key", variable),
+                _ => variable,
+            });
+            if (shape == "three") call.Arguments.Add(new InvocationExpression(new IdentifierExpression("Effect")));
+            var other = ts.FindType(typeof(IDictionary<string, int>)).GetMethods(m => m.Name == "TryGetValue").First();
+            if (shape != "unknown") call.AddAnnotation(new InvocationResolveResult(
+                shape == "other-target" ? new ResolveResult(other.DeclaringType!) : null,
+                shape == "other-declaration" ? other : method));
+            if (shape == "conflict") target.AddAnnotation(new MemberResolveResult(null, other));
+            var tree = Tree(new ExpressionStatement(call));
+            if (shape == "extra-use") call.GetParent<BlockStatement>()!.Add(new ReturnStatement(new IdentifierExpression("value")));
+            var before = Render(tree);
+            CompileFixups.RepairErasedArguments(tree, ts);
+            CompileFixups.RetypeErasedOutVars(tree);
+            NullGuardCleaner.RepairArgumentSlotShapes(tree);
+            if (shape != "standard") Assert.Equal(before, Render(tree));
+            else
+            {
+                Assert.Contains("out var value", Render(tree));
+                var gate = CompileGate.Check(new Dictionary<string, string>
+                {
+                    ["Lookup.cs"] = $"class Lookup {{ bool Has(System.Collections.Generic.Dictionary<string, int> map) => {call}; }}",
+                }, [typeof(Dictionary<,>).Assembly.Location]);
+                Assert.True(gate.Passed, string.Join("\n", gate.Diagnostics.Prepend(gate.Note)));
+            }
+        }
+    }
+
+    private sealed class Lookup<TKey, T>
+    {
+        public bool TryGetValue(TKey key, T value) => false;
+        public bool TryGetValue(TKey key, out object value, bool enabled)
+        {
+            value = key!;
+            return enabled;
+        }
+    }
+
+    [Fact]
+    public void TryGetValueNonstandardOverloadsKeepTheirReceiverArgumentsAndEffects()
+    {
+        using var pe = new PEFile(typeof(CompilePatternTests).Assembly.Location);
+        var ts = new DecompilerTypeSystem(pe, new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        var definition = ts.FindType(typeof(Lookup<,>)).GetDefinition()!;
+        var lookup = new ParameterizedType(definition, [ts.FindType(KnownTypeCode.String), definition.TypeParameters[1]]);
+        var methods = lookup.GetMethods(m => m.Name == "TryGetValue").ToArray();
+        Assert.Equal(2, methods.Length);
+        foreach (var method in methods)
+        {
+            var receiver = new IdentifierExpression("map");
+            receiver.AddAnnotation(new ResolveResult(lookup));
+            var target = new MemberReferenceExpression(receiver, method.Name);
+            var call = new InvocationExpression(target, new PrimitiveExpression("key"));
+            call.AddAnnotation(new InvocationResolveResult(new ResolveResult(lookup), method));
+            if (method.Parameters.Count == 2)
+                call.Arguments.Add(new DefaultValueExpression(new SimpleType("T")));
+            else
+            {
+                call.Arguments.Add(new OutVarDeclarationExpression(new PrimitiveType("object"), "value"));
+                call.Arguments.Add(new InvocationExpression(new IdentifierExpression("Effect")));
+            }
+            var printed = new SimpleType("Lookup", new PrimitiveType("string"), new SimpleType("T"));
+            var tree = Tree(new VariableDeclarationStatement(printed, "map", new ObjectCreateExpression(printed.Clone())),
+                new ExpressionStatement(call));
+            tree.Members.OfType<TypeDeclaration>().Single().TypeParameters.Add(new TypeParameterDeclaration("T"));
+            var before = call.ToString();
+
+            CompileFixups.Apply(tree);
+            CompileFixups.ApplyLateCleanups(tree, ts);
+            NullGuardCleaner.RepairArgumentSlotShapes(tree);
+
+            Assert.Same(tree, call.GetParent<SyntaxTree>());
+            Assert.Equal(before, call.ToString());
+            Assert.DoesNotContain("NativeIntrinsics", Render(tree));
+        }
+    }
+
+    [Fact]
+    public void TryGetValueLocalRequiresSameBindingAndNoOtherUses()
+    {
+        using var pe = new PEFile(typeof(CompilePatternTests).Assembly.Location);
+        var ts = new DecompilerTypeSystem(pe, new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        var dictionary = ts.FindType(typeof(Dictionary<string, object>));
+        var method = dictionary.GetMethods(m => m.Name == "TryGetValue").Single();
+        ILVariableResolveResult Slot() => new(new ICSharpCode.Decompiler.IL.ILVariable(
+            ICSharpCode.Decompiler.IL.VariableKind.Local, ts.FindType(KnownTypeCode.Int32)));
+        foreach (var shape in new[] { "standard", "reused", "wrong-slot", "wrong-method", "three", "no-out" })
+        {
+            var slot = Slot();
+            var decl = new VariableDeclarationStatement(new PrimitiveType("int"), "value", new PrimitiveExpression(0));
+            decl.Variables.Single().AddAnnotation(slot);
+            var receiver = new IdentifierExpression("map");
+            receiver.AddAnnotation(new ResolveResult(dictionary));
+            var target = new MemberReferenceExpression(receiver, "TryGetValue");
+            var use = new IdentifierExpression("value");
+            use.AddAnnotation(shape == "wrong-slot" ? Slot() : slot);
+            var call = new InvocationExpression(target, new PrimitiveExpression("key"),
+                shape == "no-out" ? use : new DirectionExpression(FieldDirection.Out, use));
+            if (shape == "three") call.Arguments.Add(new PrimitiveExpression(1));
+            call.AddAnnotation(new InvocationResolveResult(null, shape == "wrong-method"
+                ? dictionary.GetMethods(m => m.Name == "ContainsKey").Single() : method));
+            var tree = Tree(decl, new ExpressionStatement(call));
+            if (shape == "reused") call.GetParent<BlockStatement>()!.Add(new ReturnStatement(new IdentifierExpression("value")));
+            var before = Render(tree);
+
+            NullGuardCleaner.RepairArgumentSlotShapes(tree);
+
+            if (shape == "standard") Assert.Contains("object value = 0;", Render(tree));
+            else Assert.Equal(before, Render(tree));
+        }
     }
 
     [Fact]
@@ -2532,7 +2748,7 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
-    public void ShortenGlobalQualificationDropsRootUnlessShadowed()
+    public void ShortenGlobalQualificationDeclinesWithoutWholeCompilationBinding()
     {
         static SyntaxTree MakeTree(bool shadow)
         {
@@ -2565,10 +2781,9 @@ public sealed class CompilePatternTests
             return tree;
         }
 
-        var shortened = MakeTree(shadow: false);
-        CompileFixups.ShortenGlobalQualification(shortened);
-        Assert.Contains("System.Collections.IEnumerator.Current", Render(shortened));
-        Assert.DoesNotContain("global::", Render(shortened));
+        var unproven = MakeTree(shadow: false);
+        CompileFixups.ShortenGlobalQualification(unproven);
+        Assert.Contains("global::System.Collections.IEnumerator.Current", Render(unproven));
 
         var shadowed = MakeTree(shadow: true);
         CompileFixups.ShortenGlobalQualification(shadowed);
@@ -2617,6 +2832,35 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void ShortenGlobalQualificationPreservesRootAgainstSiblingGlobalAlias()
+    {
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        type.Members.Add(new FieldDeclaration
+        {
+            ReturnType = new MemberType(new MemberType(new SimpleType("global"), "Library") { IsDoubleColon = true }, "Entry"),
+            Variables = { new VariableInitializer("first") },
+        });
+        type.Members.Add(new FieldDeclaration
+        {
+            ReturnType = new SimpleType("global::Library.Entry"),
+            Variables = { new VariableInitializer("second") },
+        });
+        var tree = new SyntaxTree { Members = { type } };
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("global::Library.Entry first;", output);
+        Assert.Contains("global::Library.Entry second;", output);
+        var gate = CompileGate.Check(new Dictionary<string, string>
+        {
+            ["Target.cs"] = output,
+            ["Sibling.cs"] = "global using Library = Other; namespace Other { class Entry {} } namespace Library { class Entry {} }",
+        });
+        Assert.True(gate.Passed, string.Join("\n", gate.Diagnostics.Prepend(gate.Note)));
+    }
+
+    [Fact]
     public void ShortenGlobalQualificationPreservesSingleSegmentsAndGenericRoots()
     {
         var single = new MemberType(new SimpleType("global"), "Widget") { IsDoubleColon = true };
@@ -2632,8 +2876,7 @@ public sealed class CompilePatternTests
         var output = Render(tree);
         Assert.Contains("global::Widget value;", output);
         Assert.Contains("global::Outer<int>.Inner nested;", output);
-        Assert.Contains("System.Guid id;", output);
-        Assert.DoesNotContain("global::System.Guid", output);
+        Assert.Contains("global::System.Guid id;", output);
     }
 
     [Fact]
@@ -2680,12 +2923,15 @@ public sealed class CompilePatternTests
         private IType _returnType = null!;
         private IParameter _parameter = null!;
 
-        public static IMethod Create(IType returnType, IParameter parameter)
+        private IType _dictionary = null!;
+
+        public static IMethod Create(IType dictionary, IType returnType, IType? key = null)
         {
             var proxy = Create<IMethod, FindEntryProxy>();
             var self = (FindEntryProxy)(object)proxy;
             self._returnType = returnType;
-            self._parameter = parameter;
+            self._dictionary = dictionary;
+            self._parameter = new DefaultParameter(key ?? dictionary.TypeArguments[0], "key");
             return proxy;
         }
 
@@ -2693,6 +2939,11 @@ public sealed class CompilePatternTests
             targetMethod?.Name switch
             {
                 "get_Name" => "FindEntry",
+                "get_DeclaringType" => _dictionary,
+                "get_DeclaringTypeDefinition" => _dictionary.GetDefinition(),
+                "get_ParentModule" => _dictionary.GetDefinition()!.ParentModule,
+                "get_TypeParameters" => Array.Empty<ITypeParameter>(),
+                "Equals" => ReferenceEquals(this, args![0]),
                 "get_IsStatic" => false,
                 "get_ReturnType" => _returnType,
                 "get_Parameters" => new[] { _parameter },

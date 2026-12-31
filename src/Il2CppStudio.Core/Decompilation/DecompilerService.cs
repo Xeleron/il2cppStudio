@@ -1843,8 +1843,24 @@ public sealed class DecompilerService : IDisposable
         IDecompilerTypeSystem typeSystem, Exception cause, CSharpDecompiler? decompiler = null)
     {
         var dc = decompiler ?? new CSharpDecompiler(typeSystem, CreateSettings(LanguageVersion));
-        var tree = DecompileTopLevelType(dc, file, type);
-        if (!Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.TypeDeclaration>(tree).Any())
+        // A shell must belong to this exact stub image and definition. A
+        // first-by-name match can accidentally export a different declaration.
+        var reader = file.Metadata;
+        if (ImageOf(type) != image || file != typeSystem.MainModule.MetadataFile
+            || reader.TypeDefinitions.Where(h =>
+            {
+                var definition = reader.GetTypeDefinition(h);
+                return !definition.IsNested && reader.StringComparer.Equals(definition.Name, type.Name)
+                    && reader.StringComparer.Equals(definition.Namespace, type.Namespace);
+            }).Take(2).ToArray() is not [var handle])
+        {
+            ShapeCounters.Hit("declaration-shell:decline=identity");
+            return null;
+        }
+        var tree = dc.Decompile(new[] { (EntityHandle)handle });
+        if (!Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.TypeDeclaration>(tree)
+            .Any(d => d.GetSymbol() is ITypeDefinition entity && entity.MetadataToken == handle
+                && entity.ParentModule?.MetadataFile == file))
             return null;
 
         StripBodiesToFailureResidue(tree, cause, SanitizationContext, type.FullName);
@@ -1937,7 +1953,7 @@ public sealed class DecompilerService : IDisposable
 
         // The fresh tree bypasses Finish. Match the names used by callers in other files.
         if (sanitizationContext is not null)
-            Transforms.ExportIdentifierSanitizer.Apply(tree, sanitizationContext, declaringTypeFullName);
+            Transforms.ExportIdentifierSanitizer.ApplyShell(tree, sanitizationContext, declaringTypeFullName);
         Transforms.IdentifierEscaper.Apply(tree);
     }
 

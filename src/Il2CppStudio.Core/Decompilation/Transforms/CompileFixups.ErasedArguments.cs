@@ -34,6 +34,9 @@ public static partial class CompileFixups
         });
         foreach (var inv in invocations)
         {
+            // Lookup repairs have their own receiver and slot proof. Never
+            // redirect the receiver or infer an out slot from a fallback overload.
+            if (inv.Target is MemberReferenceExpression { MemberName: "FindEntry" or "TryGetValue" }) continue;
             if (inv.Target is MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 })
                 SharedGenericRecovery.AlignUnsafeAsTypeArguments(inv, compilation, enclosingNs);
             else if (inv.Target is MemberReferenceExpression { Target: var rawReceiver }

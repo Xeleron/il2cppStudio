@@ -416,114 +416,9 @@ internal static class CompilePatterns
             return true;
         }
 
-        // Dictionary.FindEntry(key) sign-tested inline is the internal
-        // spelling of ContainsKey: >= 0 / > -1 / != -1 is found,
-        // < 0 / == -1 / <= -1 is missing. Other comparisons decline.
-        if (member is IMethod { Name: "FindEntry", IsStatic: false } findEntry
-            && !EnvSwitches.IsOn(EnvSwitches.NoFindEntryWrapper)
-            && declTd.Name == "Dictionary" && declTd.TypeArguments.Count == 2
-            && declTd.Namespace == "System.Collections.Generic"
-            && findEntry.Parameters.Count == 1
-            && findEntry.ReturnType.IsKnownType(KnownTypeCode.Int32)
-            && parentInv.Arguments.Count == 1
-            && mr.TypeArguments.Count == 0
-            && FindEntryComparison(parentInv) is { } signTest)
-        {
-            var (comparison, found, declToRemove) = signTest;
-            var containsKey = declTd.GetMethods(m => m.Name == "ContainsKey"
-                && !m.IsStatic && m.Parameters.Count == 1
-                && m.ReturnType.IsKnownType(KnownTypeCode.Boolean)
-                && m.Accessibility == Accessibility.Public).FirstOrDefault();
-            if (containsKey is null) return false;
-            if (parentInv.Arguments.First() is NamedArgumentExpression named
-                && named.Name != containsKey.Parameters[0].Name)
-                return false;
-            mr.MemberName = "ContainsKey";
-            mr.RemoveAnnotations<MemberResolveResult>();
-            parentInv.RemoveAnnotations<InvocationResolveResult>();
-            parentInv.Detach();
-            comparison.ReplaceWith(found
-                ? parentInv
-                : new UnaryOperatorExpression(UnaryOperatorType.Not, parentInv));
-            declToRemove?.Remove();
-            Diagnostics.ShapeCounters.Hit("dictionary-wrapper:findentry-containskey");
-            return true;
-        }
-
-        // Inline sign test, or an assigned local whose sole read is the
-        // sign test in the immediately following statement.
-        static (BinaryOperatorExpression Comparison, bool Found, Statement? Decl)? FindEntryComparison(
-            InvocationExpression inv)
-        {
-            if (inv.Parent is BinaryOperatorExpression inline
-                && SignTestPolarity(inline, inv) is { } inlineFound)
-                return (inline, inlineFound, null);
-            if (inv.Parent is not VariableInitializer variable
-                || variable.Parent is not VariableDeclarationStatement decl
-                || decl.Variables.Count != 1
-                || decl.Parent is not BlockStatement block)
-                return null;
-            var statements = block.Statements.ToList();
-            var index = statements.IndexOf(decl);
-            if (index < 0 || index + 1 >= statements.Count) return null;
-            var next = statements[index + 1];
-            var comparisons = next.Descendants.OfType<BinaryOperatorExpression>()
-                .Where(c => (c.Left is IdentifierExpression li && li.Identifier == variable.Name)
-                    || (c.Right is IdentifierExpression ri && ri.Identifier == variable.Name))
-                .ToList();
-            if (comparisons.Count != 1) return null;
-            var comparison = comparisons[0];
-            var operand = comparison.Left is IdentifierExpression ? comparison.Left : comparison.Right;
-            if (SignTestPolarity(comparison, operand) is not { } found) return null;
-            // The call was unconditional; it must not become conditional.
-            for (AstNode? n = comparison; n is not null && n != next; n = n.Parent)
-            {
-                if (n.Parent is BinaryOperatorExpression { Operator: BinaryOperatorType.ConditionalAnd
-                        or BinaryOperatorType.ConditionalOr } conditional
-                    && conditional.Right == n)
-                    return null;
-                if (n.Parent is ConditionalExpression conditionalExpr
-                    && conditionalExpr.Condition != n)
-                    return null;
-            }
-            // Sole read of the local in the enclosing method body.
-            var methodBody = inv.GetParent<MethodDeclaration>()?.Body
-                ?? inv.GetParent<ConstructorDeclaration>()?.Body;
-            if (methodBody is null) return null;
-            var reads = methodBody.Descendants.OfType<IdentifierExpression>()
-                .Where(id => id.Identifier == variable.Name).ToList();
-            if (reads.Count != 1 || reads[0] != operand) return null;
-            return (comparison, found, decl);
-        }
-
-        static bool? SignTestPolarity(BinaryOperatorExpression comparison, Expression inv)
-        {
-            var (other, mirrored) = comparison.Left == inv
-                ? (comparison.Right, false)
-                : comparison.Right == inv ? (comparison.Left, true) : (null, false);
-            if (other is null || UnwrapParens(other) is not PrimitiveExpression { Value: int constant })
-                return null;
-            var op = comparison.Operator;
-            if (mirrored)
-                op = op switch
-                {
-                    BinaryOperatorType.GreaterThan => BinaryOperatorType.LessThan,
-                    BinaryOperatorType.GreaterThanOrEqual => BinaryOperatorType.LessThanOrEqual,
-                    BinaryOperatorType.LessThan => BinaryOperatorType.GreaterThan,
-                    BinaryOperatorType.LessThanOrEqual => BinaryOperatorType.GreaterThanOrEqual,
-                    _ => op,
-                };
-            return (op, constant) switch
-            {
-                (BinaryOperatorType.GreaterThanOrEqual, 0) => true,
-                (BinaryOperatorType.GreaterThan, -1) => true,
-                (BinaryOperatorType.InEquality, -1) => true,
-                (BinaryOperatorType.LessThan, 0) => false,
-                (BinaryOperatorType.Equality, -1) => false,
-                (BinaryOperatorType.LessThanOrEqual, -1) => false,
-                _ => null,
-            };
-        }
+        if (member is IMethod { Name: "FindEntry" } findEntry)
+            return !EnvSwitches.IsOn(EnvSwitches.NoFindEntryWrapper)
+                && DictionaryLookups.TryRecoverContainsKey(parentInv, mr, findEntry, declTd);
 
         // Dictionary.TryInsert(key, value, behaviour) is the internal
         // spelling an inlined public wrapper leaves behind. The literal
@@ -1030,7 +925,9 @@ internal static class CompilePatterns
         var astBuilder = new TypeSystemAstBuilder();
         foreach (var inv in invocs)
         {
-            if (inv.Parent is null) continue;
+            if (inv.Parent is null || inv.Annotation<CompileFixups.DeferredConstructor>() is not null) continue;
+            // An unresolved lookup must survive until its declaration can be checked.
+            if (inv.Target is MemberReferenceExpression { MemberName: "FindEntry" or "TryGetValue" }) continue;
             var isNullTarget = UnwrapParens(inv.Target) is NullReferenceExpression;
             var isNonDelegateTarget = !isNullTarget
                 && inv.Target is IdentifierExpression or MemberReferenceExpression

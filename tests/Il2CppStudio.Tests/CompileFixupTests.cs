@@ -931,7 +931,15 @@ public sealed class CompileFixupTests
         var context = sanitize ? ExportSanitizationContext.Empty() : null;
         var typeName = context?.GetOrCreate(SanitizedKind.Type, rawType, "Caller") ?? IdentifierEscaper.Escape(rawType);
         var fieldName = context?.GetOrCreate(SanitizedKind.Field, rawField, "Caller") ?? IdentifierEscaper.Escape(rawField);
+        using var pe = ShellModule(rawType, rawField);
+        var ts = new DecompilerTypeSystem(pe, new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        var definition = ts.MainModule.TypeDefinitions.Single(t => t.Name == rawType);
+        var fieldType = new SimpleType(rawType);
+        fieldType.AddAnnotation(new TypeResolveResult(definition));
+        var field = new VariableInitializer(rawField);
+        field.AddAnnotation(new MemberResolveResult(null, definition.Fields.Single()));
         var type = new TypeDeclaration { Name = rawType, ClassType = ClassType.Class };
+        type.AddAnnotation(new TypeResolveResult(definition));
         type.Members.Add(new ConstructorDeclaration
         {
             Name = rawType, Modifiers = Modifiers.Public, Body = new BlockStatement(),
@@ -939,8 +947,8 @@ public sealed class CompileFixupTests
         type.Members.Add(new FieldDeclaration
         {
             Modifiers = Modifiers.Public,
-            ReturnType = new SimpleType(rawType),
-            Variables = { new VariableInitializer(rawField) },
+            ReturnType = fieldType,
+            Variables = { field },
         });
         type.Members.Add(new MethodDeclaration
         {
@@ -967,6 +975,64 @@ public sealed class CompileFixupTests
             ["Native.cs"] = ProjectFileWriter.NativeShim,
         });
         Assert.True(gate.Passed, string.Join("\n", gate.Diagnostics.Prepend(gate.Note)));
+    }
+
+    private static PEFile ShellModule(string typeName, string fieldName)
+    {
+        var module = new AsmResolver.DotNet.ModuleDefinition("Shell.dll");
+        var assembly = new AsmResolver.DotNet.AssemblyDefinition("Shell", new Version(1, 0));
+        assembly.Modules.Add(module);
+        var type = new AsmResolver.DotNet.TypeDefinition("", typeName,
+            AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(type);
+        type.Fields.Add(new AsmResolver.DotNet.FieldDefinition(fieldName,
+            AsmResolver.PE.DotNet.Metadata.Tables.FieldAttributes.Public,
+            new AsmResolver.DotNet.Signatures.TypeDefOrRefSignature(type, false)));
+        var image = new MemoryStream();
+        module.Write(image);
+        image.Position = 0;
+        return new PEFile("Shell.dll", image);
+    }
+
+    [Fact]
+    public void StripBodiesToFailureResidue_ScopesTokensByModuleAndDeclinesUnboundNames()
+    {
+        const string name = "<State>d__1";
+        var context = ExportSanitizationContext.Empty();
+        using var foreignImage = ShellModule("Foreign", "<Foreign>value");
+        var foreignTypes = new DecompilerTypeSystem(foreignImage,
+            new UniversalAssemblyResolver(foreignImage.FileName, false, ".NETCoreApp,Version=v11.0"));
+        var foreign = foreignTypes.MainModule.TypeDefinitions.Single(t => t.Name == "Foreign").Fields.Single();
+        foreach (var rawField in new[] { "<First>value", "<Second>value" })
+        {
+            using var pe = ShellModule(name, rawField);
+            var ts = new DecompilerTypeSystem(pe, new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+            var definition = ts.MainModule.TypeDefinitions.Single(t => t.Name == name);
+            var field = definition.Fields.Single();
+            var tree = new CSharpDecompiler(ts, DecompilerService.CreateSettings()).Decompile(new[] { definition.MetadataToken });
+            var type = tree.Descendants.OfType<TypeDeclaration>().Single();
+            var bound = type.Members.OfType<FieldDeclaration>().Single().Variables.Single();
+            var misplaced = new VariableInitializer(foreign.Name);
+            misplaced.AddAnnotation(new MemberResolveResult(null, foreign));
+            var stale = new VariableInitializer("<Unrelated>value");
+            stale.AddAnnotation(new MemberResolveResult(null, field));
+            type.Members.Add(new FieldDeclaration
+            {
+                ReturnType = new PrimitiveType("int"),
+                Variables = { misplaced, stale, new VariableInitializer("<Missing>value") },
+            });
+
+            DecompilerService.StripBodiesToFailureResidue(tree, new InvalidOperationException("synthetic"), context, name);
+
+            Assert.Equal(ExportIdentifierSanitizer.ComputeBaseCandidate(SanitizedKind.Field, rawField), bound.Name);
+            Assert.Equal("_Unrelated_value", stale.Name);
+            Assert.Equal("_Foreign_value", misplaced.Name);
+            Assert.Contains("_Missing_value", Render(tree));
+        }
+        var entries = context.GetEntries();
+        Assert.Equal(2, entries.Count(e => e.Original == name));
+        Assert.Equal(2, entries.Count(e => e.Kind == SanitizedKind.Field));
+        Assert.DoesNotContain(entries, e => e.Original is "<Missing>value" or "<Unrelated>value");
     }
 
     [Fact]
@@ -2429,9 +2495,9 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
-    public void RestoreBaseConstructorInitializers_UnprovenCallIsRetainedVisibly()
+    public void RestoreBaseConstructorInitializers_UnprovenCallsCompileAsVisibleResidue()
     {
-        var type = new TypeDeclaration { Name = "Derived", ClassType = ClassType.Class };
+        var type = new TypeDeclaration { Name = "Derived", ClassType = ClassType.Class, BaseTypes = { new SimpleType("Parent") } };
         var ctor = new ConstructorDeclaration { Name = "Derived", Modifiers = Modifiers.Public };
         ctor.Parameters.Add(new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "x" });
         var initializer = new ConstructorInitializer { ConstructorInitializerType = ConstructorInitializerType.Base };
@@ -2440,42 +2506,169 @@ public sealed class CompileFixupTests
         var body = new BlockStatement();
         var baseCall = new InvocationExpression(new MemberReferenceExpression(new BaseReferenceExpression(), "_ctor"));
         baseCall.Arguments.Add(new IdentifierExpression("x"));
+        baseCall.Arguments.Add(Named("value", Invoke("Effect")));
         body.Statements.Add(new ExpressionStatement(baseCall));
+        body.Add(new ExpressionStatement(new InvocationExpression(
+            new MemberReferenceExpression(new BaseReferenceExpression(), ".ctor"),
+            new PrimitiveExpression(17), new UnaryOperatorExpression(UnaryOperatorType.PostIncrement, new IdentifierExpression("x")),
+            new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("x")))));
         ctor.Body = body;
         type.Members.Add(ctor);
         var tree = new SyntaxTree();
         tree.Members.Add(type);
 
+        CompileFixups.Apply(tree);
         CompileFixups.RestoreBaseConstructorInitializers(tree);
+        CompileFixups.ApplyLateCleanups(tree);
 
-        // A different argument than the emitted initializer is not a proven
-        // duplicate, so the receiver call stays visible as residue.
-        Assert.Contains("_ctor(x)", Render(tree));
+        var output = Render(tree);
+        Assert.Contains(": base(0)", output);
+        Assert.Contains("Helper.Effect();", output);
+        Assert.Contains("x++;", output);
+        Assert.Contains("unresolved constructor on base(x, value: #1)", output);
+        Assert.Contains("unresolved constructor on base(17, #1, ref x)", output);
+        AssertConstructorResidueCompiles(tree, 2);
     }
 
     [Fact]
-    public void RestoreBaseConstructorInitializers_IdenticalDuplicateIsRemoved()
+    public void RestoreBaseConstructorInitializers_RequiresSameInstructionAndArgumentIdentity()
     {
-        var type = new TypeDeclaration { Name = "Derived", ClassType = ClassType.Class };
-        var ctor = new ConstructorDeclaration { Name = "Derived", Modifiers = Modifiers.Public };
-        ctor.Parameters.Add(new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "x" });
-        var initializer = new ConstructorInitializer { ConstructorInitializerType = ConstructorInitializerType.Base };
-        initializer.Arguments.Add(new IdentifierExpression("x"));
-        ctor.Initializer = initializer;
-        var body = new BlockStatement();
-        var baseCall = new InvocationExpression(new MemberReferenceExpression(new BaseReferenceExpression(), "_ctor"));
-        baseCall.Arguments.Add(new IdentifierExpression("x"));
-        body.Statements.Add(new ExpressionStatement(baseCall));
-        ctor.Body = body;
-        type.Members.Add(ctor);
-        var tree = new SyntaxTree();
-        tree.Members.Add(type);
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var ts = new DecompilerTypeSystem(pe, new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        var method = ts.FindType(typeof(List<int>)).GetConstructors()
+            .Single(c => c.Parameters.Count == 1 && c.Parameters[0].Type.IsKnownType(KnownTypeCode.Int32));
+        ILVariableResolveResult Parameter() => new(new ICSharpCode.Decompiler.IL.ILVariable(
+            ICSharpCode.Decompiler.IL.VariableKind.Parameter, ts.FindType(KnownTypeCode.Int32), 0));
+        foreach (var shape in new[] { "same", "unbound", "another-call", "another-slot", "this" })
+        {
+            var source = new ICSharpCode.Decompiler.IL.Call(method);
+            var parameter = Parameter();
+            var first = new IdentifierExpression("x");
+            var second = new IdentifierExpression("x");
+            first.AddAnnotation(parameter);
+            second.AddAnnotation(shape == "another-slot" ? Parameter() : parameter);
+            var initializer = new ConstructorInitializer
+            {
+                ConstructorInitializerType = shape == "this" ? ConstructorInitializerType.This : ConstructorInitializerType.Base,
+                Arguments = { first },
+            };
+            var call = new InvocationExpression(new MemberReferenceExpression(new BaseReferenceExpression(), "_ctor"), second);
+            if (shape != "unbound")
+            {
+                initializer.AddAnnotation(source);
+                call.AddAnnotation(shape == "another-call" ? new ICSharpCode.Decompiler.IL.Call(method) : source);
+            }
+            var ctor = new ConstructorDeclaration
+            {
+                Name = "Derived", Initializer = initializer,
+                Parameters = { new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "x" } },
+                Body = new BlockStatement(new ExpressionStatement(call)),
+            };
+            var type = new TypeDeclaration { Name = "Derived", ClassType = ClassType.Class, Members = { ctor } };
+            var tree = new SyntaxTree { Members = { type } };
 
+            CompileFixups.Apply(tree);
+            CompileFixups.RestoreBaseConstructorInitializers(tree);
+
+            Assert.Same(initializer, ctor.Initializer);
+            var output = Render(tree);
+            Assert.DoesNotContain("_ctor(", output);
+            Assert.Equal(shape != "same", output.Contains("NativeIntrinsics.Stmt(", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public void ConstructorReceiverDeclinesSurviveBindingRepairAndCompile()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var ts = new DecompilerTypeSystem(pe, new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        var stream = ts.FindType(typeof(Stream));
+        var protectedCtor = stream.GetConstructors().Single(c => c.Parameters.Count == 0);
+        var unresolved = new MemberReferenceExpression(new BaseReferenceExpression(), ".ctor");
+        unresolved.AddAnnotation(new ResolveResult(stream));
+        var inaccessible = new InvocationExpression(new MemberReferenceExpression(new BaseReferenceExpression(), ".ctor"));
+        inaccessible.AddAnnotation(new InvocationResolveResult(new ResolveResult(stream), protectedCtor));
+        var ctor = new ConstructorDeclaration
+        {
+            Name = "Derived",
+            Body = new BlockStatement
+            {
+                new ExpressionStatement(Invoke("Effect")),
+                new ExpressionStatement(new InvocationExpression(unresolved, Invoke("Guard"))),
+                new ExpressionStatement(inaccessible),
+                new VariableDeclarationStatement(new PrimitiveType("object"), "item",
+                    new ObjectCreateExpression(new PrimitiveType("object"))),
+                new ExpressionStatement(new InvocationExpression(
+                    new MemberReferenceExpression(new IdentifierExpression("item"), "_ctor"), Invoke("Second"))),
+            },
+        };
+        var type = new TypeDeclaration { Name = "Derived", ClassType = ClassType.Class, Members = { ctor } };
+        type.AddAnnotation(new TypeResolveResult(ts.FindType(typeof(CompileFixupTests))));
+        var tree = new SyntaxTree { Members = { type } };
+
+        CompileFixups.Apply(tree);
+        IdentifierEscaper.Apply(tree);
         CompileFixups.RestoreBaseConstructorInitializers(tree);
+        CompileFixups.ApplyLateCleanups(tree);
 
         var output = Render(tree);
-        Assert.Contains(": base(x)", output);
-        Assert.DoesNotContain("_ctor", output);
+        Assert.Null(ctor.Initializer);
+        Assert.DoesNotContain("CallNative", output);
+        Assert.Contains("base-call:unsafe-prefix", output);
+        Assert.Contains("fresh-local-mismatch", output);
+        Assert.Equal(new[] { "Effect", "Guard", "Stmt", "Stmt", "Second", "Stmt" },
+            ctor.Body.Descendants.OfType<InvocationExpression>().Select(i => ((MemberReferenceExpression)i.Target).MemberName));
+        AssertConstructorResidueCompiles(tree, 3);
+    }
+
+    [Fact]
+    public void ConstructorReceiverFallthroughRetainsReceiverAndArgumentEffects()
+    {
+        var call = new InvocationExpression(new MemberReferenceExpression(Invoke("Receiver"), ".ctor"),
+            Named("first", Invoke("Effect")),
+            new BinaryOperatorExpression(Invoke("Guard"), BinaryOperatorType.ConditionalAnd, Invoke("Second")),
+            new MemberReferenceExpression(new IdentifierExpression("Helper"), "Property"),
+            new NullReferenceExpression());
+        var branch = new IfElseStatement(Invoke("Guard"), new ExpressionStatement(call));
+        var tree = Tree(branch);
+
+        CompileFixups.Apply(tree);
+        LocalDeclarationCleaner.Apply(tree);
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var block = Assert.IsType<BlockStatement>(branch.TrueStatement);
+        Assert.Equal(new[] { "Receiver", "Effect", "Guard", "Second", "Stmt" },
+            block.Descendants.OfType<InvocationExpression>().Select(i => ((MemberReferenceExpression)i.Target).MemberName));
+        var output = Render(tree);
+        Assert.Contains("_ = Helper.Guard() && Helper.Second();", output);
+        Assert.Contains("_ = Helper.Property;", output);
+        Assert.Contains("unresolved constructor on #1(first: #2, #3, #4, null)", output);
+        AssertConstructorResidueCompiles(tree, 1);
+    }
+
+    private static void AssertConstructorResidueCompiles(SyntaxTree tree, int markers)
+    {
+        var output = Render(tree);
+        Assert.DoesNotContain("._ctor(", output);
+        Assert.DoesNotContain("..ctor(", output);
+        Assert.Equal(markers, output.Split("NativeIntrinsics.Stmt(").Length - 1);
+        var gate = CompileGate.Check(new Dictionary<string, string>
+        {
+            ["Recovered.cs"] = output,
+            ["Native.cs"] = ProjectFileWriter.NativeShim,
+            ["Support.cs"] = """
+                class Parent { public Parent(int value) { } }
+                static class Helper
+                {
+                    public static object Receiver() => new object();
+                    public static int Effect() => 1;
+                    public static bool Guard() => false;
+                    public static bool Second() => true;
+                    public static int Property => Effect();
+                }
+                """,
+        });
+        Assert.True(gate.Passed, string.Join("\n", gate.Diagnostics.Prepend(output)));
     }
 
     [Fact]

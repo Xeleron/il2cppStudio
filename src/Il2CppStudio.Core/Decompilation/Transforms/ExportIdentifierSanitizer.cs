@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
+using System.Reflection.Metadata.Ecma335;
 using System.Security.Cryptography;
 using System.Text;
+using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Resolver;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
@@ -44,6 +46,7 @@ public sealed class ExportSanitizationContext
     private readonly HashSet<string> _externalMemberNames = new(StringComparer.Ordinal);
     private readonly HashSet<string> _exportedDirtyMemberNames = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<SanitizedNameEntry, byte> _recorded = new();
+    private readonly ConcurrentDictionary<(Guid Module, int Token, SanitizedKind Kind), string> _metadataNames = new();
     private readonly ConcurrentDictionary<(SanitizedKind Kind, string Original), string> _dynamicCache = new();
 
     private ExportSanitizationContext() { }
@@ -228,6 +231,22 @@ public sealed class ExportSanitizationContext
 
         _recorded.TryAdd(new SanitizedNameEntry(kind, original, sanitized, scope), 0);
         return sanitized;
+    }
+
+    internal string? MetadataName(IEntity entity, SanitizedKind kind, string original)
+    {
+        if (entity.MetadataToken.IsNil || entity.ParentModule?.MetadataFile is not { } file
+            || !IsExportedAssembly(entity.ParentModule.AssemblyName) || entity.Name != original)
+            return null;
+        var reader = file.Metadata;
+        var module = reader.GetGuid(reader.GetModuleDefinition().Mvid);
+        if (module == Guid.Empty) return null;
+        var token = MetadataTokens.GetToken(entity.MetadataToken);
+        // Keep the export-wide spelling for overrides and paths, but bind
+        // declarations and references by their defining module and token.
+        return _metadataNames.GetOrAdd((module, token, kind), static (id, state) =>
+            state.Context.GetOrCreate(id.Kind, state.Original, $"{id.Module:N}/{id.Token:X8}"),
+            (Context: this, Original: original));
     }
 
     public string SanitizeRelativePath(TypeModel type)
@@ -447,7 +466,13 @@ public static class ExportIdentifierSanitizer
         IsAsciiIdentStart(c) || (c is >= '0' and <= '9');
 
     /// <summary>Rewrites all illegal/obfuscated identifiers in <paramref name="tree"/> consistently.</summary>
-    public static void Apply(SyntaxTree tree, ExportSanitizationContext context, string declaringTypeScope)
+    public static void Apply(SyntaxTree tree, ExportSanitizationContext context, string declaringTypeScope) =>
+        Apply(tree, context, declaringTypeScope, shell: false);
+
+    internal static void ApplyShell(SyntaxTree tree, ExportSanitizationContext context, string declaringTypeScope) =>
+        Apply(tree, context, declaringTypeScope, shell: true);
+
+    private static void Apply(SyntaxTree tree, ExportSanitizationContext context, string declaringTypeScope, bool shell)
     {
         // Two-pass so declaration names stay intact while classifying body references
         // (otherwise mutating a ParameterDeclaration/VariableInitializer first breaks
@@ -461,7 +486,7 @@ public static class ExportIdentifierSanitizer
             if (IsSpecialPreservedName(name)) return;
 
             // Dotted / global:: explicit SimpleType identifiers (e.g. from ExplicitImplementationFixer).
-            if (id.Parent is SimpleType && (name.Contains('.') || name.Contains("::", StringComparison.Ordinal)))
+            if (!shell && id.Parent is SimpleType && (name.Contains('.') || name.Contains("::", StringComparison.Ordinal)))
             {
                 var updated = SanitizeExplicitTypeName(name, context, declaringTypeScope);
                 if (!string.Equals(updated, name, StringComparison.Ordinal))
@@ -474,7 +499,38 @@ public static class ExportIdentifierSanitizer
             if (!TryClassify(id, context, out var classifiedKind, out var scope))
                 return;
 
-            var sanitized = context.GetOrCreate(classifiedKind, name,
+            string? sanitized = null;
+            if (classifiedKind is SanitizedKind.Type or SanitizedKind.Method or SanitizedKind.Field
+                or SanitizedKind.Property or SanitizedKind.Event)
+            {
+                var symbol = id.Parent switch
+                {
+                    ConstructorDeclaration or DestructorDeclaration => id.GetParent<TypeDeclaration>()?.GetSymbol(),
+                    VariableInitializer { Parent: FieldDeclaration { Variables.Count: 1 } field } variable =>
+                        variable.GetSymbol() ?? field.GetSymbol(),
+                    _ => id.Parent?.GetSymbol(),
+                };
+                IEntity? entity = symbol switch
+                {
+                    IType type => type.GetDefinition(),
+                    IMember member => member.MemberDefinition,
+                    _ => null,
+                };
+                // A bound member reference may point outside the shell. A
+                // declaration must belong to its enclosing metadata type.
+                if (shell && entity is IMember declared && id.Parent is EntityDeclaration or VariableInitializer
+                    && (id.GetParent<TypeDeclaration>()?.GetSymbol() is not ITypeDefinition owner
+                        || !owner.Equals(declared.DeclaringTypeDefinition)))
+                    entity = null;
+                if (entity is not null)
+                    sanitized = context.MetadataName(entity, classifiedKind, name);
+                if (shell && sanitized is null)
+                {
+                    Diagnostics.ShapeCounters.Hit("declaration-shell:decline=unbound-name");
+                    return;
+                }
+            }
+            sanitized ??= context.GetOrCreate(classifiedKind, name,
                 string.IsNullOrEmpty(scope) ? declaringTypeScope : scope);
             if (!string.Equals(sanitized, name, StringComparison.Ordinal))
                 renames.Add((id, sanitized));

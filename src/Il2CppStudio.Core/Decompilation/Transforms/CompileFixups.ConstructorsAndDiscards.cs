@@ -1,5 +1,6 @@
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.CSharp.Syntax.PatternMatching;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Decompilation.Transforms.Casts;
@@ -36,14 +37,11 @@ public static partial class CompileFixups
     }
 
 
-    // Silent-loss accounting for constructor receiver calls: every removal
-    // path is counted with its argument-effect class so a dropped call is
-    // measurable even though it leaves no residue in the output.
     internal static void CountCtorReceiver(string decision, InvocationExpression call)
     {
         if (!Diagnostics.ShapeCounters.Enabled) return;
         var bucket = call.Arguments.Count switch { 0 => "args-0", 1 => "args-1", _ => "args-2plus" };
-        var effect = call.Arguments.Any(a => AstWalk.HasAny(a, n =>
+        var effect = call.Arguments.Any(a => a.DescendantsAndSelf.Any(n =>
             n is InvocationExpression or ObjectCreateExpression or AssignmentExpression
                 or UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement
                     or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement }
@@ -52,24 +50,85 @@ public static partial class CompileFixups
         Diagnostics.ShapeCounters.Hit($"ctor-receiver:{decision}:{bucket}:{effect}");
     }
 
+    internal sealed class DeferredConstructor;
+    private sealed class ConstructorResidue;
+
+    private static void EmitConstructorResidue(InvocationExpression call, MemberReferenceExpression target,
+        ExpressionStatement statement, string reason)
+    {
+        CountCtorReceiver($"decline={reason}", call);
+        // Stmt takes a single string and throws. Evaluate the receiver and operands
+        // first, once in source order, without extracting calls from lazy expressions.
+        var evaluations = new List<ExpressionStatement>();
+        var receiver = Operand(target.Target, isReceiver: true);
+        var arguments = call.Arguments.ToArray().Select(a => Operand(a)).ToArray();
+        var marker = new InvocationExpression(NativeIntrinsicsAst.Member("Stmt"),
+            new PrimitiveExpression($"unresolved constructor on {receiver}({string.Join(", ", arguments)}) [{reason}]"));
+        marker.AddAnnotation(new ConstructorResidue());
+        statement.Expression = marker;
+        if (evaluations.Count == 0) return;
+        if (statement.Parent is BlockStatement block)
+        {
+            foreach (var evaluation in evaluations) block.Statements.InsertBefore(statement, evaluation);
+        }
+        else
+        {
+            // An embedded statement must keep the evaluations under the same guard.
+            var replacement = new BlockStatement();
+            statement.ReplaceWith(replacement);
+            foreach (var evaluation in evaluations) replacement.Add(evaluation);
+            replacement.Add(statement);
+        }
+
+        string Operand(Expression value, bool isReceiver = false)
+        {
+            value = UnwrapParens(value);
+            if (value is NamedArgumentExpression named)
+                return named.Name + ": " + Operand(named.Expression);
+            if (value is DirectionExpression direction)
+            {
+                // Taking the address of an out local must not read it.
+                if (direction.Expression is IdentifierExpression or DeclarationExpression)
+                    return direction.ToString();
+                return direction.FieldDirection.ToString().ToLowerInvariant() + " " + Operand(direction.Expression);
+            }
+            if (value is BaseReferenceExpression or ThisReferenceExpression or TypeReferenceExpression
+                or PrimitiveExpression or NullReferenceExpression or DefaultValueExpression
+                or OutVarDeclarationExpression or LambdaExpression or AnonymousMethodExpression
+                || value is IdentifierExpression id && (id.GetSymbol() is IVariable
+                    || isReceiver && id.GetSymbol() is not IProperty
+                    || DeclaredTypeTextFor(call, id.Identifier) is not null))
+                return value.ToString();
+
+            var expression = value.Detach();
+            if (expression is not (InvocationExpression or ObjectCreateExpression or AssignmentExpression
+                or UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement
+                    or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement or UnaryOperatorType.Await }))
+                expression = new AssignmentExpression(new IdentifierExpression("_"), expression);
+            var evaluation = new ExpressionStatement(expression);
+            evaluation.AddAnnotation(new ConstructorResidue());
+            evaluations.Add(evaluation);
+            return $"#{evaluations.Count}";
+        }
+    }
+
     private static void RewriteCtorStatement(InvocationExpression call, MemberReferenceExpression target, List<Expression> args, ExpressionStatement s)
     {
         // Keep explicit base calls until native housekeeping and dead locals
         // have been removed from the prefix of the constructor body.
-        if (s.Parent is BlockStatement { Parent: ConstructorDeclaration { Initializer: null } }
-            && IsBaseReceiver(target.Target, s) && args.Count > 0) return;
-        if (s.GetParent<ConstructorDeclaration>() is not null && args.Count == 0 && (Unwrap(target.Target) is BaseReferenceExpression or ThisReferenceExpression || IsBaseReceiver(target.Target, s)))
-        { s.Remove(); return; }
+        if (s.Parent is BlockStatement { Parent: ConstructorDeclaration } && IsBaseReceiver(target.Target, s))
+        {
+            call.AddAnnotation(new DeferredConstructor());
+            return;
+        }
         if (target.Target is IdentifierExpression local && s.PrevSibling is VariableDeclarationStatement { Variables.Count: 1 } d
             && d.Variables.SingleNode().Name == local.Identifier && d.Variables.SingleNode().Initializer is ObjectCreateExpression { Arguments.Count: 0 } oce0)
         {
-            if (call.Annotation<InvocationResolveResult>()?.Member is IMethod ctorM
-                && oce0.Annotation<ResolveResult>()?.Type.GetDefinition() is { } createdTd
-                && ctorM.DeclaringTypeDefinition is { } ctorTd
-                && !Equals(ctorTd, createdTd))
+            if (call.Annotation<InvocationResolveResult>()?.Member is not IMethod { IsConstructor: true } ctorM
+                || oce0.Annotation<ResolveResult>()?.Type is not { } created
+                || !created.Equals(ctorM.DeclaringType))
             {
-                CountCtorReceiver("decline=fresh-local-mismatch", call);
-                s.Remove();
+                EmitConstructorResidue(call, target, s, "fresh-local-mismatch");
                 return;
             }
             foreach (var a in args) oce0.Arguments.Add(a.Detach());
@@ -160,8 +219,7 @@ public static partial class CompileFixups
                 return;
             }
         }
-        CountCtorReceiver("decline=fallthrough-removed", call);
-        s.Remove();
+        EmitConstructorResidue(call, target, s, "fallthrough");
     }
 
     private static bool IsNativeHousekeepingStatement(Statement stmt)
@@ -178,7 +236,7 @@ public static partial class CompileFixups
         }
     }
 
-    private static bool IsNativeHousekeepingCall(InvocationExpression inv) => inv.Target switch
+    private static bool IsNativeHousekeepingCall(InvocationExpression inv) => inv.Annotation<ConstructorResidue>() is null && inv.Target switch
     {
         IdentifierExpression id => id.Identifier is "Stmt" or "Asm" or "CallNative" or "Reinterpret",
         MemberReferenceExpression mr => mr.MemberName is "Stmt" or "Asm" or "CallNative" or "Reinterpret",
@@ -197,10 +255,11 @@ public static partial class CompileFixups
             foreach (var stmt in ctor.Body.Statements.ToArray())
             {
                 if (stmt is ExpressionStatement { Expression: InvocationExpression
-                    { Target: MemberReferenceExpression { MemberName: ".ctor" or "_ctor" } member } call }
-                    && IsBaseReceiver(member.Target, stmt))
+                    { Target: MemberReferenceExpression { MemberName: ".ctor" or "_ctor" } member } call } statement)
                 {
-                    if (ctor.Initializer is null && safePrefix && call.Arguments.All(a => IsInitializerArgument(a, ctor)))
+                    if (!IsBaseReceiver(member.Target, stmt))
+                        EmitConstructorResidue(call, member, statement, "fallthrough");
+                    else if (ctor.Initializer is null && safePrefix && call.Arguments.All(a => IsInitializerArgument(a, ctor)))
                     {
                         CountCtorReceiver("applied:base-initializer-restored", call);
                         var initializer = new ConstructorInitializer { ConstructorInitializerType = ConstructorInitializerType.Base };
@@ -208,27 +267,26 @@ public static partial class CompileFixups
                         ctor.Initializer = initializer;
                         stmt.Remove();
                     }
-                    else if (ctor.Initializer is { } existing
+                    else if (ctor.Initializer is { ConstructorInitializerType: ConstructorInitializerType.Base } existing
+                        && member.Target is BaseReferenceExpression
+                        && existing.Annotation<CallInstruction>() is { Method.IsConstructor: true } source
+                        && ReferenceEquals(source, call.Annotation<CallInstruction>())
                         && existing.Arguments.Count == call.Arguments.Count
-                        && existing.Arguments.Zip(call.Arguments).All(pair =>
-                            string.Equals(pair.First.ToString(), pair.Second.ToString(), StringComparison.Ordinal)))
+                        && existing.Arguments.Zip(call.Arguments).All(pair => SameArgument(pair.First, pair.Second)))
                     {
-                        // Only an argument-identical initializer proves this receiver
-                        // call is the duplicate of the already-emitted base call.
+                        // Two calls to the same overload can still have separate effects.
+                        // Only two views of the same lifted instruction can be duplicates.
                         CountCtorReceiver("applied:duplicate-base-call-removed", call);
                         stmt.Remove();
                     }
                     else
                     {
-                        // No proof the call is represented elsewhere: retain it
-                        // visibly instead of silently losing its effects. The
-                        // retained receiver call is unresolved residue, counted
-                        // here, not a compile-clean fabrication.
                         var reason = ctor.Initializer is not null ? "initializer-present"
                             : !safePrefix ? "unsafe-prefix" : "non-initializer-argument";
-                        CountCtorReceiver($"decline=base-call-retained:{reason}", call);
+                        EmitConstructorResidue(call, member, statement, $"base-call:{reason}");
                     }
-                    break;
+                    safePrefix = false;
+                    continue;
                 }
                 safePrefix &= stmt is VariableDeclarationStatement declaration
                     && declaration.Variables.All(v => v.Initializer is null
@@ -244,6 +302,12 @@ public static partial class CompileFixups
                     || IsNativeHousekeepingStatement(stmt);
             }
         }
+
+        static bool SameArgument(Expression left, Expression right) =>
+            left.IsMatch(right) && (left is PrimitiveExpression or NullReferenceExpression
+                || left is IdentifierExpression && left.Annotation<ILVariableResolveResult>()?.Variable
+                    is { Kind: ICSharpCode.Decompiler.IL.VariableKind.Parameter } parameter
+                && ReferenceEquals(parameter, right.Annotation<ILVariableResolveResult>()?.Variable));
 
         // A base-initializer argument may be any expression that cannot observe
         // the unconstructed instance: literals, constructor parameters, and
@@ -412,7 +476,7 @@ public static partial class CompileFixups
     {
         foreach (var s in AstWalk.Collect<ExpressionStatement>(tree))
         {
-            if (s.Parent is null) continue;
+            if (s.Parent is null || s.Annotation<ConstructorResidue>() is not null) continue;
             if (s.Expression is InvocationExpression { Arguments.Count: 0, Target: IdentifierExpression { Identifier: "Finalize" } or MemberReferenceExpression { MemberName: "Finalize" } })
             { s.Remove(); continue; }
             if (s.Expression is InvocationExpression { Target: PointerReferenceExpression ptrTarget } && ptrTarget.MemberName.Contains("IStructuralEquatable", StringComparison.Ordinal))

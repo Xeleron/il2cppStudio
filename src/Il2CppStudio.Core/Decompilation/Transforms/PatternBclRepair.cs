@@ -122,9 +122,15 @@ internal static class PatternBclRepair
         {
             if (mr.Parent is null) continue;
             var parentInv = mr.Parent is InvocationExpression inv0 && inv0.Target == mr ? inv0 : null;
+            if (parentInv?.Annotation<CompileFixups.DeferredConstructor>() is not null) continue;
             var member = parentInv?.Annotation<InvocationResolveResult>()?.Member
                 ?? mr.Annotation<MemberResolveResult>()?.Member;
-            if (member is null || member.DeclaringTypeDefinition is not { } declTd) continue;
+            if (member is null || member.DeclaringTypeDefinition is not { } declTd)
+            {
+                if (parentInv is not null && mr.MemberName == "FindEntry")
+                    Diagnostics.ShapeCounters.Hit("dictionary-wrapper:findentry-decline=unresolved");
+                continue;
+            }
             if (member is IField { IsConst: true } obsoleteField
                 && obsoleteField.DeclaringTypeDefinition is { Kind: TypeKind.Enum }
                 && obsoleteField.GetAttributes().Any(a => a.AttributeType.FullName == "System.ObsoleteAttribute"
@@ -150,13 +156,15 @@ internal static class PatternBclRepair
             if (crossAsm && member is IField
                 && string.Equals(IdentifierEscaper.Escape(member.Name), member.Name, StringComparison.Ordinal))
                 continue;
-            // An inlined public dictionary wrapper leaves its internal
-            // TryInsert call in the caller even when the publicized
-            // reference makes that call bindable; wrapper selection is
-            // reconstruction, not accessibility repair, so it runs
-            // regardless of the member's printed accessibility.
-            if (crossAsm && parentInv is not null
-                && member is IMethod { Name: "TryInsert" or "FindEntry" }
+            // A declined lookup is visible residue. The inaccessible-member
+            // fallback would replace the receiver and arguments with a native call.
+            if (parentInv is not null && mr.MemberName is "FindEntry" or "TryGetValue")
+            {
+                if (crossAsm && mr.MemberName == "FindEntry" && member.Name == mr.MemberName)
+                    CompilePatterns.TryRemapInaccessibleBinding(parentInv, mr, member, declTd);
+                continue;
+            }
+            if (crossAsm && parentInv is not null && member is IMethod { Name: "TryInsert" }
                 && CompilePatterns.TryRemapInaccessibleBinding(parentInv, mr, member, declTd))
                 continue;
             var lockedProtectedOverride = member.Accessibility == Accessibility.Protected && member.IsOverride

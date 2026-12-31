@@ -156,7 +156,7 @@ public static class NullGuardCleaner
         {
             RepairDelegateArguments(tree, call);
             RepairComponentQuery(tree, call);
-            RepairDictionaryOutLocal(tree, call);
+            RepairDictionaryOutLocal(call);
         }
         RepairTypeInfoListLocals(tree);
     }
@@ -230,38 +230,32 @@ public static class NullGuardCleaner
         Diagnostics.ShapeCounters.Hit("component-query:array-overload-null-list-drop");
     }
 
-    private static void RepairDictionaryOutLocal(SyntaxTree tree, InvocationExpression call)
+    private static void RepairDictionaryOutLocal(InvocationExpression call)
     {
-        if (call.Target is not MemberReferenceExpression { MemberName: "TryGetValue" } member
-            || call.Arguments.Count != 2
-            || call.Arguments.Last() is not DirectionExpression
-                { FieldDirection: FieldDirection.Out, Expression: IdentifierExpression local })
+        if (call.Arguments.Count != 2 || call.Arguments.Last() is not DirectionExpression
+                { FieldDirection: FieldDirection.Out, Expression: IdentifierExpression local }
+            || DictionaryLookups.OutSlot(call) is not { } proof
+            || local.Annotation<ILVariableResolveResult>()?.Variable is not { } binding
+            || call.GetParent<MethodDeclaration>() is not { Body: { } body } method)
             return;
-        var receiverType = DeclaredType(tree, member.Target);
-        if (receiverType is null) return;
-        var receiverText = NormalizeTypeText(receiverType);
-        if (!receiverText.StartsWith("Dictionary<", StringComparison.Ordinal)) return;
-        var slots = SplitTypeArguments(receiverText);
-        if (slots.Count != 2) return;
-        var method = call.GetParent<MethodDeclaration>();
-        if (method?.Body is null) return;
-        if (!LocalTypes(method).TryGetValue(local.Identifier, out var declared)
-            || NormalizeTypeText(declared) == slots[1]) return;
-        var decl = AstWalk.Collect<VariableDeclarationStatement>(method.Body)
-            .FirstOrDefault(d => d.Variables.Any(v => v.Name == local.Identifier));
-        if (decl is null || NormalizeTypeText(decl.Type) == slots[1]) return;
-        // Retyping is sound only when the local is never read as its
-        // declared value type: every use is the out slot itself or a
-        // plain assignment target (boxing into the value slot).
-        foreach (var use in AstWalk.Collect<IdentifierExpression>(method.Body,
-                     id => id.Identifier == local.Identifier))
-        {
-            var ok = use.Parent is DirectionExpression { FieldDirection: FieldDirection.Out }
-                || use.Parent is AssignmentExpression { Operator: AssignmentOperatorType.Assign } assign
-                    && assign.Left == use;
-            if (!ok) return;
-        }
-        decl.Type = TypeFromText(slots[1]);
+        var decls = body.Descendants.OfType<VariableDeclarationStatement>()
+            .Where(d => d.Variables.Any(v => v.Name == local.Identifier)).Take(2).ToArray();
+        if (decls is not [{ Variables.Count: 1 } decl]
+            || !ReferenceEquals(decl.Variables.Single().Annotation<ILVariableResolveResult>()?.Variable, binding)
+            || decl.Type is not PrimitiveType original || binding.Type.Equals(proof.Value)
+            || body.Descendants.OfType<IdentifierExpression>().Any(id => id != local
+                && (id.Identifier == local.Identifier
+                    || ReferenceEquals(id.Annotation<ILVariableResolveResult>()?.Variable, binding))))
+            return;
+        // Keep initializers and conversions intact. Only a literal into an
+        // object slot or an uninitialized local is considered here.
+        if (decl.Variables.Single().Initializer is { } initializer
+            && !(proof.Value.IsKnownType(KnownTypeCode.Object) && initializer is PrimitiveExpression))
+            return;
+        var slotType = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(proof.Value);
+        if (slotType is not PrimitiveType primitive || primitive.Keyword == original.Keyword)
+            return;
+        decl.Type = slotType;
         LocalTypes(method)[local.Identifier] = decl.Type;
         Diagnostics.ShapeCounters.Hit("dictionary-out:local-retype-to-value-slot");
     }
