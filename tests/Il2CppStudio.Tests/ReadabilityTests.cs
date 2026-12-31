@@ -750,6 +750,82 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
         Assert.Contains("this._json = value;", sw.ToString());
     }
 
+    [Fact]
+    public void NullGuardCleaner_RepairsArgumentSlotShapes()
+    {
+        var dictObject = new SimpleType("Dictionary",
+            new PrimitiveType("string"), new PrimitiveType("object"));
+        var type = new TypeDeclaration
+        {
+            Name = "Widget",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new FieldDeclaration
+                {
+                    ReturnType = new SimpleType("Action",
+                        new SimpleType("Holder"), (AstType)dictObject.Clone()),
+                    Variables = { new VariableInitializer("_act") },
+                },
+                new FieldDeclaration
+                {
+                    ReturnType = new SimpleType("Holder"),
+                    Variables = { new VariableInitializer("_holder") },
+                },
+                new MethodDeclaration
+                {
+                    Name = "Run",
+                    ReturnType = new PrimitiveType("void"),
+                    Body = new BlockStatement
+                    {
+                        new VariableDeclarationStatement((AstType)dictObject.Clone(), "map",
+                            new ObjectCreateExpression((AstType)dictObject.Clone())),
+                        new ExpressionStatement(new InvocationExpression(
+                            new IdentifierExpression("_act"),
+                            new CastExpression(new ComposedType { BaseType = new PrimitiveType("byte") },
+                                new CastExpression(new PrimitiveType("object"),
+                                    new IdentifierExpression("_holder"))),
+                            new InvocationExpression(
+                                new MemberReferenceExpression(
+                                    new IdentifierExpression("NativeIntrinsics"), "Reinterpret",
+                                    new PrimitiveType("int")),
+                                new IdentifierExpression("map")))),
+                        new VariableDeclarationStatement(new PrimitiveType("int"), "code",
+                            new PrimitiveExpression(0)),
+                        new ExpressionStatement(new InvocationExpression(
+                            new MemberReferenceExpression(new IdentifierExpression("map"), "TryGetValue"),
+                            new PrimitiveExpression("code"),
+                            new DirectionExpression(FieldDirection.Out, new IdentifierExpression("code")))),
+                        new VariableDeclarationStatement(
+                            new ComposedType { BaseType = new SimpleType("Item") }, "items",
+                            new InvocationExpression(
+                                new MemberReferenceExpression(new IdentifierExpression("_holder"),
+                                    "GetComponentsInChildren", new SimpleType("Item")),
+                                new NamedArgumentExpression("includeInactive", new PrimitiveExpression(false)),
+                                new CastExpression(
+                                    new SimpleType("List", new SimpleType("Item")),
+                                    new NullReferenceExpression()))),
+                    },
+                },
+            },
+        };
+        // Array rank on the items declaration.
+        var run = (MethodDeclaration)type.Members[2];
+        var itemsDecl = (VariableDeclarationStatement)run.Body!.Statements.ElementAt(4);
+        ((ComposedType)itemsDecl.Type).ArraySpecifiers.Add(new ArraySpecifier(1));
+        var tree = new SyntaxTree { Members = { type } };
+
+        NullGuardCleaner.RepairArgumentSlotShapes(tree);
+
+        var sw = new StringWriter();
+        tree.AcceptVisitor(new CSharpOutputVisitor(sw, FormattingOptionsFactory.CreateAllman()));
+        var output = sw.ToString();
+        Assert.Contains("_act(_holder, map);", output);
+        Assert.Contains("object code = 0;", output);
+        Assert.Contains("GetComponentsInChildren<Item>(includeInactive: false);", output);
+        Assert.DoesNotContain("Reinterpret", output);
+    }
+
     private sealed class StaticTemplateProvider(Dictionary<string, IReadOnlyList<CalleeTemplate>> map)
         : IInlinedCallTemplateProvider
     {

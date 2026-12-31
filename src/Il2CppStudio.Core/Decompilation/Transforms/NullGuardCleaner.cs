@@ -21,6 +21,7 @@ public static class NullGuardCleaner
         RespellNullConditionalAssignments(tree);
         DeclineDuplicateSwitchCases(tree);
         CollapseObjectCastChains(tree);
+        RepairArgumentSlotShapes(tree);
         // RespellVarNullOutLocals runs only at print time: hoisting an
         // out-var declaration mints an invalid temp initializer.
     }
@@ -135,6 +136,319 @@ public static class NullGuardCleaner
             if (!innerType.Equals(slotType)) continue;
             assign.Right.ReplaceWith(expr.Clone());
             Diagnostics.ShapeCounters.Hit("cast-chain:object-identity-collapse");
+        }
+    }
+
+    /// <summary>Argument-slot shapes whose slot type is proven syntactically
+    /// by declarations in the tree: a delegate invocation argument wrapped
+    /// in a reinterpretation or object cast chain back to its own declared
+    /// type, an array-returning component query given the void overload's
+    /// null list argument, a dictionary <c>out</c> local declared with a
+    /// value type but never read as one, and a local proven by a type-info
+    /// test to hold a list while declared as a dictionary.</summary>
+    public static void RepairArgumentSlotShapes(SyntaxTree tree)
+    {
+        // Declaration maps are per-invocation: later pipeline stages
+        // materialize locals and members the early tree did not have.
+        DeclaredTypeCache.Clear();
+        TypeByNameCache.Clear();
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            RepairDelegateArguments(tree, call);
+            RepairComponentQuery(tree, call);
+            RepairDictionaryOutLocal(tree, call);
+        }
+        RepairTypeInfoListLocals(tree);
+    }
+
+    private static void RepairDelegateArguments(SyntaxTree tree, InvocationExpression call)
+    {
+        var targetType = DeclaredType(tree, call.Target);
+        if (targetType is null) return;
+        var text = NormalizeTypeText(targetType);
+        var isAction = text.StartsWith("Action<", StringComparison.Ordinal) || text == "Action";
+        var isFunc = text.StartsWith("Func<", StringComparison.Ordinal);
+        if (!isAction && !isFunc) return;
+        var slots = SplitTypeArguments(text);
+        if (isFunc && slots.Count > 0) slots.RemoveAt(slots.Count - 1);
+        var args = call.Arguments.ToList();
+        if (args.Count != slots.Count) return;
+        for (var i = 0; i < args.Count; i++)
+        {
+            var inner = UnwrapSlotWrapper(args[i]);
+            if (inner is null || ReferenceEquals(inner, args[i])) continue;
+            var innerType = DeclaredType(tree, inner);
+            if (innerType is null || NormalizeTypeText(innerType) != slots[i]) continue;
+            args[i].ReplaceWith(inner.Clone());
+            Diagnostics.ShapeCounters.Hit("delegate-argument:slot-identity-unwrap");
+        }
+    }
+
+    private static Expression? UnwrapSlotWrapper(Expression arg)
+    {
+        var expr = Unparen(arg);
+        if (expr is InvocationExpression { Target: MemberReferenceExpression
+                { MemberName: "Reinterpret", TypeArguments.Count: 1 } reinterpret }
+            && callArguments(reinterpret) is { } single)
+            return Unparen(single);
+        var casts = 0;
+        var throughObject = false;
+        while (expr is CastExpression cast)
+        {
+            casts++;
+            if (NormalizeTypeText(cast.Type) == "object") throughObject = true;
+            expr = Unparen(cast.Expression);
+        }
+        return casts >= 2 && throughObject ? expr : null;
+
+        static Expression? callArguments(MemberReferenceExpression member) =>
+            member.Parent is InvocationExpression invocation && invocation.Arguments.Count == 1
+                ? invocation.Arguments.SingleNode() : null;
+    }
+
+    private static void RepairComponentQuery(SyntaxTree tree, InvocationExpression call)
+    {
+        if (call.Target is not MemberReferenceExpression
+                { MemberName: "GetComponentsInChildren", TypeArguments.Count: 1 } member
+            || call.Arguments.Count != 2)
+            return;
+        var args = call.Arguments.ToList();
+        if (args[0] is not NamedArgumentExpression { Name: "includeInactive" }
+            || Unparen(args[1]) is not CastExpression { Expression: NullReferenceExpression } listCast
+            || NormalizeTypeText(listCast.Type) != $"List<{NormalizeTypeText(member.TypeArguments.SingleNode())}>")
+            return;
+        var slotText = call.Parent switch
+        {
+            VariableInitializer initializer => initializer.Parent is VariableDeclarationStatement decl
+                ? NormalizeTypeText(decl.Type) : null,
+            AssignmentExpression assign => DeclaredType(tree, assign.Left) is { } slot
+                ? NormalizeTypeText(slot) : null,
+            _ => null,
+        };
+        if (slotText != $"{NormalizeTypeText(member.TypeArguments.SingleNode())}[]") return;
+        args[1].Remove();
+        Diagnostics.ShapeCounters.Hit("component-query:array-overload-null-list-drop");
+    }
+
+    private static void RepairDictionaryOutLocal(SyntaxTree tree, InvocationExpression call)
+    {
+        if (call.Target is not MemberReferenceExpression { MemberName: "TryGetValue" } member
+            || call.Arguments.Count != 2
+            || call.Arguments.Last() is not DirectionExpression
+                { FieldDirection: FieldDirection.Out, Expression: IdentifierExpression local })
+            return;
+        var receiverType = DeclaredType(tree, member.Target);
+        if (receiverType is null) return;
+        var receiverText = NormalizeTypeText(receiverType);
+        if (!receiverText.StartsWith("Dictionary<", StringComparison.Ordinal)) return;
+        var slots = SplitTypeArguments(receiverText);
+        if (slots.Count != 2) return;
+        var method = call.GetParent<MethodDeclaration>();
+        if (method?.Body is null) return;
+        if (!LocalTypes(method).TryGetValue(local.Identifier, out var declared)
+            || NormalizeTypeText(declared) == slots[1]) return;
+        var decl = AstWalk.Collect<VariableDeclarationStatement>(method.Body)
+            .FirstOrDefault(d => d.Variables.Any(v => v.Name == local.Identifier));
+        if (decl is null || NormalizeTypeText(decl.Type) == slots[1]) return;
+        // Retyping is sound only when the local is never read as its
+        // declared value type: every use is the out slot itself or a
+        // plain assignment target (boxing into the value slot).
+        foreach (var use in AstWalk.Collect<IdentifierExpression>(method.Body,
+                     id => id.Identifier == local.Identifier))
+        {
+            var ok = use.Parent is DirectionExpression { FieldDirection: FieldDirection.Out }
+                || use.Parent is AssignmentExpression { Operator: AssignmentOperatorType.Assign } assign
+                    && assign.Left == use;
+            if (!ok) return;
+        }
+        decl.Type = TypeFromText(slots[1]);
+        LocalTypes(method)[local.Identifier] = decl.Type;
+        Diagnostics.ShapeCounters.Hit("dictionary-out:local-retype-to-value-slot");
+    }
+
+    private static void RepairTypeInfoListLocals(SyntaxTree tree)
+    {
+        foreach (var method in AstWalk.Collect<MethodDeclaration>(tree))
+        {
+            if (method.Body is null) continue;
+            foreach (var decl in AstWalk.Collect<VariableDeclarationStatement>(method.Body))
+            {
+                if (decl.Variables.Count != 1
+                    || !NormalizeTypeText(decl.Type).StartsWith("Dictionary<", StringComparison.Ordinal))
+                    continue;
+                var variable = decl.Variables.Single();
+                if (Unparen(variable.Initializer) is not ConditionalExpression conditional
+                    || conditional.TrueExpression is not NullReferenceExpression)
+                    continue;
+                var asm = AstWalk.Collect<InvocationExpression>(conditional.Condition)
+                    .Select(c => c.Arguments.FirstOrDefault() as PrimitiveExpression)
+                    .Select(p => p?.Value as string)
+                    .FirstOrDefault(s => s is not null && s.Contains("_TypeInfo", StringComparison.Ordinal));
+                var match = asm is null ? null
+                    : System.Text.RegularExpressions.Regex.Match(asm, @"List<([A-Za-z_][A-Za-z0-9_]*)>_TypeInfo");
+                if (match is not { Success: true }) continue;
+                var element = match.Groups[1].Value;
+                var listType = new SimpleType("List", TypeFromText(element));
+                var names = new HashSet<string>(StringComparer.Ordinal) { variable.Name };
+                // Aliases declared from the proven local share its type.
+                foreach (var alias in AstWalk.Collect<VariableDeclarationStatement>(method.Body))
+                {
+                    if (alias.Variables.Count == 1
+                        && NormalizeTypeText(alias.Type).StartsWith("Dictionary<", StringComparison.Ordinal)
+                        && alias.Variables.Single().Initializer is IdentifierExpression source
+                        && names.Contains(source.Identifier))
+                        names.Add(alias.Variables.Single().Name);
+                }
+                var usesListShape = AstWalk.Collect<IndexerExpression>(method.Body)
+                    .Any(ix => ix.Target is IdentifierExpression id && names.Contains(id.Identifier)
+                        && ix.Arguments.Any(a => a is IdentifierExpression or PrimitiveExpression { Value: int }))
+                    || AstWalk.Collect<MemberReferenceExpression>(method.Body)
+                        .Any(m => m.MemberName == "_entries"
+                            && m.Target is IdentifierExpression id && names.Contains(id.Identifier));
+                if (!usesListShape) continue;
+                decl.Type = (AstType)listType.Clone();
+                conditional.FalseExpression.ReplaceWith(new CastExpression(
+                    (AstType)listType.Clone(),
+                    new CastExpression(new PrimitiveType("object"),
+                        conditional.FalseExpression.Clone())));
+                foreach (var alias in AstWalk.Collect<VariableDeclarationStatement>(method.Body))
+                {
+                    if (alias != decl && alias.Variables.Count == 1
+                        && names.Contains(alias.Variables.Single().Name))
+                        alias.Type = (AstType)listType.Clone();
+                }
+                // A list's count field replaces the dictionary entry array
+                // in the bound check the reinterpretation spelled.
+                foreach (var bound in AstWalk.Collect<InvocationExpression>(method.Body))
+                {
+                    if (bound.Target is MemberReferenceExpression
+                            { MemberName: "Reinterpret", TypeArguments.Count: 1 }
+                        && bound.Arguments.Count == 1
+                        && Unparen(bound.Arguments.SingleNode()) is MemberReferenceExpression
+                            { MemberName: "_entries", Target: IdentifierExpression owner }
+                        && names.Contains(owner.Identifier))
+                    {
+                        bound.ReplaceWith(new MemberReferenceExpression(
+                            new IdentifierExpression(owner.Identifier), "_size"));
+                    }
+                }
+                Diagnostics.ShapeCounters.Hit("typeinfo-list:local-retype");
+            }
+        }
+    }
+
+    private static AstType TypeFromText(string text) => text switch
+    {
+        "object" or "string" or "int" or "long" or "bool" or "float" or "double"
+            or "byte" or "uint" or "ulong" or "short" or "ushort" or "char" =>
+            new PrimitiveType(text),
+        _ => new SimpleType(text),
+    };
+
+    private static List<string> SplitTypeArguments(string text)
+    {
+        var open = text.IndexOf('<');
+        if (open < 0 || !text.EndsWith('>')) return [];
+        var inner = text[(open + 1)..^1];
+        var parts = new List<string>();
+        var depth = 0;
+        var start = 0;
+        for (var i = 0; i < inner.Length; i++)
+        {
+            if (inner[i] == '<') depth++;
+            else if (inner[i] == '>') depth--;
+            else if (inner[i] == ',' && depth == 0)
+            {
+                parts.Add(inner[start..i]);
+                start = i + 1;
+            }
+        }
+        parts.Add(inner[start..]);
+        return parts;
+    }
+
+    // Declaration maps cached per node: huge methods make per-identifier
+    // body walks quadratic.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<AstNode, Dictionary<string, AstType>> DeclaredTypeCache = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SyntaxTree, Dictionary<string, TypeDeclaration>> TypeByNameCache = new();
+
+    private static Dictionary<string, AstType> LocalTypes(MethodDeclaration method)
+    {
+        if (DeclaredTypeCache.TryGetValue(method, out var cached)) return cached;
+        var map = new Dictionary<string, AstType>(StringComparer.Ordinal);
+        foreach (var parameter in method.Parameters)
+            if (parameter.Name is not null) map.TryAdd(parameter.Name, parameter.Type);
+        if (method.Body is not null)
+            foreach (var decl in AstWalk.Collect<VariableDeclarationStatement>(method.Body))
+                foreach (var variable in decl.Variables)
+                    map.TryAdd(variable.Name, decl.Type);
+        DeclaredTypeCache.Add(method, map);
+        return map;
+    }
+
+    private static Dictionary<string, AstType> MemberTypes(TypeDeclaration type)
+    {
+        if (DeclaredTypeCache.TryGetValue(type, out var cached)) return cached;
+        var map = new Dictionary<string, AstType>(StringComparer.Ordinal);
+        foreach (var field in type.Members.OfType<FieldDeclaration>())
+            foreach (var variable in field.Variables)
+                map.TryAdd(variable.Name, field.ReturnType);
+        foreach (var property in type.Members.OfType<PropertyDeclaration>())
+            map.TryAdd(property.Name, property.ReturnType);
+        DeclaredTypeCache.Add(type, map);
+        return map;
+    }
+
+    /// <summary>The declared type of a simple expression from declarations
+    /// in the tree: parameters, locals, and fields of the enclosing type
+    /// (or of a local's declared type). Null when not proven.</summary>
+    private static AstType? DeclaredType(SyntaxTree tree, Expression? expr)
+    {
+        expr = Unparen(expr);
+        switch (expr)
+        {
+            case IdentifierExpression id:
+            {
+                var method = id.GetParent<MethodDeclaration>();
+                if (method is not null && LocalTypes(method).TryGetValue(id.Identifier, out var local))
+                    return local;
+                var parameter = id.GetParent<ConstructorDeclaration>()?.Parameters
+                    .FirstOrDefault(p => p.Name == id.Identifier);
+                if (parameter is not null) return parameter.Type;
+                return FieldType(id.GetParent<TypeDeclaration>(), id.Identifier);
+            }
+            case MemberReferenceExpression member:
+            {
+                if (member.Target is ThisReferenceExpression)
+                    return FieldType(member.GetParent<TypeDeclaration>(), member.MemberName);
+                var ownerType = DeclaredType(tree, member.Target);
+                if (ownerType is null) return null;
+                var ownerName = NormalizeTypeText(ownerType);
+                var generic = ownerName.IndexOf('<');
+                if (generic >= 0) ownerName = ownerName[..generic];
+                if (!TypeByNameCache.TryGetValue(tree, out var byName))
+                {
+                    byName = new Dictionary<string, TypeDeclaration>(StringComparer.Ordinal);
+                    foreach (var td in tree.Descendants.OfType<TypeDeclaration>())
+                        byName.TryAdd(td.Name, td);
+                    TypeByNameCache.Add(tree, byName);
+                }
+                return byName.TryGetValue(ownerName, out var owner)
+                    ? FieldType(owner, member.MemberName) : null;
+            }
+            default:
+                return null;
+        }
+
+        static AstType? FieldType(TypeDeclaration? type, string name)
+        {
+            for (var current = type; current is not null;
+                 current = current.GetParent<TypeDeclaration>())
+            {
+                if (MemberTypes(current).TryGetValue(name, out var memberType))
+                    return memberType;
+            }
+            return null;
         }
     }
 
