@@ -11,8 +11,6 @@ public static partial class CompileFixups
         ICompilation? compilation, string enclosingNs)
     {
         var t = StaticTypeOfExpr(UnwrapParens(operand));
-        if (t is not null && t.Kind is not (TypeKind.TypeParameter or TypeKind.Unknown)
-            && !t.IsKnownType(KnownTypeCode.Object)) return t;
         if (UnwrapParens(operand) is IdentifierExpression oid)
         {
             // Erased shared code annotates the local with a dummy type
@@ -23,7 +21,12 @@ public static partial class CompileFixups
             if (dt is not null && dt.Kind is not (TypeKind.TypeParameter or TypeKind.Unknown)) return dt;
             dt = decl is not null ? TypeFromPrinted(decl.Type, compilation, enclosingNs) : null;
             if (dt is not null && dt.Kind is not (TypeKind.TypeParameter or TypeKind.Unknown)) return dt;
+            if (decl?.Type is PrimitiveType { Keyword: "bool" }
+                && compilation is not null)
+                return compilation.FindType(KnownTypeCode.Boolean);
         }
+        if (t is not null && t.Kind is not (TypeKind.TypeParameter or TypeKind.Unknown)
+            && !t.IsKnownType(KnownTypeCode.Object)) return t;
         return t;
     }
 

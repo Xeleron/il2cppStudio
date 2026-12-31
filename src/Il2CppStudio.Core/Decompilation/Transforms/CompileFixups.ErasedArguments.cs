@@ -581,7 +581,8 @@ public static partial class CompileFixups
                     && !EnvSwitches.IsOn(EnvSwitches.NoBoolArgumentRespell)
                     && dir is null && IsIntegral(argType)
                     && BoolSlotUnambiguous(method, paramIndex, inv.Arguments.Count)
-                    && !OperandBoolShaped(inner);
+                    && !OperandBoolShaped(inner)
+                    && !IdentifierDeclaredBool(inv, inner);
                 if (!erased && !floatToIntegral && !boolFromIntegral && !(IsIntegral(argType) && IsIntegral(elementType)) && !layoutCast) continue;
                 var elementAst = printedElemAst ?? new TypeSystemAstBuilder().ConvertType(elementType);
                 // Drop the erased (object) layer itself: a later pass strips outer casts
@@ -664,6 +665,19 @@ public static partial class CompileFixups
             if (!siblingType.IsKnownType(KnownTypeCode.Boolean)) return false;
         }
         return true;
+    }
+
+    // The annotation can carry the erased integral spelling while the
+    // local itself is declared bool; respelling then spells bool != 0.
+    private static bool IdentifierDeclaredBool(InvocationExpression inv, Expression inner)
+    {
+        if (UnwrapParens(inner) is not IdentifierExpression id) return false;
+        var decl = inv.GetParent<MethodDeclaration>()?.Descendants
+            .OfType<VariableDeclarationStatement>()
+            .FirstOrDefault(v => v.Variables.Any(x => x.Name == id.Identifier));
+        return decl?.Type is PrimitiveType { Keyword: "bool" }
+            || decl?.Type.Annotation<TypeResolveResult>()?.Type
+                .IsKnownType(KnownTypeCode.Boolean) == true;
     }
 
     private static bool OperandBoolShaped(Expression inner) => UnwrapParens(inner) switch
