@@ -12,6 +12,8 @@ using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Decompilation.Transforms.Casts;
 using Il2CppStudio.Core.Decompilation.Transforms.Iterators;
 using Il2CppStudio.Core.Decompilation.Transforms.Reinterprets;
+using Il2CppStudio.Core.Provenance;
+using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Tests;
 
@@ -917,6 +919,54 @@ public sealed class CompileFixupTests
         Assert.Contains("Dark = 4", output);
         Assert.DoesNotContain("return 1;", output);
         Assert.DoesNotContain("=> 2", output);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StripBodiesToFailureResidue_MatchesCallerNamesAndPreservesFailure(bool sanitize)
+    {
+        const string rawType = "<Run>d__2";
+        const string rawField = "<>1__state";
+        var context = sanitize ? ExportSanitizationContext.Empty() : null;
+        var typeName = context?.GetOrCreate(SanitizedKind.Type, rawType, "Caller") ?? IdentifierEscaper.Escape(rawType);
+        var fieldName = context?.GetOrCreate(SanitizedKind.Field, rawField, "Caller") ?? IdentifierEscaper.Escape(rawField);
+        var type = new TypeDeclaration { Name = rawType, ClassType = ClassType.Class };
+        type.Members.Add(new ConstructorDeclaration
+        {
+            Name = rawType, Modifiers = Modifiers.Public, Body = new BlockStatement(),
+        });
+        type.Members.Add(new FieldDeclaration
+        {
+            Modifiers = Modifiers.Public,
+            ReturnType = new SimpleType(rawType),
+            Variables = { new VariableInitializer(rawField) },
+        });
+        type.Members.Add(new MethodDeclaration
+        {
+            Name = "Read",
+            ReturnType = new PrimitiveType("void"),
+            Parameters = { new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "1-index" } },
+            Body = new BlockStatement(),
+        });
+        var tree = new SyntaxTree { Members = { type } };
+
+        DecompilerService.StripBodiesToFailureResidue(tree, new InvalidOperationException("synthetic"), context, rawType);
+
+        var output = Render(tree);
+        Assert.Contains($"class {typeName}", output);
+        Assert.Contains($"public {typeName}()", output);
+        Assert.Contains($"public {typeName} {fieldName};", output);
+        Assert.Contains("void Read(", output);
+        Assert.DoesNotContain("1-index", output);
+        Assert.Contains("NativeIntrinsics.Stmt(\"decompilation failed: InvalidOperationException: synthetic\")", output);
+        var gate = CompileGate.Check(new Dictionary<string, string>
+        {
+            ["Shell.cs"] = output,
+            ["Caller.cs"] = $"class Caller {{ {typeName} Read() => new {typeName}().{fieldName}; }}",
+            ["Native.cs"] = ProjectFileWriter.NativeShim,
+        });
+        Assert.True(gate.Passed, string.Join("\n", gate.Diagnostics.Prepend(gate.Note)));
     }
 
     [Fact]
@@ -2352,6 +2402,79 @@ public sealed class CompileFixupTests
 
         var output = Render(tree);
         Assert.Contains(": base(ref x, flag: true)", output);
+        Assert.DoesNotContain("_ctor", output);
+    }
+
+    [Fact]
+    public void RestoreBaseConstructorInitializers_ComputedParameterArgumentRestores()
+    {
+        var type = new TypeDeclaration { Name = "Derived", ClassType = ClassType.Class };
+        var ctor = new ConstructorDeclaration { Name = "Derived", Modifiers = Modifiers.Public };
+        ctor.Parameters.Add(new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "x" });
+        var body = new BlockStatement();
+        var baseCall = new InvocationExpression(new MemberReferenceExpression(new BaseReferenceExpression(), "_ctor"));
+        baseCall.Arguments.Add(new BinaryOperatorExpression(
+            new IdentifierExpression("x"), BinaryOperatorType.Add, new PrimitiveExpression(1)));
+        body.Statements.Add(new ExpressionStatement(baseCall));
+        ctor.Body = body;
+        type.Members.Add(ctor);
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        CompileFixups.RestoreBaseConstructorInitializers(tree);
+
+        var output = Render(tree);
+        Assert.Contains(": base(x + 1)", output);
+        Assert.DoesNotContain("_ctor", output);
+    }
+
+    [Fact]
+    public void RestoreBaseConstructorInitializers_UnprovenCallIsRetainedVisibly()
+    {
+        var type = new TypeDeclaration { Name = "Derived", ClassType = ClassType.Class };
+        var ctor = new ConstructorDeclaration { Name = "Derived", Modifiers = Modifiers.Public };
+        ctor.Parameters.Add(new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "x" });
+        var initializer = new ConstructorInitializer { ConstructorInitializerType = ConstructorInitializerType.Base };
+        initializer.Arguments.Add(new PrimitiveExpression(0));
+        ctor.Initializer = initializer;
+        var body = new BlockStatement();
+        var baseCall = new InvocationExpression(new MemberReferenceExpression(new BaseReferenceExpression(), "_ctor"));
+        baseCall.Arguments.Add(new IdentifierExpression("x"));
+        body.Statements.Add(new ExpressionStatement(baseCall));
+        ctor.Body = body;
+        type.Members.Add(ctor);
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        CompileFixups.RestoreBaseConstructorInitializers(tree);
+
+        // A different argument than the emitted initializer is not a proven
+        // duplicate, so the receiver call stays visible as residue.
+        Assert.Contains("_ctor(x)", Render(tree));
+    }
+
+    [Fact]
+    public void RestoreBaseConstructorInitializers_IdenticalDuplicateIsRemoved()
+    {
+        var type = new TypeDeclaration { Name = "Derived", ClassType = ClassType.Class };
+        var ctor = new ConstructorDeclaration { Name = "Derived", Modifiers = Modifiers.Public };
+        ctor.Parameters.Add(new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "x" });
+        var initializer = new ConstructorInitializer { ConstructorInitializerType = ConstructorInitializerType.Base };
+        initializer.Arguments.Add(new IdentifierExpression("x"));
+        ctor.Initializer = initializer;
+        var body = new BlockStatement();
+        var baseCall = new InvocationExpression(new MemberReferenceExpression(new BaseReferenceExpression(), "_ctor"));
+        baseCall.Arguments.Add(new IdentifierExpression("x"));
+        body.Statements.Add(new ExpressionStatement(baseCall));
+        ctor.Body = body;
+        type.Members.Add(ctor);
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        CompileFixups.RestoreBaseConstructorInitializers(tree);
+
+        var output = Render(tree);
+        Assert.Contains(": base(x)", output);
         Assert.DoesNotContain("_ctor", output);
     }
 

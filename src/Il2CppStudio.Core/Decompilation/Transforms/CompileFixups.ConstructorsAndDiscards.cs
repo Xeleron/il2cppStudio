@@ -206,14 +206,28 @@ public static partial class CompileFixups
                         var initializer = new ConstructorInitializer { ConstructorInitializerType = ConstructorInitializerType.Base };
                         foreach (var argument in call.Arguments.ToArray()) initializer.Arguments.Add(argument.Detach());
                         ctor.Initializer = initializer;
+                        stmt.Remove();
+                    }
+                    else if (ctor.Initializer is { } existing
+                        && existing.Arguments.Count == call.Arguments.Count
+                        && existing.Arguments.Zip(call.Arguments).All(pair =>
+                            string.Equals(pair.First.ToString(), pair.Second.ToString(), StringComparison.Ordinal)))
+                    {
+                        // Only an argument-identical initializer proves this receiver
+                        // call is the duplicate of the already-emitted base call.
+                        CountCtorReceiver("applied:duplicate-base-call-removed", call);
+                        stmt.Remove();
                     }
                     else
                     {
+                        // No proof the call is represented elsewhere: retain it
+                        // visibly instead of silently losing its effects. The
+                        // retained receiver call is unresolved residue, counted
+                        // here, not a compile-clean fabrication.
                         var reason = ctor.Initializer is not null ? "initializer-present"
                             : !safePrefix ? "unsafe-prefix" : "non-initializer-argument";
-                        CountCtorReceiver($"decline=base-call-dropped:{reason}", call);
+                        CountCtorReceiver($"decline=base-call-retained:{reason}", call);
                     }
-                    stmt.Remove();
                     break;
                 }
                 safePrefix &= stmt is VariableDeclarationStatement declaration
@@ -231,12 +245,38 @@ public static partial class CompileFixups
             }
         }
 
+        // A base-initializer argument may be any expression that cannot observe
+        // the unconstructed instance: literals, constructor parameters, and
+        // pure combinations / static-shaped calls over those. Anything touching
+        // `this`/`base`, an unknown local, or a member of an unknown receiver
+        // declines, because moving it into the initializer could change what
+        // it reads or when it runs.
         static bool IsInitializerArgument(Expression argument, ConstructorDeclaration ctor) => argument switch
         {
             NamedArgumentExpression named => IsInitializerArgument(named.Expression, ctor),
-            DirectionExpression direction => IsInitializerArgument(direction.Expression, ctor),
-            NullReferenceExpression or PrimitiveExpression => true,
+            DirectionExpression direction => direction.Expression is IdentifierExpression id
+                && ctor.Parameters.Any(p => p.Name == id.Identifier),
+            NullReferenceExpression or PrimitiveExpression or DefaultValueExpression => true,
             IdentifierExpression identifier => ctor.Parameters.Any(p => p.Name == identifier.Identifier),
+            ParenthesizedExpression paren => IsInitializerArgument(paren.Expression, ctor),
+            CastExpression cast => IsInitializerArgument(cast.Expression, ctor),
+            BinaryOperatorExpression binary => IsInitializerArgument(binary.Left, ctor)
+                && IsInitializerArgument(binary.Right, ctor),
+            UnaryOperatorExpression unary => unary.Operator is not (UnaryOperatorType.Increment
+                    or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement
+                    or UnaryOperatorType.PostDecrement or UnaryOperatorType.AddressOf
+                    or UnaryOperatorType.Dereference)
+                && IsInitializerArgument(unary.Expression, ctor),
+            ConditionalExpression conditional => conditional.TrueExpression is { } trueExpr
+                && conditional.FalseExpression is { } falseExpr
+                && IsInitializerArgument(conditional.Condition, ctor)
+                && IsInitializerArgument(trueExpr, ctor)
+                && IsInitializerArgument(falseExpr, ctor),
+            MemberReferenceExpression member => member.Target is TypeReferenceExpression,
+            InvocationExpression invocation => invocation.Target is MemberReferenceExpression { Target: TypeReferenceExpression }
+                && invocation.Arguments.All(a => IsInitializerArgument(a, ctor)),
+            ObjectCreateExpression create => create.Arguments.All(a => IsInitializerArgument(a, ctor))
+                && create.Initializer is null,
             _ => false,
         };
     }
