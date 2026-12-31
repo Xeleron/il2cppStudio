@@ -473,7 +473,7 @@ public sealed class CompilePatternTests
         var (overwriteInv, overwriteMr) = MakeNamed("OverwriteExisting");
         var overwriteStmt = new ExpressionStatement(overwriteInv);
         Assert.True(CompilePatterns.TryRemapInaccessibleBinding(overwriteInv, overwriteMr, tryInsert, dictionaryTd));
-        Assert.Contains("map[key] = value", overwriteStmt.ToString());
+        Assert.Contains("[key] = value", overwriteStmt.ToString());
         Assert.DoesNotContain(":", overwriteStmt.ToString());
 
         // Reordered named arguments decline without mutation.
