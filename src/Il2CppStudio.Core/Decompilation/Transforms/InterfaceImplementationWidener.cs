@@ -34,7 +34,12 @@ public static class InterfaceImplementationWidener
             foreach (var decl in td.Members)
             {
                 if (decl is not (MethodDeclaration or PropertyDeclaration or IndexerDeclaration or EventDeclaration)) continue;
-                if (decl.Modifiers.HasFlag(Modifiers.Public)) continue;
+                // Explicit interface implementations take no access modifier,
+                // and an unmodified interface member is already public.
+                if ((decl.Modifiers & (Modifiers.Private | Modifiers.Protected | Modifiers.Internal)) == 0) continue;
+                if (decl is MethodDeclaration { PrivateImplementationType: not null }
+                    or PropertyDeclaration { PrivateImplementationType: not null }
+                    or IndexerDeclaration { PrivateImplementationType: not null }) continue;
                 decl.Modifiers = (decl.Modifiers & ~Access) | Modifiers.Public;
                 if (decl is PropertyDeclaration or IndexerDeclaration or EventDeclaration)
                     foreach (var acc in decl.Children.OfType<Accessor>())
