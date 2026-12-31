@@ -215,6 +215,9 @@ public static class CoroutineTransform
 
         var declaredInSegment = OwnScope(segment).OfType<VariableDeclarationStatement>()
             .SelectMany(d => d.Variables.Select(v => v.Name)).ToHashSet(StringComparer.Ordinal);
+        // A declaration moved into the helper can strand later uses that
+        // scope repair would otherwise have declared in the iterator.
+        if (declaredInSegment.Count > 0) return false;
         var usedNames = OwnScope(segment).OfType<IdentifierExpression>()
             .Select(id => id.Identifier).Distinct(StringComparer.Ordinal).ToList();
         // A local declared in the segment and used outside it cannot
