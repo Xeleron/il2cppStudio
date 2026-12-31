@@ -135,7 +135,10 @@ public static partial class CompileFixups
             else if (target.MemberName is ".ctor" or "_ctor" && call.Parent is ExpressionStatement s)
                 RewriteCtorStatement(call, target, args, s);
             else if (target.MemberName is ".cctor" or "_cctor" && call.Parent is ExpressionStatement sCctor)
+            {
+                CountCtorReceiver("cctor-removed", call);
                 sCctor.Remove();
+            }
             else if (target.MemberName == "CreateString")
                 call.ReplaceWith(new ObjectCreateExpression(new PrimitiveType("string"), args.Select(a => a.Detach())));
             else if (target.MemberName == "GetTextContainerLocalCorners" && args.Count == 0 && call.Parent is ExpressionStatement)

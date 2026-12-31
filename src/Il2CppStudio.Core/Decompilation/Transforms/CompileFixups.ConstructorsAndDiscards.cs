@@ -35,6 +35,23 @@ public static partial class CompileFixups
         return false;
     }
 
+
+    // Silent-loss accounting for constructor receiver calls: every removal
+    // path is counted with its argument-effect class so a dropped call is
+    // measurable even though it leaves no residue in the output.
+    internal static void CountCtorReceiver(string decision, InvocationExpression call)
+    {
+        if (!Diagnostics.ShapeCounters.Enabled) return;
+        var bucket = call.Arguments.Count switch { 0 => "args-0", 1 => "args-1", _ => "args-2plus" };
+        var effect = call.Arguments.Any(a => AstWalk.HasAny(a, n =>
+            n is InvocationExpression or ObjectCreateExpression or AssignmentExpression
+                or UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement
+                    or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement }
+                or DirectionExpression))
+            ? "effect" : "pure";
+        Diagnostics.ShapeCounters.Hit($"ctor-receiver:{decision}:{bucket}:{effect}");
+    }
+
     private static void RewriteCtorStatement(InvocationExpression call, MemberReferenceExpression target, List<Expression> args, ExpressionStatement s)
     {
         // Keep explicit base calls until native housekeeping and dead locals
@@ -51,6 +68,7 @@ public static partial class CompileFixups
                 && ctorM.DeclaringTypeDefinition is { } ctorTd
                 && !Equals(ctorTd, createdTd))
             {
+                CountCtorReceiver("decline=fresh-local-mismatch", call);
                 s.Remove();
                 return;
             }
@@ -142,6 +160,7 @@ public static partial class CompileFixups
                 return;
             }
         }
+        CountCtorReceiver("decline=fallthrough-removed", call);
         s.Remove();
     }
 
@@ -183,9 +202,16 @@ public static partial class CompileFixups
                 {
                     if (ctor.Initializer is null && safePrefix && call.Arguments.All(a => IsInitializerArgument(a, ctor)))
                     {
+                        CountCtorReceiver("applied:base-initializer-restored", call);
                         var initializer = new ConstructorInitializer { ConstructorInitializerType = ConstructorInitializerType.Base };
                         foreach (var argument in call.Arguments.ToArray()) initializer.Arguments.Add(argument.Detach());
                         ctor.Initializer = initializer;
+                    }
+                    else
+                    {
+                        var reason = ctor.Initializer is not null ? "initializer-present"
+                            : !safePrefix ? "unsafe-prefix" : "non-initializer-argument";
+                        CountCtorReceiver($"decline=base-call-dropped:{reason}", call);
                     }
                     stmt.Remove();
                     break;
