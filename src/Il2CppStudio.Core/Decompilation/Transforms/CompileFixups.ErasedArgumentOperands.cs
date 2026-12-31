@@ -15,8 +15,12 @@ public static partial class CompileFixups
         {
             // Erased shared code annotates the local with a dummy type
             // parameter; its declaration in this method carries the type.
-            var decl = inv.GetParent<MethodDeclaration>()?.Descendants.OfType<VariableDeclarationStatement>()
-                .FirstOrDefault(v => v.Variables.Any(x => x.Name == oid.Identifier));
+            var decls = inv.GetParent<MethodDeclaration>()?.Descendants.OfType<VariableDeclarationStatement>()
+                .Where(v => v.Variables.Any(x => x.Name == oid.Identifier)).ToList();
+            if (decls is not null && decls.Any(v => v.Type is PrimitiveType { Keyword: "bool" })
+                && compilation is not null)
+                return compilation.FindType(KnownTypeCode.Boolean);
+            var decl = decls?.FirstOrDefault();
             var dt = decl?.Type.Annotation<TypeResolveResult>()?.Type;
             if (dt is not null && dt.Kind is not (TypeKind.TypeParameter or TypeKind.Unknown)) return dt;
             dt = decl is not null ? TypeFromPrinted(decl.Type, compilation, enclosingNs) : null;

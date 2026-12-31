@@ -672,12 +672,14 @@ public static partial class CompileFixups
     private static bool IdentifierDeclaredBool(InvocationExpression inv, Expression inner)
     {
         if (UnwrapParens(inner) is not IdentifierExpression id) return false;
-        var decl = inv.GetParent<MethodDeclaration>()?.Descendants
+        // Same-named locals in sibling scopes can disagree; any bool
+        // declaration of the name makes the respell unsafe.
+        return inv.GetParent<MethodDeclaration>()?.Descendants
             .OfType<VariableDeclarationStatement>()
-            .FirstOrDefault(v => v.Variables.Any(x => x.Name == id.Identifier));
-        return decl?.Type is PrimitiveType { Keyword: "bool" }
-            || decl?.Type.Annotation<TypeResolveResult>()?.Type
-                .IsKnownType(KnownTypeCode.Boolean) == true;
+            .Where(v => v.Variables.Any(x => x.Name == id.Identifier))
+            .Any(v => v.Type is PrimitiveType { Keyword: "bool" }
+                || v.Type.Annotation<TypeResolveResult>()?.Type
+                    .IsKnownType(KnownTypeCode.Boolean) == true) == true;
     }
 
     private static bool OperandBoolShaped(Expression inner) => UnwrapParens(inner) switch
