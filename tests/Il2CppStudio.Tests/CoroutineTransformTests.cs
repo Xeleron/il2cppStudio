@@ -1707,6 +1707,7 @@ public sealed class CoroutineTransformTests
     [Theory]
     [InlineData("unsafe-block")]
     [InlineData("pointer-type")]
+    [InlineData("byref-like-local")]
         public void IteratorGate_RefUnsafeBody_DeclinesBelowCSharp13(string shape)
     {
         Statement extra = shape switch
@@ -1723,6 +1724,9 @@ public sealed class CoroutineTransformTests
             "pointer-type" => new ExpressionStatement(new CastExpression(
                 new ComposedType { BaseType = new PrimitiveType("int"), PointerRank = 1 },
                 new PrimitiveExpression(0))),
+            "byref-like-local" => new VariableDeclarationStatement(
+                new SimpleType("Span", new PrimitiveType("int")), "span",
+                new DefaultValueExpression(new SimpleType("Span", new PrimitiveType("int")))),
             _ => new VariableDeclarationStatement(
                 new ComposedType { BaseType = new PrimitiveType("int"), HasRefSpecifier = true },
                 "alias", new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("num"))),

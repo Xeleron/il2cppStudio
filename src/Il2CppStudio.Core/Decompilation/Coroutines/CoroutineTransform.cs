@@ -132,6 +132,10 @@ public static class CoroutineTransform
         if (factory.Modifiers.HasFlag(Modifiers.Unsafe)
             || factory.Parameters.Any(p => p.Type is ComposedType { PointerRank: > 0 } or ComposedType { HasRefSpecifier: true }))
             return "unsafe-signature";
+        // A byref-like (ref struct) parameter or local cannot live across
+        // a yield below C# 13 (CS4007), even with no pointer syntax.
+        if (factory.Parameters.Any(p => IsByRefLikeType(p.Type)))
+            return "byref-like-local";
         foreach (var node in OwnScope(body))
         {
             switch (node)
@@ -140,6 +144,8 @@ public static class CoroutineTransform
                 case FixedStatement: return "fixed";
                 case ComposedType { PointerRank: > 0 }: return "pointer-type";
                 case ComposedType { HasRefSpecifier: true }: return "ref-local";
+                case VariableDeclarationStatement decl when IsByRefLikeType(decl.Type):
+                    return "byref-like-local";
                 case PointerReferenceExpression: return "pointer-type";
                 case UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference or UnaryOperatorType.AddressOf }:
                     return "pointer-type";
@@ -151,6 +157,25 @@ public static class CoroutineTransform
             }
         }
         return null;
+    }
+
+    private static bool IsByRefLikeType(AstType type)
+    {
+        if (type.Annotation<TypeResolveResult>()?.Type.GetDefinition()?.IsByRefLike == true)
+            return true;
+        var name = type switch
+        {
+            SimpleType simple => simple.Identifier,
+            MemberType member => member.MemberName,
+            ComposedType composed => composed.BaseType switch
+            {
+                SimpleType simple => simple.Identifier,
+                MemberType member => member.MemberName,
+                _ => null,
+            },
+            _ => null,
+        };
+        return name is "Span" or "ReadOnlySpan" or "ByReference";
     }
 
     private static IEnumerable<AstNode> OwnScope(AstNode root)
