@@ -78,42 +78,50 @@ public static partial class CompileFixups
 
 
     /// <summary>
-    /// Drops the <c>global::</c> root from a qualified chain when the root
-    /// segment cannot be captured in this tree: no type declared here has
-    /// that name, no using alias claims it, and no enclosing namespace
-    /// segment shadows it. The chain itself is kept; only the redundant
-    /// root qualification goes. Single-segment chains keep the root, since
-    /// there it is the only thing naming the global namespace.
+    /// Shorten only where lookup goes directly to the global namespace.
+    /// Even an apparently empty enclosing namespace can acquire a child
+    /// with the root's name from another file or a reference.
     /// </summary>
     internal static void ShortenGlobalQualification(SyntaxTree tree)
     {
         if (EnvSwitches.IsOn(EnvSwitches.NoGlobalShortening)) return;
-        var declaredNames = AstWalk.Collect<TypeDeclaration>(tree)
-            .Select(t => t.Name).ToHashSet(StringComparer.Ordinal);
-        var aliasNames = AstWalk.Collect<UsingAliasDeclaration>(tree)
-            .Select(u => u.Alias).ToHashSet(StringComparer.Ordinal);
-        bool RootSafe(AstNode node, string root)
+        // Exclude namespaces, imports, aliases and re-rooted member views.
+        if (tree.Members.Any(m => m is not TypeDeclaration)) return;
+        var declaredNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var type in tree.Members.OfType<TypeDeclaration>())
         {
-            if (declaredNames.Contains(root) || aliasNames.Contains(root)) return false;
-            var ns = node.GetParent<NamespaceDeclaration>()?.Name ?? "";
-            return !ns.Split('.').Contains(root, StringComparer.Ordinal);
+            declaredNames.Add(type.Name);
+            foreach (var nested in type.Members)
+                if (nested is TypeDeclaration or DelegateDeclaration) declaredNames.Add(nested.Name);
+        }
+
+        bool RootSafe(AstType node, string? root)
+        {
+            if (string.IsNullOrEmpty(root) || declaredNames.Contains(root) || IdentifierEscaper.Escape(root) != root)
+                return false;
+            while (node.Parent is AstType outer) node = outer;
+            // Only type positions in a complete top-level declaration. Bodies,
+            // base types and partial declarations introduce other lookup scopes.
+            return node.Parent is (FieldDeclaration or PropertyDeclaration or MethodDeclaration { TypeParameters.Count: 0 })
+                && node.Parent.Parent is TypeDeclaration { Parent: SyntaxTree, BaseTypes.Count: 0, TypeParameters.Count: 0 } owner
+                && (owner.Modifiers & Modifiers.Partial) == 0;
         }
         foreach (var member in AstWalk.Collect<MemberType>(tree))
         {
-            if (member.Parent is null || !member.IsDoubleColon) continue;
-            if (member.Target is not SimpleType { Identifier: "global" }) continue;
+            if (!member.IsDoubleColon || member.TypeArguments.Count != 0
+                || member.Target is not SimpleType { Identifier: "global", TypeArguments.Count: 0 }
+                || member.Parent is not MemberType { IsDoubleColon: false } parent || parent.Target != member) continue;
             if (!RootSafe(member, member.MemberName)) continue;
             member.ReplaceWith(new SimpleType(member.MemberName));
             Diagnostics.ShapeCounters.Hit("global-shortening:applied");
         }
         foreach (var simple in AstWalk.Collect<SimpleType>(tree))
         {
-            if (simple.Parent is null) continue;
             const string prefix = "global::";
-            if (!simple.Identifier.StartsWith(prefix, StringComparison.Ordinal)) continue;
-            var rest = simple.Identifier[prefix.Length..];
+            if (simple.Identifier is not { } identifier || !identifier.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            var rest = identifier[prefix.Length..];
             var dot = rest.IndexOf('.');
-            if (dot <= 0) continue;
+            if (dot <= 0 || dot == rest.Length - 1) continue;
             if (!RootSafe(simple, rest[..dot])) continue;
             simple.Identifier = rest;
             Diagnostics.ShapeCounters.Hit("global-shortening:applied");

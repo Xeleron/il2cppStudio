@@ -9,6 +9,7 @@ using ICSharpCode.Decompiler.CSharp.Syntax;
 using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Decompilation.Transforms.Casts;
 using Il2CppStudio.Core.Decompilation.Transforms.Reinterprets;
+using Il2CppStudio.Core.Provenance;
 
 namespace Il2CppStudio.Tests;
 
@@ -2572,6 +2573,82 @@ public sealed class CompilePatternTests
         var shadowed = MakeTree(shadow: true);
         CompileFixups.ShortenGlobalQualification(shadowed);
         Assert.Contains("global::System.Collections.IEnumerator.Current", Render(shadowed));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ShortenGlobalQualificationKeepsBothFormsWhenAnotherFileCanCaptureTheRoot(bool partialType)
+    {
+        var root = new MemberType(new SimpleType("global"), "System") { IsDoubleColon = true };
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        type.Members.Add(new FieldDeclaration
+        {
+            ReturnType = new MemberType(root, "Guid"),
+            Variables = { new VariableInitializer("id") },
+        });
+        type.Members.Add(new FieldDeclaration
+        {
+            ReturnType = new SimpleType("global::System.Collections.Generic.IEnumerable<int>"),
+            Variables = { new VariableInitializer("items") },
+        });
+        var tree = new SyntaxTree();
+        if (partialType)
+        {
+            type.Modifiers = Modifiers.Partial;
+            tree.Members.Add(type);
+        }
+        else
+            tree.Members.Add(new NamespaceDeclaration("Sample.Inner") { Members = { type } });
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("global::System.Guid id;", output);
+        Assert.Contains("global::System.Collections.Generic.IEnumerable<int> items;", output);
+        var gate = CompileGate.Check(new Dictionary<string, string>
+        {
+            ["Target.cs"] = output,
+            ["Sibling.cs"] = partialType
+                ? "partial class Target { class System { } }"
+                : "namespace Sample.System { class Sibling { } }",
+        });
+        Assert.True(gate.Passed, string.Join("\n", gate.Diagnostics.Prepend(gate.Note)));
+    }
+
+    [Fact]
+    public void ShortenGlobalQualificationPreservesSingleSegmentsAndGenericRoots()
+    {
+        var single = new MemberType(new SimpleType("global"), "Widget") { IsDoubleColon = true };
+        var generic = new MemberType(new SimpleType("global"), "Outer", new PrimitiveType("int")) { IsDoubleColon = true };
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        var tree = new SyntaxTree { Members = { type } };
+        type.Members.Add(new FieldDeclaration { ReturnType = single, Variables = { new VariableInitializer("value") } });
+        type.Members.Add(new FieldDeclaration { ReturnType = new MemberType(generic, "Inner"), Variables = { new VariableInitializer("nested") } });
+        type.Members.Add(new FieldDeclaration { ReturnType = new SimpleType("global::System.Guid"), Variables = { new VariableInitializer("id") } });
+
+        CompileFixups.ShortenGlobalQualification(tree);
+
+        var output = Render(tree);
+        Assert.Contains("global::Widget value;", output);
+        Assert.Contains("global::Outer<int>.Inner nested;", output);
+        Assert.Contains("System.Guid id;", output);
+        Assert.DoesNotContain("global::System.Guid", output);
+    }
+
+    [Fact]
+    public void ShortenGlobalQualificationPreservesUnboundTypeArgument()
+    {
+        var argument = new SimpleType();
+        Assert.Null(argument.Identifier);
+        var open = new SimpleType("Holder") { TypeArguments = { argument } };
+        var tree = Tree(new ExpressionStatement(new InvocationExpression(
+            new IdentifierExpression("Use"), new TypeOfExpression(open))));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        Assert.Same(argument, open.TypeArguments.Single());
+        Assert.Contains("typeof(Holder<>)", Render(tree));
     }
 
     private static SyntaxTree Tree(params Statement[] statements)

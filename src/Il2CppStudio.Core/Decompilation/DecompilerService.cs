@@ -1847,7 +1847,7 @@ public sealed class DecompilerService : IDisposable
         if (!Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.TypeDeclaration>(tree).Any())
             return null;
 
-        StripBodiesToFailureResidue(tree, cause);
+        StripBodiesToFailureResidue(tree, cause, SanitizationContext, type.FullName);
 
         var writer = new StringWriter();
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.CSharpOutputVisitor(
@@ -1860,7 +1860,8 @@ public sealed class DecompilerService : IDisposable
 
     /// <summary>Replaces every body in <paramref name="tree"/> with visible failure residue; see <see cref="DeclarationShell"/>.</summary>
     internal static void StripBodiesToFailureResidue(
-        ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree tree, Exception cause)
+        ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree tree, Exception cause,
+        Transforms.ExportSanitizationContext? sanitizationContext = null, string declaringTypeFullName = "")
     {
         ICSharpCode.Decompiler.CSharp.Syntax.BlockStatement FailureBody() => new()
         {
@@ -1933,6 +1934,11 @@ public sealed class DecompilerService : IDisposable
         foreach (var ev in Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.EventDeclaration>(tree))
             foreach (var variable in ev.Variables)
                 variable.Initializer = null;
+
+        // The fresh tree bypasses Finish. Match the names used by callers in other files.
+        if (sanitizationContext is not null)
+            Transforms.ExportIdentifierSanitizer.Apply(tree, sanitizationContext, declaringTypeFullName);
+        Transforms.IdentifierEscaper.Apply(tree);
     }
 
     private static Dictionary<string, TypeDefinitionHandle> TypeMapFor(MetadataFile file) =>
