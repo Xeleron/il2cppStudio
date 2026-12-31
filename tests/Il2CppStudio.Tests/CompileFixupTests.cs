@@ -955,6 +955,30 @@ public sealed class CompileFixupTests
         new(new IdentifierExpression("owner"), "slot");
 
     [Fact]
+    public void ApplyLateCleanups_UnsafeAsObjectFromRetargetsToDeclaredStorageType()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var builderId = new IdentifierExpression("builder");
+        builderId.AddAnnotation(new ResolveResult(compilation.FindType(KnownTypeCode.String)));
+        var call = UnsafeAsCall(
+            new PrimitiveType("object"), new PrimitiveType("string"), builderId);
+        var builderType = new PrimitiveType("string");
+        var tree = Tree(
+            new VariableDeclarationStatement(builderType, "builder",
+                new NullReferenceExpression()),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(call, "Clear"))));
+
+        CompileFixups.ApplyLateCleanups(tree, compilation);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("As<object", output);
+        Assert.Contains("builder.Clear()", output);
+    }
+
+    [Fact]
     public void ApplyLateCleanups_PointerSourceUnsafeAsRespellsAsAsRefOfSlotAddress()
     {
         using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);

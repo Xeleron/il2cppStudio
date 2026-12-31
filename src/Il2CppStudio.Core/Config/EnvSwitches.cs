@@ -128,6 +128,7 @@ public static class EnvSwitches
     public const string NoThrowNullRespell = "IL2CPPSTUDIO_NO_THROW_NULL_RESPELL";
     public const string NoTypetestCoreElide = "IL2CPPSTUDIO_NO_TYPETEST_CORE_ELIDE";
     public const string NoTypetestDupTail = "IL2CPPSTUDIO_NO_TYPETEST_DUP_TAIL";
+    public const string NoUnsafeAsRetarget = "IL2CPPSTUDIO_NO_UNSAFE_AS_RETARGET";
     public const string Pdbutil = "IL2CPPSTUDIO_PDBUTIL";
     public const string PerfLog = "IL2CPPSTUDIO_PERF_LOG";
     public const string Pkgextract = "IL2CPPSTUDIO_PKGEXTRACT";
@@ -218,6 +219,7 @@ public static class EnvSwitches
         new(NoThrowNullRespell, EnvSwitchKind.KillSwitch, "Disable respelling unreachable illegal throw operands to null after a proven native throw.", "mechanism enabled", "Decompilation", "throw null respell", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoTypetestCoreElide, EnvSwitchKind.KillSwitch, "Disable type-test core elision.", "mechanism enabled", "Type-test recovery", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoTypetestDupTail, EnvSwitchKind.KillSwitch, "Disable type-test duplicate-tail recovery.", "mechanism enabled", "Type-test recovery", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoUnsafeAsRetarget, EnvSwitchKind.KillSwitch, "Disable the late sweep retargeting the first type argument of Unsafe.As to the proven storage type.", "mechanism enabled", "Decompilation", "unsafe as retarget", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(Pdbutil, EnvSwitchKind.Operational, "Path to the PDB utility executable used for public-symbol extraction.", "well-known install paths", "Backup symbols", "pre-registry", null, true),
         new(PerfLog, EnvSwitchKind.Trace, "Enable performance logging.", "trace off", "Diagnostics", "pre-registry", "Remove once the owning subsystem is quiet for two gated slices and no workflow sets it.", false),
         new(Pkgextract, EnvSwitchKind.Operational, "Path to the package extractor executable.", "searched on PATH", "Workspace packages", "pre-registry", null, true),

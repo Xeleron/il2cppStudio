@@ -1648,6 +1648,22 @@ public static partial class CompileFixups
     /// </summary>
     private static void SanitizeInvalidGenericArguments(SyntaxTree tree, ICompilation? compilation)
     {
+        // Unsafe.As shapes minted after the main pass list never met the
+        // alignment leg; run it once on the printed tree before the
+        // pointer respell, which owns identity collapse.
+        if (!EnvSwitches.IsOn(EnvSwitches.NoUnsafeAsRetarget))
+        {
+            foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+            {
+                if (inv.Target is not MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 } asTarget)
+                    continue;
+                var before = asTarget.TypeArguments.ElementAt(0).ToString();
+                SharedGenericRecovery.AlignUnsafeAsTypeArguments(inv, compilation,
+                    inv.GetParent<NamespaceDeclaration>()?.Name ?? "");
+                if (asTarget.TypeArguments.ElementAt(0).ToString() != before)
+                    Diagnostics.ShapeCounters.Hit("unsafe-as-retarget:late-applied");
+            }
+        }
         RespellPointerUnsafeAsArguments(tree, compilation);
         foreach (var typeNode in AstWalk.Collect<AstType>(tree))
         {
