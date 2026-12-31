@@ -238,6 +238,35 @@ public static class NullGuardCleaner
             || local.Annotation<ILVariableResolveResult>()?.Variable is not { } binding
             || call.GetParent<MethodDeclaration>() is not { Body: { } body } method)
             return;
+        if (call.Ancestors.OfType<IfElseStatement>().FirstOrDefault() is { } ifs
+            && AstWalk.HasAny<InvocationExpression>(ifs.Condition)
+            && ifs.Condition.DescendantsAndSelf.OfType<InvocationExpression>().Contains(call))
+        {
+            var printed = body.Descendants.OfType<VariableDeclarationStatement>()
+                .Where(d => d.Variables.Any(v => v.Name == local.Identifier)).ToList();
+            if (binding.Type.Equals(proof.Value)
+                && printed.LastOrDefault() is { Type: PrimitiveType pt }
+                && pt.Keyword == proof.Value.Name.ToLowerInvariant()) return;
+            var declType = printed.LastOrDefault()?.Type.Clone()
+                ?? new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(binding.Type);
+            var fresh = "_dictionaryValue";
+            var n = 1;
+            while (body.Descendants.OfType<IdentifierExpression>().Any(id => id.Identifier == fresh + n)) n++;
+            fresh += n;
+            call.Arguments.Last().ReplaceWith(new DirectionExpression(FieldDirection.Out,
+                new OutVarDeclarationExpression(new SimpleType("var"), fresh)));
+            var assign = new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression(local.Identifier),
+                new CastExpression(declType, new IdentifierExpression(fresh))));
+            if (ifs.TrueStatement is BlockStatement block)
+            {
+                if (block.Statements.Count == 0) block.Statements.Add(assign);
+                else block.Statements.InsertBefore(block.Statements.First(), assign);
+            }
+            else ifs.TrueStatement = new BlockStatement { assign, ifs.TrueStatement.Detach() };
+            Diagnostics.ShapeCounters.Hit("dictionary-out:mismatched-slot-fresh-var");
+            return;
+        }
         var decls = body.Descendants.OfType<VariableDeclarationStatement>()
             .Where(d => d.Variables.Any(v => v.Name == local.Identifier)).Take(2).ToArray();
         if (decls is not [{ Variables.Count: 1 } decl]
