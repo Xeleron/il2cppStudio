@@ -428,10 +428,10 @@ internal static class CompilePatterns
             && declTd.Namespace == "System.Collections.Generic"
             && tryInsert.Parameters.Count == 3
             && parentInv.Arguments.Count == 3
-            && BehaviourName(UnwrapParens(parentInv.Arguments.ElementAt(2)), tryInsert) is { } behaviourName)
+            && TryUnwrapTryInsertArguments(parentInv, tryInsert, out var insertArgs)
+            && BehaviourName(UnwrapParens(insertArgs[2]), tryInsert) is { } behaviourName)
         {
             var discarded = parentInv.Parent is ExpressionStatement;
-            var insertArgs = parentInv.Arguments.ToList();
             switch (behaviourName)
             {
                 case "ThrowOnExisting" when discarded
@@ -462,6 +462,30 @@ internal static class CompilePatterns
                 default:
                     return false;
             }
+        }
+
+        // Named arguments in canonical order unwrap one layer; labels
+        // must match the metadata parameter names. Reordered, nested or
+        // direction-wrapped arguments decline without mutation.
+        static bool TryUnwrapTryInsertArguments(InvocationExpression inv, IMethod tryInsert,
+            out List<Expression> args)
+        {
+            args = new List<Expression>(3);
+            for (var i = 0; i < 3; i++)
+            {
+                var arg = inv.Arguments.ElementAt(i);
+                if (arg is NamedArgumentExpression named)
+                {
+                    if (string.IsNullOrEmpty(tryInsert.Parameters[i].Name)
+                        || named.Name != tryInsert.Parameters[i].Name
+                        || named.Expression is NamedArgumentExpression)
+                        return false;
+                    arg = named.Expression;
+                }
+                if (arg is DirectionExpression) return false;
+                args.Add(arg);
+            }
+            return true;
         }
 
         static string? BehaviourName(Expression behaviour, IMethod tryInsert)

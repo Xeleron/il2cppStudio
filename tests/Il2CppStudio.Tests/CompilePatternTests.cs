@@ -444,6 +444,52 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void TryInsertWrapperRecoveryUnwrapsNamedArguments()
+    {
+        using var pe = new PEFile(typeof(DisposableFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new DecompilerTypeSystem(pe, resolver);
+        var dictionary = ts.FindType(typeof(Dictionary<string, object>));
+        var dictionaryTd = dictionary.GetDefinition()!;
+        var tryInsert = dictionary.GetMethods(m => m.Name == "TryInsert").Single();
+        var names = tryInsert.Parameters.Select(p => p.Name).ToList();
+
+        (InvocationExpression Inv, MemberReferenceExpression Mr) MakeNamed(string behaviourName)
+        {
+            var mr = new MemberReferenceExpression(new IdentifierExpression("map"), "TryInsert");
+            return (new InvocationExpression(mr,
+                new NamedArgumentExpression(names[0], new IdentifierExpression("key")),
+                new NamedArgumentExpression(names[1], new IdentifierExpression("value")),
+                new NamedArgumentExpression(names[2],
+                    new MemberReferenceExpression(new IdentifierExpression("InsertionBehavior"), behaviourName))), mr);
+        }
+
+        var (addInv, addMr) = MakeNamed("ThrowOnExisting");
+        var addStmt = new ExpressionStatement(addInv);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(addInv, addMr, tryInsert, dictionaryTd));
+        Assert.Contains("map.Add", addStmt.ToString());
+        Assert.DoesNotContain(":", addStmt.ToString());
+
+        var (overwriteInv, overwriteMr) = MakeNamed("OverwriteExisting");
+        var overwriteStmt = new ExpressionStatement(overwriteInv);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(overwriteInv, overwriteMr, tryInsert, dictionaryTd));
+        Assert.Contains("map[key] = value", overwriteStmt.ToString());
+        Assert.DoesNotContain(":", overwriteStmt.ToString());
+
+        // Reordered named arguments decline without mutation.
+        var mr = new MemberReferenceExpression(new IdentifierExpression("map"), "TryInsert");
+        var reordered = new InvocationExpression(mr,
+            new NamedArgumentExpression(names[1], new IdentifierExpression("value")),
+            new NamedArgumentExpression(names[0], new IdentifierExpression("key")),
+            new NamedArgumentExpression(names[2],
+                new MemberReferenceExpression(new IdentifierExpression("InsertionBehavior"), "None")));
+        var reorderedStmt = new ExpressionStatement(reordered);
+        var before = reorderedStmt.ToString();
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(reordered, mr, tryInsert, dictionaryTd));
+        Assert.Equal(before, reorderedStmt.ToString());
+    }
+
+    [Fact]
     public void TryRemapInaccessibleBindingDoesNotInferObjectFromPointerSetterNamespace()
     {
         using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(UnityEngine.UnmarshalBindingFixture).Assembly.Location);
