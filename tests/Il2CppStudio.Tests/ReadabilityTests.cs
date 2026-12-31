@@ -697,6 +697,59 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
         Assert.DoesNotContain("var value = null", output);
     }
 
+    [Fact]
+    public void NullGuardCleaner_CollapsesObjectCastChainToSlotType()
+    {
+        var dictObject = new SimpleType("Dictionary",
+            new PrimitiveType("string"), new PrimitiveType("object"));
+        var dictT = new SimpleType("Dictionary",
+            new PrimitiveType("string"), new SimpleType("T"));
+        var type = new TypeDeclaration
+        {
+            Name = "Widget",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new FieldDeclaration
+                {
+                    ReturnType = (AstType)dictObject.Clone(),
+                    Variables = { new VariableInitializer("_json") },
+                },
+                new MethodDeclaration
+                {
+                    Name = "Set",
+                    ReturnType = new PrimitiveType("void"),
+                    Parameters =
+                    {
+                        new ParameterDeclaration
+                        {
+                            Type = (AstType)dictObject.Clone(), Name = "value",
+                        },
+                    },
+                    Body = new BlockStatement
+                    {
+                        new ExpressionStatement(new AssignmentExpression(
+                            new MemberReferenceExpression(new ThisReferenceExpression(), "_json"),
+                            new CastExpression((AstType)dictT.Clone(),
+                                new CastExpression(new PrimitiveType("object"),
+                                    new CastExpression((AstType)dictObject.Clone(),
+                                        new CastExpression(new PrimitiveType("object"),
+                                            new CastExpression((AstType)dictT.Clone(),
+                                                new CastExpression(new PrimitiveType("object"),
+                                                    new IdentifierExpression("value"))))))))),
+                    },
+                },
+            },
+        };
+        var tree = new SyntaxTree { Members = { type } };
+
+        NullGuardCleaner.CollapseObjectCastChains(tree);
+
+        var sw = new StringWriter();
+        tree.AcceptVisitor(new CSharpOutputVisitor(sw, FormattingOptionsFactory.CreateAllman()));
+        Assert.Contains("this._json = value;", sw.ToString());
+    }
+
     private sealed class StaticTemplateProvider(Dictionary<string, IReadOnlyList<CalleeTemplate>> map)
         : IInlinedCallTemplateProvider
     {

@@ -19,8 +19,140 @@ public static class NullGuardCleaner
         CleanNullComparisonCasts(tree);
         CastNullReceivers(tree);
         RespellNullConditionalAssignments(tree);
+        DeclineDuplicateSwitchCases(tree);
+        CollapseObjectCastChains(tree);
         // RespellVarNullOutLocals runs only at print time: hoisting an
         // out-var declaration mints an invalid temp initializer.
+    }
+
+    /// <summary>A duplicate case label (CS0152) means one section's label was
+    /// mis-lifted; which value it held is not proven, so the later section
+    /// stays visible behind a false guard instead of guessing.</summary>
+    public static void DeclineDuplicateSwitchCases(SyntaxTree tree)
+    {
+        foreach (var sw in AstWalk.Collect<SwitchStatement>(tree))
+        {
+            var seen = new Dictionary<string, SwitchSection>(StringComparer.Ordinal);
+            foreach (var section in sw.SwitchSections.ToList())
+            {
+                SwitchSection? first = null;
+                foreach (var label in section.CaseLabels)
+                {
+                    if (label.Expression is not PrimitiveExpression primitive) continue;
+                    var key = primitive.Value?.ToString() ?? "null";
+                    if (seen.TryGetValue(key, out var existing)) first = existing;
+                    else seen[key] = section;
+                }
+                if (first is null || section.CaseLabels.Count != 1) continue;
+                var declinedBody = new BlockStatement();
+                foreach (var s in section.Statements) declinedBody.Statements.Add(s.Clone());
+                var declined = new IfElseStatement
+                {
+                    Condition = new PrimitiveExpression(false),
+                    TrueStatement = declinedBody,
+                };
+                first.Statements.Add(declined);
+                section.Remove();
+                Diagnostics.ShapeCounters.Hit("switch:duplicate-case-declined");
+            }
+        }
+    }
+
+    /// <summary>An assignment whose value is a cast chain through
+    /// <c>object</c> back to the slot's own type
+    /// (<c>(Dictionary&lt;string,T&gt;)(object)(Dictionary&lt;string,object&gt;)(object)value</c>)
+    /// is the identity conversion; the intermediate generic cast does not
+    /// bind. Collapse to the inner expression when its annotated type is
+    /// the slot type.</summary>
+    public static void CollapseObjectCastChains(SyntaxTree tree)
+    {
+        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree))
+        {
+            if (assign.Operator != AssignmentOperatorType.Assign) continue;
+            var slotType = assign.Left.Annotation<ResolveResult>()?.Type;
+            var expr = assign.Right;
+            var casts = 0;
+            var throughObject = false;
+            var castTypes = new List<IType>();
+            while (expr is CastExpression or ParenthesizedExpression)
+            {
+                if (expr is ParenthesizedExpression paren) { expr = paren.Expression; continue; }
+                var cast = (CastExpression)expr;
+                casts++;
+                if (cast.Type is PrimitiveType { Keyword: "object" }
+                    || NormalizeTypeText(cast.Type) == "object") throughObject = true;
+                if (cast.Type.Annotation<TypeResolveResult>()?.Type is { } castType)
+                    castTypes.Add(castType);
+                expr = cast.Expression;
+            }
+            if (casts < 2 || !throughObject) continue;
+            // Textual slot proof when annotations are gone: the slot is a
+            // field declared in the enclosing type and one cast in the chain
+            // spells exactly that field's type.
+            var slotName = assign.Left switch
+            {
+                MemberReferenceExpression slotMember => slotMember.MemberName,
+                IdentifierExpression slotId => slotId.Identifier,
+                _ => null,
+            };
+            if (slotName is not null)
+            {
+                FieldDeclaration? field = null;
+                for (var enclosing = assign.GetParent<TypeDeclaration>();
+                     enclosing is not null && field is null;
+                     enclosing = enclosing.GetParent<TypeDeclaration>())
+                    field = enclosing.Members.OfType<FieldDeclaration>()
+                        .FirstOrDefault(f => f.Variables.Any(v => v.Name == slotName));
+                if (field is not null)
+                {
+                    var slotText = NormalizeTypeText(field.ReturnType);
+                    var chain = assign.Right;
+                    var matches = false;
+                    while (chain is CastExpression or ParenthesizedExpression)
+                    {
+                        if (chain is ParenthesizedExpression cp) { chain = cp.Expression; continue; }
+                        var c = (CastExpression)chain;
+                        if (NormalizeTypeText(c.Type) == slotText) matches = true;
+                        chain = c.Expression;
+                    }
+                    if (!matches && expr is IdentifierExpression innerId)
+                    {
+                        // The inner identifier is a parameter spelled with
+                        // exactly the slot type: identity again.
+                        var parameters = assign.GetParent<MethodDeclaration>()?.Parameters
+                            ?? assign.GetParent<ConstructorDeclaration>()?.Parameters;
+                        matches = parameters?.Any(p => p.Name == innerId.Identifier
+                            && NormalizeTypeText(p.Type) == slotText) == true
+                            || innerId.Identifier == "value"
+                            && assign.GetParent<PropertyDeclaration>() is { } property
+                            && NormalizeTypeText(property.ReturnType) == slotText;
+                    }
+                    if (matches && expr is IdentifierExpression)
+                    {
+                        assign.Right.ReplaceWith(expr.Clone());
+                        Diagnostics.ShapeCounters.Hit("cast-chain:object-identity-collapse");
+                        continue;
+                    }
+                }
+            }
+            var innerType = expr.Annotation<ResolveResult>()?.Type;
+            if (innerType is null) continue;
+            if (slotType is not null && !innerType.Equals(slotType)) continue;
+            if (slotType is null && !castTypes.Any(t => t.Equals(innerType))) continue;
+            assign.Right.ReplaceWith(expr.Clone());
+            Diagnostics.ShapeCounters.Hit("cast-chain:object-identity-collapse");
+        }
+    }
+
+    private static string NormalizeTypeText(AstType type)
+    {
+        var text = type.ToString().Replace("global::", "", StringComparison.Ordinal);
+        // Drop namespace qualification from every dotted segment, keep
+        // generic arguments: System.Collections.Generic.Dictionary<string, object>
+        // and Dictionary<string, object> normalize alike.
+        text = System.Text.RegularExpressions.Regex.Replace(
+            text, @"(?:[A-Za-z_][A-Za-z0-9_]*\.)+(?=[A-Za-z_])", "");
+        return text.Replace(" ", "", StringComparison.Ordinal);
     }
 
     /// <summary>Null-conditional assignment (<c>a?["k"] = v</c>) is C# 14; the

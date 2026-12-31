@@ -367,6 +367,8 @@ public sealed class DecompilerService : IDisposable
             // NullGuardCleaner run; respell them on the hygiene tree too.
             if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.RespellNullConditionalAssignments")) Transforms.NullGuardCleaner.RespellNullConditionalAssignments(tree);
             if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.CastNullReceivers")) Transforms.NullGuardCleaner.CastNullReceivers(tree);
+            if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.DeclineDuplicateSwitchCases")) Transforms.NullGuardCleaner.DeclineDuplicateSwitchCases(tree);
+            if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.CollapseObjectCastChains")) Transforms.NullGuardCleaner.CollapseObjectCastChains(tree);
             if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.RestoreDelegateReceivers")) Transforms.CallBindingRepair.RestoreDelegateReceivers(tree);
             ExportProfiler.RecordHygFixups(tSub);
 
@@ -436,6 +438,8 @@ public sealed class DecompilerService : IDisposable
         if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.RespellNullConditionalAssignments")) Transforms.NullGuardCleaner.RespellNullConditionalAssignments(tree);
         if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.RespellVarNullOutLocals")) Transforms.NullGuardCleaner.RespellVarNullOutLocals(tree);
         if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.CastNullReceivers")) Transforms.NullGuardCleaner.CastNullReceivers(tree);
+        if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.DeclineDuplicateSwitchCases")) Transforms.NullGuardCleaner.DeclineDuplicateSwitchCases(tree);
+        if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.CollapseObjectCastChains")) Transforms.NullGuardCleaner.CollapseObjectCastChains(tree);
         var writer = new StringWriter();
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.InsertParenthesesVisitor { InsertParenthesesForReadability = true });
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.CSharpOutputVisitor(
