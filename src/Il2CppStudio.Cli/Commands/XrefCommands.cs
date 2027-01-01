@@ -70,6 +70,9 @@ internal static class XrefCommands
                 isMemoryDump: isDump, imageBaseOverride: imgBase, archOverride: arch, codeRegVa: codeReg, metaRegVa: metaReg);
             WorkspaceSetup.Attach(ws);
             var xrefs = ws.CrossReferences;
+            if (xrefs.Coverage.Limitation(string.IsNullOrWhiteSpace(fieldQuery) && string.IsNullOrWhiteSpace(stringQuery)) is { } note)
+                Console.Error.WriteLine(note);
+            Core.Diagnostics.ShapeCounters.DumpToStderr();
 
             if (!string.IsNullOrWhiteSpace(fieldQuery))
             {

@@ -7,6 +7,11 @@ public sealed partial class Il2CppWorkspace
     private CrossReferenceIndex? _crossReferences;
     private readonly Lock _xrefGate = new();
 
+    private static readonly CrossReferenceCoverage NotBuilt = new(CrossReferenceStatus.NotBuilt);
+
+    /// <summary>Reading coverage never builds the index.</summary>
+    public CrossReferenceCoverage CrossReferenceCoverage => Volatile.Read(ref _crossReferences)?.Coverage ?? NotBuilt;
+
     /// <summary>True once the lazy <see cref="CrossReferences"/> index has been constructed for this workspace.</summary>
     public bool HasCrossReferenceIndex => Volatile.Read(ref _crossReferences) is not null;
 

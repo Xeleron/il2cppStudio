@@ -1401,6 +1401,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             foreach (var item in collected)
                 Usages.Add(item);
             UsagesSummary = $"{collected.Count:N0} usage{(collected.Count == 1 ? "" : "s")} for {header}";
+            if (ws.CrossReferenceCoverage.Limitation(node.Kind is NodeKind.Type or NodeKind.Method) is { } note)
+                UsagesSummary += " — " + note;
             SelectedBottomTabIndex = 3;
             Status = UsagesSummary;
         }

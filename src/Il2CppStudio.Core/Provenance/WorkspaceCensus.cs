@@ -553,6 +553,10 @@ public static class WorkspaceCensus
                 .Take(LedgerBuilder.MaxEvidenceNeighbours)
                 .ToList()
             : null;
+        if (Diagnostics.ShapeCounters.Enabled)
+            Diagnostics.ShapeCounters.Hit(callers is null ? "xref:evidence:lazy"
+                : ws.CrossReferenceCoverage.Status != Analysis.CrossReferenceStatus.Indexed ? "xref:evidence:unavailable"
+                : callers.Count != 0 ? "xref:evidence:found" : "xref:evidence:no-match");
         if ((callees is null or { Count: 0 }) && (callers is null or { Count: 0 })) return ledger;
 
         var entries = ledger.Entries.ToList();

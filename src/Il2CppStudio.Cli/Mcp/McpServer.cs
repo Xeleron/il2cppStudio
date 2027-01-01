@@ -1312,6 +1312,16 @@ public sealed class McpServer : IDisposable
         {
             ["toolVersion"] = ToolVersion(),
             ["workspaceLoaded"] = ws is not null,
+            ["crossReferences"] = ws?.CrossReferenceCoverage is { } coverage ? new JsonObject
+            {
+                ["status"] = coverage.Status.ToString(),
+                ["decodedBodies"] = coverage.DecodedBodies,
+                ["emptyBodies"] = coverage.EmptyBodies,
+                ["indirectCalls"] = coverage.IndirectCalls,
+                ["unresolvedIndirectCalls"] = coverage.UnresolvedIndirectCalls,
+                ["indirectBranches"] = coverage.IndirectBranches,
+                ["unresolvedIndirectBranches"] = coverage.UnresolvedIndirectBranches,
+            } : null,
             ["workspacePath"] = _workspacePath,
             ["mode"] = ws?.ModeLabel,
             ["unityVersion"] = ws?.Environment.UnityVersion,

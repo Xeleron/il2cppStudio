@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using Iced.Intel;
+using Il2CppStudio.Core.Binary;
+using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Registration;
@@ -99,6 +101,15 @@ public sealed class CrossReferenceIndex
 
     private sealed class LocalAccumulator
     {
+        public int EmptyBodies, IndirectCalls, MissedCalls, IndirectBranches, MissedBranches;
+
+        public void Missed(bool call)
+        {
+            if (call) MissedCalls++;
+            else MissedBranches++;
+            ShapeCounters.Hit(call ? "xref:indirect-call:missing" : "xref:indirect-branch:missing");
+        }
+
         public readonly List<(ulong Va, CallerRef Ref)> CallersByVa = [];
         public readonly List<(int MethodIndex, CallerRef Ref)> CallersByMethod = [];
         public readonly List<(int FieldIndex, FieldRef Ref)> FieldRefs = [];
@@ -114,6 +125,7 @@ public sealed class CrossReferenceIndex
     private readonly int[] _stringIndicesWithRefs;
     private readonly Dictionary<int, TypeUsageRef[]> _typeRefsByTypeIndex;
 
+    public CrossReferenceCoverage Coverage { get; }
     public int IndexedMethodCount { get; }
     public int TotalCallEdges { get; }
     public int TotalFieldRefs { get; }
@@ -122,7 +134,7 @@ public sealed class CrossReferenceIndex
 
     private CrossReferenceIndex(
         Il2CppWorkspace ws,
-        int indexedMethodCount,
+        CrossReferenceCoverage coverage,
         Dictionary<ulong, CallerRef[]> callersByTargetVa,
         Dictionary<int, CallerRef[]> callersByMethodIndex,
         Dictionary<int, FieldRef[]> fieldRefsByFieldIndex,
@@ -130,7 +142,9 @@ public sealed class CrossReferenceIndex
         Dictionary<int, TypeUsageRef[]> typeRefsByTypeIndex)
     {
         _ws = ws;
-        IndexedMethodCount = indexedMethodCount;
+        Coverage = coverage;
+        IndexedMethodCount = coverage.DecodedBodies + coverage.EmptyBodies;
+        if (ShapeCounters.Enabled) ShapeCounters.Hit("xref:build:" + coverage.Status);
         _callersByTargetVa = callersByTargetVa;
         _callersByMethodIndex = callersByMethodIndex;
         _fieldRefsByFieldIndex = fieldRefsByFieldIndex;
@@ -145,10 +159,15 @@ public sealed class CrossReferenceIndex
     }
 
     public static CrossReferenceIndex Empty(Il2CppWorkspace ws) =>
-        new(ws, 0, [], [], [], [], []);
+        Empty(ws, CrossReferenceStatus.MissingInputs);
+
+    private static CrossReferenceIndex Empty(Il2CppWorkspace ws, CrossReferenceStatus status) =>
+        new(ws, new(status), [], [], [], [], []);
 
     public static CrossReferenceIndex Build(Il2CppWorkspace ws)
     {
+        if (ws.Binary is { Architecture: not (CpuArchitecture.X64 or CpuArchitecture.X86) })
+            return Empty(ws, CrossReferenceStatus.UnsupportedArchitecture);
         if (ws.Symbolizer is not { } sym || ws.AddressMap is not { } map || ws.Registration is not { } reg || ws.Disassembler is null)
             return Empty(ws);
 
@@ -201,7 +220,7 @@ public sealed class CrossReferenceIndex
         }
 
         if (workByVa.Count == 0)
-            return Empty(ws);
+            return Empty(ws, CrossReferenceStatus.NoMethodAddresses);
 
         var fieldMapCache = new ConcurrentDictionary<int, TypeFieldMap>();
         TypeFieldMap GetFieldMap(int td) => fieldMapCache.GetOrAdd(td, key => BuildFieldMap(md, reg, names, key, objectHeaderSize));
@@ -226,7 +245,12 @@ public sealed class CrossReferenceIndex
 
                 var fn = ws.Disassembler.Disassemble(va, 0x10000);
                 var insns = fn.Instructions;
-                if (insns.Count == 0) return acc;
+                if (insns.Count == 0)
+                {
+                    acc.EmptyBodies++;
+                    ShapeCounters.Hit("xref:body:no-instructions");
+                    return acc;
+                }
 
                 var primaryOwner = activeOwners[0];
                 var primaryDef = md.Methods[primaryOwner.MethodIndex];
@@ -410,10 +434,17 @@ public sealed class CrossReferenceIndex
                         continue;
                     }
 
+                    // Count sites independently of owner expansion. Indirect jumps
+                    // can include switch dispatch, so keep them separate from calls.
+                    var indirect = ins.FlowControl is FlowControl.IndirectCall or FlowControl.IndirectBranch;
+                    var indirectCall = ins.FlowControl == FlowControl.IndirectCall;
+                    if (indirectCall) acc.IndirectCalls++;
+                    else if (indirect) acc.IndirectBranches++;
+
                     // 3. Indirect vtable calls (klass + vtableOff + slot*vtableEntrySize)
-                    if (ins.FlowControl is FlowControl.IndirectCall or FlowControl.IndirectBranch
-                        && ins.Op0Kind == OpKind.Memory && !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None)
+                    if (indirect && ins.Op0Kind == OpKind.Memory && !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None)
                     {
+                        var matched = false;
                         var disp = ReadSignedDisp(ins, is32);
                         var baseReg = ins.MemoryBase.GetFullRegister();
                         if (baseReg != Register.None && tags.TryGetValue(baseReg, out var bTag) && bTag.Kind == RegTagKind.Klass
@@ -422,6 +453,7 @@ public sealed class CrossReferenceIndex
                             var slot = (int)((disp - vtableOff) / vtableEntrySize);
                             if (VTableResolver.Resolve(md, bTag.Index, slot, reg, names) is { } resolved && resolved.MethodIndex >= 0)
                             {
+                                matched = true;
                                 var targetVa = map.GetMethodVa(resolved.MethodIndex);
                                 var targetName = sym.MethodName(resolved.MethodIndex);
                                 if (seenCallers.Add((targetVa, resolved.MethodIndex, siteRva, CrossRefKind.VirtualCall)))
@@ -439,10 +471,12 @@ public sealed class CrossReferenceIndex
                             }
                         }
 
-                        if (ins.FlowControl == FlowControl.IndirectCall)
-                            ClearVolatileTags(tags, abi);
+                        if (matched) ShapeCounters.Hit(indirectCall ? "xref:indirect-call:resolved" : "xref:indirect-branch:resolved");
+                        else acc.Missed(indirectCall);
+                        if (indirectCall) ClearVolatileTags(tags, abi);
                         continue;
                     }
+                    if (indirect) acc.Missed(indirectCall);
 
                     // 4. Register-to-register mov propagation
                     if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register)
@@ -562,9 +596,13 @@ public sealed class CrossReferenceIndex
                 AddTo(typeRefsMap, k, v);
         }
 
+        var empty = bag.Sum(a => a.EmptyBodies);
+        var decoded = workItems.Length - empty;
         return new CrossReferenceIndex(
             ws,
-            workItems.Length,
+            new(decoded == 0 ? CrossReferenceStatus.NoInstructions : CrossReferenceStatus.Indexed,
+                decoded, empty, bag.Sum(a => a.IndirectCalls), bag.Sum(a => a.MissedCalls),
+                bag.Sum(a => a.IndirectBranches), bag.Sum(a => a.MissedBranches)),
             FinalizeCallers(callersByVaMap),
             FinalizeCallers(callersByMethodMap),
             FinalizeFieldRefs(fieldRefsMap),
