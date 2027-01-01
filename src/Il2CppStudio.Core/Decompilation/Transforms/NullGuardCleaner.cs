@@ -234,22 +234,26 @@ public static class NullGuardCleaner
     {
         if (call.Arguments.Count != 2 || call.Arguments.Last() is not DirectionExpression
                 { FieldDirection: FieldDirection.Out, Expression: IdentifierExpression local }
-            || DictionaryLookups.OutSlot(call) is not { } proof
-            || local.Annotation<ILVariableResolveResult>()?.Variable is not { } binding
             || call.GetParent<MethodDeclaration>() is not { Body: { } body } method)
             return;
+        var proof = DictionaryLookups.OutSlot(call);
+        var binding = local.Annotation<ILVariableResolveResult>()?.Variable;
         if (call.Ancestors.OfType<IfElseStatement>().FirstOrDefault() is { } ifs
             && AstWalk.HasAny<InvocationExpression>(ifs.Condition)
-            && ifs.Condition.DescendantsAndSelf.OfType<InvocationExpression>().Contains(call))
+            && PositiveInCondition(ifs.Condition, call))
         {
             var printed = body.Descendants.OfType<VariableDeclarationStatement>()
                 .Where(d => d.Variables.Any(v => v.Name == local.Identifier)).ToList();
             var printedType = printed.LastOrDefault()?.Type;
+            var valueName = proof?.Value.Name.ToLowerInvariant() ?? SyntacticDictionaryValueName(call, body);
+            if (valueName is null) return;
             var printedMismatch = printedType is PrimitiveType pt
-                && pt.Keyword != proof.Value.Name.ToLowerInvariant();
-            if (!printedMismatch && binding.Type.Equals(proof.Value)) return;
+                && pt.Keyword != valueName;
+            if (!printedMismatch) return;
             var declType = printed.LastOrDefault()?.Type.Clone()
-                ?? new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(binding.Type);
+                ?? (binding is null ? new PrimitiveType("object")
+                    : new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(binding.Type));
+            if (declType is ComposedType composed) declType = composed.BaseType.Clone();
             var fresh = "_dictionaryValue";
             var n = 1;
             while (body.Descendants.OfType<IdentifierExpression>().Any(id => id.Identifier == fresh + n)) n++;
@@ -268,11 +272,12 @@ public static class NullGuardCleaner
             Diagnostics.ShapeCounters.Hit("dictionary-out:mismatched-slot-fresh-var");
             return;
         }
+        if (proof is not { } proven || binding is null) return;
         var decls = body.Descendants.OfType<VariableDeclarationStatement>()
             .Where(d => d.Variables.Any(v => v.Name == local.Identifier)).Take(2).ToArray();
         if (decls is not [{ Variables.Count: 1 } decl]
             || !ReferenceEquals(decl.Variables.Single().Annotation<ILVariableResolveResult>()?.Variable, binding)
-            || decl.Type is not PrimitiveType original || binding.Type.Equals(proof.Value)
+            || decl.Type is not PrimitiveType original || binding.Type.Equals(proven.Value)
             || body.Descendants.OfType<IdentifierExpression>().Any(id => id != local
                 && (id.Identifier == local.Identifier
                     || ReferenceEquals(id.Annotation<ILVariableResolveResult>()?.Variable, binding))))
@@ -280,14 +285,34 @@ public static class NullGuardCleaner
         // Keep initializers and conversions intact. Only a literal into an
         // object slot or an uninitialized local is considered here.
         if (decl.Variables.Single().Initializer is { } initializer
-            && !(proof.Value.IsKnownType(KnownTypeCode.Object) && initializer is PrimitiveExpression))
+            && !(proven.Value.IsKnownType(KnownTypeCode.Object) && initializer is PrimitiveExpression))
             return;
-        var slotType = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(proof.Value);
+        var slotType = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(proven.Value);
         if (slotType is not PrimitiveType primitive || primitive.Keyword == original.Keyword)
             return;
         decl.Type = slotType;
         LocalTypes(method)[local.Identifier] = decl.Type;
         Diagnostics.ShapeCounters.Hit("dictionary-out:local-retype-to-value-slot");
+    }
+
+    private static bool PositiveInCondition(Expression expr, InvocationExpression call) => expr switch
+    {
+        _ when ReferenceEquals(expr, call) => true,
+        ParenthesizedExpression p => PositiveInCondition(p.Expression, call),
+        BinaryOperatorExpression { Operator: BinaryOperatorType.ConditionalAnd } b =>
+            PositiveInCondition(b.Left, call) || PositiveInCondition(b.Right, call),
+        _ => false,
+    };
+
+    private static string? SyntacticDictionaryValueName(InvocationExpression call, BlockStatement body)
+    {
+        if (call.Target is not MemberReferenceExpression { MemberName: "TryGetValue", Target: IdentifierExpression receiver })
+            return null;
+        var decl = body.Descendants.OfType<VariableDeclarationStatement>()
+            .LastOrDefault(d => d.Variables.Any(v => v.Name == receiver.Identifier));
+        if (decl?.Type is not SimpleType { Identifier: "Dictionary", TypeArguments.Count: 2 } dict)
+            return null;
+        return NormalizeTypeText(dict.TypeArguments.Last()).ToLowerInvariant();
     }
 
     private static void RepairTypeInfoListLocals(SyntaxTree tree)
