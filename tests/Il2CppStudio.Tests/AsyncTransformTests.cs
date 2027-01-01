@@ -48,6 +48,11 @@ public sealed class AsyncTransformTests
         internal readonly InvocationExpression Schedule;
         internal readonly InvocationExpression Acquire;
         internal readonly InvocationExpression Complete;
+        internal AstType BuilderType => Machine.Members.OfType<FieldDeclaration>().ElementAt(1).ReturnType.Clone();
+        internal MemberReferenceExpression Start => Factory.Body!.Descendants.OfType<MemberReferenceExpression>()
+            .Single(m => m.MemberName == "Start");
+        internal MemberReferenceExpression Task => Factory.Body!.Descendants.OfType<MemberReferenceExpression>()
+            .Single(m => m.MemberName == "Task");
 
         internal Fixture(string kind = "generic", bool localBuilder = false, bool capture = false, bool sanitized = false)
         {
@@ -129,7 +134,8 @@ public sealed class AsyncTransformTests
             };
             if (generic) Move.Add(new VariableDeclarationStatement(new PrimitiveType("int"), "result"));
             Move.Add(Guard);
-            var completion = localBuilder ? core : Move;
+            // A computed result must still be inside the protected region.
+            var completion = localBuilder || capture ? core : Move;
             completion.Add(State(-2));
             completion.Add(new ExpressionStatement(Complete));
             Machine = new TypeDeclaration
@@ -169,6 +175,345 @@ public sealed class AsyncTransformTests
     }
 
     private static long Hits(string key) => ShapeCounters.Snapshot().FirstOrDefault(p => p.Key == key).Value;
+
+    private static ComposedType RefType(AstType type) => new() { HasRefSpecifier = true, BaseType = type };
+    private static DirectionExpression ByRef(Expression slot) => new(FieldDirection.Ref, slot);
+    private static InvocationExpression UnsafeAs(Expression slot, AstType from, AstType to)
+    {
+        var cast = Member(new TypeReferenceExpression(Bcl("System.Runtime.CompilerServices.Unsafe")), "As");
+        cast.TypeArguments.Add(from);
+        cast.TypeArguments.Add(to);
+        return new InvocationExpression(cast, ByRef(slot));
+    }
+
+    private static void CheckFactory(Fixture f, string expected)
+    {
+        static long Proofs() => ShapeCounters.Snapshot()
+            .Where(p => p.Key.StartsWith("async:factory:proven:", StringComparison.Ordinal)).Sum(p => p.Value);
+        var before = Render(f.Tree);
+        var proofs = Proofs();
+        var declines = expected.StartsWith("factory-", StringComparison.Ordinal);
+        var key = (declines ? "async:declined:" : "async:factory:proven:") + expected;
+        var prior = Hits(key);
+        var reasons = new List<string>();
+        var count = AsyncTransform.Apply(f.Tree, (_, reason) => reasons.Add(reason));
+        if (declines)
+        {
+            Assert.Equal(expected, Assert.Single(reasons));
+            Assert.Equal(0, count);
+            Assert.Equal(before, Render(f.Tree));
+        }
+        else
+        {
+            Assert.Empty(reasons);
+            Assert.Equal(1, count);
+            Assert.Null(f.Machine.Parent);
+            var output = Render(f.Tree);
+            Assert.DoesNotContain("NativeIntrinsics", output);
+            Assert.DoesNotContain("Unsafe.As", output);
+            Assert.DoesNotContain("builder", output);
+            Assert.Contains("await ", output);
+            var gate = CompileGate.Check(new Dictionary<string, string> { ["Recovered.cs"] = output }, langVersion: "5");
+            Assert.True(gate.Passed, string.Join("\n", gate.Diagnostics.Prepend(output)));
+        }
+        Assert.Equal(prior + (ShapeCounters.Enabled ? 1 : 0), Hits(key));
+        Assert.Equal(proofs + (ShapeCounters.Enabled && !declines ? 1 : 0), Proofs());
+    }
+
+    [Theory]
+    [InlineData("before-field", "local-chain")]
+    [InlineData("before-machine", "local-chain")]
+    [InlineData("from-field", "local-chain")]
+    [InlineData("reload-field", "local-chain")]
+    [InlineData("split-local", "local-chain")]
+    [InlineData("unassigned", "factory-builder-local")]
+    [InlineData("stale-store", "factory-builder-store")]
+    [InlineData("stale-start", "factory-start-receiver")]
+    [InlineData("stale-task", "factory-task-return")]
+    [InlineData("other-task", "factory-task-return")]
+    [InlineData("new-create", "factory-builder-create")]
+    [InlineData("shadow", "factory-builder-local")]
+    [InlineData("rebind", "factory-builder-local")]
+    [InlineData("wrong-type", "factory-builder-local")]
+    public void BuilderCopiesFormOneChainWithOneFinalReceiver(string shape, string expected)
+    {
+        var f = new Fixture(localBuilder: shape != "from-field");
+        var body = f.Factory.Body!.Statements;
+        var store = body.OfType<ExpressionStatement>().First();
+        var reload = shape is "from-field" or "reload-field";
+        var source = reload ? (Expression)Member(Id("m"), "<>t__builder") : Id("b");
+        var first = new VariableDeclarationStatement(new SimpleType("var"), "first", source);
+        var last = new VariableDeclarationStatement(f.BuilderType, "last", Id("first"));
+        if (reload) body.InsertAfter(store, first);
+        else
+        {
+            body.InsertBefore(store, first);
+            ((AssignmentExpression)store.Expression).Right = Id("last");
+        }
+        body.InsertAfter(first, last);
+        f.Start.Target = Id("last");
+        f.Task.Target = Id("last");
+
+        switch (shape)
+        {
+            case "before-machine":
+                var machine = body.First().Detach();
+                body.InsertBefore(store, machine);
+                break;
+            case "split-local":
+                last.Variables.Single().Initializer = new DefaultValueExpression(f.BuilderType);
+                body.InsertAfter(last, Store(Id("last"), Id("first")));
+                break;
+            case "unassigned":
+                body.InsertAfter(last, new VariableDeclarationStatement(f.BuilderType, "unused"));
+                break;
+            case "stale-store": ((AssignmentExpression)store.Expression).Right = Id("b"); break;
+            case "stale-start": f.Start.Target = Id("first"); break;
+            case "stale-task": f.Task.Target = Id("first"); break;
+            case "other-task": f.Task.Target = Member(Id("m"), "<>t__builder"); break;
+            case "new-create": last.Variables.Single().Initializer = Call(new TypeReferenceExpression(f.BuilderType), "Create"); break;
+            case "shadow": first.Variables.Single().Name = "input"; break;
+            case "rebind": body.InsertAfter(last, Store(Id("last"), Id("b"))); break;
+            case "wrong-type": last.Type = Bcl("Other.Builder"); break;
+        }
+        CheckFactory(f, expected);
+    }
+
+    [Theory]
+    [InlineData("stored-field", "stored-field")]
+    [InlineData("local-field", "local-field")]
+    [InlineData("owner-qualified", "field")]
+    [InlineData("this-in-machine", "field")]
+    [InlineData("this-in-factory", "factory-start-receiver")]
+    public void BuilderFieldMustBelongToTheAllocatedMachine(string shape, string expected)
+    {
+        var f = new Fixture(localBuilder: shape == "stored-field", sanitized: true);
+        var body = f.Factory.Body!.Statements;
+        var builder = Member(Id("m"), "__t__builder");
+        switch (shape)
+        {
+            case "stored-field":
+                f.Start.Target = builder;
+                f.Task.Target = builder.Clone();
+                break;
+            case "local-field":
+                body.InsertAfter(body.ElementAt(1), new VariableDeclarationStatement(f.BuilderType, "b", builder));
+                f.Start.Target = Id("b");
+                f.Task.Target = Id("b");
+                break;
+            case "owner-qualified":
+                var owner = new MemberType(new SimpleType(f.Outer.Name), f.Machine.Name);
+                var declaration = (VariableDeclarationStatement)body.First();
+                declaration.Type = owner;
+                declaration.Variables.Single().Initializer = new DefaultValueExpression(owner.Clone());
+                f.Start.TypeArguments.Add(owner.Clone());
+                break;
+            case "this-in-machine":
+                foreach (var id in f.Move.Descendants.OfType<IdentifierExpression>().Where(i => i.Identifier == "__t__builder").ToArray())
+                    id.ReplaceWith(Member(new ThisReferenceExpression(), id.Identifier));
+                break;
+            case "this-in-factory":
+                f.Start.Target = Id("__t__builder");
+                f.Task.Target = Id("__t__builder");
+                break;
+        }
+        CheckFactory(f, expected);
+    }
+
+    [Theory]
+    [InlineData("field", "ref-alias")]
+    [InlineData("local", "ref-alias")]
+    [InlineData("wrapped", "unsafe-as")]
+    [InlineData("machine", "machine-ref")]
+    [InlineData("value-copy", "factory-task-return")]
+    [InlineData("readonly", "factory-builder-local")]
+    [InlineData("unbound", "factory-builder-local")]
+    [InlineData("this", "factory-start-receiver")]
+    [InlineData("outer-member", "factory-start-receiver")]
+    public void ReferenceAliasesPreserveStorageAndOuterThisIsDistinct(string shape, string expected)
+    {
+        var f = new Fixture(localBuilder: shape == "local", capture: true);
+        var body = f.Factory.Body!.Statements;
+        var start = body.ElementAt(body.Count - 2);
+        if (shape == "machine")
+        {
+            body.InsertAfter(body.First(), new VariableDeclarationStatement(RefType(new SimpleType(f.Machine.Name)),
+                "alias", ByRef(Id("m"))));
+            ((MemberReferenceExpression)f.Start.Target).Target = Id("alias");
+            ((MemberReferenceExpression)((AssignmentExpression)body.OfType<ExpressionStatement>().First().Expression).Left)
+                .Target = Id("alias");
+        }
+        else if (shape is "this" or "outer-member")
+        {
+            Expression owner = new ThisReferenceExpression();
+            if (shape == "outer-member") owner = Member(owner, "m");
+            f.Start.Target = Member(owner, "<>t__builder");
+            f.Task.Target = f.Start.Target.Clone();
+        }
+        else
+        {
+            var type = RefType(f.BuilderType);
+            type.HasReadOnlySpecifier = shape == "readonly";
+            var slot = shape == "unbound" ? Id("other") : f.Start.Target.Clone();
+            if (shape == "wrapped") slot = UnsafeAs(slot, f.BuilderType, f.BuilderType);
+            var first = new VariableDeclarationStatement(type, "r", ByRef(slot));
+            var next = shape == "value-copy"
+                ? new VariableDeclarationStatement(f.BuilderType, "s", Id("r"))
+                : new VariableDeclarationStatement(RefType(new SimpleType("var")), "s", ByRef(Id("r")));
+            body.InsertBefore(start, first);
+            body.InsertBefore(start, next);
+            f.Start.Target = Id("s");
+        }
+        CheckFactory(f, expected);
+    }
+
+    [Theory]
+    [InlineData("field", "unsafe-as")]
+    [InlineData("local", "unsafe-as")]
+    [InlineData("task-only", "unsafe-as")]
+    [InlineData("start-only", "unsafe-as")]
+    [InlineData("foreign", "factory-start-receiver")]
+    [InlineData("unresolved", "factory-start-receiver")]
+    [InlineData("source", "factory-start-receiver")]
+    [InlineData("destination", "factory-start-receiver")]
+    [InlineData("direction", "factory-start-receiver")]
+    [InlineData("extra-arg", "factory-start-receiver")]
+    [InlineData("effect", "factory-start-receiver")]
+    [InlineData("other-field", "factory-task-return")]
+    [InlineData("split", "factory-task-return")]
+    [InlineData("unproven-path", "factory-start-receiver")]
+    public void UnsafeAsRequiresRuntimeIdentityAndExactStorage(string shape, string expected)
+    {
+        var f = new Fixture(localBuilder: shape is "local" or "split", sanitized: true);
+        var start = UnsafeAs(f.Start.Target.Clone(), f.BuilderType, f.BuilderType);
+        var task = UnsafeAs(f.Task.Target.Clone(), f.BuilderType, f.BuilderType);
+        var method = (MemberReferenceExpression)start.Target;
+        var reference = (DirectionExpression)start.Arguments.Single();
+        switch (shape)
+        {
+            case "foreign": method.Target = new TypeReferenceExpression(Bcl("Other.Unsafe")); break;
+            case "unresolved": method.Target = Id("Unsafe"); break;
+            case "source": method.TypeArguments.First().ReplaceWith(Bcl("Other.Builder")); break;
+            case "destination": method.TypeArguments.Last().ReplaceWith(Bcl("Other.Builder")); break;
+            case "direction": reference.ReplaceWith(reference.Expression.Clone()); break;
+            case "extra-arg": start.Arguments.Add(Call(Id("Other"), "Work")); break;
+            case "effect": reference.Expression = Call(Id("Other"), "Work"); break;
+            case "other-field": ((DirectionExpression)task.Arguments.Single()).Expression = Member(Id("other"), "__t__builder"); break;
+            case "split": ((DirectionExpression)task.Arguments.Single()).Expression = Member(Id("m"), "__t__builder"); break;
+            case "unproven-path": reference.Expression = Member(reference.Expression.Clone(), "inner"); break;
+        }
+        if (shape != "task-only") f.Start.Target = start;
+        if (shape != "start-only") f.Task.Target = task;
+        CheckFactory(f, expected);
+    }
+
+    [Theory]
+    [InlineData("first", "unsafe-as")]
+    [InlineData("slot", "factory-start-receiver")]
+    public void InteriorReferenceRequiresOffsetZero(string fieldName, string expected)
+    {
+        using var pe = new PEFile(typeof(AsyncTransformTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var builder = compilation.FindType(typeof(SecondFieldHolderFixture));
+        var field = builder.GetFields(x => x.Name == fieldName).Single();
+        var f = new Fixture();
+        var type = new SimpleType(builder.Name);
+        type.AddAnnotation(new TypeResolveResult(builder));
+        f.Machine.Members.OfType<FieldDeclaration>().ElementAt(1).ReturnType = type;
+        f.Factory.Body!.Descendants.OfType<TypeReferenceExpression>().Single().Type = type.Clone();
+        var part = Member(f.Start.Target.Clone(), fieldName);
+        part.AddAnnotation(new MemberResolveResult(null, field));
+        var source = new TypeSystemAstBuilder().ConvertType(field.ReturnType);
+        source.AddAnnotation(new TypeResolveResult(field.ReturnType));
+        f.Start.Target = UnsafeAs(part, source, type.Clone());
+        CheckFactory(f, expected);
+    }
+
+    [Theory]
+    [InlineData("defaults", "inert")]
+    [InlineData("discards", "inert")]
+    [InlineData("unknown-field", "factory-extra-statement")]
+    [InlineData("wrong-default", "factory-extra-statement")]
+    [InlineData("volatile", "factory-extra-statement")]
+    [InlineData("late-default", "factory-extra-statement")]
+    [InlineData("reset-builder", "factory-builder-store")]
+    [InlineData("reset-state", "factory-state-store")]
+    [InlineData("reset-copy", "factory-copy-store")]
+    [InlineData("effect", "factory-extra-statement")]
+    [InlineData("shadowed", "factory-extra-statement")]
+    [InlineData("property", "factory-extra-statement")]
+    [InlineData("other-root", "factory-extra-statement")]
+    public void OnlyInertDiscardsAndFreshFieldDefaultsAreRedundant(string shape, string expected)
+    {
+        var f = new Fixture();
+        var body = f.Factory.Body!.Statements;
+        var start = body.ElementAt(body.Count - 2);
+        Expression Slot(string name) => Member(Id("m"), name);
+        ExpressionStatement Clear(string name, AstType? type = null) =>
+            Store(Slot(name), type is null ? new DefaultValueExpression() : new DefaultValueExpression(type));
+        ExpressionStatement Discard(Expression value) => Store(Id("_"), value);
+        switch (shape)
+        {
+            case "defaults":
+                body.InsertAfter(body.First(), Clear("<>t__builder", f.BuilderType));
+                body.InsertAfter(body.First(), Clear("<>1__state", new PrimitiveType("int")));
+                body.InsertBefore(start, Clear("<>u__1"));
+                break;
+            case "discards":
+                body.InsertBefore(body.First(), Discard(Id("input")));
+                body.InsertBefore(start, Discard(Id("m")));
+                body.InsertBefore(start, Discard(Slot("<>1__state")));
+                body.InsertBefore(start, Discard(ByRef(Slot("<>t__builder"))));
+                break;
+            case "unknown-field": body.InsertBefore(start, Clear("unknown")); break;
+            case "wrong-default": body.InsertBefore(start, Clear("<>u__1", new PrimitiveType("int"))); break;
+            case "volatile":
+                f.Machine.Members.OfType<FieldDeclaration>().First().Modifiers |= Modifiers.Volatile;
+                body.InsertBefore(start, Discard(Slot("<>1__state")));
+                break;
+            case "late-default": body.InsertAfter(start, Clear("<>u__1")); break;
+            case "reset-builder": body.InsertBefore(start, Clear("<>t__builder")); break;
+            case "reset-state": body.InsertBefore(start, Clear("<>1__state")); break;
+            case "reset-copy": body.InsertBefore(start, Clear("input")); break;
+            case "effect": body.InsertBefore(start, Discard(Call(Id("Other"), "Work"))); break;
+            case "shadowed":
+                f.Outer.Members.Add(Field("_", new PrimitiveType("object")));
+                body.InsertBefore(start, Discard(Id("m")));
+                break;
+            case "property": body.InsertBefore(start, Discard(Member(Slot("<>t__builder"), "Task"))); break;
+            case "other-root": body.InsertBefore(start, Discard(Member(Id("other"), "<>t__builder"))); break;
+        }
+        CheckFactory(f, expected);
+    }
+
+    [Theory]
+    [InlineData("permuted", "field")]
+    [InlineData("duplicate", "factory-copy-store")]
+    [InlineData("wrong", "factory-copy-store")]
+    [InlineData("missing-this", "factory-copy-store")]
+    [InlineData("wrong-this", "factory-copy-store")]
+    [InlineData("duplicate-parameter", "factory-parameter-copy-mismatch")]
+    public void CopiesAreAnExactUnorderedMappingIncludingOuterThis(string shape, string expected)
+    {
+        var f = new Fixture(capture: true);
+        var body = f.Factory.Body!.Statements;
+        var capture = body.ElementAt(2);
+        var type = f.Factory.Parameters.Single().Type!;
+        f.Factory.Parameters.Add(new ParameterDeclaration { Name = "other", Type = type.Clone() });
+        f.Machine.Members.Add(Field("<>3__other", type.Clone()));
+        var store = Store(Member(Id("m"), "<>3__other"), Id(shape == "wrong" ? "input" : "other"));
+        body.InsertAfter(body.First(), store);
+        body.InsertAfter(store, body.ElementAt(5).Detach());
+        switch (shape)
+        {
+            case "duplicate": body.InsertAfter(store, (Statement)store.Clone()); break;
+            case "missing-this": capture.Remove(); break;
+            case "wrong-this": ((AssignmentExpression)((ExpressionStatement)capture).Expression).Right = Id("other"); break;
+            case "duplicate-parameter": f.Factory.Parameters.Last().Name = "input"; break;
+        }
+        CheckFactory(f, expected);
+    }
 
     [Theory]
     [InlineData("generic", false, false)]
@@ -260,8 +605,8 @@ public sealed class AsyncTransformTests
 
     [Theory]
     [InlineData("valid", null)]
-    [InlineData("different-builder", "factory-shape")]
-    [InlineData("extra-store", "factory-shape")]
+    [InlineData("different-builder", "factory-task-return")]
+    [InlineData("extra-store", "factory-extra-statement")]
     [InlineData("missing-catch", "completion:no-setexception")]
     [InlineData("residue", "plumbing-residue")]
     public void BuilderBeforeDefaultStructStillRequiresTheFullProtocol(string shape, string? decline)
@@ -281,7 +626,10 @@ public sealed class AsyncTransformTests
 
         var before = Render(f.Tree);
         var reasons = new List<string>();
+        var proven = Hits("async:factory:proven:builder-first");
         var applied = AsyncTransform.Apply(f.Tree, (_, reason) => reasons.Add(reason));
+        Assert.Equal(proven + (ShapeCounters.Enabled && shape is "valid" or "missing-catch" or "residue" ? 1 : 0),
+            Hits("async:factory:proven:builder-first"));
         if (decline is not null)
         {
             Assert.Equal(decline, Assert.Single(reasons));
@@ -389,15 +737,26 @@ public sealed class AsyncTransformTests
     [InlineData("iterator", null)]
     [InlineData("interface", "machine-shape:interface")]
     [InlineData("set-machine", "set-state-machine:body")]
-    [InlineData("builder", "factory-shape")]
+    [InlineData("builder", "factory-builder-create")]
     [InlineData("awaiter", "await-pairing:getawaiter")]
-    [InlineData("multiple", "awaiter-field")]
+    [InlineData("no-awaiter", "awaiter-field:none")]
+    [InlineData("multiple", "awaiter-field:multiple")]
+    [InlineData("index", "awaiter-field:wrong-index")]
+    [InlineData("awaiter-type", "awaiter-field:type")]
     [InlineData("missing", "factory-not-found")]
-    [InlineData("extra", "factory-shape")]
-    [InlineData("copy", "factory-shape")]
-    [InlineData("wrong-start", "factory-shape")]
-    [InlineData("duplicate-create", "factory-shape")]
-    [InlineData("return", "factory-shape")]
+    [InlineData("signature", "factory-signature")]
+    [InlineData("declaration", "factory-machine-allocation")]
+    [InlineData("extra", "factory-extra-statement")]
+    [InlineData("copy", "factory-copy-store")]
+    [InlineData("copy-type", "factory-parameter-copy-mismatch")]
+    [InlineData("parameter", "factory-parameter-copy-mismatch")]
+    [InlineData("no-start", "factory-start-call")]
+    [InlineData("wrong-start", "factory-start-arg")]
+    [InlineData("start-receiver", "factory-start-receiver")]
+    [InlineData("duplicate-create", "factory-builder-store")]
+    [InlineData("local", "factory-builder-local")]
+    [InlineData("factory-state", "factory-state-store")]
+    [InlineData("return", "factory-task-return")]
     [InlineData("return-type", "builder-return-mismatch")]
     [InlineData("state", "dispatch")]
     [InlineData("second-state", "dispatch")]
@@ -438,12 +797,25 @@ public sealed class AsyncTransformTests
             case "set-machine": f.Machine.Members.OfType<MethodDeclaration>().Last().Body!.Add(new ExpressionStatement(Call(Id("Other"), "Work"))); break;
             case "builder": fields[1].ReturnType = Bcl("Other.AsyncTaskMethodBuilder", true); break;
             case "awaiter": fields[2].ReturnType = Bcl("Other.TaskAwaiter", true); break;
+            case "no-awaiter": fields[2].Remove(); break;
             case "multiple": f.Machine.Members.Add(Field("<>u__2", fields[2].ReturnType.Clone())); break;
+            case "index": fields[2].Variables.Single().Name = "__u__2"; break;
+            case "awaiter-type": fields[2].ReturnType = new PrimitiveType("int"); break;
             case "missing": f.Factory.Name = "Gone"; break;
+            case "signature": f.Factory.Parameters.Single().ParameterModifier = ReferenceKind.Ref; break;
+            case "declaration": ((VariableDeclarationStatement)factory.First()).Type = new SimpleType("Other"); break;
             case "extra": factory.InsertBefore(factory.Last(), new ExpressionStatement(Call(Id("Other"), "Work"))); break;
             case "copy": factory.ElementAt(2).Remove(); break;
+            case "copy-type": f.Factory.Parameters.Single().Type = new PrimitiveType("int"); break;
+            case "parameter": f.Factory.Parameters.Single().Name = "other"; break;
+            case "no-start": factory.ElementAt(4).Remove(); break;
             case "wrong-start": factory.SelectMany(s => s.Descendants).OfType<DirectionExpression>().Single().Expression = Id("other"); break;
+            case "start-receiver": f.Factory.Body.Descendants.OfType<MemberReferenceExpression>().Single(m => m.MemberName == "Start")
+                .Target = Id("other"); break;
             case "duplicate-create": factory.InsertAfter(factory.First(), (Statement)factory.ElementAt(1).Clone()); break;
+            case "local": factory.InsertAfter(factory.ElementAt(1), new VariableDeclarationStatement(
+                fields[1].ReturnType.Clone(), "b", Id("other"))); break;
+            case "factory-state": factory.ElementAt(3).Remove(); break;
             case "return": ((ReturnStatement)factory.Last()).Expression = Id("input"); break;
             case "return-type": ((MemberType)f.Factory.ReturnType).TypeArguments.Single().ReplaceWith(new PrimitiveType("long")); break;
             case "state": ((AssignmentExpression)((ExpressionStatement)f.Slow.Statements.First()).Expression).Right = Id("next"); break;

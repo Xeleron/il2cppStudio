@@ -2014,7 +2014,7 @@ public static partial class CompileFixups
     /// header), and readonly fields (a receiver use could defensively
     /// copy) all decline.
     /// </summary>
-    private static bool IsOffsetZeroField(IField field, IType parentType)
+    internal static bool IsOffsetZeroField(IField field, IType parentType)
     {
         if (field.IsStatic || field.IsConst || field.IsReadOnly) return false;
         var definition = parentType.GetDefinition();

@@ -40,7 +40,7 @@ public static class AsyncTransform
             var factory = CoroutineTransform.SelectFactory(outer, info.MethodName, type, info.IsPlumbing, info.Allocation);
             if (factory is null) { Decline("factory-not-found"); continue; }
             if (!info.Returns(factory.ReturnType)) { Decline("builder-return-mismatch"); continue; }
-            if (!ProveFactory(info, outer, factory)) { Decline("factory-shape"); continue; }
+            if (new FactoryProof(info, factory).Check(outer) is { } leg) { Decline(leg); continue; }
 
             var pairing = new AwaitPairing(info, factory);
             if (pairing.Rewrite() is { } failure) { Decline(failure); continue; }
@@ -75,80 +75,276 @@ public static class AsyncTransform
     private static AssignmentExpression? Store(Statement statement) =>
         statement is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign } a } ? a : null;
 
-    private static bool IsVar(AstType type) => type is SimpleType { Identifier: "var" };
+    private static bool IsVar(AstType type) => type is SimpleType { Identifier: "var", TypeArguments.Count: 0 };
 
-    // Every factory statement must have a role. In particular, a builder local must
-    // reach the field, and Start and Task must use the same storage.
-    private static bool ProveFactory(AsyncStateMachineInfo info, TypeDeclaration outer, MethodDeclaration factory)
+    // Walk in execution order. A value copy advances the chain to a new receiver.
+    // Only a writable ref binding can add a second name for the same storage.
+    private sealed class FactoryProof(AsyncStateMachineInfo info, MethodDeclaration factory)
     {
-        if (factory.Body is null || factory.TypeParameters.Count != 0 || factory.Modifiers.HasFlag(Modifiers.Async)
-            || factory.Ancestors.OfType<TypeDeclaration>().Any(t => t.Modifiers.HasFlag(Modifiers.Unsafe))
-            || factory.Parameters.Any(p => p.ParameterModifier != ReferenceKind.None)
-            || factory.Parameters.Count != info.Copies.Count
-            || factory.Modifiers.HasFlag(Modifiers.Static) != (info.OuterThis is null)
-            || info.OuterThis is { } self && info.Fields[self].ToString() != outer.Name)
-            return false;
-        var parameters = factory.Parameters.Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
-        if (!parameters.SetEquals(info.Copies.Values)) return false;
-        var statements = factory.Body.Statements.Where(s => !(Store(s) is { Left: IdentifierExpression { Identifier: "_" } discard } a
-            && CompileFixups.IsDiscard(discard)
-            && (a.Right is PrimitiveExpression or NullReferenceExpression or ThisReferenceExpression or DefaultValueExpression
-                || a.Right is IdentifierExpression id && parameters.Contains(id.Identifier)))).ToList();
-        if (statements.Count < 4) return false;
-        // The lift also emits Builder.Create() before default(Machine).
-        // Only a struct zero-initialization is inert here. Normalize the
-        // private list and prove the builder's entire use chain as usual.
-        if (statements[0] is VariableDeclarationStatement { Variables.Count: 1 } first
-            && first.Variables.Single().Initializer is { } creation && Create(creation)
-            && statements[1] is VariableDeclarationStatement { Variables.Count: 1 } second
-            && second.Variables.Single().Initializer is DefaultValueExpression)
-            (statements[0], statements[1]) = (statements[1], statements[0]);
-        if (statements[0] is not VariableDeclarationStatement { Variables.Count: 1 } decl
-            || decl.Variables.Single() is not { Initializer: { } init } local || !info.Allocation(init)
-            || !info.MachineType(decl.Type) && !IsVar(decl.Type) || parameters.Contains(local.Name)) return false;
-        var machine = local.Name;
-        string? builder = null;
-        var written = new HashSet<string>(StringComparer.Ordinal);
-        bool MachineBuilder(Expression e) => e is MemberReferenceExpression { TypeArguments.Count: 0 } m
-            && m.MemberName == info.Builder && Id(m.Target, machine);
-        bool Create(Expression e) => e is InvocationExpression { Arguments.Count: 0,
+        private enum Slot { None, Local, Field }
+
+        private readonly HashSet<string> names = new(StringComparer.Ordinal);
+        private readonly HashSet<string> machine = new(StringComparer.Ordinal);
+        private readonly HashSet<string> written = new(StringComparer.Ordinal);
+        private readonly HashSet<string> receivers = new(StringComparer.Ordinal);
+        private readonly HashSet<string> pending = new(StringComparer.Ordinal);
+        private Slot current, started;
+        private bool fieldReady, unsafeAs, machineRef, inert;
+        private string shape = "field";
+
+        internal string? Check(TypeDeclaration outer)
+        {
+            if (factory.Body is null || factory.TypeParameters.Count != 0 || factory.Modifiers.HasFlag(Modifiers.Async)
+                || factory.Ancestors.OfType<TypeDeclaration>().Any(t => t.Modifiers.HasFlag(Modifiers.Unsafe))
+                || factory.Parameters.Any(p => p.ParameterModifier != ReferenceKind.None)) return "factory-signature";
+            foreach (var parameter in factory.Parameters)
+                if (parameter.Name is null || !names.Add(parameter.Name)) return "factory-parameter-copy-mismatch";
+            if (names.Count != info.Copies.Count || !names.SetEquals(info.Copies.Values)
+                || info.Copies.Any(c => !factory.Parameters.Any(p => p.Name == c.Value && p.Type is { } type
+                    && SameType(type, info.Fields[c.Key])))
+                || factory.Modifiers.HasFlag(Modifiers.Static) != (info.OuterThis is null)
+                || info.OuterThis is { } self && info.Fields[self].ToString() != outer.Name)
+                return "factory-parameter-copy-mismatch";
+
+            var last = factory.Body.Statements.LastOrDefault() as ReturnStatement;
+            foreach (var statement in factory.Body.Statements)
+            {
+                if (statement == last) break;
+                if (Store(statement) is { Left: IdentifierExpression { Identifier: "_", TypeArguments.Count: 0 } discard } store
+                    && CompileFixups.IsDiscard(discard) && !names.Contains("_") && !outer.Members.Any(m => m.Name == "_")
+                    && InertDiscard(store.Right))
+                {
+                    inert = true;
+                    continue;
+                }
+                if (started != Slot.None) return "factory-extra-statement";
+                var failure = statement switch
+                {
+                    VariableDeclarationStatement { Variables.Count: 1, Modifiers: Modifiers.None } declaration =>
+                        Declare(declaration.Type, declaration.Variables.Single()),
+                    ExpressionStatement { Expression: InvocationExpression
+                        { Target: MemberReferenceExpression { MemberName: "Start" } start } call } => Start(start, call),
+                    _ when Store(statement) is { } assignment => Write(assignment.Left, assignment.Right),
+                    _ => "factory-extra-statement",
+                };
+                if (failure is not null) return failure;
+            }
+            if (machine.Count == 0) return "factory-machine-allocation";
+            if (started == Slot.None) return "factory-start-call";
+            if (info.Kind == BuilderKind.Void ? last?.Expression is not null
+                : last?.Expression is not MemberReferenceExpression { MemberName: "Task", TypeArguments.Count: 0 } task
+                    || Receiver(task.Target) != started) return "factory-task-return";
+
+            if (ShapeCounters.Enabled)
+            {
+                var proven = unsafeAs ? "unsafe-as" : machineRef ? "machine-ref" : inert && shape == "field" ? "inert" : shape;
+                ShapeCounters.Hit("async:factory:proven:" + proven);
+            }
+            return null;
+        }
+
+        private static bool Known(Expression e, HashSet<string> values) =>
+            e is IdentifierExpression { TypeArguments.Count: 0 } id && values.Contains(id.Identifier)
+                && id.GetSymbol() is not IMember;
+
+        private bool MachineField(Expression e, out string name)
+        {
+            name = "";
+            if (e is not MemberReferenceExpression { TypeArguments.Count: 0 } member
+                || !Known(member.Target, machine) || !info.Fields.TryGetValue(member.MemberName, out var type)
+                || type.Parent is not FieldDeclaration declaration
+                || (declaration.Modifiers & (Modifiers.Readonly | Modifiers.Volatile)) != 0
+                || member.GetSymbol() is not (null or IField { IsStatic: false, IsVolatile: false, IsReadOnly: false })) return false;
+            name = member.MemberName;
+            return true;
+        }
+
+        private bool InertDiscard(Expression value)
+        {
+            if (value is PrimitiveExpression or NullReferenceExpression or ThisReferenceExpression or DefaultValueExpression) return true;
+            if (value is DirectionExpression { FieldDirection: FieldDirection.Ref } reference) value = reference.Expression;
+            return Known(value, names) && !Known(value, pending)
+                || started == Slot.None && MachineField(value, out _);
+        }
+
+        private bool Create(Expression e) => e is InvocationExpression { Arguments.Count: 0,
             Target: MemberReferenceExpression { MemberName: "Create", TypeArguments.Count: 0, Target: TypeReferenceExpression t } }
             && SameType(t.Type, info.BuilderType);
 
-        var last = statements[^1] as ReturnStatement;
-        if (last is not null) statements.RemoveAt(statements.Count - 1);
-        if (statements[^1] is not ExpressionStatement { Expression: InvocationExpression
-            { Target: MemberReferenceExpression { MemberName: "Start" } start, Arguments.Count: 1 } call }
-            || call.Arguments.Single() is not DirectionExpression { FieldDirection: FieldDirection.Ref } arg || !Id(arg.Expression, machine)
-            || start.TypeArguments.Count != 0 && (start.TypeArguments.Count != 1 || !info.MachineType(start.TypeArguments.Single())))
-            return false;
+        private static bool Default(Expression e, AstType type) =>
+            e is DefaultValueExpression value && (value.Type is null || SameType(value.Type, type));
 
-        foreach (var statement in statements.Skip(1).SkipLast(1))
+        private string? Declare(AstType type, VariableInitializer local)
         {
-            if (statement is VariableDeclarationStatement { Variables.Count: 1 } d
-                && d.Variables.Single() is { Initializer: { } value } v)
+            var value = local.Initializer;
+            if (value is not null && info.Allocation(value))
             {
-                if (builder is not null || v.Name == machine || parameters.Contains(v.Name)
-                    || !IsVar(d.Type) && !SameType(d.Type, info.BuilderType)
-                    || !(written.Contains(info.Builder) ? MachineBuilder(value) : Create(value))) return false;
-                builder = v.Name;
-                continue;
+                // Only a struct zero-init is inert when Create precedes allocation.
+                if (machine.Count != 0 || !info.MachineType(type) && !IsVar(type) || !names.Add(local.Name)
+                    || current != Slot.None && value is not DefaultValueExpression) return "factory-machine-allocation";
+                machine.Add(local.Name);
+                return null;
             }
-            if (Store(statement) is not { Left: MemberReferenceExpression { TypeArguments.Count: 0 } field, Right: var rhs }
-                || !Id(field.Target, machine) || !written.Add(field.MemberName)) return false;
-            var name = field.MemberName;
-            if (name == info.State) { if (!Literal(rhs, -1)) return false; }
-            else if (name == info.Builder) { if (!(builder is null ? Create(rhs) : Id(rhs, builder))) return false; }
-            else if (name == info.OuterThis) { if (rhs is not ThisReferenceExpression) return false; }
-            else if (!info.Copies.TryGetValue(name, out var copy) || !Id(rhs, copy)
-                || !factory.Parameters.Any(p => p.Name == copy && p.Type is not null && SameType(p.Type, info.Fields[name]))) return false;
+            if (info.MachineType(type)) return "factory-machine-allocation";
+            if (type is ComposedType { HasRefSpecifier: true, HasReadOnlySpecifier: false, PointerRank: 0,
+                    ArraySpecifiers.Count: 0, HasNullableSpecifier: false } reference
+                && value is DirectionExpression { FieldDirection: FieldDirection.Ref } binding)
+            {
+                if (Known(binding.Expression, machine))
+                {
+                    if (!info.MachineType(reference.BaseType) && !IsVar(reference.BaseType) || !names.Add(local.Name))
+                        return "factory-machine-allocation";
+                    machine.Add(local.Name);
+                    machineRef = true;
+                    return null;
+                }
+                if (!IsVar(reference.BaseType) && !SameType(reference.BaseType, info.BuilderType) || !names.Add(local.Name))
+                    return "factory-builder-local";
+                return Bind(local.Name, binding.Expression, byRef: true);
+            }
+            if (!IsVar(type) && !SameType(type, info.BuilderType) || !names.Add(local.Name)) return "factory-builder-local";
+            if (value is null || Default(value, info.BuilderType))
+            {
+                if (IsVar(type) && value is not DefaultValueExpression { Type: not null }) return "factory-builder-local";
+                pending.Add(local.Name);
+                return null;
+            }
+            return Bind(local.Name, value, byRef: false);
         }
-        if (!written.Contains(info.State) || !written.Contains(info.Builder)
-            || info.OuterThis is { } capture && !written.Contains(capture) || !written.IsSupersetOf(info.Copies.Keys)
-            || !(builder is null ? MachineBuilder(start.Target) : Id(start.Target, builder))) return false;
-        return info.Kind == BuilderKind.Void ? last?.Expression is null
-            : last?.Expression is MemberReferenceExpression { MemberName: "Task", TypeArguments.Count: 0 } task
-                && (builder is null ? MachineBuilder(task.Target) : Id(task.Target, builder));
+
+        private string? Bind(string name, Expression value, bool byRef)
+        {
+            if (current == Slot.None)
+            {
+                if (byRef || !Create(value)) return "factory-builder-create";
+                shape = machine.Count == 0 ? "builder-first" : "local-create";
+                current = Slot.Local;
+            }
+            else
+            {
+                var source = Receiver(value);
+                if (source == Slot.None)
+                    return Create(value) ? "factory-builder-create" : "factory-builder-local";
+                shape = byRef ? "ref-alias" : shape == "field" ? "local-field" : "local-chain";
+                if (!byRef || source != current) receivers.Clear();
+                current = byRef ? source : Slot.Local;
+                fieldReady = current == Slot.Field;
+            }
+            receivers.Add(name);
+            return null;
+        }
+
+        private string? Write(Expression left, Expression right)
+        {
+            if (left is IdentifierExpression { TypeArguments.Count: 0 } id && id.GetSymbol() is not IMember)
+            {
+                if (pending.Remove(id.Identifier)) return Bind(id.Identifier, right, byRef: false);
+                return Known(left, receivers) ? "factory-builder-local" : "factory-extra-statement";
+            }
+            if (!MachineField(left, out var field)) return "factory-extra-statement";
+            // The machine is fresh. A default is redundant only before the first real write.
+            if (!written.Contains(field) && Default(right, info.Fields[field]))
+            {
+                inert = true;
+                return null;
+            }
+            if (field == info.Builder)
+            {
+                if (written.Contains(field)) return "factory-builder-store";
+                if (current == Slot.None)
+                {
+                    if (!Create(right)) return "factory-builder-create";
+                    current = Slot.Field;
+                }
+                else if (!Known(right, receivers)) return "factory-builder-store";
+                // Storing a local makes either slot usable, but they remain
+                // distinct. Start selects one and Task must use that same slot.
+                fieldReady = true;
+            }
+            else if (field == info.State)
+            {
+                if (written.Contains(field) || !Literal(right, -1)) return "factory-state-store";
+            }
+            else if (field == info.OuterThis)
+            {
+                if (written.Contains(field) || right is not ThisReferenceExpression) return "factory-copy-store";
+            }
+            else if (!info.Copies.TryGetValue(field, out var copy)) return "factory-extra-statement";
+            else if (written.Contains(field) || !Id(right, copy) || right.GetSymbol() is IMember) return "factory-copy-store";
+            written.Add(field);
+            return null;
+        }
+
+        private string? Start(MemberReferenceExpression start, InvocationExpression call)
+        {
+            if (machine.Count == 0) return "factory-machine-allocation";
+            if (pending.Count != 0) return "factory-builder-local";
+            if (!written.Contains(info.Builder)) return "factory-builder-store";
+            if (!written.Contains(info.State)) return "factory-state-store";
+            if (info.OuterThis is { } capture && !written.Contains(capture) || !written.IsSupersetOf(info.Copies.Keys))
+                return "factory-copy-store";
+            if (call.Arguments.Count != 1 || call.Arguments.Single() is not DirectionExpression { FieldDirection: FieldDirection.Ref } arg
+                || !Known(arg.Expression, machine)
+                || start.TypeArguments.Count != 0 && (start.TypeArguments.Count != 1 || !info.MachineType(start.TypeArguments.Single())))
+                return "factory-start-arg";
+            started = Receiver(start.Target);
+            if (started == Slot.None) return "factory-start-receiver";
+            if (started == Slot.Field && current == Slot.Local) shape = "stored-field";
+            return null;
+        }
+
+        private Slot Storage(Expression e) => Known(e, receivers) ? current
+            : fieldReady && MachineField(e, out var field) && field == info.Builder ? Slot.Field : Slot.None;
+
+        private Slot Receiver(Expression value)
+        {
+            var direct = Storage(value);
+            if (direct != Slot.None) return direct;
+            if (value is not InvocationExpression { Arguments.Count: 1, Target: MemberReferenceExpression
+                    { MemberName: "As", TypeArguments.Count: 2 } cast } call
+                || call.Arguments.Single() is not DirectionExpression { FieldDirection: FieldDirection.Ref } reference
+                || !RuntimeUnsafe(call, cast) || !SameType(cast.TypeArguments.Last(), info.BuilderType)) return Slot.None;
+
+            var slot = reference.Expression;
+            var from = cast.TypeArguments.First();
+            var storage = Storage(slot);
+            if (storage != Slot.None)
+            {
+                if (!SameType(from, info.BuilderType)) return Slot.None;
+            }
+            else
+            {
+                // An interior ref aliases the builder only if every link is an
+                // actual offset-zero field, with matching types all the way up.
+                if (from.Annotation<TypeResolveResult>()?.Type is not { } type
+                    || info.BuilderType.Annotation<TypeResolveResult>()?.Type is not { } builder) return Slot.None;
+                while (storage == Slot.None)
+                {
+                    if (slot is not MemberReferenceExpression { TypeArguments.Count: 0 } member
+                        || member.GetSymbol() is not IField { DeclaringType: { } parent, IsVolatile: false } field
+                        || field.Name != member.MemberName || !type.Equals(field.ReturnType)
+                        || !CompileFixups.IsOffsetZeroField(field, parent)) return Slot.None;
+                    slot = member.Target;
+                    storage = Storage(slot);
+                    type = parent;
+                }
+                if (!type.Equals(builder)) return Slot.None;
+            }
+            unsafeAs = true;
+            return storage;
+        }
+
+        private static bool RuntimeUnsafe(InvocationExpression call, MemberReferenceExpression cast)
+        {
+            const string runtime = Services + "Unsafe";
+            var target = cast.Target;
+            if (target is not (TypeReferenceExpression or IdentifierExpression { TypeArguments.Count: 0 })) return false;
+            if ((call.GetSymbol() ?? cast.GetSymbol()) is { } symbol && symbol is not IMethod
+                { Name: "As", IsStatic: true, DeclaringType.FullName: runtime, ReturnType.Kind: TypeKind.ByReference }) return false;
+            if (target.Annotation<ResolveResult>() is { } resolution)
+                return resolution is TypeResolveResult && resolution.Type.FullName == runtime;
+            return target is TypeReferenceExpression type && IsBcl(type.Type, runtime);
+        }
     }
 
     private sealed class AwaitPairing(AsyncStateMachineInfo info, MethodDeclaration factory)

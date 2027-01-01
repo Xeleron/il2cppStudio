@@ -143,11 +143,15 @@ internal sealed partial class AsyncStateMachineInfo
         if (ShapeCounters.Enabled && !moveNext.Body.Statements.OfType<TryCatchStatement>().Any(t => t.CatchClauses.Count != 0))
             ShapeCounters.Hit("async:bcl-builder:no-catch");
 
-        reason = "awaiter-field";
-        if (names.Where(n => n.StartsWith("<>u__", StringComparison.Ordinal) || n.StartsWith("__u__", StringComparison.Ordinal))
-            .ToArray() is not [var awaiter] || awaiter is not ("<>u__1" or "__u__1")) return null;
-        if (fields[awaiter] is not (SimpleType or MemberType))
-        { reason = "awaiter-type"; return null; }
+        var awaiters = names.Where(n => n.StartsWith("<>u__", StringComparison.Ordinal)
+            || n.StartsWith("__u__", StringComparison.Ordinal)).ToArray();
+        if (awaiters is not [var awaiter])
+        {
+            reason = awaiters.Length == 0 ? "awaiter-field:none" : "awaiter-field:multiple";
+            return null;
+        }
+        if (awaiter is not ("<>u__1" or "__u__1")) { reason = "awaiter-field:wrong-index"; return null; }
+        if (fields[awaiter] is not (SimpleType or MemberType)) { reason = "awaiter-field:type"; return null; }
 
         // A user operation in SetStateMachine must not disappear with the type.
         var setBody = set.Body.Statements.ToList();
