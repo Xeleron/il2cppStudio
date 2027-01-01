@@ -217,15 +217,18 @@ public static class AsyncTransform
             }
             if (success.Count != 2 || !StateStore(success[0], -2)
                 || !BuilderCall(success[1], "SetResult", out var result)
-                || result.Length != (info.Kind == BuilderKind.TaskGeneric ? 1 : 0)) return "completion:no-setresult";
+                || info.Kind == BuilderKind.TaskGeneric && result.Length != 1
+                || info.Kind != BuilderKind.TaskGeneric && info.Kind != BuilderKind.Custom && result.Length != 0
+                || result.Length > 1) return "completion:no-setresult";
             // Outside the protected region an exception in the return operand
             // would escape the builder. Moving such an expression is unsafe.
             if (result is [var returned])
             {
-                var expected = Arguments(info.BuilderType)[0];
+                var expected = Arguments(info.BuilderType).SingleOrDefault()
+                    ?? (info.Kind == BuilderKind.Custom ? Arguments(factory.ReturnType).SingleOrDefault() : null);
                 var declared = DeclaredType(returned);
-                if (!MatchesResolved(returned, expected)
-                    || declared is not null && !IsVar(declared) && !SameType(declared, expected)
+                if (expected is not null && !MatchesResolved(returned, expected)
+                    || expected is not null && declared is not null && !IsVar(declared) && !SameType(declared, expected)
                     || outsideTry && declared is null && returned is not (PrimitiveExpression or NullReferenceExpression or DefaultValueExpression))
                     return "completion:partial";
             }
@@ -275,8 +278,12 @@ public static class AsyncTransform
             var consumed = core[1];
             var value = (consumed as ExpressionStatement)?.Expression;
             var awaitedType = Arguments(info.AwaiterType).SingleOrDefault();
-            if (awaitedType is not null && (!LocalWrite(consumed, out var destination, out value)
-                || !LocalType(destination, awaitedType))) return "await-pairing:getresult";
+            if (LocalWrite(consumed, out var destination, out var written))
+            {
+                value = written;
+                if (awaitedType is not null && !LocalType(destination, awaitedType)) return "await-pairing:getresult";
+            }
+            else if (awaitedType is not null && info.Kind != BuilderKind.Custom) return "await-pairing:getresult";
             if (Calls("GetResult") != 1 || value is not InvocationExpression { Arguments.Count: 0,
                     Target: MemberReferenceExpression { MemberName: "GetResult", TypeArguments.Count: 0 } read }
                 || !Id(read.Target, awaiter) || awaitedType is not null && !MatchesResolved(value, awaitedType))
@@ -384,6 +391,7 @@ public static class AsyncTransform
         private bool TaskReceiver(Expression e)
         {
             if (e is InvocationExpression { Target: MemberReferenceExpression { MemberName: "ConfigureAwait" } }) return false;
+            if (info.Kind == BuilderKind.Custom) return true;
             var args = Arguments(info.AwaiterType);
             if (e.Annotation<ResolveResult>()?.Type is { } resolved)
                 return resolved.FullName == TaskName && resolved.TypeArguments.Count == args.Length

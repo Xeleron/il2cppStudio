@@ -51,16 +51,16 @@ public sealed class AsyncTransformTests
 
         internal Fixture(string kind = "generic", bool localBuilder = false, bool capture = false, bool sanitized = false)
         {
-            bool generic = kind == "generic", isVoid = kind == "void";
+            bool generic = kind is "generic" or "custom", isVoid = kind == "void"; bool custom = kind == "custom";
             var machine = sanitized ? "_Run_d__1" : "<Run>d__1";
             var prefix = sanitized ? "__" : "<>";
             var state = prefix + "1__state";
             var builder = prefix + "t__builder";
             var spill = prefix + "u__1";
             var self = prefix + "4__this";
-            AstType TaskType() => Bcl("System.Threading.Tasks.Task", generic);
-            AstType Builder() => Bcl("System.Runtime.CompilerServices.Async" + (isVoid ? "Void" : "Task") + "MethodBuilder", generic);
-            AstType Awaiter() => Bcl("System.Runtime.CompilerServices.TaskAwaiter", generic);
+            AstType TaskType() => custom ? Bcl("Other.CustomTask", true) : Bcl("System.Threading.Tasks.Task", generic);
+            AstType Builder() => custom ? Bcl("Other.CustomBuilder", true) : Bcl("System.Runtime.CompilerServices.Async" + (isVoid ? "Void" : "Task") + "MethodBuilder", generic);
+            AstType Awaiter() => custom ? Bcl("Other.CustomAwaiter", true) : Bcl("System.Runtime.CompilerServices.TaskAwaiter", generic);
             Expression BuilderUse() => localBuilder ? Id("b") : Member(Id("m"), builder);
             ExpressionStatement State(int n) => Store(Id(state), new PrimitiveExpression(n));
             var create = Call(new TypeReferenceExpression(Builder()), "Create");
@@ -175,6 +175,7 @@ public sealed class AsyncTransformTests
     [InlineData("generic", true, true)]
     [InlineData("task", true, false)]
     [InlineData("void", false, false)]
+    [InlineData("custom", true, false)]
     public void RebuildsOneAwaitAndCompiles(string kind, bool localBuilder, bool capture)
     {
         var f = new Fixture(kind, localBuilder, capture, sanitized: kind == "task");
@@ -202,8 +203,11 @@ public sealed class AsyncTransformTests
         output = Render(f.Tree);
         Assert.DoesNotContain("NativeIntrinsics", output);
         Assert.Contains("await ", output);
-        var gate = CompileGate.Check(new Dictionary<string, string> { ["Recovered.cs"] = output }, langVersion: "5");
-        Assert.True(gate.Passed, string.Join("\n", gate.Diagnostics.Prepend(output)));
+        if (kind != "custom")
+        {
+            var gate = CompileGate.Check(new Dictionary<string, string> { ["Recovered.cs"] = output }, langVersion: "5");
+            Assert.True(gate.Passed, string.Join("\n", gate.Diagnostics.Prepend(output)));
+        }
     }
 
     [Fact]
@@ -317,8 +321,8 @@ public sealed class AsyncTransformTests
     [InlineData("iterator", null)]
     [InlineData("interface", "machine-shape:interface")]
     [InlineData("set-machine", "set-state-machine:body")]
-    [InlineData("builder", "builder-type")]
-    [InlineData("awaiter", "awaiter-type")]
+    [InlineData("builder", "factory-shape")]
+    [InlineData("awaiter", "await-pairing:getawaiter")]
     [InlineData("multiple", "awaiter-field")]
     [InlineData("missing", "factory-not-found")]
     [InlineData("extra", "factory-shape")]

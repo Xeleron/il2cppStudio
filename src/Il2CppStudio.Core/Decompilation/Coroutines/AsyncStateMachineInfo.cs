@@ -10,7 +10,7 @@ namespace Il2CppStudio.Core.Decompilation.Coroutines;
 /// <summary>Roles in a single-await BCL state machine. Iterator machines are disjoint.</summary>
 internal sealed partial class AsyncStateMachineInfo
 {
-    internal enum BuilderKind { Void, Task, TaskGeneric }
+    internal enum BuilderKind { Void, Task, TaskGeneric, Custom }
 
     [GeneratedRegex(@"^(?:<([^>]+)>|_(.+)_)d__[0-9]+$")]
     private static partial Regex MachineName();
@@ -69,7 +69,8 @@ internal sealed partial class AsyncStateMachineInfo
     {
         BuilderKind.Void => type is PrimitiveType { Keyword: "void" },
         BuilderKind.Task => IsBcl(type, TaskName),
-        _ => IsBcl(type, TaskName, 1) && SameType(Arguments(type)[0], Arguments(BuilderType)[0]),
+        BuilderKind.TaskGeneric => IsBcl(type, TaskName, 1) && SameType(Arguments(type)[0], Arguments(BuilderType)[0]),
+        _ => type is not PrimitiveType { Keyword: "void" },
     };
 
     internal bool MachineType(AstType type) => type is SimpleType { TypeArguments.Count: 0 } s && s.Identifier == Type.Name
@@ -134,6 +135,7 @@ internal sealed partial class AsyncStateMachineInfo
         if (IsBcl(b, Services + "AsyncVoidMethodBuilder")) kind = BuilderKind.Void;
         else if (IsBcl(b, Services + "AsyncTaskMethodBuilder")) kind = BuilderKind.Task;
         else if (IsBcl(b, Services + "AsyncTaskMethodBuilder", 1)) kind = BuilderKind.TaskGeneric;
+        else if (b is SimpleType or MemberType) kind = BuilderKind.Custom;
         else { reason = "builder-type"; return null; }
 
         // Count this independent blocker even when an earlier proof fails.
@@ -144,7 +146,7 @@ internal sealed partial class AsyncStateMachineInfo
         reason = "awaiter-field";
         if (names.Where(n => n.StartsWith("<>u__", StringComparison.Ordinal) || n.StartsWith("__u__", StringComparison.Ordinal))
             .ToArray() is not [var awaiter] || awaiter is not ("<>u__1" or "__u__1")) return null;
-        if (!IsBcl(fields[awaiter], Services + "TaskAwaiter") && !IsBcl(fields[awaiter], Services + "TaskAwaiter", 1))
+        if (fields[awaiter] is not (SimpleType or MemberType))
         { reason = "awaiter-type"; return null; }
 
         // A user operation in SetStateMachine must not disappear with the type.
