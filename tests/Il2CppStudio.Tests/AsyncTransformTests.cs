@@ -13,7 +13,7 @@ using Il2CppStudio.Core.Provenance;
 namespace Il2CppStudio.Tests;
 
 [Collection(EnvironmentSwitchCollection.Name)]
-public sealed class AsyncTransformTests
+public sealed partial class AsyncTransformTests
 {
     private static IdentifierExpression Id(string name) => new(name);
     private static MemberReferenceExpression Member(Expression target, string name) => new(target, name);
@@ -433,17 +433,17 @@ public sealed class AsyncTransformTests
     [Theory]
     [InlineData("defaults", "inert")]
     [InlineData("discards", "inert")]
-    [InlineData("unknown-field", "factory-extra-statement")]
-    [InlineData("wrong-default", "factory-extra-statement")]
-    [InlineData("volatile", "factory-extra-statement")]
-    [InlineData("late-default", "factory-extra-statement")]
+    [InlineData("unknown-field", "factory-extra-statement:store")]
+    [InlineData("wrong-default", "factory-extra-statement:store")]
+    [InlineData("volatile", "factory-extra-statement:discard")]
+    [InlineData("late-default", "factory-extra-statement:store")]
     [InlineData("reset-builder", "factory-builder-store")]
     [InlineData("reset-state", "factory-state-store")]
     [InlineData("reset-copy", "factory-copy-store")]
-    [InlineData("effect", "factory-extra-statement")]
-    [InlineData("shadowed", "factory-extra-statement")]
-    [InlineData("property", "factory-extra-statement")]
-    [InlineData("other-root", "factory-extra-statement")]
+    [InlineData("effect", "factory-extra-statement:discard")]
+    [InlineData("shadowed", "factory-extra-statement:discard")]
+    [InlineData("property", "factory-extra-statement:discard")]
+    [InlineData("other-root", "factory-extra-statement:discard")]
     public void OnlyInertDiscardsAndFreshFieldDefaultsAreRedundant(string shape, string expected)
     {
         var f = new Fixture();
@@ -470,7 +470,7 @@ public sealed class AsyncTransformTests
             case "wrong-default": body.InsertBefore(start, Clear("<>u__1", new PrimitiveType("int"))); break;
             case "volatile":
                 f.Machine.Members.OfType<FieldDeclaration>().First().Modifiers |= Modifiers.Volatile;
-                body.InsertBefore(start, Discard(Slot("<>1__state")));
+                body.InsertAfter(body.First(), Discard(Slot("<>1__state")));
                 break;
             case "late-default": body.InsertAfter(start, Clear("<>u__1")); break;
             case "reset-builder": body.InsertBefore(start, Clear("<>t__builder")); break;
@@ -493,7 +493,7 @@ public sealed class AsyncTransformTests
     [InlineData("wrong", "factory-copy-store")]
     [InlineData("missing-this", "factory-copy-store")]
     [InlineData("wrong-this", "factory-copy-store")]
-    [InlineData("duplicate-parameter", "factory-parameter-copy-mismatch")]
+    [InlineData("duplicate-parameter", "factory-parameter-copy-mismatch:parameter-name")]
     public void CopiesAreAnExactUnorderedMappingIncludingOuterThis(string shape, string expected)
     {
         var f = new Fixture(capture: true);
@@ -606,7 +606,7 @@ public sealed class AsyncTransformTests
     [Theory]
     [InlineData("valid", null)]
     [InlineData("different-builder", "factory-task-return")]
-    [InlineData("extra-store", "factory-extra-statement")]
+    [InlineData("extra-store", "factory-extra-statement:store")]
     [InlineData("missing-catch", "completion:no-setexception")]
     [InlineData("residue", "plumbing-residue")]
     public void BuilderBeforeDefaultStructStillRequiresTheFullProtocol(string shape, string? decline)
@@ -740,16 +740,16 @@ public sealed class AsyncTransformTests
     [InlineData("builder", "factory-builder-create")]
     [InlineData("awaiter", "await-pairing:getawaiter")]
     [InlineData("no-awaiter", "awaiter-field:none")]
-    [InlineData("multiple", "awaiter-field:multiple")]
+    [InlineData("multiple", "awaiter-field:unused")]
     [InlineData("index", "awaiter-field:wrong-index")]
     [InlineData("awaiter-type", "awaiter-field:type")]
     [InlineData("missing", "factory-not-found")]
     [InlineData("signature", "factory-signature")]
     [InlineData("declaration", "factory-machine-allocation")]
-    [InlineData("extra", "factory-extra-statement")]
+    [InlineData("extra", "factory-extra-statement:call")]
     [InlineData("copy", "factory-copy-store")]
-    [InlineData("copy-type", "factory-parameter-copy-mismatch")]
-    [InlineData("parameter", "factory-parameter-copy-mismatch")]
+    [InlineData("copy-type", "factory-parameter-copy-mismatch:type")]
+    [InlineData("parameter", "factory-parameter-copy-mismatch:identity")]
     [InlineData("no-start", "factory-start-call")]
     [InlineData("wrong-start", "factory-start-arg")]
     [InlineData("start-receiver", "factory-start-receiver")]

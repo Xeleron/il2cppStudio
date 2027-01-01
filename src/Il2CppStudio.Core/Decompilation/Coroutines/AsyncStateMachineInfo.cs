@@ -7,7 +7,7 @@ using Il2CppStudio.Core.Diagnostics;
 
 namespace Il2CppStudio.Core.Decompilation.Coroutines;
 
-/// <summary>Roles in a single-await BCL state machine. Iterator machines are disjoint.</summary>
+/// <summary>Field roles in an async state machine. Iterator machines are disjoint.</summary>
 internal sealed partial class AsyncStateMachineInfo
 {
     internal enum BuilderKind { Void, Task, TaskGeneric, Custom }
@@ -25,14 +25,13 @@ internal sealed partial class AsyncStateMachineInfo
     internal required Dictionary<string, AstType> Fields { get; init; }
     internal required string State { get; init; }
     internal required string Builder { get; init; }
-    internal required string Awaiter { get; init; }
+    internal required HashSet<string> Awaiters { get; init; }
     internal string? OuterThis { get; init; }
     internal AstType BuilderType => Fields[Builder];
-    internal AstType AwaiterType => Fields[Awaiter];
     internal Dictionary<string, (string Name, AstType Type)> HoistedLocals { get; } = [];
     internal Dictionary<string, string> Copies { get; } = [];
 
-    internal bool IsPlumbing(string field) => field == State || field == Builder || field == Awaiter
+    internal bool IsPlumbing(string field) => field == State || field == Builder || Awaiters.Contains(field)
         || field == OuterThis || HoistedLocals.ContainsKey(field);
 
     internal const string Services = "System.Runtime.CompilerServices.";
@@ -144,14 +143,23 @@ internal sealed partial class AsyncStateMachineInfo
             ShapeCounters.Hit("async:bcl-builder:no-catch");
 
         var awaiters = names.Where(n => n.StartsWith("<>u__", StringComparison.Ordinal)
-            || n.StartsWith("__u__", StringComparison.Ordinal)).ToArray();
-        if (awaiters is not [var awaiter])
+            || n.StartsWith("__u__", StringComparison.Ordinal)).ToHashSet(StringComparer.Ordinal);
+        if (awaiters.Count == 0) { reason = "awaiter-field:none"; return null; }
+        if (awaiters.Count > 1) ShapeCounters.Hit("async:awaiter-fields:multiple");
+        // Field numbers identify spill slots. Several states may reuse a slot.
+        for (var i = 1; i <= awaiters.Count; i++)
         {
-            reason = awaiters.Length == 0 ? "awaiter-field:none" : "awaiter-field:multiple";
+            if (awaiters.Contains($"<>u__{i}") == awaiters.Contains($"__u__{i}"))
+            {
+                reason = "awaiter-field:wrong-index";
+                return null;
+            }
+        }
+        if (awaiters.Any(a => fields[a] is not (SimpleType or MemberType)))
+        {
+            reason = "awaiter-field:type";
             return null;
         }
-        if (awaiter is not ("<>u__1" or "__u__1")) { reason = "awaiter-field:wrong-index"; return null; }
-        if (fields[awaiter] is not (SimpleType or MemberType)) { reason = "awaiter-field:type"; return null; }
 
         // A user operation in SetStateMachine must not disappear with the type.
         var setBody = set.Body.Statements.ToList();
@@ -173,7 +181,7 @@ internal sealed partial class AsyncStateMachineInfo
         var info = new AsyncStateMachineInfo
         {
             Type = type, MethodName = CapturedName(match), MoveNext = moveNext, Kind = kind, Fields = fields,
-            State = state, Builder = builder, Awaiter = awaiter, OuterThis = names.FirstOrDefault(n => n is "<>4__this" or "__4__this"),
+            State = state, Builder = builder, Awaiters = awaiters, OuterThis = names.FirstOrDefault(n => n is "<>4__this" or "__4__this"),
         };
         foreach (var (name, fieldType) in fields)
         {
