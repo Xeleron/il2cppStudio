@@ -48,6 +48,15 @@ public static partial class CompileFixups
                 or DirectionExpression))
             ? "effect" : "pure";
         Diagnostics.ShapeCounters.Hit($"ctor-receiver:{decision}:{bucket}:{effect}");
+        // Loss accounting: every ctor receiver call must land in exactly one
+        // bucket. incoming = applied + retained + declined + unaccounted,
+        // and unaccounted has no producer: a removal without a decision
+        // here is a silent-loss bug, visible as incoming exceeding the sum.
+        var category = decision.StartsWith("applied:", StringComparison.Ordinal) ? "applied"
+            : decision.StartsWith("decline=", StringComparison.Ordinal) ? "retained"
+            : decision;
+        Diagnostics.ShapeCounters.Hit($"loss:ctor:{category}");
+        Diagnostics.ShapeCounters.Hit("loss:ctor:incoming");
     }
 
     internal sealed class DeferredConstructor;
@@ -138,6 +147,7 @@ public static partial class CompileFixups
                 EmitConstructorResidue(call, target, s, "fresh-local-mismatch");
                 return;
             }
+            CountCtorReceiver("applied:fresh-local-construction", call);
             foreach (var a in args) oce0.Arguments.Add(a.Detach());
             s.Remove();
             return;
@@ -151,6 +161,7 @@ public static partial class CompileFixups
             if (args.Count == 0 && ctorType is PrimitiveType { Keyword: "object" } && loc is IdentifierExpression)
             {
                 // System.Object's base constructor on existing storage does not create or assign a new object.
+                CountCtorReceiver("applied:object-base-elided", call);
                 s.Remove();
                 return;
             }
@@ -232,6 +243,7 @@ public static partial class CompileFixups
                         NativeIntrinsicsAst.ReinterpretReference(astBuilder.ConvertType(locType!)),
                         rhs);
                 }
+                CountCtorReceiver("applied:reinterpret-construction", call);
                 s.Expression = new AssignmentExpression(loc.Detach(), rhs);
                 return;
             }
