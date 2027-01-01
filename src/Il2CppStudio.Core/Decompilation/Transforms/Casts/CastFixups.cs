@@ -83,6 +83,64 @@ internal static class CastFixups
     /// (`is T x`, CS8117 "value required, but found '<null>'") needs an expression, and a boxed null is exactly the
     /// subject semantics of the test: it is never of type T, and the designation stays definitely assigned as it was.
     /// </summary>
+    /// <summary>A type parameter named <c>_</c> is legal in declarations and type
+    /// arguments, but <c>x is _ value</c> parses as a discard pattern and fails.
+    /// Rename only that parameter and its scoped type uses; nested owners that
+    /// redeclare <c>_</c> keep their own binding.</summary>
+    public static void RenameDiscardTypeParameters(SyntaxTree tree)
+    {
+        foreach (var declaration in AstWalk.Collect<TypeParameterDeclaration>(tree)
+                     .Where(d => d.Name == "_")
+                     .OrderByDescending(d => d.Ancestors.Count()).ToArray())
+        {
+            var owner = declaration.Parent;
+            if (owner is null) continue;
+            var taken = owner.Descendants.OfType<TypeParameterDeclaration>()
+                .Select(d => d.Name).ToHashSet(StringComparer.Ordinal);
+            var name = "_T";
+            for (var i = 2; taken.Contains(name); i++) name = $"_T{i}";
+            declaration.Name = name;
+            foreach (var constraint in owner.Descendants.OfType<Constraint>()
+                         .Where(c => c.TypeParameter.Identifier == "_"
+                             && ReferenceEquals(NearestTypeParameterOwner(c), owner)))
+                constraint.TypeParameter.Identifier = name;
+            foreach (var simple in owner.Descendants.OfType<SimpleType>()
+                         .Where(s => s.Identifier == "_"
+                             && ReferenceEquals(NearestTypeParameterOwner(s), owner)).ToArray())
+                simple.Identifier = name;
+            Diagnostics.ShapeCounters.Hit("discard-type-parameter:renamed");
+        }
+
+        // A leaked shared-generic parameter can also appear with no declaration
+        // in scope. Its identity is already lost; object keeps the null/type
+        // test shape legal without inventing a concrete type.
+        foreach (var simple in AstWalk.Collect<SimpleType>(tree)
+                     .Where(s => s.Identifier == "_" && NearestTypeParameterOwner(s) is null
+                         && s.Parent is DeclarationExpression or VariableDeclarationStatement
+                             or AsExpression or CastExpression).ToArray())
+        {
+            simple.ReplaceWith(new PrimitiveType("object"));
+            Diagnostics.ShapeCounters.Hit("discard-type-parameter:unbound-object");
+        }
+
+        static AstNode? NearestTypeParameterOwner(AstNode node)
+        {
+            for (var parent = node.Parent; parent is not null; parent = parent.Parent)
+            {
+                var parameters = parent switch
+                {
+                    TypeDeclaration type => type.TypeParameters,
+                    MethodDeclaration method => method.TypeParameters,
+                    DelegateDeclaration del => del.TypeParameters,
+                    _ => null,
+                };
+                if (parameters?.Any(p => p.Name == "_") == true)
+                    return parent;
+            }
+            return null;
+        }
+    }
+
     public static void WrapNullPatternOperands(SyntaxTree tree)
     {
         foreach (var test in AstWalk.Collect<BinaryOperatorExpression>(tree, b => b.Operator == BinaryOperatorType.IsPattern))

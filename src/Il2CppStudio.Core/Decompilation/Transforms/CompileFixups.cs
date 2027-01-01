@@ -226,6 +226,7 @@ public static partial class CompileFixups
             RewriteRuntimeTypeHandleValueField(tree);
         Pass("WrapConstantOverflowInUnchecked", () => WrapConstantOverflowInUnchecked(tree));
         Pass("DropHiddenStateMachineCalls", () => DropHiddenStateMachineCalls(tree));
+        Pass("CastFixups.RenameDiscardTypeParameters", () => CastFixups.RenameDiscardTypeParameters(tree));
         Pass("CastFixups.WrapNullPatternOperands", () => CastFixups.WrapNullPatternOperands(tree));
         Pass("IteratorFixups.UnaddressIteratorAddressOf", () => IteratorFixups.UnaddressIteratorAddressOf(tree));
         Pass("IteratorFixups.StripThisStoreStatements", () => IteratorFixups.StripThisStoreStatements(tree));

@@ -75,6 +75,7 @@ public static partial class CompileFixups
         RestoreDefaultReceiverLocals(tree, compilation);
         // Byref shapes can be minted by any late pass above; final word.
         RepairRefReadonlyAndInAssignments(tree);
+        CastFixups.RenameDiscardTypeParameters(tree);
         ShortenGlobalQualification(tree);
     }
 

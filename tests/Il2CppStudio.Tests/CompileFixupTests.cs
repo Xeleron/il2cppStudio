@@ -43,6 +43,39 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void RenameDiscardTypeParameters_MakesPatternDesignationLegal()
+    {
+        var method = new MethodDeclaration
+        {
+            Name = "Check",
+            ReturnType = new PrimitiveType("bool"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(new SimpleType("_"), "value",
+                    new AsExpression(new IdentifierExpression("input"), new SimpleType("_"))),
+                new IfElseStatement(
+                    new BinaryOperatorExpression(new IdentifierExpression("input"),
+                        BinaryOperatorType.IsPattern,
+                        new DeclarationExpression(new SimpleType("_"),
+                            new SingleVariableDesignation("matched"))),
+                    new ReturnStatement(new PrimitiveExpression(true)),
+                    new ReturnStatement(new PrimitiveExpression(false))),
+            },
+        };
+        method.TypeParameters.Add(new TypeParameterDeclaration("_"));
+        method.Parameters.Add(new ParameterDeclaration { Type = new PrimitiveType("object"), Name = "input" });
+        var type = new TypeDeclaration { Name = "Fixture", Members = { method } };
+        var tree = new SyntaxTree { Members = { type } };
+
+        CastFixups.RenameDiscardTypeParameters(tree);
+
+        var output = Render(tree);
+        Assert.Contains("bool Check<_T>(object input)", output);
+        Assert.Contains("_T value = input as _T;", output);
+        Assert.Contains("input is _T matched", output);
+    }
+
+    [Fact]
     public void CastAmbiguousNullArguments_CastsNullToResolvedParameterType()
     {
         // The internal SetResult(Task<T>) sibling beside SetResult(T) makes a
