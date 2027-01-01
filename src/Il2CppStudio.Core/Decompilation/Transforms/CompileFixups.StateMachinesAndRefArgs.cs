@@ -1,5 +1,6 @@
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.CSharp.Syntax.PatternMatching;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Decompilation.Transforms.Casts;
@@ -15,6 +16,66 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 
 public static partial class CompileFixups
 {
+    /// <summary>
+    /// A constructor residue between an allocation and its field stores prevents
+    /// folding the sequence into a factory call. If reconstruction removed the
+    /// machine, preserve the residue and show each store at its original site.
+    /// </summary>
+    private static void DeclineHiddenIteratorAllocations(List<VariableDeclarationStatement> candidates,
+        Func<ITypeDefinition, bool>? isHiddenIterator)
+    {
+        foreach (var decl in candidates)
+        {
+            if (decl.Parent is not BlockStatement block) continue;
+            var local = decl.Variables.Single();
+            var allocation = local.Initializer;
+            if (allocation is CastExpression cast) allocation = cast.Expression;
+            if (allocation is not InvocationExpression
+                {
+                    Target: MemberReferenceExpression { MemberName: "GetUninitializedObject" },
+                    Arguments.Count: 1,
+                } call
+                || call.Arguments.Single() is not TypeOfExpression { Type: MemberType machine }
+                || !machine.MemberName.StartsWith('_') || !IsStateMachineTypeName(machine.MemberName)
+                || local.Initializer is CastExpression c && !c.Type.IsMatch(machine)
+                || !decl.Type.IsMatch(machine) && decl.Type is not (SimpleType { Identifier: "var" } or PrimitiveType { Keyword: "object" }))
+                continue;
+
+            // Absence from a caller's tree says nothing about a sibling file.
+            var definition = machine.Annotation<TypeResolveResult>()?.Type.GetDefinition()
+                ?? decl.Type.Annotation<TypeResolveResult>()?.Type.GetDefinition();
+            if (definition is null || isHiddenIterator?.Invoke(definition) != true) continue;
+
+            var uses = AstWalk.Collect<IdentifierExpression>(block, id => id.Identifier == local.Name);
+            var stores = new List<AssignmentExpression>();
+            var arguments = new List<(IdentifierExpression Use, AstType Type)>();
+            foreach (var use in uses)
+            {
+                if (use.Parent is MemberReferenceExpression member && member.Target == use
+                    && member.Parent is AssignmentExpression { Parent: ExpressionStatement } store && store.Left == member)
+                    stores.Add(store);
+                else if (use.Parent is InvocationExpression consumer
+                    && consumer.Arguments.IndexOf(use) is >= 0 and var index
+                    && (consumer.Annotation<InvocationResolveResult>()?.Member ?? consumer.Target.GetSymbol()) is IMethod method
+                    && index < method.Parameters.Count
+                    && method.Parameters[index].Type is { Name: "IEnumerator" or "IEnumerable" } parameter
+                    && !HasForeignTypeParameter(parameter, consumer))
+                    arguments.Add((use, new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(parameter)));
+            }
+            // Avoid a partial rewrite that strands other typed uses on object.
+            if (uses.Count != stores.Count + arguments.Count) continue;
+
+            decl.Type = new PrimitiveType("object");
+            local.Initializer = new ObjectCreateExpression(new PrimitiveType("object"));
+            block.Statements.InsertAfter(decl, new ExpressionStatement(new InvocationExpression(
+                NativeIntrinsicsAst.Member("Stmt"), new PrimitiveExpression($"unresolved allocation of {definition.FullName} as {local.Name}"))));
+            foreach (var store in stores)
+                store.ReplaceWith(new InvocationExpression(NativeIntrinsicsAst.Member("Stmt"), new PrimitiveExpression(store.ToString())));
+            foreach (var (use, type) in arguments)
+                use.ReplaceWith(NativeIntrinsicsAst.Reinterpret(type, use.Clone()));
+        }
+    }
+
     /// <summary>
     /// <c>((Owner._Move_d__12)(object)this).__m__Finally1()</c>: the lifted <c>finally</c> body calls the compiler's cleanup
     /// method through a state-machine type, which is never emitted (CS0426). Those methods only release the enumerator

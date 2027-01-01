@@ -203,7 +203,7 @@ public sealed class DecompilerService : IDisposable
     /// </summary>
     private (Transforms.TreeFlags Flags, bool SkipAstTransforms) PrepareTree(
         ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree tree, int image, bool annotate,
-        bool? noAstTransforms, string? declaringTypeFullName, ICompilation? compilation)
+        bool? noAstTransforms, string? declaringTypeFullName, ICompilation? compilation, bool recordErrorLog = true)
     {
         // Identifier tokens the decompiler leaves unset (real null) on unresolved names are
         // normalized to empty strings here and again before the hygiene stage, so passes that
@@ -245,7 +245,7 @@ public sealed class DecompilerService : IDisposable
         if (annotate && flags.HasBodies && !skipAstTransforms)
         {
             if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.RestoreByRefValueConversions")) Transforms.CallBindingRepair.RestoreByRefValueConversions(tree);
-            ApplyCoreAndLoopTransforms(tree, image, in flags, compilation: compilation);
+            ApplyCoreAndLoopTransforms(tree, image, in flags, recordErrorLog, compilation);
             flags = Transforms.AstWalk.ScanFlags(tree);
         }
         return (flags, skipAstTransforms);
@@ -431,7 +431,9 @@ public sealed class DecompilerService : IDisposable
         {
             if (Transforms.PassSwitch.IsEnabled("AmbiguousTypeQualification.Apply"))
                 Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value, _allReferenceNestedTypeNames.Value);
-            if (Transforms.PassSwitch.IsEnabled("CompileFixups.ApplyLateCleanups")) Transforms.CompileFixups.ApplyLateCleanups(tree, compilation, _model);
+            if (Transforms.PassSwitch.IsEnabled("CompileFixups.ApplyLateCleanups"))
+                Transforms.CompileFixups.ApplyLateCleanups(tree, compilation, _model,
+                    !skipAstTransforms && templateProvider is TemplateProvider provider ? provider.IsHiddenIterator : null);
         }
         if (SanitizationContext is { } sanitizeCtxLate)
             Transforms.ExportIdentifierSanitizer.Apply(tree, sanitizeCtxLate, declaringTypeFullName ?? "");
@@ -1433,6 +1435,41 @@ public sealed class DecompilerService : IDisposable
         DecompilerTypeSystem sharedTypeSystem,
         CancellationToken ct) : Transforms.IInlinedCallTemplateProvider
     {
+        private readonly ConcurrentDictionary<ITypeDefinition, bool> _hiddenIterators = new();
+
+        // The input metadata still declares every reconstructed machine. Check
+        // the owner's prepared tree, independently of parallel export order.
+        // The cross-type scan already guarantees retention for most references.
+        public bool IsHiddenIterator(ITypeDefinition machine) =>
+            _hiddenIterators.GetOrAdd(machine, CheckIteratorDeclaration);
+
+        private bool CheckIteratorDeclaration(ITypeDefinition machine)
+        {
+            if (machine.ParentModule != sharedTypeSystem.MainModule
+                || machine.DeclaringTypeDefinition is not { } outer
+                || owner.CachedStubBytes(imageIndex) is not { } bytes
+                || owner.CrossTypeNestedTypes(bytes).Contains($"{outer.Name}/{machine.Name}"))
+                return false;
+
+            while (outer.DeclaringTypeDefinition is { } enclosing) outer = enclosing;
+            try
+            {
+                var dc = CreateDecompiler(sharedTypeSystem, CreateSettings(owner.LanguageVersion), isPristine: false, ct);
+                var tree = dc.Decompile(new[] { outer.MetadataToken });
+                var declaration = Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.TypeDeclaration>(tree)
+                    .FirstOrDefault(t => Equals(t.GetSymbol(), machine));
+                if (declaration is null) return false;
+                owner.PrepareTree(tree, imageIndex, true, false, outer.FullName, sharedTypeSystem, recordErrorLog: false);
+                return !Transforms.AstWalk.IsAttachedTo(declaration, tree);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception)
+            {
+                // Failure to prepare a different type is not evidence of removal.
+                return false;
+            }
+        }
+
         public IReadOnlyList<Transforms.CalleeTemplate> GetTemplatesForType(string typeFullName)
         {
             var key = (imageIndex, typeFullName);

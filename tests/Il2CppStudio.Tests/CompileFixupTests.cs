@@ -5530,9 +5530,109 @@ public sealed class CompileFixupTests
         public int id { get; set; }
     }
 
+    [Fact]
+    public void SwitchDiscardDoesNotAcquirePlaceholderLocalsOnRepeatedRepair()
+    {
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("object"), "_slot1", new NullReferenceExpression()),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "result", new SwitchExpression
+            {
+                Expression = new IdentifierExpression("_slot1"),
+                SwitchSections =
+                {
+                    new SwitchExpressionSection { Pattern = new IdentifierExpression("_"), Body = new PrimitiveExpression(1) },
+                },
+            }));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("_ => 1", output);
+        Assert.DoesNotContain("Asm(\"_\")", output);
+        AssertConstructorResidueCompiles(tree, 0);
+    }
+
+    [Fact]
+    public void DuplicateDiscardDeclarationsKeepEveryEvaluationAndSkipOccupiedNames()
+    {
+        static VariableDeclarationStatement Discard() => new(new PrimitiveType("object"), "_",
+            NativeIntrinsicsAst.Reinterpret(new PrimitiveType("object"),
+                new InvocationExpression(NativeIntrinsicsAst.Member("Asm"), new PrimitiveExpression("_"))));
+        var tree = Tree(Discard(), Discard(),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "_discard2", new PrimitiveExpression(1)),
+            Discard());
+
+        Assert.Equal(2, LocalNameCollisionRepair.DropParameterShadowingDeclarations(tree));
+        Assert.Equal(0, LocalNameCollisionRepair.DropParameterShadowingDeclarations(tree));
+
+        var output = Render(tree);
+        Assert.Equal(3, output.Split("NativeIntrinsics.Asm(\"_\")").Length - 1);
+        Assert.Equal(1, output.Split("object _ =").Length - 1);
+        AssertConstructorResidueCompiles(tree, 0);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void IteratorConstructorResidueDeclinesOnlyWhenReconstructionRemovedTheMachine(bool hidden)
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var holder = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(RoutineHolder));
+        var definition = holder.NestedTypes.Single(t => t.Name == "_MakeRoutine_d__0");
+        var machine = new MemberType(new SimpleType("RoutineHolder"), definition.Name);
+        machine.AddAnnotation(new TypeResolveResult(definition));
+        var consume = new MemberReferenceExpression(new IdentifierExpression("owner"), "Consume");
+        consume.AddAnnotation(new MemberResolveResult(null, holder.Methods.Single(m => m.Name == "Consume")));
+        static Statement Store(string field, Expression value) => new ExpressionStatement(new AssignmentExpression(
+            new MemberReferenceExpression(new IdentifierExpression("obj"), field), value));
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("RoutineHolder"), "owner",
+                new ObjectCreateExpression(new SimpleType("RoutineHolder"))),
+            new VariableDeclarationStatement(machine.Clone(), "obj", new CastExpression(machine.Clone(),
+                new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("RuntimeHelpers"),
+                    "GetUninitializedObject"), new TypeOfExpression(machine)))),
+            new ExpressionStatement(new InvocationExpression(NativeIntrinsicsAst.Member("Stmt"),
+                new PrimitiveExpression("unresolved constructor on obj() [fallthrough]"))),
+            Store("__4__this", new IdentifierExpression("owner")),
+            Store("__1__state", new PrimitiveExpression(0)),
+            Store("format", new PrimitiveExpression("detail")),
+            new ExpressionStatement(new InvocationExpression(consume, new IdentifierExpression("obj"))));
+
+        CompileFixups.ApplyLateCleanups(tree, compilation, isHiddenIterator: type => hidden && type.Equals(definition));
+
+        var output = Render(tree);
+        Assert.Contains("unresolved constructor on obj() [fallthrough]", output);
+        Assert.DoesNotContain("owner.MakeRoutine(", output);
+        if (!hidden)
+        {
+            Assert.Contains("typeof(RoutineHolder._MakeRoutine_d__0)", output);
+            Assert.Contains("obj.__4__this = owner;", output);
+            Assert.Contains("owner.Consume(obj);", output);
+            return;
+        }
+        Assert.DoesNotContain(tree.Descendants.OfType<MemberType>(), m => m.MemberName == definition.Name);
+        Assert.DoesNotContain("GetUninitializedObject", output);
+        Assert.Contains("object obj = new object();", output);
+        Assert.Contains("Stmt(\"obj.__4__this = owner\")", output);
+        Assert.Contains("Stmt(\"obj.__1__state = 0\")", output);
+        Assert.Contains("Stmt(\"obj.format = \\\"detail\\\"\")", output);
+        Assert.Contains("owner.Consume(Il2CppStudio.Native.NativeIntrinsics.Reinterpret<", output);
+        var gate = CompileGate.Check(new Dictionary<string, string>
+        {
+            ["Recovered.cs"] = output,
+            ["Native.cs"] = ProjectFileWriter.NativeShim,
+            ["Support.cs"] = "class RoutineHolder { public void Consume(System.Collections.IEnumerator value) { } }",
+        });
+        Assert.True(gate.Passed, string.Join("\n", gate.Diagnostics.Prepend(output)));
+    }
+
     private sealed class RoutineHolder
     {
         public System.Collections.IEnumerator MakeRoutine() => null!;
+        public void Consume(System.Collections.IEnumerator value) { }
         private sealed class _MakeRoutine_d__0 : System.Collections.IEnumerator
         {
             public RoutineHolder __4__this = null!;

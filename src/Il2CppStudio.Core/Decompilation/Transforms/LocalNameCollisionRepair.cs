@@ -111,6 +111,7 @@ public static class LocalNameCollisionRepair
 
             // Also collapse nested block declarations whose name already exists in a covering outer block (CS0136).
             var outerDecls = new Dictionary<string, List<(BlockStatement Block, string Type)>>(StringComparer.Ordinal);
+            HashSet<string>? taken = null;
             foreach (var declaration in AstWalk.Collect<VariableDeclarationStatement>(body))
             {
                 if (!AstWalk.IsAttachedTo(declaration, body)) continue;
@@ -137,6 +138,16 @@ public static class LocalNameCollisionRepair
                 foreach (var variable in declaration.Variables)
                 {
                     if (!outerDecls.TryGetValue(variable.Name, out var list)) outerDecls[variable.Name] = list = [];
+                    // A typed '_' is a local, even when the initializer is only
+                    // present for its effects. Keep each evaluation in place.
+                    if (variable.Name == "_" && list.Any(p => p.Block == block))
+                    {
+                        taken ??= AstWalk.Collect<Identifier>(entity).Select(id => id.Name).ToHashSet(StringComparer.Ordinal);
+                        variable.Name = NextFree("_discard", taken, typeNames: []);
+                        taken.Add(variable.Name);
+                        repaired++;
+                        continue;
+                    }
                     list.Add((block, declType));
                 }
             }

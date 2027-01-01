@@ -17,7 +17,7 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 public static partial class CompileFixups
 {
     internal static void ApplyLateCleanups(SyntaxTree tree, ICompilation? compilation = null,
-        Il2CppStudio.Core.Metadata.MetadataModel? model = null)
+        Il2CppStudio.Core.Metadata.MetadataModel? model = null, Func<ITypeDefinition, bool>? isHiddenIterator = null)
     {
         RewriteLateIntrinsics(tree);
         DropZeroByteCopyBlockUnaligned(tree);
@@ -48,9 +48,11 @@ public static partial class CompileFixups
         RetypePlaceholderLocalsForExactContexts(tree, compilation);
         RespellUnconvertibleStructConversions(tree, compilation);
         RewriteByRefTypeOf(tree);
-        CollapseCrossTypeCoroutineFactories(AstWalk.Collect<VariableDeclarationStatement>(tree)
+        var candidates = AstWalk.Collect<VariableDeclarationStatement>(tree)
             .Where(d => d.Variables.Count == 1)
-            .ToList());
+            .ToList();
+        CollapseCrossTypeCoroutineFactories(candidates);
+        DeclineHiddenIteratorAllocations(candidates, isHiddenIterator);
         RemoveUnbindableStructLayoutAttributes(tree, compilation);
         // The base initializer is restored on the printed tree after the main
         // pass list, so routed base stores only become foldable here; likewise
@@ -951,6 +953,9 @@ public static partial class CompileFixups
             foreach (var id in body.Descendants.OfType<IdentifierExpression>().Where(Own))
             {
                 var name = id.Identifier;
+                // A discard (including the default switch arm `_ => ...`) is
+                // not a lost sibling of every numbered local starting with '_'.
+                if (name == "_") continue;
                 if (memberNames.Contains(name)) continue;
                 if (InScope(id)) continue;
                 if (id.Annotation<MemberResolveResult>() is not null
