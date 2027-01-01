@@ -26,9 +26,10 @@ internal sealed partial class AsyncStateMachineInfo
     internal required string State { get; init; }
     internal required string Builder { get; init; }
     internal required HashSet<string> Awaiters { get; init; }
-    internal string? OuterThis { get; init; }
+    internal string? OuterThis { get; set; }
     internal AstType BuilderType => Fields[Builder];
     internal Dictionary<string, (string Name, AstType Type)> HoistedLocals { get; } = [];
+    internal Dictionary<string, Expression> Initializers { get; } = [];
     internal Dictionary<string, string> Copies { get; } = [];
 
     internal bool IsPlumbing(string field) => field == State || field == Builder || Awaiters.Contains(field)
@@ -115,7 +116,9 @@ internal sealed partial class AsyncStateMachineInfo
             || moveNext.Modifiers.HasFlag(Modifiers.Static)
             || methods.SingleOrDefault(m => m.Name == "SetStateMachine") is not
                 { Body: not null, Parameters.Count: 1, ReturnType: PrimitiveType { Keyword: "void" } } set
-            || set.Modifiers.HasFlag(Modifiers.Static) || set.Parameters.Single().Type is not { } parameterType || !Interface(parameterType)
+            || set.Modifiers.HasFlag(Modifiers.Static) || set.TypeParameters.Count != 0
+            || set.Parameters.Single() is not { ParameterModifier: ReferenceKind.None, Type: { } parameterType }
+            || !Interface(parameterType)
             || type.Members.OfType<ConstructorDeclaration>().Any(c => c.Modifiers.HasFlag(Modifiers.Static)
                 || c.Parameters.Count != 0 || c.Body is not { Statements.Count: 0 } || c.Initializer is not null))
             return null;
@@ -166,16 +169,19 @@ internal sealed partial class AsyncStateMachineInfo
         if (setBody.LastOrDefault() is ReturnStatement { Expression: null }) setBody.RemoveAt(setBody.Count - 1);
         if (setBody.Count != 0)
         {
-            var parameter = set.Parameters.Single().Name ?? "";
-            string? proof = setBody.Count == 1 ? SetStateMachineProof(setBody[0], builder, fields[builder], kind, parameter) : null;
+            var shape = "multiple-statements";
+            var proof = setBody.Count == 1
+                ? SetStateMachineProof(setBody[0], builder, fields[builder], kind, set.Parameters.Single(), out shape)
+                : null;
             if (proof is null)
             {
                 reason = setBody.Count == 1 && setBody[0] is ExpressionStatement { Expression: InvocationExpression
                     { Target: MemberReferenceExpression { MemberName: "SetStateMachine" } } }
                     ? "set-state-machine:receiver" : "set-state-machine:body";
+                if (ShapeCounters.Enabled) ShapeCounters.Hit("async:" + reason + ":" + shape);
                 return null;
             }
-            ShapeCounters.Hit("async:set-state-machine:proven:" + proof);
+            if (ShapeCounters.Enabled) ShapeCounters.Hit("async:set-state-machine:proven:" + proof);
         }
 
         var info = new AsyncStateMachineInfo
@@ -199,107 +205,5 @@ internal sealed partial class AsyncStateMachineInfo
         return info;
 
         static string CapturedName(System.Text.RegularExpressions.Match m) => m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
-    }
-
-    // The generated SetStateMachine body is plumbing only when the receiver and
-    // the invoked identity are both proven. A native call whose target identity
-    // was not recovered (zero metadata argument) stays a visible decline: shape
-    // alone cannot distinguish it from a user operation.
-    private static string? SetStateMachineProof(Statement statement, string builder, AstType builderType,
-        BuilderKind kind, string parameter)
-    {
-        if (statement is not ExpressionStatement { Expression: InvocationExpression call }) return null;
-        bool IsParameter(Expression e) => e is IdentifierExpression id && id.Identifier == parameter;
-        bool RootedAtBuilder(Expression e, out string[] path)
-        {
-            var segments = new List<string>();
-            while (e is MemberReferenceExpression { TypeArguments.Count: 0 } member)
-            {
-                segments.Add(member.MemberName);
-                e = member.Target;
-            }
-            segments.Reverse();
-            path = segments.ToArray();
-            return AsyncTransform.Field(e, builder);
-        }
-        bool Intrinsic(Expression e, string name, out InvocationExpression invocation)
-        {
-            invocation = null!;
-            if (e is not InvocationExpression { Target: MemberReferenceExpression member } found
-                || member.MemberName != name || member.TypeArguments.Count > 1) return false;
-            var root = member.Target;
-            while (root is MemberReferenceExpression nested) root = nested.Target;
-            if (root is not IdentifierExpression { Identifier: "NativeIntrinsics" }
-                && member.Target.ToString() != "NativeIntrinsics") return false;
-            invocation = found;
-            return true;
-        }
-
-        if (call.Target is MemberReferenceExpression { MemberName: "SetStateMachine", TypeArguments.Count: 0 } target
-            && call.Arguments.Count == 1 && IsParameter(call.Arguments.Single()))
-        {
-            if (AsyncTransform.Field(target.Target, builder)) return "field";
-            // Unsafe.As<_, Builder>(ref builder.<...>) and the BCL core variant
-            // Unsafe.As<_, AsyncMethodBuilderCore>(ref builder.m_coreState.<...>).
-            if (target.Target is InvocationExpression { Arguments.Count: 1,
-                    Target: MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 } asMember } reinterpret
-                && reinterpret.Arguments.Single() is DirectionExpression { FieldDirection: FieldDirection.Ref } reference
-                && RootedAtBuilder(reference.Expression, out var path))
-            {
-                var destination = asMember.TypeArguments.Last();
-                if (SameType(destination, builderType)) return "unsafe-as-builder";
-                if (kind != BuilderKind.Custom && IsBcl(destination, Services + "AsyncMethodBuilderCore")
-                    && path.Length >= 2 && path[0] is "m_coreState" or "m_builder") return "unsafe-as-core";
-            }
-            return null;
-        }
-
-        // Custom builders inline into a native call on a builder sub-field.
-        // Accept only when the recovered method identity names this builder
-        // type's SetStateMachine and both operands are the builder sub-field
-        // and the interface parameter, with no other effectful argument.
-        if (!Intrinsic(call, "CallNative", out _) || call.Arguments.Count != 5) return null;
-        var args = call.Arguments.ToArray();
-        if (args[0] is not PrimitiveExpression { Value: string }
-            || !Intrinsic(args[1], "Reinterpret", out var receiver) || receiver.Arguments.Count != 1
-            || !RootedAtBuilder(receiver.Arguments.Single(), out var receiverPath) || receiverPath.Length != 1
-            || !Intrinsic(args[2], "Reinterpret", out var argument) || argument.Arguments.Count != 1
-            || !IsParameter(argument.Arguments.Single())
-            || !Intrinsic(args[3], "Asm", out var identity) || identity.Arguments.Count != 1
-            || identity.Arguments.Single() is not PrimitiveExpression { Value: string named }
-            || args[4] is not PrimitiveExpression { Value: 0L }) return null;
-        // The recovered identity is fully qualified with ValueTuple spelling,
-        // while the field declaration may be short-named with tuple syntax.
-        // Compare simple names and generic arguments recursively; receiver and
-        // parameter provenance above supply the remaining identity evidence.
-        static string Normalize(string text) => Regex.Replace(
-            text.Replace("global::", "", StringComparison.Ordinal).Replace(" ", "", StringComparison.Ordinal),
-            @"(?:[A-Za-z_]\w*\.)+(?=[A-Za-z_])", "");
-        static string Identity(AstType type)
-        {
-            if (type.Annotation<TypeResolveResult>()?.Type is { } resolved)
-            {
-                var name = resolved.FullName[(resolved.FullName.LastIndexOfAny(['.', '+']) + 1)..];
-                return name + (resolved.TypeArguments.Count == 0 ? ""
-                    : "<" + string.Join(",", resolved.TypeArguments.Select(a =>
-                        Identity(new TypeSystemAstBuilder().ConvertType(a)))) + ">");
-            }
-            return type switch
-            {
-                SimpleType simple => simple.Identifier + (simple.TypeArguments.Count == 0 ? ""
-                    : "<" + string.Join(",", simple.TypeArguments.Select(Identity)) + ">"),
-                MemberType member => member.MemberName + (member.TypeArguments.Count == 0 ? ""
-                    : "<" + string.Join(",", member.TypeArguments.Select(Identity)) + ">"),
-                PrimitiveType primitive => primitive.Keyword,
-                _ when type.ToString().StartsWith('(') => Normalize(Regex.Replace("<" + type + ">", @"<\(([^()]*)\)>", match =>
-                    "<ValueTuple<" + string.Join(",", match.Groups[1].Value.Split(',')
-                        .Select(part => part.Trim() is var p && p.LastIndexOf(' ') is var cut && cut > 0
-                            ? p[..cut] : p)) + ">>"))[1..^1],
-                _ => Normalize(type.ToString()),
-            };
-        }
-        var separator = named.IndexOf("::SetStateMachine", StringComparison.Ordinal);
-        return separator > 0 && Normalize(named[..separator]) == Identity(builderType)
-            ? "native-identity" : null;
     }
 }

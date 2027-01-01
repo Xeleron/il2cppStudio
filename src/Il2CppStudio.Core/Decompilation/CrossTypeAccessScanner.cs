@@ -21,11 +21,57 @@ public static class CrossTypeAccessScanner
     {
         var keys = new HashSet<string>(StringComparer.Ordinal);
         var module = ModuleDefinition.FromBytes(image);
+
+        void Add(ITypeDefOrRef? owner, TypeDefinition referencing)
+        {
+            if (owner is not TypeDefinition { IsNested: true } nested) return;
+            if (nested.DeclaringType is not TypeDefinition declaring) return;
+            if (nested.Name?.Value is not { } name || !name.StartsWith('<')) return;
+            if (Encloses(declaring, referencing)) return;
+            keys.Add($"{declaring.Name?.Value}/{name}");
+        }
+
+        void AddSig(TypeSignature? sig, TypeDefinition referencing)
+        {
+            switch (sig)
+            {
+                case TypeDefOrRefSignature tdor:
+                    Add(tdor.Type as TypeDefinition, referencing);
+                    break;
+                case GenericInstanceTypeSignature gi:
+                    Add(gi.GenericType as TypeDefinition, referencing);
+                    foreach (var ta in gi.TypeArguments) AddSig(ta, referencing);
+                    break;
+                case TypeSpecificationSignature ts:
+                    AddSig(ts.BaseType, referencing);
+                    break;
+            }
+        }
+
         foreach (var type in module.GetAllTypes())
         {
+            // Signature-only references (fields, parameters, base/interfaces, locals)
+            // name the machine just as surely as an IL operand; hiding it behind a
+            // reconstructed body leaves those declarations dangling.
+            Add(type.BaseType as TypeDefinition, type);
+            foreach (var iface in type.Interfaces) Add(iface.Interface as TypeDefinition, type);
+            foreach (var field in type.Fields) AddSig(field.Signature?.FieldType, type);
+            foreach (var property in type.Properties)
+            {
+                AddSig(property.Signature?.ReturnType, type);
+                if (property.Signature is { } ps)
+                    foreach (var p in ps.ParameterTypes) AddSig(p, type);
+            }
+            foreach (var evt in type.Events) Add(evt.EventType as TypeDefinition, type);
             foreach (var method in type.Methods)
             {
+                if (method.Signature is { } msig)
+                {
+                    AddSig(msig.ReturnType, type);
+                    foreach (var p in msig.ParameterTypes) AddSig(p, type);
+                }
                 if (method.CilMethodBody is not { } body) continue;
+                foreach (var local in body.LocalVariables) AddSig(local.VariableType, type);
                 foreach (var ins in body.Instructions)
                 {
                     var owner = ins.Operand switch
@@ -43,11 +89,12 @@ public static class CrossTypeAccessScanner
                         TypeSpecification { Signature: TypeDefOrRefSignature { Type: TypeDefinition td } } => td,
                         _ => null,
                     };
-                    if (owner is not TypeDefinition { IsNested: true } nested) continue;
-                    if (nested.DeclaringType is not TypeDefinition declaring) continue;
-                    if (nested.Name?.Value is not { } name || !name.StartsWith('<')) continue;
-                    if (Encloses(declaring, type)) continue;
-                    keys.Add($"{declaring.Name?.Value}/{name}");
+                    Add(owner, type);
+                    if (ins.Operand is TypeSpecification spec) AddSig(spec.Signature, type);
+                    if (ins.Operand is MethodSpecification { Signature: { } specSig })
+                        foreach (var ta in specSig.TypeArguments) AddSig(ta, type);
+                    if (ins.Operand is MemberReference { Parent: TypeSpecification parentSpec })
+                        AddSig(parentSpec.Signature, type);
                 }
             }
         }
