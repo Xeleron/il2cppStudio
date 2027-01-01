@@ -318,6 +318,74 @@ public sealed class AsyncTransformTests
     }
 
     [Theory]
+    [InlineData("unsafe-as-builder", true)]
+    [InlineData("unsafe-as-core", true)]
+    [InlineData("unsafe-as-other", false)]
+    [InlineData("native-identity", true)]
+    [InlineData("native-zero-identity", false)]
+    [InlineData("native-wrong-builder", false)]
+    [InlineData("native-wrong-operand", false)]
+    public void SetStateMachinePlumbingRequiresReceiverAndIdentityProof(string shape, bool applies)
+    {
+        var custom = shape.StartsWith("native", StringComparison.Ordinal);
+        var f = new Fixture(custom ? "custom" : "generic", localBuilder: true);
+        var set = f.Machine.Members.OfType<MethodDeclaration>().Last();
+        Expression UnsafeAs(AstType destination, Expression reference)
+        {
+            var member = Member(Id("Unsafe"), "As");
+            member.TypeArguments.Add(new SimpleType("object"));
+            member.TypeArguments.Add(destination);
+            return new InvocationExpression(member, new DirectionExpression(FieldDirection.Ref, reference));
+        }
+        Expression Intrinsic(string name, params Expression[] args) =>
+            Call(Id("NativeIntrinsics"), name, args);
+        Expression Reinterpret(Expression value)
+        {
+            var member = Member(Id("NativeIntrinsics"), "Reinterpret");
+            member.TypeArguments.Add(new PrimitiveType("long"));
+            return new InvocationExpression(member, value);
+        }
+        var builderField = "<>t__builder";
+        set.Body = new BlockStatement
+        {
+            new ExpressionStatement(shape switch
+            {
+                "unsafe-as-builder" => Call(UnsafeAs(
+                    Bcl("System.Runtime.CompilerServices.AsyncTaskMethodBuilder", true),
+                    Member(Member(Id(builderField), "m_coreState"), "m_stateMachine")), "SetStateMachine", Id("machine")),
+                "unsafe-as-core" => Call(UnsafeAs(
+                    Bcl("System.Runtime.CompilerServices.AsyncMethodBuilderCore"),
+                    Member(Member(Id(builderField), "m_coreState"), "m_stateMachine")), "SetStateMachine", Id("machine")),
+                "unsafe-as-other" => Call(UnsafeAs(
+                    Bcl("Other.Builder"),
+                    Member(Member(Id(builderField), "m_coreState"), "m_stateMachine")), "SetStateMachine", Id("machine")),
+                _ => Intrinsic("CallNative", new PrimitiveExpression("sub_0"),
+                    Reinterpret(Member(Id(builderField), "runner")),
+                    Reinterpret(Id(shape == "native-wrong-operand" ? "other" : "machine")),
+                    shape == "native-zero-identity"
+                        ? new PrimitiveExpression(0L)
+                        : Intrinsic("Asm", new PrimitiveExpression(
+                            (shape == "native-wrong-builder" ? "Other.OtherBuilder<int>" : "Other.CustomBuilder<int>")
+                            + "::SetStateMachine_RuntimeMethod")),
+                    new PrimitiveExpression(0L)),
+            }),
+        };
+        var before = Render(f.Tree);
+        var reasons = new List<string>();
+        Assert.Equal(applies ? 1 : 0, AsyncTransform.Apply(f.Tree, (_, reason) => reasons.Add(reason)));
+        if (applies)
+        {
+            Assert.Empty(reasons);
+            Assert.Contains("await input", Render(f.Tree));
+        }
+        else
+        {
+            Assert.StartsWith("set-state-machine:", Assert.Single(reasons));
+            Assert.Equal(before, Render(f.Tree));
+        }
+    }
+
+    [Theory]
     [InlineData("iterator", null)]
     [InlineData("interface", "machine-shape:interface")]
     [InlineData("set-machine", "set-state-machine:body")]
