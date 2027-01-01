@@ -309,10 +309,22 @@ public static class NullGuardCleaner
         if (call.Target is not MemberReferenceExpression { MemberName: "TryGetValue", Target: IdentifierExpression receiver })
             return null;
         var decl = body.Descendants.OfType<VariableDeclarationStatement>()
-            .LastOrDefault(d => d.Variables.Any(v => v.Name == receiver.Identifier));
-        if (decl?.Type is not SimpleType { Identifier: "Dictionary", TypeArguments.Count: 2 } dict)
-            return null;
-        return NormalizeTypeText(dict.TypeArguments.Last()).ToLowerInvariant();
+            .Where(d => d.Variables.Any(v => v.Name == receiver.Identifier))
+            .LastOrDefault(d => NormalizeTypeText(d.Type).Contains("Dictionary<", StringComparison.Ordinal));
+        if (decl is null) return null;
+        var text = NormalizeTypeText(decl.Type);
+        var open = text.IndexOf('<');
+        if (open < 0 || !text[..open].EndsWith("Dictionary", StringComparison.Ordinal)) return null;
+        var inner = text[(open + 1)..^1];
+        var depth = 0;
+        for (var i = 0; i < inner.Length; i++)
+        {
+            if (inner[i] == '<') depth++;
+            else if (inner[i] == '>') depth--;
+            else if (inner[i] == ',' && depth == 0)
+                return inner[(i + 1)..].Trim().ToLowerInvariant();
+        }
+        return null;
     }
 
     private static void RepairTypeInfoListLocals(SyntaxTree tree)
