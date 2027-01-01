@@ -732,6 +732,114 @@ public sealed class CompilePatternTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TryGetValueRepairsPrintedIntAfterHoistingAndKeepsTheSuccessCast(bool uninitialized)
+    {
+        var map = new MemberType(new SimpleType("System.Collections.Generic"), "Dictionary");
+        map.TypeArguments.Add(new PrimitiveType("string"));
+        map.TypeArguments.Add(new PrimitiveType("object"));
+        var call = new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("map"), "TryGetValue"),
+            new PrimitiveExpression("key"), new DirectionExpression(FieldDirection.Out, new IdentifierExpression("value")));
+        var branch = new IfElseStatement(call, new ReturnStatement(new IdentifierExpression("value")));
+        var tree = Tree(new VariableDeclarationStatement(new PrimitiveType("int"), "value",
+                uninitialized ? null : new PrimitiveExpression(0)),
+            branch, new ReturnStatement(new PrimitiveExpression(-1)));
+        var method = call.GetParent<MethodDeclaration>()!;
+        method.ReturnType = new PrimitiveType("int");
+        method.Parameters.Add(new ParameterDeclaration { Type = map, Name = "map" });
+        method.Parameters.Add(new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "_dictionaryValue1" });
+
+        NullGuardCleaner.Apply(tree);
+        CompileFixups.Apply(tree);
+        NullGuardCleaner.RepairArgumentSlotShapes(tree, beforeHoisting: true);
+        DefiniteAssignment.Apply(tree);
+        LocalDeclarationCleaner.Apply(tree);
+        LocalNameCollisionRepair.Apply(tree);
+        LocalHoistRepair.Apply(tree);
+        CompileFixups.MaterializeRefArguments(tree, materializeAllNonAssignable: true);
+        CompileFixups.ApplyLateCleanups(tree);
+        Assert.IsType<DirectionExpression>(call.Arguments.Last());
+        NullGuardCleaner.RepairArgumentSlotShapes(tree);
+
+        var output = Render(tree);
+        Assert.Contains("map.TryGetValue(\"key\", out var _dictionaryValue2)", output);
+        var block = Assert.IsType<BlockStatement>(branch.TrueStatement);
+        Assert.Equal("value = (int)_dictionaryValue2;", block.Statements.First().ToString().Trim());
+        Assert.IsType<ReturnStatement>(block.Statements.Last());
+        Assert.DoesNotContain("__ref", output);
+        NullGuardCleaner.RepairArgumentSlotShapes(tree);
+        Assert.Equal(output, Render(tree));
+        var gate = CompileGate.Check(new Dictionary<string, string> { ["Lookup.cs"] = output },
+            [typeof(Dictionary<,>).Assembly.Location]);
+        Assert.True(gate.Passed, string.Join("\n", gate.Diagnostics.Prepend(gate.Note)));
+    }
+
+    [Theory]
+    [InlineData(typeof(int), typeof(int), "int", false)]
+    [InlineData(typeof(Func<string, int>), typeof(Func<string, int>), null, false)]
+    [InlineData(typeof(object), typeof(int), "int", true)]
+    [InlineData(typeof(object), typeof(object), "int", true)]
+    [InlineData(typeof(object), typeof(int), "var", true)]
+    public void TryGetValueChecksPrintedAndBoundTypesInConjunction(Type valueType, Type localType,
+        string? printed, bool mismatch)
+    {
+        using var pe = new PEFile(typeof(CompilePatternTests).Assembly.Location);
+        var ts = new DecompilerTypeSystem(pe, new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        var dictionary = ts.FindType(typeof(Dictionary<,>).MakeGenericType(typeof(string), valueType));
+        var value = ts.FindType(localType);
+        var slot = new ILVariableResolveResult(new ICSharpCode.Decompiler.IL.ILVariable(
+            ICSharpCode.Decompiler.IL.VariableKind.Local, value));
+        AstType type = printed switch
+        {
+            "var" => new SimpleType("var"),
+            null => new TypeSystemAstBuilder().ConvertType(value),
+            _ => new PrimitiveType(printed),
+        };
+        var decl = new VariableDeclarationStatement(type, "value", printed == "var" ? new PrimitiveExpression(0) : null);
+        decl.Variables.Single().AddAnnotation(slot);
+        var use = new IdentifierExpression("value");
+        use.AddAnnotation(slot);
+        var receiver = new IdentifierExpression("map");
+        receiver.AddAnnotation(new ResolveResult(dictionary));
+        var call = new InvocationExpression(new MemberReferenceExpression(receiver, "TryGetValue"),
+            new PrimitiveExpression("key"), new DirectionExpression(FieldDirection.Out, use));
+        call.AddAnnotation(new InvocationResolveResult(null, dictionary.GetMethods(m => m.Name == "TryGetValue").Single()));
+        var tree = Tree(decl, new IfElseStatement(new BinaryOperatorExpression(
+            new IdentifierExpression("enabled"), BinaryOperatorType.ConditionalAnd, call), new BlockStatement()));
+        var before = Render(tree);
+
+        NullGuardCleaner.RepairArgumentSlotShapes(tree);
+
+        if (!mismatch) Assert.Equal(before, Render(tree));
+        else
+        {
+            Assert.Contains("out var _dictionaryValue1", Render(tree));
+            Assert.Contains("value = (int)_dictionaryValue1;", Render(tree));
+        }
+    }
+
+    [Theory]
+    [InlineData(BinaryOperatorType.ConditionalOr)]
+    [InlineData(BinaryOperatorType.ConditionalAnd)]
+    public void TryGetValueDoesNotDelayAWritePastAConditionRead(BinaryOperatorType op)
+    {
+        var map = new SimpleType("Dictionary", new PrimitiveType("string"), new PrimitiveType("object"));
+        var call = new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("map"), "TryGetValue"),
+            new PrimitiveExpression("key"), new DirectionExpression(FieldDirection.Out, new IdentifierExpression("value")));
+        var read = new BinaryOperatorExpression(new IdentifierExpression("value"), BinaryOperatorType.GreaterThan,
+            new PrimitiveExpression(0));
+        var tree = Tree(new VariableDeclarationStatement(map, "map", new ObjectCreateExpression(map.Clone())),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "value"),
+            new IfElseStatement(new BinaryOperatorExpression(call, op, read), new BlockStatement()));
+        var before = Render(tree);
+
+        NullGuardCleaner.RepairArgumentSlotShapes(tree);
+
+        Assert.Equal(before, Render(tree));
+    }
+
     [Fact]
     public void TryGetValueLocalRequiresSameBindingAndNoOtherUses()
     {

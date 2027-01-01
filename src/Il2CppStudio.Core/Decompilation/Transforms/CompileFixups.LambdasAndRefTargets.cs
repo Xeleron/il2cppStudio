@@ -229,7 +229,7 @@ public static partial class CompileFixups
         }
     }
 
-    private static (bool IsReadonly, AstType? Type, IType? SymbolType) FindRootDeclaration(IdentifierExpression id)
+    internal static (bool IsReadonly, AstType? Type, IType? SymbolType) FindRootDeclaration(IdentifierExpression id)
     {
         var name = id.Identifier;
         AstNode child = id;
@@ -277,8 +277,8 @@ public static partial class CompileFixups
             (resource || declaration.Type is ComposedType { HasRefSpecifier: true, HasReadOnlySpecifier: true },
                 BaseType(declaration.Type), (declaration.GetVariable(name)?.GetSymbol() as IVariable)?.Type);
         (bool, AstType?, IType?) Parameter(IEnumerable<ParameterDeclaration> parameters) =>
-            parameters.FirstOrDefault(p => p.Name == name) is { ParameterModifier: ReferenceKind.In } parameter
-                ? (true, parameter.Type, (parameter.GetSymbol() as IParameter)?.Type) : default;
+            parameters.FirstOrDefault(p => p.Name == name) is { } parameter
+                ? (parameter.ParameterModifier == ReferenceKind.In, parameter.Type, (parameter.GetSymbol() as IParameter)?.Type) : default;
     }
 
     private static IType? ResolveRootType(IdentifierExpression id, AstType? declaredType, IType? symbolType, ICompilation? compilation)

@@ -369,7 +369,7 @@ public sealed class DecompilerService : IDisposable
             if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.CastNullReceivers")) Transforms.NullGuardCleaner.CastNullReceivers(tree);
             if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.DeclineDuplicateSwitchCases")) Transforms.NullGuardCleaner.DeclineDuplicateSwitchCases(tree);
             if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.CollapseObjectCastChains")) Transforms.NullGuardCleaner.CollapseObjectCastChains(tree);
-            if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.RepairArgumentSlotShapes")) Transforms.NullGuardCleaner.RepairArgumentSlotShapes(tree);
+            if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.RepairArgumentSlotShapes")) Transforms.NullGuardCleaner.RepairArgumentSlotShapes(tree, beforeHoisting: true);
             if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.RestoreDelegateReceivers")) Transforms.CallBindingRepair.RestoreDelegateReceivers(tree);
             ExportProfiler.RecordHygFixups(tSub);
 

@@ -366,6 +366,13 @@ public static class LocalDeclarationCleaner
                 && (ifs.FalseStatement is not null && ContainsIdentifier(ifs.FalseStatement, name)))
                 return false;
 
+            // The final dictionary repair needs the original storage for its
+            // success-only conversion. Inlining it as "out T name" loses that slot.
+            if (dirExpr.Parent is InvocationExpression { Target: MemberReferenceExpression { MemberName: "TryGetValue" } } call
+                && dirExpr.Expression is IdentifierExpression local
+                && NullGuardCleaner.DictionaryOutCastType(call, local, decl.Type, out _) is not null)
+                return false;
+
             var outVar = new OutVarDeclarationExpression(decl.Type.Clone(), name);
             dirExpr.ReplaceWith(outVar);
             decl.Remove();

@@ -21,9 +21,7 @@ public static class NullGuardCleaner
         RespellNullConditionalAssignments(tree);
         DeclineDuplicateSwitchCases(tree);
         CollapseObjectCastChains(tree);
-        RepairArgumentSlotShapes(tree);
-        // RespellVarNullOutLocals runs only at print time: hoisting an
-        // out-var declaration mints an invalid temp initializer.
+        RepairArgumentSlotShapes(tree, beforeHoisting: true);
     }
 
     /// <summary>A duplicate case label (CS0152) means one section's label was
@@ -143,10 +141,12 @@ public static class NullGuardCleaner
     /// by declarations in the tree: a delegate invocation argument wrapped
     /// in a reinterpretation or object cast chain back to its own declared
     /// type, an array-returning component query given the void overload's
-    /// null list argument, a dictionary <c>out</c> local declared with a
-    /// value type but never read as one, and a local proven by a type-info
-    /// test to hold a list while declared as a dictionary.</summary>
-    public static void RepairArgumentSlotShapes(SyntaxTree tree)
+    /// null list argument, a mismatched dictionary <c>out</c> local,
+    /// and a local proven by a type-info test to hold a list while declared
+    /// as a dictionary.</summary>
+    public static void RepairArgumentSlotShapes(SyntaxTree tree) => RepairArgumentSlotShapes(tree, beforeHoisting: false);
+
+    internal static void RepairArgumentSlotShapes(SyntaxTree tree, bool beforeHoisting)
     {
         // Declaration maps are per-invocation: later pipeline stages
         // materialize locals and members the early tree did not have.
@@ -156,7 +156,10 @@ public static class NullGuardCleaner
         {
             RepairDelegateArguments(tree, call);
             RepairComponentQuery(tree, call);
-            RepairDictionaryOutLocal(call);
+            // Like RespellVarNullOutLocals, introduce out declarations only on the
+            // final tree. Ref materialization can spill them into invalid initializers
+            // and dead-store pruning can erase the conversion on success.
+            if (!beforeHoisting) RepairDictionaryOutLocal(call);
         }
         RepairTypeInfoListLocals(tree);
     }
@@ -232,99 +235,118 @@ public static class NullGuardCleaner
 
     private static void RepairDictionaryOutLocal(InvocationExpression call)
     {
-        if (call.Arguments.Count != 2 || call.Arguments.Last() is not DirectionExpression
-                { FieldDirection: FieldDirection.Out, Expression: IdentifierExpression local }
-            || call.GetParent<MethodDeclaration>() is not { Body: { } body } method)
+        if (call.Target is not MemberReferenceExpression { MemberName: "TryGetValue", TypeArguments.Count: 0 }
+            || call.Arguments.Count != 2 || call.Arguments.Last() is not DirectionExpression
+                { FieldDirection: FieldDirection.Out, Expression: IdentifierExpression local } direction
+            || call.GetParent<MethodDeclaration>() is not { Body: { } body } method
+            || CompileFixups.FindRootDeclaration(local) is not { IsReadonly: false, Type: { } printed }
+            || printed.Parent is not VariableDeclarationStatement decl)
             return;
-        var proof = DictionaryLookups.OutSlot(call);
-        var binding = local.Annotation<ILVariableResolveResult>()?.Variable;
-        if (call.Ancestors.OfType<IfElseStatement>().FirstOrDefault() is { } ifs
-            && AstWalk.HasAny<InvocationExpression>(ifs.Condition)
-            && PositiveInCondition(ifs.Condition, call))
+
+        if (DictionaryOutCastType(call, local, printed, out var value) is not { } castType) return;
+        if (SuccessBranch(call, local.Identifier) is { } branch)
         {
-            var printed = body.Descendants.OfType<VariableDeclarationStatement>()
-                .Where(d => d.Variables.Any(v => v.Name == local.Identifier)).ToList();
-            var printedType = printed.LastOrDefault()?.Type;
-            var valueName = proof?.Value.Name.ToLowerInvariant() ?? SyntacticDictionaryValueName(call, body);
-            if (valueName is null) return;
-            var printedMismatch = printedType is PrimitiveType pt
-                && pt.Keyword != valueName;
-            if (!printedMismatch) return;
-            var declType = printed.LastOrDefault()?.Type.Clone()
-                ?? (binding is null ? new PrimitiveType("object")
-                    : new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(binding.Type));
-            if (declType is ComposedType composed) declType = composed.BaseType.Clone();
-            var fresh = "_dictionaryValue";
+            var names = method.Descendants.OfType<Identifier>().Select(id => id.Name).ToHashSet(StringComparer.Ordinal);
             var n = 1;
-            while (body.Descendants.OfType<IdentifierExpression>().Any(id => id.Identifier == fresh + n)) n++;
-            fresh += n;
-            call.Arguments.Last().ReplaceWith(
-                new OutVarDeclarationExpression(new SimpleType("var"), fresh));
-            var assign = new ExpressionStatement(new AssignmentExpression(
-                new IdentifierExpression(local.Identifier),
-                new CastExpression(declType, new IdentifierExpression(fresh))));
-            if (ifs.TrueStatement is BlockStatement block)
-            {
-                if (block.Statements.Count == 0) block.Statements.Add(assign);
-                else block.Statements.InsertBefore(block.Statements.First(), assign);
-            }
-            else ifs.TrueStatement = new BlockStatement { assign, ifs.TrueStatement.Detach() };
+            while (names.Contains("_dictionaryValue" + n)) n++;
+            var fresh = "_dictionaryValue" + n;
+            direction.ReplaceWith(new OutVarDeclarationExpression(new SimpleType("var"), fresh));
+            var assign = new ExpressionStatement(new AssignmentExpression(local.Detach(),
+                new CastExpression(castType, new IdentifierExpression(fresh))));
+            if (branch.TrueStatement is BlockStatement block)
+                block.Statements.InsertBefore(block.Statements.FirstOrDefault(), assign);
+            else branch.TrueStatement = new BlockStatement { assign, branch.TrueStatement.Detach() };
             Diagnostics.ShapeCounters.Hit("dictionary-out:mismatched-slot-fresh-var");
             return;
         }
-        if (proof is not { } proven || binding is null) return;
-        var decls = body.Descendants.OfType<VariableDeclarationStatement>()
-            .Where(d => d.Variables.Any(v => v.Name == local.Identifier)).Take(2).ToArray();
-        if (decls is not [{ Variables.Count: 1 } decl]
+
+        // Outside a proven success branch we cannot unconditionally unbox a
+        // missing value. Only retype a slot with no other uses and an initializer
+        // that still binds unchanged.
+        var binding = local.Annotation<ILVariableResolveResult>()?.Variable;
+        if (value is null || binding is null || decl.Variables.Count != 1
             || !ReferenceEquals(decl.Variables.Single().Annotation<ILVariableResolveResult>()?.Variable, binding)
-            || decl.Type is not PrimitiveType original || binding.Type.Equals(proven.Value)
+            || decl.Type is not PrimitiveType || binding.Type.Equals(value)
             || body.Descendants.OfType<IdentifierExpression>().Any(id => id != local
                 && (id.Identifier == local.Identifier
-                    || ReferenceEquals(id.Annotation<ILVariableResolveResult>()?.Variable, binding))))
+                    || ReferenceEquals(id.Annotation<ILVariableResolveResult>()?.Variable, binding)))
+            || decl.Variables.Single().Initializer is { } initializer
+                && !(value.IsKnownType(KnownTypeCode.Object) && initializer is PrimitiveExpression)
+            || new TypeSystemAstBuilder().ConvertType(value) is not PrimitiveType slotType)
+        {
+            Diagnostics.ShapeCounters.Hit("dictionary-out:decline=use");
             return;
-        // Keep initializers and conversions intact. Only a literal into an
-        // object slot or an uninitialized local is considered here.
-        if (decl.Variables.Single().Initializer is { } initializer
-            && !(proven.Value.IsKnownType(KnownTypeCode.Object) && initializer is PrimitiveExpression))
-            return;
-        var slotType = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(proven.Value);
-        if (slotType is not PrimitiveType primitive || primitive.Keyword == original.Keyword)
-            return;
+        }
         decl.Type = slotType;
         LocalTypes(method)[local.Identifier] = decl.Type;
         Diagnostics.ShapeCounters.Hit("dictionary-out:local-retype-to-value-slot");
     }
 
-    private static bool PositiveInCondition(Expression expr, InvocationExpression call) => expr switch
+    // A true branch proves the lookup succeeded only through parentheses and
+    // positive conjunctions. A later operand must not observe the old local
+    // before the copy at branch entry.
+    private static IfElseStatement? SuccessBranch(InvocationExpression call, string name)
     {
-        _ when ReferenceEquals(expr, call) => true,
-        ParenthesizedExpression p => PositiveInCondition(p.Expression, call),
-        BinaryOperatorExpression { Operator: BinaryOperatorType.ConditionalAnd } b =>
-            PositiveInCondition(b.Left, call) || PositiveInCondition(b.Right, call),
-        _ => false,
-    };
-
-    private static string? SyntacticDictionaryValueName(InvocationExpression call, BlockStatement body)
-    {
-        if (call.Target is not MemberReferenceExpression { MemberName: "TryGetValue", Target: IdentifierExpression receiver })
-            return null;
-        var decl = body.Descendants.OfType<VariableDeclarationStatement>()
-            .Where(d => d.Variables.Any(v => v.Name == receiver.Identifier))
-            .LastOrDefault(d => NormalizeTypeText(d.Type).Contains("Dictionary<", StringComparison.Ordinal));
-        if (decl is null) return null;
-        var text = NormalizeTypeText(decl.Type);
-        var open = text.IndexOf('<');
-        if (open < 0 || !text[..open].EndsWith("Dictionary", StringComparison.Ordinal)) return null;
-        var inner = text[(open + 1)..^1];
-        var depth = 0;
-        for (var i = 0; i < inner.Length; i++)
+        Expression condition = call;
+        while (true)
         {
-            if (inner[i] == '<') depth++;
-            else if (inner[i] == '>') depth--;
-            else if (inner[i] == ',' && depth == 0)
-                return inner[(i + 1)..].Trim().ToLowerInvariant();
+            switch (condition.Parent)
+            {
+                case ParenthesizedExpression parens:
+                    condition = parens;
+                    break;
+                case BinaryOperatorExpression { Operator: BinaryOperatorType.ConditionalAnd } conjunction:
+                    if (conjunction.Left == condition && conjunction.Right is { } right
+                        && right.DescendantsAndSelf.OfType<IdentifierExpression>().Any(id => id.Identifier == name))
+                        return null;
+                    condition = conjunction;
+                    break;
+                case IfElseStatement branch when branch.Condition == condition:
+                    return branch;
+                default:
+                    return null;
+            }
         }
-        return null;
+    }
+
+    internal static AstType? DictionaryOutCastType(InvocationExpression call, IdentifierExpression local,
+        AstType printed, out IType? value)
+    {
+        // The emitted primitive declaration can differ from the IL variable.
+        // Compare known type codes so aliases such as int and Int32 agree.
+        value = DictionaryLookups.OutSlot(call)?.Value;
+        if (printed is PrimitiveType primitive)
+        {
+            if (value is not null)
+                return value.IsKnownType(primitive.KnownTypeCode) ? null : primitive.Clone();
+            if (PrintedDictionaryValue(call) is not { } slot) return null;
+            var name = NormalizeTypeText(slot);
+            return name == primitive.Keyword || name == primitive.KnownTypeCode.ToString() ? null : primitive.Clone();
+        }
+
+        // A non-primitive needs a real binding mismatch. A matching explicit
+        // spelling wins over stale annotations on an erased generic local.
+        var binding = local.Annotation<ILVariableResolveResult>()?.Variable.Type;
+        if (value is null || binding is null || binding.Kind == TypeKind.Unknown || binding.Equals(value)) return null;
+        var builder = new TypeSystemAstBuilder { AlwaysUseGlobal = true };
+        if (printed is SimpleType { Identifier: "var" }) return builder.ConvertType(binding);
+        return NormalizeTypeText(printed) == NormalizeTypeText(builder.ConvertType(value)) ? null : printed.Clone();
+    }
+
+    private static AstType? PrintedDictionaryValue(InvocationExpression call)
+    {
+        if (call.Target is not MemberReferenceExpression { MemberName: "TryGetValue", TypeArguments.Count: 0,
+                Target: IdentifierExpression receiver }
+            || call.Arguments.Count != 2 || call.Arguments.First() is NamedArgumentExpression or DirectionExpression
+            || call.Annotation<InvocationResolveResult>() is not null || call.Target.Annotation<MemberResolveResult>() is not null)
+            return null;
+        return CompileFixups.FindRootDeclaration(receiver).Type switch
+        {
+            SimpleType { Identifier: "Dictionary", TypeArguments: [_, var value] } => value,
+            MemberType { MemberName: "Dictionary", TypeArguments: [_, var value] } qualified
+                when qualified.Target.ToString() is "System.Collections.Generic" or "global::System.Collections.Generic" => value,
+            _ => null,
+        };
     }
 
     private static void RepairTypeInfoListLocals(SyntaxTree tree)
