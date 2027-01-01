@@ -34,7 +34,12 @@ public sealed partial class StubAssemblyBuilder
             paramTypes.Add(OperatorValueType(md, ToSig(module, _md.Parameters[md.ParameterStart + p].TypeIndex)));
         var genericCount = (uint)md.GenericContainerIndex < (uint)_md.GenericContainers.Length ? _md.GenericContainers[md.GenericContainerIndex].TypeArgc : 0;
         var sig = isStatic ? MethodSignature.CreateStatic(ret, genericCount, paramTypes) : MethodSignature.CreateInstance(ret, genericCount, paramTypes);
-        var method = new MethodDefinition(ExplicitImplKeywordName(_md.GetString(md.NameIndex)), attrs, sig)
+        var methodName = _md.GetString(md.NameIndex);
+        if ((attrs & MethodAttributes.Virtual) != 0 && (attrs & MethodAttributes.NewSlot) == 0
+            && md.Slot != 0xFFFF && !methodName.Contains('.')
+            && BaseSlotMethodName(md) is { } baseName && !baseName.Contains('.'))
+            methodName = baseName;
+        var method = new MethodDefinition(ExplicitImplKeywordName(methodName), attrs, sig)
         {
             ImplAttributes = (MethodImplAttributes)md.IFlags & ~MethodImplAttributes.Runtime,
         };

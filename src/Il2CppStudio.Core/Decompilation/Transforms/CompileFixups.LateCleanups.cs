@@ -54,6 +54,7 @@ public static partial class CompileFixups
         CollapseCrossTypeCoroutineFactories(candidates);
         DeclineHiddenIteratorAllocations(candidates, isHiddenIterator);
         RemoveUnbindableStructLayoutAttributes(tree, compilation);
+        StripSpecialNameAttributes(tree);
         // The base initializer is restored on the printed tree after the main
         // pass list, so routed base stores only become foldable here; likewise
         // late passes can mint a bare null against an ambiguous overload.
@@ -286,6 +287,29 @@ public static partial class CompileFixups
                         .Any(a => IsAttr(a, "FieldOffset")))
                     continue;
                 attr.Remove();
+            }
+            if (section.Attributes.Count == 0 && section.Parent is not null)
+                section.Remove();
+        }
+    }
+
+    /// <summary>
+    /// A specialname method whose name is not a recognized operator/accessor
+    /// spelling prints with a <c>[SpecialName]</c> attribute, which is not a
+    /// real attribute type in C# (CS0246). The flag carries no source
+    /// semantics beyond the name itself, so the attribute goes.
+    /// </summary>
+    private static void StripSpecialNameAttributes(SyntaxTree tree)
+    {
+        foreach (var section in AstWalk.Collect<AttributeSection>(tree))
+        {
+            foreach (var attr in section.Attributes.ToList())
+            {
+                var name = attr.Type?.ToString() ?? "";
+                if (name is "SpecialName" or "SpecialNameAttribute"
+                    || name.EndsWith(".SpecialName", StringComparison.Ordinal)
+                    || name.EndsWith(".SpecialNameAttribute", StringComparison.Ordinal))
+                    attr.Remove();
             }
             if (section.Attributes.Count == 0 && section.Parent is not null)
                 section.Remove();

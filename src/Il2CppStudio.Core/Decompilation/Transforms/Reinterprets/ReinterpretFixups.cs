@@ -334,10 +334,18 @@ internal static class ReinterpretFixups
                     new PrimitiveExpression("ldtoken " + inv.Arguments.Single())));
                 continue;
             }
-            if (inv.Parent is ExpressionStatement or DirectionExpression
-                || inv.Arguments.Count != 1
+            if (inv.Arguments.Count != 1
                 || inv.Target is not MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } member
                 || !NativeIntrinsicsAst.IsTarget(member.Target)) continue;
+            // A discarded ref-struct reinterpretation is CS9244 for the type
+            // argument alone below C# 13; the value is unused, so spell the
+            // same visible intrinsic over the pointer lane instead.
+            if (inv.Parent is ExpressionStatement && IsByRefLikeArgument(member.TypeArguments.Single()))
+            {
+                member.TypeArguments.Single().ReplaceWith(new PrimitiveType("long"));
+                continue;
+            }
+            if (inv.Parent is ExpressionStatement or DirectionExpression) continue;
             var arg = member.TypeArguments.Single();
             var value = UnwrapParens(inv.Arguments.Single());
             if (value is CastExpression { Type: PrimitiveType { Keyword: "object" } } box)

@@ -38,7 +38,7 @@ public sealed partial class StubAssemblyBuilder
         _byvalToTypeDef ??= _md.TypeDefinitions.Select((x, i) => (x.ByvalTypeIndex, i)).Where(x => x.ByvalTypeIndex >= 0)
             .GroupBy(x => x.ByvalTypeIndex).ToDictionary(g => g.Key, g => g.First().i);
         var ifaces = Enumerable.Range(0, def.InterfacesCount).Select(i => _byvalToTypeDef.GetValueOrDefault(_md.Interfaces[def.InterfacesStart + i], -1))
-            .Where(i => i >= 0 && _md.TypeDefinitions[i].GenericContainerIndex < 0).ToList();
+            .Where(i => i >= 0).ToList();
         // v24 interface entries may use duplicate Il2CppType indices; explicit sibling members name the interface instead.
         _typeByFullName ??= _model.Types.GroupBy(x => x.FullName).ToDictionary(g => g.Key, g => g.First().Index, StringComparer.Ordinal);
         for (var m = 0; m < def.MethodCount; m++)

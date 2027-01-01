@@ -1406,6 +1406,21 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void ReinterpretFixups_DiscardedByReferenceReinterpretSpellsPointerLane()
+    {
+        var carrierType = new MemberType(
+            new SimpleType("System"), "ByReference", new PrimitiveType("byte"));
+        var tree = Tree(new ExpressionStatement(
+            NativeIntrinsicsAst.Reinterpret(carrierType, new IdentifierExpression("bits"))));
+
+        ReinterpretFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Reinterpret<long>(bits);", output);
+        Assert.DoesNotContain("Reinterpret<System.ByReference<byte>>", output);
+    }
+
+    [Fact]
     public void ApplyLateCleanups_UnannotatedValueTypeArgumentResolvesThroughCompilation()
     {
         // A synthesized type node can carry no annotation; the printed name

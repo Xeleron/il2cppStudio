@@ -155,7 +155,17 @@ public sealed partial class StubAssemblyBuilder
             var propType = getter?.Signature!.ReturnType ?? setter!.Signature!.ParameterTypes[^1];
             var indexParams = getter is not null ? getter.Signature!.ParameterTypes.ToList() : setter!.Signature!.ParameterTypes.Take(setter.Signature.ParameterTypes.Count - 1).ToList();
             var sig = accessor.IsStatic ? PropertySignature.CreateStatic(propType, indexParams) : PropertySignature.CreateInstance(propType, indexParams);
-            var prop = new PropertyDefinition(_md.GetString(pd.NameIndex), (PropertyAttributes)pd.Attrs, sig);
+            // An obfuscated override property keeps its metadata name while
+            // its accessor was renamed to the base slot name (get_ResultType);
+            // the property declaration must use that base name to override.
+            var propName = _md.GetString(pd.NameIndex);
+            var accessorName = accessor.Name?.Value;
+            if (accessorName is not null && accessorName.Length > 4
+                && (accessorName.StartsWith("get_", StringComparison.Ordinal)
+                    || accessorName.StartsWith("set_", StringComparison.Ordinal))
+                && !accessorName[4..].Contains('.'))
+                propName = accessorName[4..];
+            var prop = new PropertyDefinition(propName, (PropertyAttributes)pd.Attrs, sig);
             if (getter is not null) prop.Semantics.Add(new MethodSemantics(getter, MethodSemanticsAttributes.Getter));
             if (setter is not null) prop.Semantics.Add(new MethodSemantics(setter, MethodSemanticsAttributes.Setter));
             // Attribute named arguments must be read-write properties; stripped auto-property getters otherwise
@@ -288,6 +298,32 @@ public sealed partial class StubAssemblyBuilder
             }
         }
         return false;
+    }
+
+    /// <summary>
+    /// The base virtual method occupying this method's vtable slot, when the
+    /// slot alone identifies it. Obfuscated overrides can carry a name that
+    /// differs from the base declaration; the slot is the identity, and the
+    /// source declaration necessarily used the base name.
+    /// </summary>
+    private string? BaseSlotMethodName(Il2CppMethodDefinition md)
+    {
+        if ((uint)md.DeclaringType >= (uint)_md.TypeDefinitions.Length) return null;
+        var parent = TypeDefOfTypeIndex(_md.TypeDefinitions[md.DeclaringType].ParentIndex);
+        var seen = new HashSet<int>();
+        while (parent >= 0 && (uint)parent < (uint)_md.TypeDefinitions.Length && seen.Add(parent))
+        {
+            var pdef = _md.TypeDefinitions[parent];
+            for (var i = pdef.MethodStart; i < pdef.MethodStart + pdef.MethodCount; i++)
+            {
+                var candidate = _md.Methods[i];
+                if (candidate.Slot == md.Slot && (candidate.Flags & 0x0040) != 0
+                    && candidate.ParameterCount == md.ParameterCount)
+                    return _md.GetString(candidate.NameIndex);
+            }
+            parent = TypeDefOfTypeIndex(pdef.ParentIndex);
+        }
+        return null;
     }
 
     private MethodAttributes? BaseSlotMethodAccess(Il2CppMethodDefinition md, ModuleDefinition module)
