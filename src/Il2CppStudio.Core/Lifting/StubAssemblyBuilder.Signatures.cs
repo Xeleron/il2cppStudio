@@ -37,8 +37,9 @@ public sealed partial class StubAssemblyBuilder
     {
         _byvalToTypeDef ??= _md.TypeDefinitions.Select((x, i) => (x.ByvalTypeIndex, i)).Where(x => x.ByvalTypeIndex >= 0)
             .GroupBy(x => x.ByvalTypeIndex).ToDictionary(g => g.Key, g => g.First().i);
-        var ifaces = Enumerable.Range(0, def.InterfacesCount).Select(i => _byvalToTypeDef.GetValueOrDefault(_md.Interfaces[def.InterfacesStart + i], -1))
-            .Where(i => i >= 0).ToList();
+        var ifaces = Enumerable.Range(0, def.InterfacesCount)
+            .Select(i => TypeDefOfTypeIndex(_md.Interfaces[def.InterfacesStart + i]))
+            .Where(i => i >= 0).Distinct().ToList();
         // v24 interface entries may use duplicate Il2CppType indices; explicit sibling members name the interface instead.
         _typeByFullName ??= _model.Types.GroupBy(x => x.FullName).ToDictionary(g => g.Key, g => g.First().Index, StringComparer.Ordinal);
         for (var m = 0; m < def.MethodCount; m++)
@@ -56,10 +57,25 @@ public sealed partial class StubAssemblyBuilder
             foreach (var ii in ifaces)
             {
                 var it = _md.TypeDefinitions[ii];
-                var hit = Enumerable.Range(it.MethodStart, it.MethodCount).Any(k => k < _md.Methods.Length
-                    && _md.GetString(_md.Methods[k].NameIndex) == name && _md.Methods[k].ParameterCount == md.ParameterCount);
-                if (!hit || TypeRefFor(module, ii) is not { } ifaceRef) continue;
-                td.MethodImplementations.Add(new MethodImplementation(new MemberReference(ifaceRef, name, body.Signature), body));
+                // Slot identity first: an obfuscated explicit implementation
+                // carries a different name from the interface declaration,
+                // but occupies its vtable slot. Name+arity is the fallback
+                // when slots do not line up.
+                string? targetName = null;
+                for (var k = it.MethodStart; k < it.MethodStart + it.MethodCount && k < _md.Methods.Length; k++)
+                {
+                    var candidate = _md.Methods[k];
+                    if (candidate.ParameterCount != md.ParameterCount) continue;
+                    if (md.Slot != 0xFFFF && candidate.Slot == md.Slot)
+                    {
+                        targetName = _md.GetString(candidate.NameIndex);
+                        break;
+                    }
+                    if (_md.GetString(candidate.NameIndex) == name)
+                        targetName ??= name;
+                }
+                if (targetName is null || TypeRefFor(module, ii) is not { } ifaceRef) continue;
+                td.MethodImplementations.Add(new MethodImplementation(new MemberReference(ifaceRef, targetName, body.Signature), body));
                 break;
             }
         }

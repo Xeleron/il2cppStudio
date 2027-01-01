@@ -306,9 +306,11 @@ public static partial class CompileFixups
             foreach (var attr in section.Attributes.ToList())
             {
                 var name = attr.Type?.ToString() ?? "";
-                if (name is "SpecialName" or "SpecialNameAttribute"
+                if (name is "SpecialName" or "SpecialNameAttribute" or "IndexerName" or "IndexerNameAttribute"
                     || name.EndsWith(".SpecialName", StringComparison.Ordinal)
-                    || name.EndsWith(".SpecialNameAttribute", StringComparison.Ordinal))
+                    || name.EndsWith(".SpecialNameAttribute", StringComparison.Ordinal)
+                    || name.EndsWith(".IndexerName", StringComparison.Ordinal)
+                    || name.EndsWith(".IndexerNameAttribute", StringComparison.Ordinal))
                     attr.Remove();
             }
             if (section.Attributes.Count == 0 && section.Parent is not null)
