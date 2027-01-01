@@ -106,6 +106,7 @@ public static partial class AsyncTransform
                 MemberReferenceExpression or IdentifierExpression => "member",
                 _ => "other",
             };
+            if (role == "builder" && started != Slot.None) ShapeCounters.Hit("async:factory:clear:declined:after-start");
             var prefix = "async:factory:extra:" + kind;
             ShapeCounters.Hit(prefix + ":destination:" + role);
             ShapeCounters.Hit(prefix + ":rhs:" + rhs);
@@ -217,49 +218,107 @@ public static partial class AsyncTransform
             return true;
         }
 
-        // A custom Create may install a non-null runner. Only a clear on fresh
-        // storage, before the mandatory whole-builder write, is redundant.
+        // A custom Create may install a non-null runner. Only clears of
+        // fresh storage before the mandatory whole-builder write are dead.
         private bool ClearRunner(Expression left, Expression right)
         {
-            if (left is not MemberReferenceExpression { TypeArguments.Count: 0 } access
-                || written.Contains(info.Builder)
-                || !(MachineField(access.Target, out var root) && root == info.Builder
-                    || Known(access.Target, zeroBuilders) && Known(access.Target, pending))
-                || info.BuilderType.Annotation<TypeResolveResult>()?.Type is not { Kind: TypeKind.Struct } builder
-                || access.GetSymbol() is not IField { IsStatic: false, IsReadOnly: false, IsVolatile: false } field
-                || field.Name != access.MemberName || !builder.Equals(field.DeclaringType)
-                || !(right is NullReferenceExpression && field.ReturnType.IsReferenceType == true
-                    || right is DefaultValueExpression d && (d.Type is null
-                        || field.ReturnType.Equals(d.Type.Annotation<TypeResolveResult>()?.Type)))) return false;
+            if (left is not MemberReferenceExpression access) return false;
+            var path = new Stack<MemberReferenceExpression>();
+            Expression root = access;
+            while (root is MemberReferenceExpression part)
+            {
+                path.Push(part);
+                root = part.Target;
+                if (MachineField(root, out var field) && field == info.Builder
+                    || Known(root, zeroBuilders) && Known(root, pending)) break;
+            }
+            if (!(MachineField(root, out var name) && name == info.Builder
+                || Known(root, zeroBuilders) && Known(root, pending))) return false;
+
+            static bool Decline(string reason)
+            {
+                if (ShapeCounters.Enabled) ShapeCounters.Hit("async:factory:clear:declined:" + reason);
+                return false;
+            }
+            if (written.Contains(info.Builder)) return Decline("after-write");
+            var declared = info.BuilderType.Annotation<TypeResolveResult>()?.Type;
+            var storage = root.Annotation<ResolveResult>()?.Type;
+            if (declared is not null && storage is not null && !declared.Equals(storage)) return Decline("root-type");
+            if ((declared ?? storage) is not { Kind: TypeKind.Struct } owner) return Decline("builder-type");
+            var nested = path.Count > 1;
+            while (path.TryPop(out var member))
+            {
+                if (owner.Kind != TypeKind.Struct || member.TypeArguments.Count != 0) return Decline("indirect");
+                var symbol = member.GetSymbol();
+                // A lost member binding can be recovered from an independently
+                // bound receiver, with one unambiguous field on that struct.
+                if (symbol is null && member.Annotation<ResolveResult>() is null
+                    && member.Target.Annotation<ResolveResult>() is { } target && target.Type.Equals(owner)
+                    && owner.GetMembers(m => m.Name == member.MemberName).Take(2).ToArray() is [IField unique])
+                {
+                    symbol = unique;
+                    variants.Add("builder-clear-resolved");
+                }
+                if (symbol is null) return Decline("missing-symbol");
+                if (symbol is not IField { IsStatic: false, IsReadOnly: false, IsVolatile: false, IsConst: false } field
+                    || field.Name != member.MemberName || !owner.Equals(field.DeclaringType)
+                    || member.Annotation<ResolveResult>() is { } resolution && !field.ReturnType.Equals(resolution.Type))
+                    return Decline("field-identity");
+                owner = field.ReturnType;
+            }
+            if (right is NullReferenceExpression)
+            {
+                if (owner.IsReferenceType != true) return Decline("null-value-type");
+            }
+            else if (right is DefaultValueExpression d)
+            {
+                if (d.Type is not null && !(d.Type.Annotation<TypeResolveResult>() is { } t ? owner.Equals(t.Type)
+                    : SameType(new TypeSystemAstBuilder().ConvertType(owner), d.Type))) return Decline("default-type");
+            }
+            else if (right is PrimitiveExpression literal)
+            {
+                if (literal.Value is not (false or 0 or 0L or 0u or 0UL or '\0')) return Decline("nonzero");
+                if (literal.Value.GetType().FullName != owner.FullName
+                    || literal.Annotation<ResolveResult>() is { } value && !owner.Equals(value.Type))
+                    return Decline("literal-type");
+                variants.Add("builder-clear-literal");
+            }
+            else return Decline("value");
+            if (nested) variants.Add("builder-clear-nested");
             variants.Add("builder-field-clear");
             return true;
         }
+    }
 
-        // Each interior link must be an actual offset-zero field of the
-        // previous value type. No reference dereference or property access.
-        private static bool Reinterpret(Expression value, AstType expected, Func<Expression, bool> isRoot, out Expression root)
+    // Each interior link must be an actual offset-zero field of the
+    // previous value type. No reference dereference or property access.
+    private static bool Reinterpret(Expression value, AstType expected, Func<Expression, bool> isRoot, out Expression root)
+    {
+        root = value;
+        if (value is not InvocationExpression { Arguments.Count: 1, Target: MemberReferenceExpression
+                { MemberName: "As", TypeArguments.Count: 2 } cast } call
+            || call.Arguments.Single() is not DirectionExpression { FieldDirection: FieldDirection.Ref } reference
+            || !RuntimeUnsafe(call, cast) || !SameType(cast.TypeArguments.Last(), expected)) return false;
+
+        root = reference.Expression;
+        var from = cast.TypeArguments.First();
+        if (isRoot(root)) return SameType(from, expected);
+        return OffsetZeroStorage(expected, isRoot, ref root, from.Annotation<TypeResolveResult>()?.Type);
+    }
+
+    private static bool OffsetZeroStorage(AstType expected, Func<Expression, bool> isRoot, ref Expression root, IType? type)
+    {
+        if (type is null || expected.Annotation<TypeResolveResult>()?.Type is not { } owner) return false;
+        do
         {
-            root = value;
-            if (value is not InvocationExpression { Arguments.Count: 1, Target: MemberReferenceExpression
-                    { MemberName: "As", TypeArguments.Count: 2 } cast } call
-                || call.Arguments.Single() is not DirectionExpression { FieldDirection: FieldDirection.Ref } reference
-                || !RuntimeUnsafe(call, cast) || !SameType(cast.TypeArguments.Last(), expected)) return false;
-
-            root = reference.Expression;
-            var from = cast.TypeArguments.First();
-            if (isRoot(root)) return SameType(from, expected);
-            if (from.Annotation<TypeResolveResult>()?.Type is not { } type
-                || expected.Annotation<TypeResolveResult>()?.Type is not { } owner) return false;
-            do
-            {
-                if (root is not MemberReferenceExpression { TypeArguments.Count: 0 } member
-                    || member.GetSymbol() is not IField { DeclaringType: { } parent, IsVolatile: false } field
-                    || field.Name != member.MemberName || !type.Equals(field.ReturnType)
-                    || !CompileFixups.IsOffsetZeroField(field, parent)) return false;
-                root = member.Target;
-                type = parent;
-            } while (!isRoot(root));
-            return type.Equals(owner);
-        }
+            if (root is not MemberReferenceExpression { TypeArguments.Count: 0 } member
+                || member.GetSymbol() is not IField { DeclaringType: { } parent, IsVolatile: false } field
+                || field.Name != member.MemberName || !type.Equals(field.ReturnType)
+                || member.Target.Annotation<ResolveResult>() is { } target && !parent.Equals(target.Type)
+                || !CompileFixups.IsOffsetZeroField(field, parent)) return false;
+            root = member.Target;
+            type = parent;
+        } while (!isRoot(root));
+        return type.Equals(owner);
     }
 }

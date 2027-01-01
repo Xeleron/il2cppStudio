@@ -2,6 +2,7 @@ using AsmResolver.DotNet;
 using AsmResolver.DotNet.Signatures;
 using Iced.Intel;
 using Il2CppStudio.Core.Binary;
+using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Disassembly;
 using Il2CppStudio.Core.Lifting.Runtime;
 using Il2CppStudio.Core.Registration;
@@ -24,9 +25,42 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
         X64ExceptionInfo eh, string? wrapper, DisassembledFunction parent, DisassembledFunction funclet, ulong imageBase,
         Func<ulong, MetadataUsage?> usage, Func<int, TypeSignature> typeOf,
         Func<ulong, MetadataUsage?, IMethodDefOrRef?> resolve, Func<ulong, bool> assignableFrom,
-        Func<ulong, RuntimeHelperKind> helper, out HandlerEmissionPlan? plan)
+        Func<ulong, RuntimeHelperKind> helper, out HandlerEmissionPlan? plan,
+        Func<uint, DisassembledFunction>? decode = null)
     {
         plan = null;
+        if (eh.TryBlocks.Count > 1)
+        {
+            // Only disjoint sibling states can be combined. Every handler
+            // must independently prove the same effect and bare continuation.
+            if (eh.TryBlocks.Any(b => b.Catches is not [{ HandlerRva: > 0 }])) return "regions:clauses";
+            var ordered = eh.TryBlocks.OrderBy(b => b.TryLow).ToArray();
+            if (ordered.Zip(ordered.Skip(1)).Any(p => p.First.CatchHigh >= p.Second.TryLow))
+                return "regions:nested";
+            var first = eh.TryBlocks[0].Catches[0];
+            HandlerEmissionPlan? common = null;
+            var parts = new List<(uint StartRva, uint EndRva)>();
+            foreach (var part in eh.TryBlocks)
+            {
+                var sibling = part.Catches[0];
+                if (sibling.TypeDescriptorRva != first.TypeDescriptorRva) return "regions:descriptor";
+                var codeForPart = sibling.HandlerRva == first.HandlerRva ? funclet : decode?.Invoke(sibling.HandlerRva);
+                if (codeForPart is null) return "regions:funclet";
+                if (Plan(method, offset, eh with { TryBlocks = [part] }, wrapper, parent, codeForPart, imageBase,
+                    usage, typeOf, resolve, assignableFrom, helper, out var proof) is { } reason)
+                    return "regions:" + reason;
+                common ??= proof!;
+                if (common.ContinuationRva != proof!.ContinuationRva || common.CatchTypeUsage?.Index != proof.CatchTypeUsage?.Index
+                    || !SignatureComparer.Default.Equals(common.Async!.SetException, proof.Async!.SetException))
+                    return "regions:handler-mismatch";
+                parts.AddRange(proof.ProtectedRanges);
+            }
+            parts.Sort((a, b) => a.StartRva.CompareTo(b.StartRva));
+            if (parts.Zip(parts.Skip(1)).Any(p => p.First.EndRva != p.Second.StartRva)) return "regions:gap";
+            plan = common! with { ProtectedRanges = [(parts[0].StartRva, parts[^1].EndRva)] };
+            ShapeCounters.Hit("async:eh:variant:adjacent-regions");
+            return null;
+        }
         if (!IsCandidate(method) || method.DeclaringType is not { IsExplicitLayout: false } owner
             || owner.Fields.Where(f => f.Name?.Value is "<>1__state" or "__1__state").ToArray() is not [var state]
             || owner.Fields.Where(f => f.Name?.Value is "<>t__builder" or "__t__builder").ToArray() is not [var builder]
@@ -34,8 +68,13 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
             || builder.Signature?.FieldType is not { IsValueType: true } builderType) return "machine-fields";
         var corlib = method.DeclaringModule!.CorLibTypeFactory.CorLibScope;
         var definition = builderType is GenericInstanceTypeSignature generic ? generic.GenericType : builderType.ToTypeDefOrRef();
-        if (!IsBuilder(builderType) || definition is not TypeReference reference || !Equals(reference.Scope, corlib))
+        var custom = !IsBuilder(builderType);
+        // The field signature fixes the closed owner, including its assembly.
+        // Never reinterpret a misplaced corlib type as a custom builder.
+        if (!custom && (definition is not TypeReference reference || !Equals(reference.Scope, corlib)))
             return "non-bcl-builder";
+        if (custom && definition is not (TypeDefinition or TypeReference { Scope: not null }))
+            return "custom-builder-type";
         var stateOffset = offset(state);
         var builderOffset = offset(builder);
         if (stateOffset < 0 || builderOffset < 0 || Math.Abs((long)stateOffset - builderOffset) < 4
@@ -43,8 +82,12 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
                 && (offset(f) < 0 || offset(f) == stateOffset || offset(f) == builderOffset))) return "field-layout";
         if (eh.TryBlocks is not [{ Catches: [var clause] } block]
             || eh.UnwindActions.Any(a => a.ActionRva != 0)) return "additional-eh";
-        if (clause.TypeDescriptorRva == 0 || wrapper is not (".?AUIl2CppExceptionWrapper@@" or ".?AVIl2CppExceptionWrapper@@")
-            || clause.Adjectives != 0 || clause.CatchObjectDisplacement <= 0) return "catch-object";
+        if (clause.TypeDescriptorRva == 0 || wrapper is not (".?AUIl2CppExceptionWrapper@@" or ".?AVIl2CppExceptionWrapper@@"))
+            return "catch-object";
+        const uint isConst = 1, isReference = 8;
+        if ((clause.Adjectives & ~(isConst | isReference)) != 0) return "catch-object:flags";
+        if (clause.CatchObjectDisplacement <= 0) return "catch-object:slot";
+        var byRef = (clause.Adjectives & isReference) != 0;
         if (parent.Truncated || funclet.Truncated || funclet.StartVa != imageBase + clause.HandlerRva
             || !Contiguous(parent) || !Contiguous(funclet)) return "decode";
         if (clause.ContinuationRvas is not [var continuation]) return "continuation-count";
@@ -83,8 +126,11 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
         // klass. The latter requires an exported identity, never just an
         // unknown boolean call followed by a test.
         var slot = clause.CatchObjectDisplacement;
+        // A reference catch stores a pointer to the wrapper in the slot.
+        // Require the extra load of its first word at every object use.
+        bool Object(Register reg) => Load(reg, slot) && (!byRef || Memory(Next(), reg, reg, 0));
         var isInst = Peek().Op0Register == Register.RCX;
-        if (isInst ? !Load(Register.RCX, slot) : !Load(Register.RAX, slot)
+        if (isInst ? !Object(Register.RCX) : !Object(Register.RAX)
                 || !Memory(Next(), Register.RDX, Register.RAX, 0)) return "dispatch-object";
         if (!Global(isInst ? Register.RDX : Register.RCX, out var type)
             || type is not { Kind: MetadataUsageKind.TypeInfo } token
@@ -122,10 +168,10 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
             }
             else if (!caught && ins.Op0Register == Register.RDX)
             {
-                if (!Memory(ins, Register.RDX, Register.RBP, slot)
-                    && !(isInst && receiver != Register.RAX && Copy(ins, Register.RDX, Register.RAX)))
-                    return "exception-argument";
+                if (isInst && receiver != Register.RAX && Copy(ins, Register.RDX, Register.RAX)) at++;
+                else if (!Object(Register.RDX)) return "exception-argument";
                 caught = true;
+                continue;
             }
             else if (receiver == Register.None)
             {
@@ -154,8 +200,9 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
         if (!hidden) return "method-info";
         var call = Next();
         if (call.Code != Code.Call_rel32_64 || resolve(call.NearBranchTarget, marker) is not { } set
-            || set.Name != "SetException" || set.Signature is not { HasThis: true, GenericParameterCount: 0,
-                ReturnType.FullName: "System.Void", ParameterTypes: [var argument] }
+            || set.Signature is not { HasThis: true, GenericParameterCount: 0, ParameterTypes: [var argument] } signature
+            || !(set.Name == "SetException" && signature.ReturnType.FullName == "System.Void"
+                || custom && set.Name == "TrySetException" && signature.ReturnType.FullName == "System.Boolean")
             || !SignatureComparer.Default.Equals(argument, exception)
             || !SignatureComparer.Default.Equals(set.DeclaringType, builderType.ToTypeDefOrRef())) return "method-identity";
 
@@ -166,7 +213,7 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
             return "continuation-value";
         var jump = Next();
         if (jump.Mnemonic != Mnemonic.Jmp || jump.Op0Kind != OpKind.NearBranch64
-            || branch.NearBranchTarget != Peek().IP || !Load(Register.RCX, slot)) return "miss-object";
+            || branch.NearBranchTarget != Peek().IP || !Object(Register.RCX)) return "miss-object";
         var context = Next();
         if (!Zero(context, Register.EDX) && !(context.Code == Code.Lea_r64_m && context.Op0Register == Register.RDX
             && context.MemoryBase == Register.RIP)) return "raise-context";
@@ -178,6 +225,10 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
             || Next() is not { Code: Code.Pop_r64, Op0Register: Register.RBP } || Next().Code != Code.Retnq
             || code.Skip(at).Any(i => i.Mnemonic is not (Mnemonic.Nop or Mnemonic.Int3))) return "epilogue";
 
+        if (byRef) ShapeCounters.Hit("async:eh:variant:reference-catch");
+        if ((clause.Adjectives & isConst) != 0) ShapeCounters.Hit("async:eh:variant:const-catch");
+        if (custom) ShapeCounters.Hit("async:eh:variant:custom-builder");
+        if (set.Name == "TrySetException") ShapeCounters.Hit("async:eh:variant:try-setexception");
         plan = new HandlerEmissionPlan("none", [], ranges, continuation, type, "mov-rdx", 0)
         {
             Async = new AsyncHandler(state, builder, set),

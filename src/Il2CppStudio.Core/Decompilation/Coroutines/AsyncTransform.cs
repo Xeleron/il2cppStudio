@@ -175,6 +175,8 @@ public static partial class AsyncTransform
                         Declare(declaration.Type, declaration.Variables.Single()),
                     ExpressionStatement { Expression: InvocationExpression
                         { Target: MemberReferenceExpression { MemberName: "Start" } start } call } => Start(start, call),
+                    ExpressionStatement { Expression: InvocationExpression
+                        { Target: MemberReferenceExpression { MemberName: "CallNative" } } native } => NativeStart(native),
                     _ when Store(statement) is { } assignment => Write(assignment.Left, assignment.Right),
                     _ => "factory-extra-statement",
                 };
@@ -223,6 +225,8 @@ public static partial class AsyncTransform
             };
             if (ShapeCounters.Enabled && kind is "local-declaration" or "store" or "discard")
                 CountExtra(statement, kind);
+            if (ShapeCounters.Enabled && kind == "call" && statement is ExpressionStatement { Expression: InvocationExpression call })
+                CountCall(call);
             return "factory-extra-statement:" + kind;
         }
 
@@ -282,9 +286,10 @@ public static partial class AsyncTransform
             return true;
         }
 
-        private static bool Known(Expression e, HashSet<string> values) =>
+        private bool Known(Expression e, HashSet<string> values) =>
             e is IdentifierExpression { TypeArguments.Count: 0 } id && values.Contains(id.Identifier)
-                && id.GetSymbol() is not IMember;
+                && id.GetSymbol() is not IMember && (!bindings.TryGetValue(id.Identifier, out var binding)
+                    || id.GetSymbol() is not IParameter && ReferenceEquals(binding, id.GetILVariable()));
 
         private bool MachineField(Expression e, out string name)
         {
@@ -308,9 +313,18 @@ public static partial class AsyncTransform
                 || started == Slot.None && MachineField(value, out _);
         }
 
-        private bool Create(Expression e) => e is InvocationExpression { Arguments.Count: 0,
-            Target: MemberReferenceExpression { MemberName: "Create", TypeArguments.Count: 0, Target: TypeReferenceExpression t } }
-            && SameType(t.Type, info.BuilderType);
+        private bool BuilderOwner(IType type) => info.BuilderType.Annotation<TypeResolveResult>() is { } resolved
+            ? resolved.Type.Equals(type) : SameType(new TypeSystemAstBuilder().ConvertType(type), info.BuilderType);
+
+        private bool Create(Expression e)
+        {
+            bool Valid(ISymbol? symbol) => symbol is null || symbol is IMethod { IsStatic: true, Name: "Create",
+                TypeParameters.Count: 0, Parameters.Count: 0, DeclaringType: { } owner } method
+                && BuilderOwner(owner) && owner.Equals(method.ReturnType);
+            return e is InvocationExpression { Arguments.Count: 0, Target: MemberReferenceExpression
+                { MemberName: "Create", TypeArguments.Count: 0, Target: TypeReferenceExpression t } member }
+                && SameType(t.Type, info.BuilderType) && Valid(e.GetSymbol()) && Valid(member.GetSymbol());
+        }
 
         private static bool Default(Expression e, AstType type) =>
             e is DefaultValueExpression value && (value.Type is null || SameType(value.Type, type));
@@ -318,6 +332,7 @@ public static partial class AsyncTransform
         private string? Declare(AstType type, VariableInitializer local)
         {
             var value = local.Initializer;
+            bindings.TryAdd(local.Name, local.GetILVariable());
             if (value is not null && info.Allocation(value))
             {
                 // Only a struct zero-init is inert when Create precedes allocation.
@@ -459,7 +474,7 @@ public static partial class AsyncTransform
             return null;
         }
 
-        private string? Start(MemberReferenceExpression start, InvocationExpression call)
+        private string? StartRequirements()
         {
             if (machine.Count == 0) return "factory-machine-allocation";
             if (pending.Count != 0) return "factory-builder-local";
@@ -467,14 +482,92 @@ public static partial class AsyncTransform
             if (!written.Contains(info.State)) return "factory-state-store";
             if (info.OuterThis is { } capture && !written.Contains(capture) || !written.IsSupersetOf(info.Copies.Keys))
                 return "factory-copy-store";
+            return null;
+        }
+
+        private bool StartMethod(ISymbol? symbol)
+        {
+            if (symbol is not IMethod { IsStatic: false, Name: "Start", TypeParameters.Count: 1,
+                ReturnType.Kind: TypeKind.Void, DeclaringType: { } owner,
+                Parameters: [{ ReferenceKind: ReferenceKind.Ref, Type: ByReferenceType parameter }] } method
+                || !BuilderOwner(owner)) return false;
+            return parameter.ElementType.Equals(method.TypeParameters[0])
+                || parameter.ElementType is ITypeParameter tp && tp.Name == method.TypeParameters[0].Name
+                    && tp.Owner is IMethod ownerMethod && ownerMethod.Name == method.Name
+                    && ownerMethod.DeclaringType?.FullName == owner.FullName
+                || info.Type.GetSymbol() is ITypeDefinition machineType && parameter.ElementType.Equals(machineType);
+        }
+
+        private string? Start(MemberReferenceExpression start, InvocationExpression call)
+        {
+            if (StartRequirements() is { } error) return error;
             if (call.Arguments.Count != 1 || call.Arguments.Single() is not DirectionExpression { FieldDirection: FieldDirection.Ref } arg
                 || !Known(arg.Expression, machine)
                 || start.TypeArguments.Count != 0 && (start.TypeArguments.Count != 1 || !info.MachineType(start.TypeArguments.Single())))
                 return "factory-start-arg";
-            started = Receiver(start.Target);
+            if (call.GetSymbol() is { } method && !StartMethod(method)
+                || start.GetSymbol() is { } symbol && !StartMethod(symbol)) return "factory-start-method";
+            return SelectReceiver(Receiver(start.Target));
+        }
+
+        private string? SelectReceiver(Slot receiver)
+        {
+            started = receiver;
             if (started == Slot.None) return "factory-start-receiver";
             if (started == Slot.Field && current == Slot.Local) shape = "stored-field";
             return null;
+        }
+
+        private string? NativeStart(InvocationExpression call)
+        {
+            if (!NativeSlots(call, out var slots) || MethodToken(slots[3], info.BuilderType) is not { } token
+                || !token.StartsWith("Start<", StringComparison.Ordinal)) return "factory-extra-statement";
+            var path = string.Join(".", info.Type.Ancestors.OfType<TypeDeclaration>().Reverse()
+                .Select(t => t.Name).Append(info.Type.Name));
+            if (token != "Start<" + path + ">") return "factory-start-native:machine";
+            if (StartRequirements() is { } error) return error;
+            if (info.BuilderType.Annotation<TypeResolveResult>()?.Type is not { Kind: TypeKind.Struct } builder
+                || builder.GetMethods(m => m.Name == "Start").Take(2).ToArray() is not [var method]
+                || !StartMethod(method)) return "factory-start-native:signature";
+            if (!Zero(slots[4]) || !NativeOperand(slots[1], out var receiver)
+                || !NativeOperand(slots[2], out var argument) || !Known(argument, machine)) return "factory-start-native:operands";
+
+            var slot = Receiver(receiver);
+            if (slot == Slot.None && receiver.GetSymbol() is IField field
+                && OffsetZeroStorage(info.BuilderType, e => Storage(e) != Slot.None, ref receiver, field.ReturnType))
+            {
+                slot = Storage(receiver);
+                variants.Add("native-start-interior");
+            }
+            if (SelectReceiver(slot) is { } failure) return failure;
+            variants.Add("native-start");
+            return null;
+        }
+
+        private void CountCall(InvocationExpression call)
+        {
+            var method = call.GetSymbol() ?? call.Target.GetSymbol();
+            var name = call.Target switch
+            {
+                MemberReferenceExpression member => member.MemberName,
+                IdentifierExpression id => id.Identifier,
+                _ => null,
+            };
+            var shape = name switch
+            {
+                "CallNative" when !NativeSlots(call, out _) => "native-unbound",
+                "CallNative" when call.Arguments.Skip(1).Any(a => MethodToken(a, info.BuilderType) is not null) => "native-builder",
+                "CallNative" when call.Arguments.Skip(1).Any(a => Intrinsic(a, "Asm", out _)) => "native-other",
+                "CallNative" => "native-no-marker",
+                "AwaitOnCompleted" or "AwaitUnsafeOnCompleted" or "Start" or "Create" or "SetStateMachine"
+                    or "SetResult" or "SetException" or "MoveNext" => name,
+                _ => "other",
+            };
+            var owner = method is IMethod { DeclaringType: { } type }
+                ? BuilderOwner(type) ? "builder" : "other" : "unbound";
+            ShapeCounters.Hit("async:factory:extra:call:callee:" + shape);
+            ShapeCounters.Hit("async:factory:extra:call:owner:" + owner);
+            if (started != Slot.None) ShapeCounters.Hit("async:factory:extra:call:after-start");
         }
 
         private Slot Storage(Expression e) => Known(e, receivers) ? current
@@ -566,7 +659,7 @@ public static partial class AsyncTransform
                     _ => false,
                 }) != 3 * count) return "await-pairing:awaiter-escapes";
             if (expressions.Count(e => Field(e, info.Builder)) != count + 2) return "completion:extra-builder-call";
-            if (nodes.Any(IsResidue)) return "plumbing-residue";
+            if (nodes.Any(n => IsResidue(n) && !nativePlumbing.Contains(n))) return "plumbing-residue";
 
             // Keep the original receiver attached until every site and the
             // entire source tree have passed the protocol and residue checks.

@@ -814,6 +814,9 @@ public static class HandlerRegionEmitter
                     handler.Add(new CilInstruction(CilOpCodes.Ldflda, completion.Builder));
                     handler.Add(new CilInstruction(CilOpCodes.Ldloc, exceptionLocal));
                     handler.Add(new CilInstruction(CilOpCodes.Call, completion.SetException));
+                    // The continuation proof requires EAX to be overwritten.
+                    if (completion.SetException.Name == "TrySetException")
+                        handler.Add(new CilInstruction(CilOpCodes.Pop));
                 }
                 else if (usesException)
                 {

@@ -510,7 +510,29 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 {
                     var proven = new List<(HandlerEmissionPlan Plan, Binary.X64CatchClause Clause)>();
                     var single = eh.TryBlocks is [{ Catches: [{ HandlerRva: > 0 }] }];
-                    if (asyncCandidate && !single) ShapeCounters.Hit("async:eh:declined:region-count");
+                    void AsyncDecline(string reason)
+                    {
+                        if (ShapeCounters.Enabled) ShapeCounters.Hit("async:eh:declined:" + reason);
+                        notes.Add("async-handler-not-recovered:" + reason);
+                    }
+                    if (asyncCandidate && !single)
+                    {
+                        if (eh.TryBlocks.Count == 1 || eh.TryBlocks[0].Catches is not [{ HandlerRva: > 0 } first])
+                            AsyncDecline("regions:clauses");
+                        else
+                        {
+                            var funclet = disasm.Disassemble(imageBase + first.HandlerRva, maxBytes: 0x2000);
+                            if (PlanAsyncHandler(method, methodIndex, eh, first, fn, funclet, out var completion) is { } reason)
+                                AsyncDecline(reason);
+                            else
+                            {
+                                ShapeCounters.Hit("async:eh:proven:setexception");
+                                proven.Add((completion!, first));
+                            }
+                        }
+                    }
+                    // A combined async plan already accounts for every clause.
+                    if (proven.Count == 0)
                     foreach (var tryBlock in eh.TryBlocks)
                         foreach (var clause in tryBlock.Catches)
                         {
@@ -526,10 +548,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                             {
                                 if (plan.IsProven) ShapeCounters.Hit("async:eh:slot-handler");
                                 else if (PlanAsyncHandler(method, methodIndex, eh, clause, fn, funclet, out var completion) is { } reason)
-                                {
-                                    if (ShapeCounters.Enabled) ShapeCounters.Hit("async:eh:declined:" + reason);
-                                    notes.Add("async-handler-not-recovered:" + reason);
-                                }
+                                    AsyncDecline(reason);
                                 else
                                 {
                                     ShapeCounters.Hit("async:eh:proven:setexception");
@@ -1354,7 +1373,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         return AsyncHandler.Plan(method, Offset, eh, wrapper, parent, funclet, reader.ImageBase,
             va => sym.TryGetUsage(va, out var u) ? u : null, index => stubs.ToSig(module, index),
             Resolve, va => _assignableTargets.Value.Contains(va),
-            va => helpers?.KindOf(va) ?? Runtime.RuntimeHelperKind.Unknown, out plan);
+            va => helpers?.KindOf(va) ?? Runtime.RuntimeHelperKind.Unknown, out plan,
+            rva => disasm.Disassemble(reader.ImageBase + rva, maxBytes: 0x2000));
     }
 
     /// <summary>

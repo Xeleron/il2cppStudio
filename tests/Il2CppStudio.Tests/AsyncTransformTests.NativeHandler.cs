@@ -25,6 +25,30 @@ public sealed partial class AsyncTransformTests
     [InlineData("isinst", null)]
     [InlineData("assignable", null)]
     [InlineData("generic", null)]
+    [InlineData("custom", null)]
+    [InlineData("custom-generic", null)]
+    [InlineData("custom-wrong-owner", "method-identity")]
+    [InlineData("custom-try", null)]
+    [InlineData("custom-try-void", "method-identity")]
+    [InlineData("custom-try-read", "continuation-value")]
+    [InlineData("custom-wrong-argument", "method-identity")]
+    [InlineData("const", null)]
+    [InlineData("reference", null)]
+    [InlineData("const-reference", null)]
+    [InlineData("reference-assignable", null)]
+    [InlineData("reference-dispatch", "dispatch-object")]
+    [InlineData("reference-argument", "exception-argument")]
+    [InlineData("reference-miss", "miss-object")]
+    [InlineData("flags", "catch-object:flags")]
+    [InlineData("slot", "catch-object:slot")]
+    [InlineData("regions", null)]
+    [InlineData("regions-distinct", null)]
+    [InlineData("regions-nested", "regions:nested")]
+    [InlineData("regions-clauses", "regions:clauses")]
+    [InlineData("regions-gap", "regions:gap")]
+    [InlineData("regions-descriptor", "regions:descriptor")]
+    [InlineData("regions-missing", "regions:funclet")]
+    [InlineData("regions-unproven", "regions:state")]
     [InlineData("reordered", null)]
     [InlineData("other-register", "builder")]
     [InlineData("foreign-builder", "non-bcl-builder")]
@@ -56,8 +80,12 @@ public sealed partial class AsyncTransformTests
     {
         const ulong imageBase = 0x180000000, typeVa = imageBase + 0x4000, testVa = imageBase + 0x5000,
             raiseVa = imageBase + 0x6000, setVa = imageBase + 0x7000, markerVa = imageBase + 0x8000;
-        var generic = mutation == "generic";
-        var assignable = mutation is "assignable" or "filter";
+        var generic = mutation is "generic" or "custom-generic";
+        var custom = mutation.StartsWith("custom", StringComparison.Ordinal);
+        var trying = mutation.StartsWith("custom-try", StringComparison.Ordinal);
+        var byRef = mutation.Contains("reference", StringComparison.Ordinal);
+        var regions = mutation.StartsWith("regions", StringComparison.Ordinal);
+        var assignable = mutation is "assignable" or "filter" or "reference-assignable";
         var module = new ModuleDefinition("Synthetic.dll", KnownCorLibs.SystemRuntime_v8_0_0_0);
         var f = module.CorLibTypeFactory;
         var exception = new TypeReference(module, f.CorLibScope, "System", "Exception").ToTypeSignature(false);
@@ -66,6 +94,11 @@ public sealed partial class AsyncTransformTests
         TypeSignature builderType = generic
             ? new GenericInstanceTypeSignature(Builder("AsyncTaskMethodBuilder`1"), true, [f.Int32])
             : Builder("AsyncTaskMethodBuilder").ToTypeSignature(true);
+        if (custom)
+        {
+            var definition = new TypeReference(module, module, "Synthetic", generic ? "Builder`1" : "Builder");
+            builderType = generic ? new GenericInstanceTypeSignature(definition, true, [f.Int32]) : definition.ToTypeSignature(true);
+        }
         var machine = new TypeDefinition("Synthetic", "<Run>d__1", TypeAttributes.Sealed,
             new TypeReference(module, f.CorLibScope, "System", "ValueType"));
         module.TopLevelTypes.Add(machine);
@@ -75,8 +108,10 @@ public sealed partial class AsyncTransformTests
         var builder = new FieldDefinition("<>t__builder", FieldAttributes.Public, builderType);
         machine.Fields.Add(state);
         machine.Fields.Add(builder);
-        var set = new MemberReference(mutation == "other-owner" ? Builder("AsyncVoidMethodBuilder") : builderType.ToTypeDefOrRef(),
-            mutation == "other-method" ? "Observe" : "SetException", MethodSignature.CreateInstance(f.Void, [exception]));
+        var set = new MemberReference(mutation is "other-owner" or "custom-wrong-owner" ? Builder("AsyncVoidMethodBuilder") : builderType.ToTypeDefOrRef(),
+            mutation == "other-method" ? "Observe" : trying ? "TrySetException" : "SetException",
+            MethodSignature.CreateInstance(trying && mutation != "custom-try-void" ? f.Boolean : f.Void,
+                [mutation == "custom-wrong-argument" ? f.Object : exception]));
 
         static DisassembledFunction Decode(Assembler asm, ulong va)
         {
@@ -90,15 +125,34 @@ public sealed partial class AsyncTransformTests
         if (mutation == "stack-alias") main.lea(rax, __[rsp + 32]);
         if (mutation == "overlap") main.mov(__dword_ptr[rsp + 0x54], eax);
         main.call(imageBase + 0x9000);
+        if (mutation == "regions-gap") main.call(imageBase + 0x9200);
+        if (regions) main.call(imageBase + 0x9100);
         main.add(rsp, 0x48);
         main.ret();
         var parent = Decode(main, imageBase + 0x1000);
         var start = (uint)(parent.Instructions[2].IP - imageBase);
         var exit = (uint)(parent.Instructions[^2].IP - imageBase);
-        var clause = new X64CatchClause(0x2000, 0x28, 0x3000, 0, mutation == "second" ? [exit, start] : [exit]);
+        var flags = mutation switch { "const" => 1u, "const-reference" => 9u, "flags" => 0x40u, _ => byRef ? 8u : 0u };
+        var clause = new X64CatchClause(0x2000, mutation == "slot" ? 0 : 0x28, 0x3000, flags, mutation == "second" ? [exit, start] : [exit]);
         var eh = new X64ExceptionInfo(1, [new X64TryBlock(0, 0, 1, [clause])],
             mutation == "cleanup" ? [new X64UnwindAction(-1, 0x9000)] : [],
             mutation == "open" ? [new X64IpState(start, 0)] : [new X64IpState(start, 0), new X64IpState(exit, -1)]);
+
+        if (regions)
+        {
+            var sibling = clause with
+            {
+                TypeDescriptorRva = mutation == "regions-descriptor" ? 0x3100u : clause.TypeDescriptorRva,
+                HandlerRva = mutation is "regions-distinct" or "regions-missing" or "regions-unproven" ? 0x2400u : clause.HandlerRva,
+            };
+            var second = new X64TryBlock(mutation == "regions-nested" ? 1 : 2, 2, 3,
+                mutation == "regions-clauses" ? [sibling, clause] : [sibling]);
+            var map = new List<X64IpState> { new(start, 0) };
+            if (mutation == "regions-gap") map.Add(new((uint)(parent.Instructions[3].IP - imageBase), -1));
+            map.Add(new((uint)(parent.Instructions[^3].IP - imageBase), 2));
+            map.Add(new(exit, -1));
+            eh = new X64ExceptionInfo(3, [eh.TryBlocks.Single(), second], [], map);
+        }
 
         var asm = new Assembler(64);
         var miss = asm.CreateLabel();
@@ -110,9 +164,14 @@ public sealed partial class AsyncTransformTests
         if (assignable)
         {
             asm.mov(rax, __qword_ptr[rbp + 0x28]);
+            if (byRef) asm.mov(rax, __qword_ptr[rax]);
             asm.mov(rdx, __qword_ptr[rax]);
         }
-        else asm.mov(rcx, __qword_ptr[rbp + 0x28]);
+        else
+        {
+            asm.mov(rcx, __qword_ptr[rbp + 0x28]);
+            if (byRef && mutation != "reference-dispatch") asm.mov(rcx, __qword_ptr[rcx]);
+        }
         asm.AddInstruction(Instruction.Create(Code.Mov_r64_rm64, assignable ? Register.RCX : Register.RDX,
             new MemoryOperand(Register.RIP, (long)typeVa)));
         asm.call(testVa);
@@ -135,18 +194,21 @@ public sealed partial class AsyncTransformTests
             asm.lea(rcx, __[rax + (mutation == "other-field" ? 16 : 8)]);
             if (mutation == "clobbered") asm.mov(rdx, rax);
             else if (!generic) asm.mov(rdx, __qword_ptr[rbp + (mutation == "changed" ? 0x30 : 0x28)]);
+            if (byRef && mutation != "reference-argument") asm.mov(rdx, __qword_ptr[rdx]);
             if (generic) asm.AddInstruction(Instruction.Create(Code.Mov_r64_rm64, Register.R8,
                 new MemoryOperand(Register.RIP, (long)markerVa)));
             else if (mutation != "lost-marker") asm.xor(r8d, r8d);
         }
         asm.call(setVa);
         if (mutation == "extra-call") asm.call(setVa);
+        if (mutation == "custom-try-read") asm.test(al, al);
         if (generic) asm.AddInstruction(Instruction.Create(Code.Lea_r64_m, Register.RAX,
             new MemoryOperand(Register.RIP, (long)imageBase + exit)));
         else asm.xor(eax, eax);
         asm.jmp(done);
         asm.Label(ref miss);
         asm.mov(rcx, __qword_ptr[rbp + (mutation == "miss" ? 0x30 : 0x28)]);
+        if (byRef && mutation != "reference-miss") asm.mov(rcx, __qword_ptr[rcx]);
         asm.xor(edx, edx);
         asm.call(raiseVa);
         asm.int3();
@@ -160,11 +222,24 @@ public sealed partial class AsyncTransformTests
             : va == markerVa ? new(va, MetadataUsageKind.MethodRef, 2) : null;
         RuntimeHelperKind Helper(ulong va) => va == testVa && !assignable ? RuntimeHelperKind.IsInst
             : va == raiseVa && mutation != "no-raise" ? RuntimeHelperKind.Raise : RuntimeHelperKind.Unknown;
+        DisassembledFunction Sibling(uint rva)
+        {
+            var decoded = Decode(asm, imageBase + rva);
+            if (mutation != "regions-unproven") return decoded;
+            var instructions = decoded.Instructions.ToArray();
+            var index = Array.FindIndex(instructions, ins => ins.Code == Code.Mov_rm32_imm32);
+            instructions[index].Immediate32 = 1;
+            return decoded with { Instructions = instructions };
+        }
+        var variant = regions ? "adjacent-regions" : byRef ? "reference-catch" : mutation == "const" ? "const-catch"
+            : trying ? "try-setexception" : custom ? "custom-builder" : null;
+        var variantKey = "async:eh:variant:" + variant;
+        var beforeProof = Hits(variantKey);
         var reason = AsyncHandler.Plan(method, field => field == state ? 0 : mutation == "layout" ? -1 : 8,
             eh, mutation == "descriptor" ? null : ".?AUIl2CppExceptionWrapper@@", parent, funclet, imageBase,
             Usage, i => i == 1 && mutation != "subtype" ? exception : f.Object,
             (va, token) => va == setVa && mutation != "unresolved" && (generic ? token?.Index == 2 : token is null) ? set : null,
-            va => va == testVa && mutation == "assignable", Helper, out var plan);
+            va => va == testVa && mutation is "assignable" or "reference-assignable", Helper, out var plan, mutation == "regions-missing" ? null : Sibling);
         Assert.Equal(decline, reason);
         if (decline is not null)
         {
@@ -172,7 +247,9 @@ public sealed partial class AsyncTransformTests
             return;
         }
         Assert.NotNull(plan);
-        Assert.False(HandlerEmission.Analyze(eh, eh.TryBlocks.Single(), clause, funclet.Instructions,
+        if (variant is not null) Assert.Equal(beforeProof + (ShapeCounters.Enabled ? 1 : 0), Hits(variantKey));
+        Assert.Equal((start, exit), Assert.Single(plan.ProtectedRanges));
+        Assert.False(HandlerEmission.Analyze(eh, eh.TryBlocks.First(), clause, funclet.Instructions,
             Usage, Helper, imageBase, 0x1000, (uint)(parent.EndVa - imageBase)).IsProven);
 
         using var image = RawDumpBinaryImage.Load("synthetic.bin", new byte[256], NullDiagnosticSink.Instance,
@@ -221,6 +298,11 @@ public sealed partial class AsyncTransformTests
         var local = Assert.Single(body.LocalVariables);
         var handler = body.Instructions.SkipWhile(i => i != ((CilInstructionLabel)region.HandlerStart!).Instruction)
             .TakeWhile(i => i != ((CilInstructionLabel)region.HandlerEnd!).Instruction).ToArray();
+        if (trying)
+        {
+            Assert.Equal(CilCode.Pop, handler[^2].OpCode.Code);
+            handler = [.. handler[..^2], handler[^1]];
+        }
         Assert.Equal([CilCode.Stloc, CilCode.Ldarg_0, CilCode.Ldc_I4, CilCode.Stfld, CilCode.Ldarg_0,
             CilCode.Ldflda, CilCode.Ldloc, CilCode.Call, CilCode.Leave], handler.Select(i => i.OpCode.Code));
         Assert.Same(local, handler[0].Operand);

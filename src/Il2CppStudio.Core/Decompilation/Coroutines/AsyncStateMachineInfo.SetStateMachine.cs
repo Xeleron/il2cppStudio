@@ -133,15 +133,17 @@ internal sealed partial class AsyncStateMachineInfo
     private static bool PlainField(MemberReferenceExpression e) => e.TypeArguments.Count == 0
         && (e.GetSymbol() is null || e.GetSymbol() is IField { IsStatic: false, IsVolatile: false } field && field.Name == e.MemberName);
 
-    private static bool Zero(Expression e) => e is PrimitiveExpression { Value: 0 or 0L or 0u or 0UL };
+    internal static bool Zero(Expression e) => e is PrimitiveExpression { Value: 0 or 0L or 0u or 0UL };
 
-    private static bool Intrinsic(Expression e, string name, out InvocationExpression invocation)
+    internal static bool Intrinsic(Expression e, string name, out InvocationExpression invocation)
     {
         invocation = null!;
+        bool Matches(ISymbol? symbol) => symbol is null || symbol is IMethod
+            { IsStatic: true, DeclaringType.FullName: "Il2CppStudio.Native.NativeIntrinsics" } method && method.Name == name;
         if (e is not InvocationExpression { Target: MemberReferenceExpression member } found
             || member.MemberName != name || !NativeIntrinsicsAst.IsTarget(member.Target)
-            || (found.GetSymbol() ?? member.GetSymbol()) is { } symbol && (symbol is not IMethod
-                { IsStatic: true, DeclaringType.FullName: "Il2CppStudio.Native.NativeIntrinsics" } method || method.Name != name)
+            || member.Target.Annotation<ResolveResult>() is not (null or TypeResolveResult)
+            || !Matches(found.GetSymbol()) || !Matches(member.GetSymbol())
             || (name == "Reinterpret"
                 ? member.TypeArguments.Count != 1 || member.TypeArguments.Single() is not PrimitiveType { Keyword: "long" or "ulong" }
                 : member.TypeArguments.Count != 0)) return false;

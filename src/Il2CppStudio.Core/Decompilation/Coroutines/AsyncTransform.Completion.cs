@@ -1,3 +1,6 @@
+using System.Reflection.Metadata.Ecma335;
+using System.Reflection.Metadata;
+using ICSharpCode.Decompiler.Metadata;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
@@ -35,35 +38,147 @@ public static partial class AsyncTransform
         private bool StateStore(Statement s, int value) =>
             Store(s) is { } a && MachineField(a.Left, info.State) && Literal(a.Right, value);
 
+        private readonly HashSet<AstNode> nativePlumbing = [];
+        private string? completionFailure;
+
+        private bool FailCall(string reason)
+        {
+            completionFailure = "completion:" + reason;
+            return false;
+        }
+
+        private bool BuilderReceiver(Expression receiver, bool native)
+        {
+            bool Root(Expression value) => MachineField(value, info.Builder);
+            if (Root(receiver)) return true;
+            if (Reinterpret(receiver, info.BuilderType, Root, out _))
+            {
+                completionVariants.Add("unsafe-as-builder");
+                return true;
+            }
+            if (!native || receiver.GetSymbol() is not IField field
+                || !OffsetZeroStorage(info.BuilderType, Root, ref receiver, field.ReturnType)) return false;
+            completionVariants.Add("native-interior");
+            return true;
+        }
+
         private bool BuilderCall(Statement s, string name, out Expression[] args)
         {
             args = [];
             if (s is not ExpressionStatement { Expression: InvocationExpression
-                    { Target: MemberReferenceExpression { TypeArguments.Count: 0 } m } call }
-                || m.MemberName != name) return false;
-            if (!MachineField(m.Target, info.Builder))
+                    { Target: MemberReferenceExpression { TypeArguments.Count: 0 } m } call }) return false;
+            var custom = info.Kind == BuilderKind.Custom;
+            var native = custom && m.MemberName == "CallNative";
+            var receiver = m.Target;
+            var methodName = m.MemberName;
+            var builder = info.BuilderType.Annotation<TypeResolveResult>()?.Type;
+            if (native)
             {
-                if (info.Kind == BuilderKind.Custom || m.Target is not InvocationExpression { Arguments.Count: 1,
-                        Target: MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 } cast } reinterpret
-                    || reinterpret.Arguments.Single() is not DirectionExpression { FieldDirection: FieldDirection.Ref } reference
-                    || !RuntimeUnsafe(reinterpret, cast) || !cast.TypeArguments.All(t => SameType(t, info.BuilderType))
-                    || !MachineField(reference.Expression, info.Builder)) return false;
-                completionVariants.Add("unsafe-as-builder");
+                if (!NativeSlots(call, out var slots) || !NativeOperand(slots[1], out receiver))
+                    return FailCall("native-operands");
+                var index = Intrinsic(slots[2], "Asm", out _) ? 2 : 3;
+                if (MethodToken(slots[index], info.BuilderType) is not { } token)
+                    return FailCall(Zero(slots[index]) ? "native-zero-identity" : "native-method");
+                methodName = token;
+                if (!Zero(slots[4]) || index == 2 && !Zero(slots[3])) return FailCall("native-operands");
+                if (index == 3)
+                {
+                    if (!NativeOperand(slots[2], out var value)) return FailCall("native-argument");
+                    args = [value];
+                }
             }
-            bool Valid(ISymbol? symbol) => symbol is null || symbol is IMethod
-                { IsStatic: false, TypeParameters.Count: 0, ReturnType.Kind: TypeKind.Void, DeclaringType: { } owner } method
-                && method.Name == name && method.Parameters.Count == call.Arguments.Count
+            else args = call.Arguments.ToArray();
+
+            var trying = custom && methodName == "Try" + name;
+            if (!trying && methodName != name) return native ? FailCall("native-method") : false;
+            if (!BuilderReceiver(receiver, native))
+                return custom ? FailCall("builder-receiver") : false;
+
+            var count = args.Length;
+            var expected = Arguments(info.BuilderType);
+            if (custom && expected.Length == 0) expected = Arguments(factory.ReturnType);
+            if (custom && name == "SetResult" && (expected.Length > 1 || count != expected.Length))
+                return FailCall("result-arity");
+            bool Valid(ISymbol? symbol) => symbol is IMethod
+                { IsStatic: false, TypeParameters.Count: 0, DeclaringType: { } owner } method
+                && method.Name == methodName && method.Parameters.Count == count
+                && (trying ? method.ReturnType.IsKnownType(KnownTypeCode.Boolean) : method.ReturnType.Kind == TypeKind.Void)
                 && method.Parameters.All(p => p.ReferenceKind == ReferenceKind.None)
                 && (name != "SetException" || method.Parameters is [{ Type.FullName: "System.Exception" }])
-                && (name != "SetResult" || info.Kind != BuilderKind.TaskGeneric
-                    || owner.TypeArguments is [var resultType] && method.Parameters is [var parameter]
-                        && resultType.Equals(parameter.Type))
-                && (info.BuilderType.Annotation<TypeResolveResult>() is { } builder
-                    ? builder.Type.Equals(owner)
-                    : SameType(new TypeSystemAstBuilder().ConvertType(owner), info.BuilderType));
-            if (!Valid(call.GetSymbol()) || !Valid(m.GetSymbol())) return false;
-            args = call.Arguments.ToArray();
+                && (name != "SetResult" || count == 0 || expected is [var result]
+                    && method.Parameters is [var parameter] && TypeMatches(parameter.Type, result))
+                && (builder is not null ? builder.Equals(owner) : TypeMatches(owner, info.BuilderType));
+
+            IMethod? bound;
+            if (native)
+            {
+                // The token lacks a signature. If metadata is available, it
+                // must identify exactly one compatible overload.
+                bound = null;
+                if (builder is not null)
+                {
+                    var candidates = builder.GetMethods(x => x.Name == methodName && x.Parameters.Count == count).Take(2).ToArray();
+                    if (candidates is not [var match] || !Valid(match)) return FailCall("native-signature");
+                    bound = match;
+                }
+                // Only these two closed protocol statements may consume native
+                // residue. The return operand is checked again in the output.
+                nativePlumbing.UnionWith(call.DescendantsAndSelf);
+                completionVariants.Add(name == "SetResult" ? "native-result" : "native-exception");
+            }
+            else
+            {
+                var invocation = call.GetSymbol();
+                var member = m.GetSymbol();
+                bound = (invocation ?? member) as IMethod;
+                if (invocation is not null && !Valid(invocation) || member is not null && !Valid(member)
+                    || custom && bound is null && (trying || receiver is InvocationExpression))
+                    return custom ? FailCall("builder-method") : false;
+                if (custom && bound is not null) completionVariants.Add("custom-symbol");
+            }
+            if (trying)
+            {
+                if (bound is null || !ForwardsTo(bound, name)) return FailCall("try-forwarder");
+                completionVariants.Add(name == "SetResult" ? "try-result" : "try-exception");
+            }
             return true;
+        }
+
+        private static bool TypeMatches(IType type, AstType syntax) =>
+            syntax.Annotation<TypeResolveResult>() is { } resolved ? type.Equals(resolved.Type)
+                : SameType(new TypeSystemAstBuilder().ConvertType(type), syntax);
+
+        // Recompilation calls SetResult/SetException. An ignored Boolean
+        // from TrySet... is equivalent only if the actual builder forwards
+        // this and the same argument and unconditionally discards that result.
+        private static bool ForwardsTo(IMethod target, string name)
+        {
+            if (target.DeclaringType is not { Kind: TypeKind.Struct } owner
+                || target.ParentModule is not MetadataModule { MetadataFile: PEFile file } module
+                || owner.GetMethods(m => m.Name == name && !m.IsStatic && m.TypeParameters.Count == 0
+                    && m.Parameters.Count == target.Parameters.Count).Take(2).ToArray() is not [var wrapper]
+                || wrapper.ReturnType.Kind != TypeKind.Void || wrapper.MetadataToken.IsNil
+                || !wrapper.Parameters.Zip(target.Parameters).All(p => p.First.ReferenceKind == ReferenceKind.None
+                    && p.First.Type.Equals(p.Second.Type))) return false;
+            var def = file.Metadata.GetMethodDefinition((MethodDefinitionHandle)wrapper.MetadataToken);
+            if (def.RelativeVirtualAddress == 0 || (def.ImplAttributes & System.Reflection.MethodImplAttributes.Synchronized) != 0)
+                return false;
+            var body = file.Reader.GetMethodBody(def.RelativeVirtualAddress);
+            if (body.ExceptionRegions.Length != 0) return false;
+            var il = body.GetILContent().AsSpan().TrimStart((byte)0);
+            // ldarg.0 [ldarg.1] call <token> pop ret
+            if (il is not [0x02, ..]) return false;
+            il = il[1..];
+            if (target.Parameters.Count == 1)
+            {
+                if (il is not [0x03, ..]) return false;
+                il = il[1..];
+            }
+            if (il is not [0x28, _, _, _, _, 0x26, ..] || il[6..].TrimStart((byte)0) is not [0x2A]) return false;
+            var token = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(il[1..]);
+            return module.ResolveEntity(MetadataTokens.EntityHandle(token), new GenericContext(wrapper.DeclaringTypeDefinition!.TypeParameters, null))
+                is IMethod called && called.MemberDefinition.Equals(target.MemberDefinition)
+                && called.DeclaringType!.TypeArguments.SequenceEqual(wrapper.DeclaringTypeDefinition.TypeParameters);
         }
 
         private static bool TrimReturn(List<Statement> statements)
@@ -96,29 +211,31 @@ public static partial class AsyncTransform
             result = [];
             var all = body.Statements.ToList();
             if (!body.Descendants.OfType<TryCatchStatement>().Any())
-                return body.Descendants.OfType<InvocationExpression>().Any(c => c.Target is MemberReferenceExpression { MemberName: "SetException" })
-                    ? "completion:unprotected-setexception" : "completion:no-catch";
-            if (info.Kind != BuilderKind.Custom) InlineExit(all);
-            TrimReturn(all);
-            if (info.Kind != BuilderKind.Custom)
             {
-                while (all.LastOrDefault() is BlockStatement or TryCatchStatement { CatchClauses.Count: 0, FinallyBlock: not null })
+                // Missing EH metadata cannot establish the behavior of a
+                // throwing GetResult. Require a protected, proven handler.
+                if (body.Descendants.OfType<InvocationExpression>().Any(c => c.Target is MemberReferenceExpression
+                    { MemberName: "SetException" or "TrySetException" })) return "completion:unprotected-setexception";
+                return info.Kind == BuilderKind.Custom ? "completion:custom-handler-unproven" : "completion:no-catch";
+            }
+            InlineExit(all);
+            TrimReturn(all);
+            while (all.LastOrDefault() is BlockStatement or TryCatchStatement { CatchClauses.Count: 0, FinallyBlock: not null })
+            {
+                var last = all[^1];
+                if (!ReadDeclarations(all.SkipLast(1))) return "completion:prefix";
+                if (last is BlockStatement block)
                 {
-                    var last = all[^1];
-                    if (!ReadDeclarations(all.SkipLast(1))) return "completion:prefix";
-                    if (last is BlockStatement block)
-                    {
-                        completionVariants.Add("block");
-                        all = block.Statements.ToList();
-                    }
-                    else
-                    {
-                        var wrapper = (TryCatchStatement)last;
-                        if (!Cleanup(wrapper.FinallyBlock!)) return "completion:finally";
-                        all = wrapper.TryBlock.Statements.ToList();
-                    }
-                    TrimReturn(all);
+                    completionVariants.Add("block");
+                    all = block.Statements.ToList();
                 }
+                else
+                {
+                    var wrapper = (TryCatchStatement)last;
+                    if (!Cleanup(wrapper.FinallyBlock!)) return "completion:finally";
+                    all = wrapper.TryBlock.Statements.ToList();
+                }
+                TrimReturn(all);
             }
 
             var guards = all.OfType<TryCatchStatement>().ToArray();
@@ -130,7 +247,7 @@ public static partial class AsyncTransform
             if (!ReadDeclarations(all.TakeWhile(s => s != guard))) return "dispatch";
             var success = all.Skip(all.IndexOf(guard) + 1).ToList();
             var outsideTry = success.Count != 0;
-            if (guard.FinallyBlock is { } cleanup && (info.Kind == BuilderKind.Custom || !Cleanup(cleanup)))
+            if (guard.FinallyBlock is { } cleanup && !Cleanup(cleanup))
                 return "completion:finally";
             if (Handler(guard.CatchClauses.Single(), outsideTry) is { } error) return error;
 
@@ -146,7 +263,7 @@ public static partial class AsyncTransform
                 || !BuilderCall(success[1], "SetResult", out result)
                 || info.Kind == BuilderKind.TaskGeneric && result.Length != 1
                 || info.Kind != BuilderKind.TaskGeneric && info.Kind != BuilderKind.Custom && result.Length != 0
-                || result.Length > 1) return "completion:no-setresult";
+                || result.Length > 1) return completionFailure ?? "completion:no-setresult";
             // Outside the protected region an exception in the return operand
             // would escape the builder. Moving such an expression is unsafe.
             if (result is [var returned])
@@ -212,7 +329,7 @@ public static partial class AsyncTransform
 
             AstNode source = handler;
             var name = caught;
-            if (info.Kind != BuilderKind.Custom && failure.FirstOrDefault() is VariableDeclarationStatement
+            if (failure.FirstOrDefault() is VariableDeclarationStatement
                 { Variables.Count: 1, Modifiers: Modifiers.None } alias)
             {
                 var local = alias.Variables.Single();
@@ -236,7 +353,7 @@ public static partial class AsyncTransform
             if (!exits && outsideTry) return "completion:catch-fallthrough";
             if (!StateStore(failure[0], -2)) return "completion:catch-state";
             if (!BuilderCall(failure[1], "SetException", out var args) || args.Length != 1)
-                return "completion:catch-builder";
+                return completionFailure ?? "completion:catch-builder";
             if (ExceptionUse(args[0], name, source)) return null;
             ShapeCounters.Hit("async:completion:declined:exception-identity");
             return "completion:no-setexception";
