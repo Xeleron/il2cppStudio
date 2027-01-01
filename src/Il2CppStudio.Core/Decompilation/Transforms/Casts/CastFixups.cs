@@ -99,14 +99,16 @@ internal static class CastFixups
                 .Select(d => d.Name).ToHashSet(StringComparer.Ordinal);
             var name = "_T";
             for (var i = 2; taken.Contains(name); i++) name = $"_T{i}";
+            var constraints = owner.Descendants.OfType<Constraint>()
+                .Where(c => c.TypeParameter.Identifier == "_"
+                    && ReferenceEquals(NearestTypeParameterOwner(c), owner)).ToArray();
+            var simples = owner.Descendants.OfType<SimpleType>()
+                .Where(s => s.Identifier == "_"
+                    && ReferenceEquals(NearestTypeParameterOwner(s), owner)).ToArray();
             declaration.Name = name;
-            foreach (var constraint in owner.Descendants.OfType<Constraint>()
-                         .Where(c => c.TypeParameter.Identifier == "_"
-                             && ReferenceEquals(NearestTypeParameterOwner(c), owner)))
+            foreach (var constraint in constraints)
                 constraint.TypeParameter.Identifier = name;
-            foreach (var simple in owner.Descendants.OfType<SimpleType>()
-                         .Where(s => s.Identifier == "_"
-                             && ReferenceEquals(NearestTypeParameterOwner(s), owner)).ToArray())
+            foreach (var simple in simples)
                 simple.Identifier = name;
             Diagnostics.ShapeCounters.Hit("discard-type-parameter:renamed");
         }
