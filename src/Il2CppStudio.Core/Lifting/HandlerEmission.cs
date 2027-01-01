@@ -41,6 +41,10 @@ public sealed record HandlerEmissionPlan(
     long FrameDisplacement)
 {
     public bool IsProven => DeclineReason == "none";
+
+    // Independent, closed proof for a typed builder call. The slot-only
+    // analyzer below continues to reject all calls.
+    internal AsyncHandler? Async { get; init; }
 }
 
 public static class HandlerEmission

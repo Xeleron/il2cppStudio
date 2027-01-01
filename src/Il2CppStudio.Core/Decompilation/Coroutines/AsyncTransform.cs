@@ -502,7 +502,7 @@ public static partial class AsyncTransform
         return target is TypeReferenceExpression type && IsBcl(type.Type, runtime);
     }
 
-    private sealed class AwaitPairing(AsyncStateMachineInfo info, MethodDeclaration factory)
+    private sealed partial class AwaitPairing(AsyncStateMachineInfo info, MethodDeclaration factory)
     {
         internal BlockStatement Output { get; } = new();
         private readonly BlockStatement body = (BlockStatement)info.MoveNext.Body!.Clone();
@@ -510,25 +510,6 @@ public static partial class AsyncTransform
         private readonly Dictionary<string, AstType> localTypes = new(StringComparer.Ordinal);
         private readonly HashSet<string> entryLocals = new(StringComparer.Ordinal);
         private string? alias;
-
-        private bool StateStore(Statement s, int value) =>
-            Store(s) is { } a && Field(a.Left, info.State) && Literal(a.Right, value);
-
-        private bool BuilderCall(Statement s, string name, out Expression[] args)
-        {
-            args = [];
-            if (s is not ExpressionStatement { Expression: InvocationExpression
-                    { Target: MemberReferenceExpression { TypeArguments.Count: 0 } m } call }
-                || m.MemberName != name || !Field(m.Target, info.Builder)) return false;
-            args = call.Arguments.ToArray();
-            return true;
-        }
-
-        private static void TrimReturn(List<Statement> statements)
-        {
-            if (statements.LastOrDefault() is ReturnStatement { Expression: null })
-                statements.RemoveAt(statements.Count - 1);
-        }
 
         internal string? Rewrite()
         {
@@ -543,55 +524,7 @@ public static partial class AsyncTransform
                 || !(a.Right is PrimitiveExpression { Value: int and >= 0 } || Literal(a.Right, -1) || Literal(a.Right, -2))))
                 return "dispatch";
 
-            // Both common layouts are valid: completion at the end of try, or
-            // immediately after a catch which always returns.
-            var all = body.Statements.ToList();
-            if (all.OfType<TryCatchStatement>().ToArray() is not [{ CatchClauses.Count: 1, FinallyBlock: null } guard])
-                return "completion:no-setexception";
-            var handler = guard.CatchClauses.Single();
-            var failure = handler.Body.Statements.ToList();
-            var success = all.Skip(all.IndexOf(guard) + 1).ToList();
-            TrimReturn(success);
-            var exitsCatch = failure.LastOrDefault() is ReturnStatement { Expression: null };
-            TrimReturn(failure);
-            if (handler.Condition is not null || string.IsNullOrEmpty(handler.VariableName)
-                || handler.Type is { } catchType && !IsBcl(catchType, "System.Exception")
-                    && !(catchType is SimpleType { Identifier: "Exception" } && catchType.Annotation<TypeResolveResult>() is null)
-                || failure.Count != 2 || !StateStore(failure[0], -2)
-                || !BuilderCall(failure[1], "SetException", out var error) || error.Length != 1
-                || !Id(error[0], handler.VariableName)) return "completion:no-setexception";
-
-            var outsideTry = success.Count != 0;
-            if (outsideTry && !exitsCatch) return "completion:partial";
-            var core = guard.TryBlock.Statements.ToList();
-            if (success.Count == 0)
-            {
-                TrimReturn(core);
-                if (core.Count < 2) return "completion:no-setresult";
-                success = core.GetRange(core.Count - 2, 2);
-                core.RemoveRange(core.Count - 2, 2);
-            }
-            if (success.Count != 2 || !StateStore(success[0], -2)
-                || !BuilderCall(success[1], "SetResult", out var result)
-                || info.Kind == BuilderKind.TaskGeneric && result.Length != 1
-                || info.Kind != BuilderKind.TaskGeneric && info.Kind != BuilderKind.Custom && result.Length != 0
-                || result.Length > 1) return "completion:no-setresult";
-            // Outside the protected region an exception in the return operand
-            // would escape the builder. Moving such an expression is unsafe.
-            if (result is [var returned])
-            {
-                var types = Arguments(info.BuilderType);
-                if (info.Kind == BuilderKind.Custom && types.Length == 0) types = Arguments(factory.ReturnType);
-                if (types.Length > 1) return "completion:partial";
-                var expected = types.SingleOrDefault();
-                var declared = DeclaredType(returned);
-                if (expected is not null && !MatchesResolved(returned, expected)
-                    || expected is not null && declared is not null && !IsVar(declared) && !SameType(declared, expected)
-                    || outsideTry && declared is null && returned is not (PrimitiveExpression or NullReferenceExpression or DefaultValueExpression))
-                    return "completion:partial";
-            }
-
-            if (!ReadDeclarations(all.TakeWhile(s => s != guard))) return "dispatch";
+            if (Completion(out var core, out var result) is { } completionError) return completionError;
             var leading = core.TakeWhile(s => s is VariableDeclarationStatement).ToArray();
             if (!ReadDeclarations(leading)) return "dispatch";
             core.RemoveRange(0, leading.Length);
@@ -623,6 +556,7 @@ public static partial class AsyncTransform
             }
             for (; position < fresh.Count; position++) recovered.Add(fresh[position]);
             if (recovered.Any(s => s is not (ExpressionStatement or VariableDeclarationStatement))) return "completion:partial";
+            if (cleanupLocal is not null && !awaiterLocals.Contains(cleanupLocal)) return "completion:finally-local";
             if (!spills.SetEquals(info.Awaiters)) return "awaiter-field:unused";
             var expressions = nodes.OfType<Expression>().ToArray();
             if (expressions.Count(e => e switch
@@ -643,6 +577,8 @@ public static partial class AsyncTransform
             foreach (var statement in recovered) Output.Add(statement.Detach());
             Output.Add(result.Length == 0 ? new ReturnStatement() : new ReturnStatement(result[0].Detach()));
             if (RewriteLocals() is { } localError) return localError;
+            if (ShapeCounters.Enabled)
+                foreach (var variant in completionVariants) ShapeCounters.Hit("async:completion:variant:" + variant);
             if (count > 1) ShapeCounters.Hit(count == 2 ? "async:multi-await:two" : "async:multi-await:three-or-more");
             return null;
         }
@@ -670,7 +606,7 @@ public static partial class AsyncTransform
                     DirectionExpression { FieldDirection: FieldDirection.Ref, Expression: ThisReferenceExpression }]
                 || !Id(first.Expression, awaiter)) return "await-pairing:slow-path";
             if (!StateStore(suspend, state)) return "dispatch:nonsequential";
-            if (!Field(schedule.Target, info.Builder)) return "await-pairing:builder-receiver";
+            if (!MachineField(schedule.Target, info.Builder)) return "await-pairing:builder-receiver";
 
             var field = spill.Left switch
             {

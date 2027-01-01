@@ -491,14 +491,26 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             // declines on a later obligation does not block its siblings,
             // and any failure leaves the lifted body untouched.
             var handlerInputs = new List<HandlerRegionInput>();
+            var asyncCandidate = abi == NativeAbi.Win64 && AsyncHandler.IsCandidate(method);
+            if (asyncCandidate && ShapeCounters.Enabled)
+            {
+                ShapeCounters.Hit("async:eh:candidate");
+                if (donorSpec >= 0) ShapeCounters.Hit("async:eh:declined:donor");
+                else if (exceptionInfo is null) ShapeCounters.Hit("async:eh:declined:no-provider");
+                else if (EnvSwitches.IsOn(EnvSwitches.NoHandlerEmission)) ShapeCounters.Hit("async:eh:declined:disabled");
+            }
             if (abi == NativeAbi.Win64 && donorSpec < 0 && exceptionInfo is not null
                 && !EnvSwitches.IsOn(EnvSwitches.NoHandlerEmission))
             {
                 var imageBase = sym.Registration.Reader.ImageBase;
                 var eh = exceptionInfo((uint)(va - imageBase));
+                if (asyncCandidate && eh is not { TryBlocks.Count: > 0 })
+                    ShapeCounters.Hit(eh is null ? "async:eh:declined:no-metadata" : "async:eh:declined:no-try");
                 if (eh is { TryBlocks.Count: > 0 })
                 {
                     var proven = new List<(HandlerEmissionPlan Plan, Binary.X64CatchClause Clause)>();
+                    var single = eh.TryBlocks is [{ Catches: [{ HandlerRva: > 0 }] }];
+                    if (asyncCandidate && !single) ShapeCounters.Hit("async:eh:declined:region-count");
                     foreach (var tryBlock in eh.TryBlocks)
                         foreach (var clause in tryBlock.Catches)
                         {
@@ -510,6 +522,20 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                                 helpers is null ? (_ => Runtime.RuntimeHelperKind.Unknown) : helpers.KindOf,
                                 imageBase, (uint)(va - imageBase),
                                 (uint)(fn.EndVa - imageBase));
+                            if (asyncCandidate && single)
+                            {
+                                if (plan.IsProven) ShapeCounters.Hit("async:eh:slot-handler");
+                                else if (PlanAsyncHandler(method, methodIndex, eh, clause, fn, funclet, out var completion) is { } reason)
+                                {
+                                    if (ShapeCounters.Enabled) ShapeCounters.Hit("async:eh:declined:" + reason);
+                                    notes.Add("async-handler-not-recovered:" + reason);
+                                }
+                                else
+                                {
+                                    ShapeCounters.Hit("async:eh:proven:setexception");
+                                    plan = completion!;
+                                }
+                            }
                             if (plan.IsProven) proven.Add((plan, clause));
                         }
                     proven.Sort((a, b) => a.Plan.ProtectedRanges[0].StartRva
@@ -1271,6 +1297,64 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         if (hasMethodInfo && ArgumentLocations.IntRegister(shape.FirstParameterPosition + shape.Parameters.Count) is var methodInfo
             && methodInfo != Register.None) regs.Add(methodInfo);
         return [.. regs];
+    }
+
+    // The assignability API often exports a direct jump to the implementation.
+    // Only a pure jump preserves both arguments and the boolean result.
+    private readonly Lazy<HashSet<ulong>> _assignableTargets = new(() =>
+    {
+        var reader = sym.Registration.Reader;
+        var targets = new HashSet<ulong>();
+        foreach (var (name, rva) in reader.Image.GetSymbols())
+        {
+            if (name != "il2cpp_class_is_assignable_from") continue;
+            var va = reader.ImageBase + rva;
+            targets.Add(va);
+            if (reader.Slice(va, 5) is [0xE9, ..])
+                targets.Add((ulong)((long)va + 5 + reader.ReadI32(va + 1)));
+        }
+        return targets;
+    });
+
+    private string? PlanAsyncHandler(MethodDefinition method, int methodIndex, Binary.X64ExceptionInfo eh,
+        Binary.X64CatchClause clause, DisassembledFunction parent, DisassembledFunction funclet, out HandlerEmissionPlan? plan)
+    {
+        var module = method.DeclaringModule!;
+        var reg = sym.Registration;
+        var reader = reg.Reader;
+        var owner = sym.Metadata.Methods[methodIndex].DeclaringType;
+        var definition = sym.Metadata.TypeDefinitions[owner];
+        int Offset(FieldDefinition field)
+        {
+            var ordinal = method.DeclaringType!.Fields.IndexOf(field);
+            if ((uint)ordinal >= definition.FieldCount || stubs.GetFieldDef(definition.FieldStart + ordinal) != field) return -1;
+            var raw = reg.GetFieldOffset(owner, ordinal);
+            return raw < reg.Ptr * 2 ? -1 : raw - (definition.IsValueType ? reg.Ptr * 2 : 0);
+        }
+        IMethodDefOrRef? Resolve(ulong va, MetadataUsage? marker)
+        {
+            if (marker is { Kind: MetadataUsageKind.MethodRef, Index: var spec }
+                && (uint)spec < (uint)reg.MethodSpecs.Count && sym.Map.GetMethodSpecVa(spec) == va)
+            {
+                var index = reg.MethodSpecs[spec].MethodDefinitionIndex;
+                return (uint)index < (uint)sym.Metadata.Methods.Length
+                    ? stubs.MethodRefFor(module, index, spec) as IMethodDefOrRef : null;
+            }
+            // A null hidden argument cannot select among folded bodies.
+            var target = marker switch
+            {
+                { Kind: MetadataUsageKind.MethodDef } m => m.Index,
+                null when sym.Map.CandidatesAt(va) is [{ MethodSpecIndex: < 0 } only] => only.MethodIndex,
+                _ => -1,
+            };
+            return (uint)target < (uint)sym.Metadata.Methods.Length && sym.Map.GetMethodVa(target) == va
+                ? stubs.MethodRefFor(module, target) as IMethodDefOrRef : null;
+        }
+        var wrapper = reader.ReadCString(reader.ImageBase + clause.TypeDescriptorRva + 16, 64);
+        return AsyncHandler.Plan(method, Offset, eh, wrapper, parent, funclet, reader.ImageBase,
+            va => sym.TryGetUsage(va, out var u) ? u : null, index => stubs.ToSig(module, index),
+            Resolve, va => _assignableTargets.Value.Contains(va),
+            va => helpers?.KindOf(va) ?? Runtime.RuntimeHelperKind.Unknown, out plan);
     }
 
     /// <summary>

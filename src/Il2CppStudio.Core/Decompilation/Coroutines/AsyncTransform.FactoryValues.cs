@@ -221,8 +221,8 @@ public static partial class AsyncTransform
         // storage, before the mandatory whole-builder write, is redundant.
         private bool ClearRunner(Expression left, Expression right)
         {
-            if (left is not MemberReferenceExpression { MemberName: "runner" or "_runner" or "m_runner",
-                    TypeArguments.Count: 0 } access || written.Contains(info.Builder)
+            if (left is not MemberReferenceExpression { TypeArguments.Count: 0 } access
+                || written.Contains(info.Builder)
                 || !(MachineField(access.Target, out var root) && root == info.Builder
                     || Known(access.Target, zeroBuilders) && Known(access.Target, pending))
                 || info.BuilderType.Annotation<TypeResolveResult>()?.Type is not { Kind: TypeKind.Struct } builder
@@ -231,7 +231,7 @@ public static partial class AsyncTransform
                 || !(right is NullReferenceExpression && field.ReturnType.IsReferenceType == true
                     || right is DefaultValueExpression d && (d.Type is null
                         || field.ReturnType.Equals(d.Type.Annotation<TypeResolveResult>()?.Type)))) return false;
-            variants.Add("runner-clear");
+            variants.Add("builder-field-clear");
             return true;
         }
 

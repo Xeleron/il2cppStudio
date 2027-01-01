@@ -1,0 +1,254 @@
+using AsmResolver.DotNet;
+using AsmResolver.DotNet.Code.Cil;
+using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Cil;
+using AsmResolver.PE.DotNet.Metadata.Tables;
+using Iced.Intel;
+using ICSharpCode.Decompiler.CSharp;
+using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.Metadata;
+using ICSharpCode.Decompiler.TypeSystem;
+using Il2CppStudio.Core.Decompilation;
+using Il2CppStudio.Core.Binary;
+using Il2CppStudio.Core.Diagnostics;
+using Il2CppStudio.Core.Disassembly;
+using Il2CppStudio.Core.Lifting;
+using Il2CppStudio.Core.Lifting.Runtime;
+using Il2CppStudio.Core.Registration;
+using static Iced.Intel.AssemblerRegisters;
+
+namespace Il2CppStudio.Tests;
+
+public sealed partial class AsyncTransformTests
+{
+    [Theory]
+    [InlineData("isinst", null)]
+    [InlineData("assignable", null)]
+    [InlineData("generic", null)]
+    [InlineData("reordered", null)]
+    [InlineData("other-register", "builder")]
+    [InlineData("foreign-builder", "non-bcl-builder")]
+    [InlineData("clobbered", "exception-argument")]
+    [InlineData("lost-marker", "method-info")]
+    [InlineData("stack-alias", "parent-frame")]
+    [InlineData("bad-exit", null)]
+    [InlineData("alias", "parent-frame")]
+    [InlineData("overlap", "parent-frame")]
+    [InlineData("layout", "field-layout")]
+    [InlineData("cleanup", "additional-eh")]
+    [InlineData("descriptor", "catch-object")]
+    [InlineData("second", "continuation-count")]
+    [InlineData("open", "protected-range")]
+    [InlineData("filter", "dispatch-identity")]
+    [InlineData("subtype", "dispatch-type")]
+    [InlineData("wrong-this", "receiver")]
+    [InlineData("wrong-state", "state")]
+    [InlineData("other-field", "builder")]
+    [InlineData("changed", "exception-argument")]
+    [InlineData("unresolved", "method-identity")]
+    [InlineData("other-method", "method-identity")]
+    [InlineData("other-owner", "method-identity")]
+    [InlineData("extra-call", "continuation-value")]
+    [InlineData("miss", "miss-object")]
+    [InlineData("no-raise", "miss-raise")]
+    [InlineData("extra-store", "epilogue")]
+    public void NativeHandlerRequiresTheCompleteFrameDispatchAndCall(string mutation, string? decline)
+    {
+        const ulong imageBase = 0x180000000, typeVa = imageBase + 0x4000, testVa = imageBase + 0x5000,
+            raiseVa = imageBase + 0x6000, setVa = imageBase + 0x7000, markerVa = imageBase + 0x8000;
+        var generic = mutation == "generic";
+        var assignable = mutation is "assignable" or "filter";
+        var module = new ModuleDefinition("Synthetic.dll", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var f = module.CorLibTypeFactory;
+        var exception = new TypeReference(module, f.CorLibScope, "System", "Exception").ToTypeSignature(false);
+        TypeReference Builder(string name) => new(module, mutation == "foreign-builder" ? module : f.CorLibScope,
+            "System.Runtime.CompilerServices", name);
+        TypeSignature builderType = generic
+            ? new GenericInstanceTypeSignature(Builder("AsyncTaskMethodBuilder`1"), true, [f.Int32])
+            : Builder("AsyncTaskMethodBuilder").ToTypeSignature(true);
+        var machine = new TypeDefinition("Synthetic", "<Run>d__1", TypeAttributes.Sealed,
+            new TypeReference(module, f.CorLibScope, "System", "ValueType"));
+        module.TopLevelTypes.Add(machine);
+        var method = new MethodDefinition("MoveNext", MethodAttributes.Public, MethodSignature.CreateInstance(f.Void));
+        machine.Methods.Add(method);
+        var state = new FieldDefinition("<>1__state", FieldAttributes.Public, f.Int32);
+        var builder = new FieldDefinition("<>t__builder", FieldAttributes.Public, builderType);
+        machine.Fields.Add(state);
+        machine.Fields.Add(builder);
+        var set = new MemberReference(mutation == "other-owner" ? Builder("AsyncVoidMethodBuilder") : builderType.ToTypeDefOrRef(),
+            mutation == "other-method" ? "Observe" : "SetException", MethodSignature.CreateInstance(f.Void, [exception]));
+
+        static DisassembledFunction Decode(Assembler asm, ulong va)
+        {
+            using var stream = new MemoryStream();
+            asm.Assemble(new StreamCodeWriter(stream), va);
+            return X64Disassembler.DisassembleBytes(stream.ToArray(), va, imageBase, 64);
+        }
+        var main = new Assembler(64);
+        main.mov(__qword_ptr[rsp + 8], mutation == "alias" ? rdx : rcx);
+        main.sub(rsp, 0x48);
+        if (mutation == "stack-alias") main.lea(rax, __[rsp + 32]);
+        if (mutation == "overlap") main.mov(__dword_ptr[rsp + 0x54], eax);
+        main.call(imageBase + 0x9000);
+        main.add(rsp, 0x48);
+        main.ret();
+        var parent = Decode(main, imageBase + 0x1000);
+        var start = (uint)(parent.Instructions[2].IP - imageBase);
+        var exit = (uint)(parent.Instructions[^2].IP - imageBase);
+        var clause = new X64CatchClause(0x2000, 0x28, 0x3000, 0, mutation == "second" ? [exit, start] : [exit]);
+        var eh = new X64ExceptionInfo(1, [new X64TryBlock(0, 0, 1, [clause])],
+            mutation == "cleanup" ? [new X64UnwindAction(-1, 0x9000)] : [],
+            mutation == "open" ? [new X64IpState(start, 0)] : [new X64IpState(start, 0), new X64IpState(exit, -1)]);
+
+        var asm = new Assembler(64);
+        var miss = asm.CreateLabel();
+        var done = asm.CreateLabel();
+        if (mutation == "reordered") asm.mov(__qword_ptr[rsp + 16], rdx);
+        asm.push(rbp);
+        asm.sub(rsp, 0x20);
+        asm.mov(rbp, rdx);
+        if (assignable)
+        {
+            asm.mov(rax, __qword_ptr[rbp + 0x28]);
+            asm.mov(rdx, __qword_ptr[rax]);
+        }
+        else asm.mov(rcx, __qword_ptr[rbp + 0x28]);
+        asm.AddInstruction(Instruction.Create(Code.Mov_r64_rm64, assignable ? Register.RCX : Register.RDX,
+            new MemoryOperand(Register.RIP, (long)typeVa)));
+        asm.call(testVa);
+        if (assignable) asm.test(al, al);
+        else asm.test(rax, rax);
+        asm.je(miss);
+        if (generic) asm.mov(rdx, rax);
+        if (mutation is "reordered" or "other-register")
+        {
+            asm.mov(rcx, __qword_ptr[rbp + 0x50]);
+            asm.xor(r8d, r8d);
+            asm.mov(rdx, __qword_ptr[rbp + 0x28]);
+            asm.mov(__dword_ptr[rcx], -2);
+            asm.add(mutation == "other-register" ? rsp : rcx, 8);
+        }
+        else
+        {
+            asm.mov(rax, __qword_ptr[rbp + (mutation == "wrong-this" ? 0x48 : 0x50)]);
+            asm.mov(__dword_ptr[rax], mutation == "wrong-state" ? -1 : -2);
+            asm.lea(rcx, __[rax + (mutation == "other-field" ? 16 : 8)]);
+            if (mutation == "clobbered") asm.mov(rdx, rax);
+            else if (!generic) asm.mov(rdx, __qword_ptr[rbp + (mutation == "changed" ? 0x30 : 0x28)]);
+            if (generic) asm.AddInstruction(Instruction.Create(Code.Mov_r64_rm64, Register.R8,
+                new MemoryOperand(Register.RIP, (long)markerVa)));
+            else if (mutation != "lost-marker") asm.xor(r8d, r8d);
+        }
+        asm.call(setVa);
+        if (mutation == "extra-call") asm.call(setVa);
+        if (generic) asm.AddInstruction(Instruction.Create(Code.Lea_r64_m, Register.RAX,
+            new MemoryOperand(Register.RIP, (long)imageBase + exit)));
+        else asm.xor(eax, eax);
+        asm.jmp(done);
+        asm.Label(ref miss);
+        asm.mov(rcx, __qword_ptr[rbp + (mutation == "miss" ? 0x30 : 0x28)]);
+        asm.xor(edx, edx);
+        asm.call(raiseVa);
+        asm.int3();
+        asm.Label(ref done);
+        if (mutation == "extra-store") asm.mov(__dword_ptr[rbp + 0x38], eax);
+        asm.add(rsp, 0x20);
+        asm.pop(rbp);
+        asm.ret();
+        var funclet = Decode(asm, imageBase + 0x2000);
+        MetadataUsage? Usage(ulong va) => va == typeVa ? new(va, MetadataUsageKind.TypeInfo, 1)
+            : va == markerVa ? new(va, MetadataUsageKind.MethodRef, 2) : null;
+        RuntimeHelperKind Helper(ulong va) => va == testVa && !assignable ? RuntimeHelperKind.IsInst
+            : va == raiseVa && mutation != "no-raise" ? RuntimeHelperKind.Raise : RuntimeHelperKind.Unknown;
+        var reason = AsyncHandler.Plan(method, field => field == state ? 0 : mutation == "layout" ? -1 : 8,
+            eh, mutation == "descriptor" ? null : ".?AUIl2CppExceptionWrapper@@", parent, funclet, imageBase,
+            Usage, i => i == 1 && mutation != "subtype" ? exception : f.Object,
+            (va, token) => va == setVa && mutation != "unresolved" && (generic ? token?.Index == 2 : token is null) ? set : null,
+            va => va == testVa && mutation == "assignable", Helper, out var plan);
+        Assert.Equal(decline, reason);
+        if (decline is not null)
+        {
+            Assert.Null(plan);
+            return;
+        }
+        Assert.NotNull(plan);
+        Assert.False(HandlerEmission.Analyze(eh, eh.TryBlocks.Single(), clause, funclet.Instructions,
+            Usage, Helper, imageBase, 0x1000, (uint)(parent.EndVa - imageBase)).IsProven);
+
+        using var image = RawDumpBinaryImage.Load("synthetic.bin", new byte[256], NullDiagnosticSink.Instance,
+            new BinaryLoadOptions(ImageBaseOverride: imageBase, ArchitectureOverride: CpuArchitecture.X64));
+        var graph = new BlockGraph(parent.Instructions, Il2CppRegistration.CreateEmptyForTest(new VirtualReader(image)),
+            extraLeaderVas: [imageBase + start, imageBase + exit]);
+        var body = new CilMethodBody();
+        var ctx = new EmitContext(body.Instructions, module, StubAssemblyBuilder.CreateIntrinsics(module));
+        var ranges = new Dictionary<NativeBlock, (int, int)>();
+        var snapshots = new Dictionary<NativeBlock, BlockEntrySnapshot>();
+        foreach (var b in graph.Blocks)
+        {
+            var pos = body.Instructions.Count;
+            b.Label.Instruction = body.Instructions.Add(CilOpCodes.Nop);
+            if (mutation == "isinst" && b.Va == imageBase + start)
+            {
+                body.Instructions.Add(CilOpCodes.Ldarg_0);
+                body.Instructions.Add(CilOpCodes.Ldflda, builder);
+                body.Instructions.Add(CilOpCodes.Call, new MemberReference(builderType.ToTypeDefOrRef(),
+                    "SetResult", MethodSignature.CreateInstance(f.Void)));
+            }
+            if (b.Va == imageBase + exit)
+            {
+                if (mutation == "bad-exit") body.Instructions.Add(CilOpCodes.Ldc_I4, 1);
+                body.Instructions.Add(CilOpCodes.Ret);
+            }
+            ranges[b] = (pos, body.Instructions.Count);
+            snapshots[b] = new(0x48, new Dictionary<long, Expr>(), new Dictionary<Register, Expr?>());
+        }
+        var before = body.Instructions.ToArray();
+        var key = mutation == "bad-exit" ? "async:eh:declined:emit:async-exit" : "async:eh:emitted:setexception";
+        var prior = Hits(key);
+        var emitted = HandlerRegionEmitter.TryEmit(ctx, body, graph, plan, clause, exception, imageBase,
+            graph.Blocks, ranges, snapshots, new HashSet<NativeBlock>(), t => new CilLocalVariable(t), f.Void);
+        Assert.Equal(prior + (ShapeCounters.Enabled ? 1 : 0), Hits(key));
+        if (mutation == "bad-exit")
+        {
+            Assert.False(emitted);
+            Assert.Equal(before, body.Instructions.ToArray());
+            Assert.Empty(body.LocalVariables);
+            Assert.Empty(body.ExceptionHandlers);
+            return;
+        }
+        Assert.True(emitted);
+        var region = Assert.Single(body.ExceptionHandlers);
+        var local = Assert.Single(body.LocalVariables);
+        var handler = body.Instructions.SkipWhile(i => i != ((CilInstructionLabel)region.HandlerStart!).Instruction)
+            .TakeWhile(i => i != ((CilInstructionLabel)region.HandlerEnd!).Instruction).ToArray();
+        Assert.Equal([CilCode.Stloc, CilCode.Ldarg_0, CilCode.Ldc_I4, CilCode.Stfld, CilCode.Ldarg_0,
+            CilCode.Ldflda, CilCode.Ldloc, CilCode.Call, CilCode.Leave], handler.Select(i => i.OpCode.Code));
+        Assert.Same(local, handler[0].Operand);
+        Assert.Equal(-2, handler[2].Operand);
+        Assert.Same(state, handler[3].Operand);
+        Assert.Same(builder, handler[5].Operand);
+        Assert.Same(local, handler[6].Operand);
+        Assert.Same(set, handler[7].Operand);
+        Assert.Same(graph.BlockAt(imageBase + exit)!.Label, handler[8].Operand);
+
+        if (mutation != "isinst") return;
+        // Round-trip through the same CIL reader and settings that feed the
+        // transform, including the catch variable created at the EH boundary.
+        new AssemblyDefinition("Synthetic", new Version(1, 0)).Modules.Add(module);
+        method.CilMethodBody = body;
+        using var stream = new MemoryStream();
+        module.Write(stream);
+        stream.Position = 0;
+        using var pe = new PEFile("Synthetic.dll", stream);
+        var settings = DecompilerService.CreateSettings();
+        var compilation = new DecompilerTypeSystem(pe, new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"), settings);
+        var owner = compilation.MainModule.TypeDefinitions.Single(t => t.Name == machine.Name);
+        var tree = new CSharpDecompiler(compilation, settings).Decompile([owner.MetadataToken]);
+        var guard = Assert.Single(tree.Descendants.OfType<TryCatchStatement>());
+        var caught = Assert.Single(guard.CatchClauses);
+        var call = Assert.Single(caught.Body.Descendants.OfType<InvocationExpression>());
+        Assert.Equal("SetException", Assert.IsType<MemberReferenceExpression>(call.Target).MemberName);
+        Assert.Equal(caught.VariableName, Assert.IsType<IdentifierExpression>(Assert.Single(call.Arguments)).Identifier);
+        Assert.Contains("SetResult", guard.TryBlock.ToString());
+    }
+}

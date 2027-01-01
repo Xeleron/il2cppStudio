@@ -143,7 +143,19 @@ internal sealed partial class AsyncStateMachineInfo
         // Count this independent blocker even when an earlier proof fails.
         // The native lift can lose the entire exception region.
         if (ShapeCounters.Enabled && !moveNext.Body.Statements.OfType<TryCatchStatement>().Any(t => t.CatchClauses.Count != 0))
+        {
+            // Keep the original top-level count comparable. It included custom
+            // builders too. These subcounts are observations, never EH evidence.
             ShapeCounters.Hit("async:bcl-builder:no-catch");
+            var nodes = moveNext.Body.Descendants;
+            var shape = nodes.OfType<CatchClause>().Any() ? "nested"
+                : nodes.OfType<InvocationExpression>().Any(c => c.Target is MemberReferenceExpression { MemberName: "SetException" })
+                    ? "unprotected-setexception"
+                : nodes.OfType<TryCatchStatement>().Any() ? "try-only"
+                : nodes.OfType<InvocationExpression>().Any(c => c.Target is MemberReferenceExpression { MemberName: "SetResult" })
+                    ? "result-only" : "neither";
+            ShapeCounters.Hit($"async:no-catch:{(kind == BuilderKind.Custom ? "custom" : "bcl")}:{shape}");
+        }
 
         var awaiters = names.Where(n => n.StartsWith("<>u__", StringComparison.Ordinal)
             || n.StartsWith("__u__", StringComparison.Ordinal)).ToHashSet(StringComparer.Ordinal);
@@ -178,7 +190,12 @@ internal sealed partial class AsyncStateMachineInfo
                 reason = setBody.Count == 1 && setBody[0] is ExpressionStatement { Expression: InvocationExpression
                     { Target: MemberReferenceExpression { MemberName: "SetStateMachine" } } }
                     ? "set-state-machine:receiver" : "set-state-machine:body";
-                if (ShapeCounters.Enabled) ShapeCounters.Hit("async:" + reason + ":" + shape);
+                if (ShapeCounters.Enabled)
+                {
+                    ShapeCounters.Hit("async:" + reason + ":" + shape);
+                    if (shape.StartsWith("native-operands:", StringComparison.Ordinal))
+                        ShapeCounters.Hit("async:" + reason + ":native-operands");
+                }
                 return null;
             }
             if (ShapeCounters.Enabled) ShapeCounters.Hit("async:set-state-machine:proven:" + proof);

@@ -61,6 +61,7 @@ public static class HandlerRegionEmitter
         public CilInstruction Trampoline { get; } = new(CilOpCodes.Nop);
         public CilInstructionLabel TrampolineLabel { get; } = new();
         public CilInstruction? HandlerLeave { get; set; }
+        public CilLocalVariable? PendingException { get; init; }
     }
 
     public static bool TryEmit(
@@ -307,6 +308,8 @@ public static class HandlerRegionEmitter
         bool Decline(string reason)
         {
             ShapeCounters.Hit($"eh-emit-decline:{reason}");
+            if (ShapeCounters.Enabled && inputs.Any(input => input.Plan.Async is not null))
+                ShapeCounters.Hit("async:eh:declined:emit:" + reason.Split(':')[0]);
             return false;
         }
 
@@ -795,7 +798,24 @@ public static class HandlerRegionEmitter
                     o.Kind.StartsWith("load-slot", StringComparison.Ordinal)
                     && o.Displacement == catchSlotDisp);
                 CilLocalVariable? exceptionLocal = null;
-                if (usesException)
+                if (plan.Async is { } completion)
+                {
+                    // The native continuation restores only the parent frame.
+                    // No value, branch or additional work may be inferred here.
+                    if (plan.Ops.Count != 0 || includedBlocks.Count != protectedBlocks.Count
+                        || segments[continuation].Where(i => i.OpCode.Code != CilCode.Nop).ToArray()
+                            is not [{ OpCode.Code: CilCode.Ret }]) return Fail("async-exit");
+                    exceptionLocal = new CilLocalVariable(catchType);
+                    handler.Add(new CilInstruction(CilOpCodes.Stloc, exceptionLocal));
+                    handler.Add(new CilInstruction(CilOpCodes.Ldarg_0));
+                    handler.Add(new CilInstruction(CilOpCodes.Ldc_I4, -2));
+                    handler.Add(new CilInstruction(CilOpCodes.Stfld, completion.State));
+                    handler.Add(new CilInstruction(CilOpCodes.Ldarg_0));
+                    handler.Add(new CilInstruction(CilOpCodes.Ldflda, completion.Builder));
+                    handler.Add(new CilInstruction(CilOpCodes.Ldloc, exceptionLocal));
+                    handler.Add(new CilInstruction(CilOpCodes.Call, completion.SetException));
+                }
+                else if (usesException)
                 {
                     exceptionLocal = newLocal(catchType);
                     handler.Add(new CilInstruction(CilOpCodes.Stloc, exceptionLocal));
@@ -914,6 +934,7 @@ public static class HandlerRegionEmitter
                     ProtectedInstructions = protectedInstructions,
                     Handler = handler,
                     HandlerLiveValues = handlerLiveValues,
+                    PendingException = plan.Async is null ? null : exceptionLocal,
                     NeedsTrampoline = needsTrampoline,
                     RangesCount = ranges.Count,
                 };
@@ -1179,6 +1200,11 @@ public static class HandlerRegionEmitter
             foreach (var ins in rebuilt) body.Instructions.Add(ins);
             foreach (var region in regions)
             {
+                if (region.PendingException is { } exception)
+                {
+                    body.LocalVariables.Add(exception);
+                    ShapeCounters.Hit("async:eh:emitted:setexception");
+                }
                 var handlerStart = new CilInstructionLabel
                     { Instruction = region.Handler[0] };
                 body.ExceptionHandlers.Add(new CilExceptionHandler
