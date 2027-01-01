@@ -51,7 +51,6 @@ public static partial class CompileFixups
     }
 
     internal sealed class DeferredConstructor;
-    private sealed class ConstructorResidue;
 
     private static void EmitConstructorResidue(InvocationExpression call, MemberReferenceExpression target,
         ExpressionStatement statement, string reason)
@@ -59,30 +58,30 @@ public static partial class CompileFixups
         CountCtorReceiver($"decline={reason}", call);
         // Stmt takes a single string and throws. Evaluate the receiver and operands
         // first, once in source order, without extracting calls from lazy expressions.
-        var evaluations = new List<Statement>();
+        var residue = new StatementResidue(statement);
         var receiver = Operand(target.Target, isReceiver: true);
         var arguments = call.Arguments.ToArray().Select(a => Operand(a)).ToArray();
-        var marker = new InvocationExpression(NativeIntrinsicsAst.Member("Stmt"),
-            new PrimitiveExpression($"unresolved constructor on {receiver}({string.Join(", ", arguments)}) [{reason}]"));
-        marker.AddAnnotation(new ConstructorResidue());
-        statement.Expression = marker;
-        if (evaluations.Count == 0) return;
-        if (statement.Parent is BlockStatement block)
-        {
-            foreach (var evaluation in evaluations) block.Statements.InsertBefore(statement, evaluation);
-        }
-        else
-        {
-            // An embedded statement must keep the evaluations under the same guard.
-            var replacement = new BlockStatement();
-            statement.ReplaceWith(replacement);
-            foreach (var evaluation in evaluations) replacement.Add(evaluation);
-            replacement.Add(statement);
-        }
+        residue.Emit($"unresolved constructor on {receiver}({string.Join(", ", arguments)}) [{reason}]");
 
         string Operand(Expression value, bool isReceiver = false)
         {
             value = UnwrapParens(value);
+            if (isReceiver && value is InvocationExpression { Arguments.Count: 1,
+                    Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } cast }
+                reinterpret && NativeIntrinsicsAst.IsTarget(cast.Target))
+                return $"Reinterpret<{cast.TypeArguments.Single()}>({Operand(reinterpret.Arguments.Single(), isReceiver: true)})";
+            // A method group is not a value that can initialize a var local.
+            // Only an instance target can require evaluation here.
+            if (Unwrap(value) is InvocationExpression { Target: IdentifierExpression { Identifier: "__ldftn" },
+                    Arguments.Count: 1 } address)
+            {
+                var group = address.Arguments.Single();
+                return group is MemberReferenceExpression member
+                    ? $"ldftn({Operand(member.Target, isReceiver: true)}.{member.MemberName})"
+                    : $"ldftn({Operand(group, isReceiver: true)})";
+            }
+            if (value.GetSymbol() is IMethod && value is MemberReferenceExpression method)
+                return $"{Operand(method.Target, isReceiver: true)}.{method.MemberName}";
             if (value is NamedArgumentExpression named)
                 return named.Name + ": " + Operand(named.Expression);
             if (value is DirectionExpression direction)
@@ -100,10 +99,9 @@ public static partial class CompileFixups
                     || DeclaredTypeTextFor(call, id.Identifier) is not null))
                 return value.ToString();
 
-            var expression = value.Detach();
             // Compiler-generated type names (e.g. <>c) are not legal C# identifiers;
             // the declaration prints sanitized (__c), so respell residue types the same way.
-            foreach (var type in AstWalk.Collect<AstType>(expression))
+            foreach (var type in AstWalk.Collect<AstType>(value))
             {
                 switch (type)
                 {
@@ -117,15 +115,7 @@ public static partial class CompileFixups
             }
             static string SanitizeGeneratedName(string name) =>
                 name.Replace("<>", "__").Replace("<", "_").Replace(">", "_");
-            Statement evaluation = expression is AssignmentExpression
-                ? new ExpressionStatement(expression)
-                : new VariableDeclarationStatement(new SimpleType("var"),
-                    $"_ctorResidue{(statement.GetParent<SyntaxTree>() is { } root
-                        ? AstWalk.Collect<VariableInitializer>(root).Count(v => v.Name.StartsWith("_ctorResidue", StringComparison.Ordinal))
-                        : 0) + evaluations.Count + 1}", expression);
-            evaluation.AddAnnotation(new ConstructorResidue());
-            evaluations.Add(evaluation);
-            return $"#{evaluations.Count}";
+            return residue.Evaluate(value);
         }
     }
 
@@ -152,20 +142,20 @@ public static partial class CompileFixups
             s.Remove();
             return;
         }
-        if (target.Target is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } reinterp } outer
-            && reinterp.TypeArguments.Count == 1
+        if (target.Target is InvocationExpression { Arguments.Count: 1, Target: MemberReferenceExpression { MemberName: "Reinterpret" } reinterp } outer
+            && reinterp.TypeArguments.Count == 1 && NativeIntrinsicsAst.IsTarget(reinterp.Target)
             && outer.Arguments.FirstOrNull() is IdentifierExpression or MemberReferenceExpression)
         {
             var ctorType = reinterp.TypeArguments.SingleNode();
             var loc = outer.Arguments.SingleNode();
-            if (args.Count == 0 && ctorType is PrimitiveType { Keyword: "object" })
+            if (args.Count == 0 && ctorType is PrimitiveType { Keyword: "object" } && loc is IdentifierExpression)
             {
                 // System.Object's base constructor on existing storage does not create or assign a new object.
                 s.Remove();
                 return;
             }
             var isDelegate = args.Count == 2 && (ctorType.Annotation<TypeResolveResult>()?.Type.Kind == TypeKind.Delegate
-                || !ReferenceEquals(UnwrapLdftn(args[1]), args[1]));
+                || Unwrap(args[1]) is InvocationExpression { Target: IdentifierExpression { Identifier: "__ldftn" }, Arguments.Count: 1 });
             Expression? rhs = null;
             if (isDelegate)
             {
@@ -178,7 +168,7 @@ public static partial class CompileFixups
                         while (recv is ParenthesizedExpression pe) recv = pe.Expression;
                         if (recv is CastExpression { Type: PrimitiveType { Keyword: "object" } } objCast) { recv = objCast.Expression; continue; }
                         if (recv is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } mr, Arguments.Count: 1 }
-                            && mr.TypeArguments.FirstOrNull() is PrimitiveType { Keyword: "object" })
+                            && NativeIntrinsicsAst.IsTarget(mr.Target) && mr.TypeArguments.FirstOrNull() is PrimitiveType { Keyword: "object" })
                         {
                             recv = mr.Parent is InvocationExpression inv ? inv.Arguments.SingleNode() : recv;
                             continue;
@@ -188,27 +178,37 @@ public static partial class CompileFixups
                     if (recv is not NullReferenceExpression and not DefaultValueExpression and not PrimitiveExpression { Value: 0 or 0L }
                         && recv.Annotation<ResolveResult>()?.Type is { IsReferenceType: false })
                     {
-                        rhs = new InvocationExpression(
-                            NativeIntrinsicsAst.ReinterpretReference(ctorType.Clone()),
-                            new DefaultValueExpression(new SimpleType("nint")));
+                        EmitConstructorResidue(call, target, s, "reinterpret-delegate-value-receiver");
+                        return;
                     }
                     else
                     {
+                        if (recv is not (NullReferenceExpression or DefaultValueExpression or PrimitiveExpression { Value: 0 or 0L })
+                            && fn is MemberReferenceExpression { Target: not TypeReferenceExpression })
+                        {
+                            EmitConstructorResidue(call, target, s, "reinterpret-delegate-receiver");
+                            return;
+                        }
                         var delArg = recv is NullReferenceExpression or DefaultValueExpression or PrimitiveExpression { Value: 0 or 0L }
                             ? fn.Clone()
-                            : fn is IdentifierExpression fid ? new MemberReferenceExpression(recv.Detach(), fid.Identifier)
-                            : fn is MemberReferenceExpression fmr && fmr.Target is TypeReferenceExpression ? new MemberReferenceExpression(recv.Detach(), fmr.MemberName)
-                            : fn.Clone();
+                            : fn is IdentifierExpression fid ? new MemberReferenceExpression(recv.Detach(), fid.Identifier,
+                                fid.TypeArguments.Select(t => t.Clone()).ToArray())
+                            : new MemberReferenceExpression(recv.Detach(), ((MemberReferenceExpression)fn).MemberName,
+                                ((MemberReferenceExpression)fn).TypeArguments.Select(t => t.Clone()).ToArray());
                         rhs = new ObjectCreateExpression(ctorType.Clone(), delArg);
                     }
+                }
+                else
+                {
+                    EmitConstructorResidue(call, target, s, "reinterpret-delegate-target");
+                    return;
                 }
             }
             else if (ctorType.Annotation<TypeResolveResult>()?.Type.GetDefinition()?.IsAbstract == true
                 || (s.GetParent<SyntaxTree>() is { } stTree && IsAbstractTypeInTree(stTree, ctorType)))
             {
-                rhs = new InvocationExpression(
-                    NativeIntrinsicsAst.ReinterpretReference(ctorType.Clone()),
-                    new ObjectCreateExpression(new PrimitiveType("object")));
+                EmitConstructorResidue(call, target, s, "reinterpret-abstract");
+                return;
             }
             else
             {
@@ -253,7 +253,7 @@ public static partial class CompileFixups
         }
     }
 
-    private static bool IsNativeHousekeepingCall(InvocationExpression inv) => inv.Annotation<ConstructorResidue>() is null && inv.Target switch
+    private static bool IsNativeHousekeepingCall(InvocationExpression inv) => inv.Annotation<StatementResidue.Retained>() is null && inv.Target switch
     {
         IdentifierExpression id => id.Identifier is "Stmt" or "Asm" or "CallNative" or "Reinterpret",
         MemberReferenceExpression mr => mr.MemberName is "Stmt" or "Asm" or "CallNative" or "Reinterpret",
@@ -489,64 +489,81 @@ public static partial class CompileFixups
         }
     }
 
-    private static void PurgeDiscardsAndDeadStatements(SyntaxTree tree)
+    internal static bool IsDiscard(IdentifierExpression id) => id.Identifier == "_" && id.GetSymbol() is null
+        && DeclaredTypeTextFor(id, "_") is null
+        && id.GetParent<TypeDeclaration>()?.Members.OfType<FieldDeclaration>().Any(f => f.Variables.Any(v => v.Name == "_")) != true
+        && !id.Ancestors.OfType<LambdaExpression>().Any(l => l.Parameters.Any(p => p.Name == "_"));
+
+    internal static void PurgeDiscardsAndDeadStatements(SyntaxTree tree)
     {
         foreach (var s in AstWalk.Collect<ExpressionStatement>(tree))
         {
-            if (s.Parent is null || s.Annotation<ConstructorResidue>() is not null) continue;
-            if (s.Expression is InvocationExpression { Arguments.Count: 0, Target: IdentifierExpression { Identifier: "Finalize" } or MemberReferenceExpression { MemberName: "Finalize" } })
-            { s.Remove(); continue; }
-            if (s.Expression is InvocationExpression { Target: PointerReferenceExpression ptrTarget } && ptrTarget.MemberName.Contains("IStructuralEquatable", StringComparison.Ordinal))
-            { s.Remove(); continue; }
-            if (IsDelegateCreation(Unwrap(s.Expression)))
-            { s.Remove(); continue; }
-            if (s.Expression is AssignmentExpression { Left: IdentifierExpression { Identifier: "_" } } da)
+            if (!AstWalk.IsAttachedTo(s, tree) || s.Annotation<StatementResidue.Retained>() is not null) continue;
+            var expression = UnwrapParens(s.Expression);
+            var discard = expression is AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression id }
+                && IsDiscard(id);
+            if (discard) expression = UnwrapParens(((AssignmentExpression)expression).Right);
+
+            if (expression is InvocationExpression { Arguments.Count: 0,
+                    Target: IdentifierExpression { Identifier: "Finalize" } or MemberReferenceExpression { MemberName: "Finalize" } } finalize
+                && finalize.GetSymbol() is not IMethod { IsStatic: true })
             {
-                var rhs = Unwrap(da.Right);
-                if (rhs is InvocationExpression { Target: PointerReferenceExpression pt } && pt.MemberName.Contains("IStructuralEquatable", StringComparison.Ordinal))
-                    s.Remove();
-                else if (!IsReinterpretCall(rhs) && rhs is InvocationExpression or ObjectCreateExpression && !IsDelegateCreation(rhs))
-                    s.Expression = rhs.Detach();
-                else s.Remove();
+                var residue = new StatementResidue(s);
+                var receiver = finalize.Target is MemberReferenceExpression m ? residue.Operand(m.Target) : "this";
+                residue.Emit($"unresolved Finalize on {receiver}", "silent:discard:finalize");
                 continue;
             }
-            if (s.Expression is AssignmentExpression daRval && HasRvalueRoot(daRval.Left))
+            if (expression is InvocationExpression structural && structural.Target is PointerReferenceExpression or MemberReferenceExpression)
             {
-                var rhs = Unwrap(daRval.Right);
-                if (!IsReinterpretCall(rhs) && rhs is InvocationExpression or ObjectCreateExpression && !IsDelegateCreation(rhs))
-                    s.Expression = rhs.Detach();
-                else
-                    s.Remove();
-                continue;
-            }
-
-            var expr = UnwrapParens(s.Expression);
-            if (!IsReinterpretCall(expr) && expr is not (BinaryOperatorExpression or UnaryOperatorExpression { Operator: not (UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement or UnaryOperatorType.Await) }
-                or MemberReferenceExpression or IdentifierExpression or PrimitiveExpression or NullReferenceExpression
-                or DefaultValueExpression or ConditionalExpression or CastExpression or AsExpression or IsExpression
-                or TypeReferenceExpression or IndexerExpression)) continue;
-
-            var sideEffects = new List<Expression>();
-            if (!IsReinterpretCall(expr) && expr is InvocationExpression or ObjectCreateExpression or AssignmentExpression)
-                sideEffects.Add(expr);
-            AstWalk.Collect<Expression>(expr, e => !IsReinterpretCall(e) && e is InvocationExpression or ObjectCreateExpression or AssignmentExpression, sideEffects);
-            if (sideEffects.Count == 0) { s.Remove(); continue; }
-            var se0 = sideEffects[0];
-            var hasEnclosingSideEffect = false;
-            if (s.Parent is BlockStatement && sideEffects.Count == 1)
-            {
-                for (AstNode? a = se0.Parent; a is not null && a != expr; a = a.Parent)
+                var (name, receiver) = structural.Target is PointerReferenceExpression ptr
+                    ? (ptr.MemberName, ptr.Target) : (((MemberReferenceExpression)structural.Target).MemberName,
+                        ((MemberReferenceExpression)structural.Target).Target);
+                if (name.Contains("IStructuralEquatable", StringComparison.Ordinal)
+                    && (structural.Target is PointerReferenceExpression || name.Contains('.')))
                 {
-                    if (a is Expression ae && !IsReinterpretCall(ae) && ae is InvocationExpression or ObjectCreateExpression or AssignmentExpression)
-                    {
-                        hasEnclosingSideEffect = true;
-                        break;
-                    }
+                    var residue = new StatementResidue(s);
+                    var target = residue.Operand(receiver);
+                    var args = structural.Arguments.ToArray().Select(residue.Operand);
+                    residue.Emit($"unresolved {target}.{name}({string.Join(", ", args)})", "silent:discard:structural-call");
+                    continue;
                 }
             }
-            if (s.Parent is BlockStatement && sideEffects.Count == 1 && !hasEnclosingSideEffect && !IsDelegateCreation(se0))
-                s.Expression = se0.Detach();
-            else s.Remove();
+            if (expression is AssignmentExpression store && HasRvalueRoot(store.Left))
+            {
+                var residue = new StatementResidue(s);
+                var target = UnwrapParens(store.Left) switch
+                {
+                    MemberReferenceExpression m => $"{residue.Operand(m.Target)}.{m.MemberName}",
+                    IndexerExpression { Target: not null } ix => $"{residue.Operand(ix.Target)}[{string.Join(", ", ix.Arguments.ToArray().Select(residue.Operand))}]",
+                    _ => residue.Operand(store.Left),
+                };
+                residue.Emit($"unresolved store {target} ({store.Operator}) {residue.Operand(store.Right)}", "silent:discard:rvalue-store");
+                continue;
+            }
+
+            // A legal statement expression already evaluates its operands in
+            // order. In particular, never strip the receiver of a delegate.
+            if (StatementResidue.IsStatement(expression))
+            {
+                if (discard || expression != s.Expression) s.Expression = expression.Detach();
+                continue;
+            }
+            if (expression is ObjectCreateExpression creation)
+            {
+                new StatementResidue(s).KeepConstruction(creation);
+                continue;
+            }
+            if (StatementResidue.Inert(expression))
+            {
+                if (s.Parent is BlockStatement or SwitchSection || s.Parent is ForStatement loop && loop.EmbeddedStatement != s)
+                    s.Remove();
+                else s.ReplaceWith(new BlockStatement());
+                continue;
+            }
+            // Extracting nested calls would make conditional evaluations
+            // unconditional. Keep the complete tree, including conversions.
+            var retained = new StatementResidue(s);
+            retained.Emit($"unresolved discarded expression {retained.Operand(expression)}", "silent:discard:expression");
         }
     }
 

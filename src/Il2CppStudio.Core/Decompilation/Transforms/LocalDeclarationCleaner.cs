@@ -140,7 +140,7 @@ public static class LocalDeclarationCleaner
 
                     var v = decl.Variables.Single();
                     var name = v.Name;
-                    if (name.StartsWith("_ctorResidue", StringComparison.Ordinal)) continue;
+                    if (decl.Annotation<StatementResidue.Retained>() is not null) continue;
                     if (paramNames.Contains(name)) continue;
                     if (declCounts.GetValueOrDefault(name) != 1) continue;
                     if (!IsPureDeadStoreExpr(v.Initializer)) continue;
@@ -272,7 +272,7 @@ public static class LocalDeclarationCleaner
 
                 var v = decl.Variables.Single();
                 var name = v.Name;
-                if (name.StartsWith("_ctorResidue", StringComparison.Ordinal)) continue;
+                if (decl.Annotation<StatementResidue.Retained>() is not null) continue;
 
                 // 1. Dead unused local declaration with pure initializer (e.g., `int num = default(int);`)
                 var hasAnyRef = false;

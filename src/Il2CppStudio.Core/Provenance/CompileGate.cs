@@ -208,11 +208,15 @@ public static partial class CompileGate
                 "/nologo",
                 "/target:library",
                 $"/langversion:{effectiveLang}",
-                "/nullable:enable",
                 "/unsafe",
                 "/nostdlib",
                 FormatResponseArgument($"/out:{Path.Combine(dir.FullName, "Synthetic.dll")}"),
             };
+            // Roslyn rejects /nullable:enable before C# 8, even for sources
+            // without nullable annotations (including C# 5 async methods).
+            if (!Decompilation.CSharpLanguageVersions.TryParse(effectiveLang, out var language)
+                || language >= ICSharpCode.Decompiler.CSharp.LanguageVersion.CSharp8_0)
+                rspLines.Add("/nullable:enable");
             foreach (var reference in references)
                 rspLines.Add(FormatResponseArgument($"/reference:{reference}"));
             foreach (var file in files)

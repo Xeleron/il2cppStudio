@@ -76,6 +76,7 @@ public static class EnvSwitches
     public const string NoArm64StructCopy = "IL2CPPSTUDIO_NO_ARM64_STRUCT_COPY";
     public const string NoArm64TypeTest = "IL2CPPSTUDIO_NO_ARM64_TYPE_TEST";
     public const string NoAstTransforms = "IL2CPPSTUDIO_NO_AST_TRANSFORMS";
+    public const string NoAsyncReconstruction = "IL2CPPSTUDIO_NO_ASYNC_RECONSTRUCTION";
     public const string NoBarrierGenericAddress = "IL2CPPSTUDIO_NO_BARRIER_GENERIC_ADDRESS";
     public const string NoBoolArgumentRespell = "IL2CPPSTUDIO_NO_BOOL_ARGUMENT_RESPELL";
     public const string NoCache = "IL2CPPSTUDIO_NO_CACHE";
@@ -170,6 +171,7 @@ public static class EnvSwitches
         new(NoArm64StructCopy, EnvSwitchKind.KillSwitch, "Disable ARM64 bounded struct copy/zero recovery.", "mechanism enabled", "ARM64 lifting", "bounded struct copy", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoArm64TypeTest, EnvSwitchKind.KillSwitch, "Disable ARM64 inlined type-test recovery.", "mechanism enabled", "ARM64 lifting", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoAstTransforms, EnvSwitchKind.KillSwitch, "Print the raw syntax tree without AST transforms.", "mechanism enabled", "Decompilation", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoAsyncReconstruction, EnvSwitchKind.KillSwitch, "Disable single-await async method reconstruction.", "mechanism enabled", "Decompilation", "async reconstruction", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoBarrierGenericAddress, EnvSwitchKind.KillSwitch, "Disable generic-address write-barrier elision.", "mechanism enabled", "Lifting write barrier", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoBoolArgumentRespell, EnvSwitchKind.KillSwitch, "Disable respelling integral arguments in proven bool parameter slots.", "mechanism enabled", "Decompilation", "bool argument respell", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoCache, EnvSwitchKind.Cache, "Disable all derived-data caches (cold measurement).", "caches enabled", "Derived-data caches", "pre-registry", null, true),

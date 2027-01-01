@@ -1,0 +1,186 @@
+using System.Text.RegularExpressions;
+using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.CSharp.Syntax.PatternMatching;
+using ICSharpCode.Decompiler.Semantics;
+using ICSharpCode.Decompiler.TypeSystem;
+using Il2CppStudio.Core.Diagnostics;
+
+namespace Il2CppStudio.Core.Decompilation.Coroutines;
+
+/// <summary>Roles in a single-await BCL state machine. Iterator machines are disjoint.</summary>
+internal sealed partial class AsyncStateMachineInfo
+{
+    internal enum BuilderKind { Void, Task, TaskGeneric }
+
+    [GeneratedRegex(@"^(?:<([^>]+)>|_(.+)_)d__[0-9]+$")]
+    private static partial Regex MachineName();
+
+    [GeneratedRegex(@"^(?:<([^>]+)>|_(.+)_)5__[0-9]+$")]
+    private static partial Regex HoistedName();
+
+    internal required TypeDeclaration Type { get; init; }
+    internal required string MethodName { get; init; }
+    internal required MethodDeclaration MoveNext { get; init; }
+    internal required BuilderKind Kind { get; init; }
+    internal required Dictionary<string, AstType> Fields { get; init; }
+    internal required string State { get; init; }
+    internal required string Builder { get; init; }
+    internal required string Awaiter { get; init; }
+    internal string? OuterThis { get; init; }
+    internal AstType BuilderType => Fields[Builder];
+    internal AstType AwaiterType => Fields[Awaiter];
+    internal Dictionary<string, (string Name, AstType Type)> HoistedLocals { get; } = [];
+    internal Dictionary<string, string> Copies { get; } = [];
+
+    internal bool IsPlumbing(string field) => field == State || field == Builder || field == Awaiter
+        || field == OuterThis || HoistedLocals.ContainsKey(field);
+
+    internal const string Services = "System.Runtime.CompilerServices.";
+    internal const string TaskName = "System.Threading.Tasks.Task";
+
+    internal static AstType[] Arguments(AstType type) => type switch
+    {
+        SimpleType simple => simple.TypeArguments.ToArray(),
+        MemberType member => member.TypeArguments.ToArray(),
+        _ => [],
+    };
+
+    // A short name by itself cannot establish a builder or awaiter identity.
+    internal static bool IsBcl(AstType type, string fullName, int arity = 0)
+    {
+        if (Arguments(type).Length != arity) return false;
+        if (type.Annotation<TypeResolveResult>()?.Type is { } resolved)
+            return resolved.FullName == fullName && resolved.TypeArguments.Count == arity;
+        var name = type switch
+        {
+            SimpleType simple => simple.Identifier,
+            MemberType member => $"{member.Target}.{member.MemberName}",
+            _ => "",
+        };
+        return name == fullName || name == "global::" + fullName;
+    }
+
+    internal static bool SameType(AstType left, AstType right) =>
+        left.Annotation<TypeResolveResult>()?.Type is { } a && right.Annotation<TypeResolveResult>()?.Type is { } b
+            ? a.Kind != TypeKind.Unknown && a.Equals(b)
+            : left.IsMatch(right);
+
+    internal bool Returns(AstType type) => Kind switch
+    {
+        BuilderKind.Void => type is PrimitiveType { Keyword: "void" },
+        BuilderKind.Task => IsBcl(type, TaskName),
+        _ => IsBcl(type, TaskName, 1) && SameType(Arguments(type)[0], Arguments(BuilderType)[0]),
+    };
+
+    internal bool MachineType(AstType type) => type is SimpleType { TypeArguments.Count: 0 } s && s.Identifier == Type.Name
+        || type is MemberType { TypeArguments.Count: 0, Target: SimpleType owner } m && m.MemberName == Type.Name
+            && Type.Parent is TypeDeclaration outer && owner.Identifier == outer.Name;
+
+    internal bool Allocation(Expression e) => e switch
+    {
+        ObjectCreateExpression { Arguments.Count: 0, Initializer: null } create => MachineType(create.Type),
+        DefaultValueExpression { Type: { } type } => Type.ClassType == ClassType.Struct && MachineType(type),
+        _ => false,
+    };
+
+    internal static AsyncStateMachineInfo? TryCreate(TypeDeclaration type, out string? reason)
+    {
+        reason = null;
+        var match = MachineName().Match(type.Name);
+        if (type.ClassType is not (ClassType.Struct or ClassType.Class) || !match.Success && !ShapeCounters.Enabled) return null;
+        var declarations = type.Members.OfType<FieldDeclaration>().ToList();
+        var names = declarations.SelectMany(f => f.Variables.Select(v => v.Name)).ToArray();
+        if (names.Any(n => n is "<>2__current" or "__2__current")
+            || !names.Any(n => n is "<>t__builder" or "__t__builder")) return null;
+
+        if (!match.Success)
+        {
+            // Includes async lambdas, which have no matching named factory.
+            ShapeCounters.Hit("async:skipped:machine-name");
+            return null;
+        }
+        ShapeCounters.Hit("async:candidate");
+        reason = "machine-shape:generic";
+        if (type.TypeParameters.Count != 0) return null;
+        reason = "machine-shape:interface";
+        var methods = type.Members.OfType<MethodDeclaration>().ToArray();
+        static bool Interface(AstType t) => IsBcl(t, Services + "IAsyncStateMachine")
+            || t is SimpleType { Identifier: "IAsyncStateMachine", TypeArguments.Count: 0 } && t.Annotation<TypeResolveResult>() is null;
+        if (type.BaseTypes.Count != 1 || !Interface(type.BaseTypes.Single())) return null;
+        reason = "machine-shape:members";
+        if (type.Members.Any(m => m is not (FieldDeclaration or MethodDeclaration or ConstructorDeclaration))
+            || methods.Length != 2
+            || methods.Where(m => m.Name == "MoveNext").ToArray() is not
+                [{ Body: not null, Parameters.Count: 0, ReturnType: PrimitiveType { Keyword: "void" } } moveNext]
+            || moveNext.Modifiers.HasFlag(Modifiers.Static)
+            || methods.SingleOrDefault(m => m.Name == "SetStateMachine") is not
+                { Body: not null, Parameters.Count: 1, ReturnType: PrimitiveType { Keyword: "void" } } set
+            || set.Modifiers.HasFlag(Modifiers.Static) || set.Parameters.Single().Type is not { } parameterType || !Interface(parameterType)
+            || type.Members.OfType<ConstructorDeclaration>().Any(c => c.Modifiers.HasFlag(Modifiers.Static)
+                || c.Parameters.Count != 0 || c.Body is not { Statements.Count: 0 } || c.Initializer is not null))
+            return null;
+        reason = "machine-shape:fields";
+        if (declarations.Any(d => d.Modifiers.HasFlag(Modifiers.Static) || d.Variables.Any(v => v.Initializer is not null))
+            || names.Distinct().Count() != names.Length
+            || names.Where(n => n is "<>1__state" or "__1__state").ToArray() is not [var state]
+            || names.Where(n => n is "<>t__builder" or "__t__builder").ToArray() is not [var builder]
+            || names.Count(n => n is "<>4__this" or "__4__this") > 1)
+            return null;
+        var fields = declarations.SelectMany(f => f.Variables.Select(v => (v.Name, f.ReturnType)))
+            .ToDictionary(f => f.Name, f => f.ReturnType, StringComparer.Ordinal);
+        if (fields[state] is not PrimitiveType { Keyword: "int" } && !IsBcl(fields[state], "System.Int32")) return null;
+        var b = fields[builder];
+        BuilderKind kind;
+        if (IsBcl(b, Services + "AsyncVoidMethodBuilder")) kind = BuilderKind.Void;
+        else if (IsBcl(b, Services + "AsyncTaskMethodBuilder")) kind = BuilderKind.Task;
+        else if (IsBcl(b, Services + "AsyncTaskMethodBuilder", 1)) kind = BuilderKind.TaskGeneric;
+        else { reason = "builder-type"; return null; }
+
+        // Count this independent blocker even when an earlier proof fails.
+        // The native lift can lose the entire exception region.
+        if (ShapeCounters.Enabled && !moveNext.Body.Statements.OfType<TryCatchStatement>().Any(t => t.CatchClauses.Count != 0))
+            ShapeCounters.Hit("async:bcl-builder:no-catch");
+
+        reason = "awaiter-field";
+        if (names.Where(n => n.StartsWith("<>u__", StringComparison.Ordinal) || n.StartsWith("__u__", StringComparison.Ordinal))
+            .ToArray() is not [var awaiter] || awaiter is not ("<>u__1" or "__u__1")) return null;
+        if (!IsBcl(fields[awaiter], Services + "TaskAwaiter") && !IsBcl(fields[awaiter], Services + "TaskAwaiter", 1))
+        { reason = "awaiter-type"; return null; }
+
+        // A user operation in SetStateMachine must not disappear with the type.
+        var setBody = set.Body.Statements.ToList();
+        if (setBody.LastOrDefault() is ReturnStatement { Expression: null }) setBody.RemoveAt(setBody.Count - 1);
+        if (setBody.Count != 0)
+        {
+            reason = "set-state-machine:body";
+            if (setBody.Count != 1 || setBody[0] is not ExpressionStatement { Expression: InvocationExpression
+                    { Arguments.Count: 1, Target: MemberReferenceExpression { MemberName: "SetStateMachine", TypeArguments.Count: 0 } m } call }
+                || call.Arguments.Single() is not IdentifierExpression arg || arg.Identifier != set.Parameters.Single().Name)
+                return null;
+            reason = "set-state-machine:receiver";
+            if (!AsyncTransform.Field(m.Target, builder)) return null;
+        }
+
+        var info = new AsyncStateMachineInfo
+        {
+            Type = type, MethodName = CapturedName(match), MoveNext = moveNext, Kind = kind, Fields = fields,
+            State = state, Builder = builder, Awaiter = awaiter, OuterThis = names.FirstOrDefault(n => n is "<>4__this" or "__4__this"),
+        };
+        foreach (var (name, fieldType) in fields)
+        {
+            if (info.IsPlumbing(name)) continue;
+            if (HoistedName().Match(name) is { Success: true } h)
+                info.HoistedLocals.Add(name, (CapturedName(h), fieldType));
+            else if (name.StartsWith("<>8__", StringComparison.Ordinal) || name.StartsWith("__8__", StringComparison.Ordinal)
+                || name.StartsWith("<>7__wrap", StringComparison.Ordinal) || name.StartsWith("__7__wrap", StringComparison.Ordinal))
+                info.HoistedLocals.Add(name, (name.Replace('<', '_').Replace('>', '_'), fieldType));
+            else
+                info.Copies.Add(name, name.StartsWith("<>3__", StringComparison.Ordinal) || name.StartsWith("__3__", StringComparison.Ordinal)
+                    ? name[5..] : name);
+        }
+        reason = null;
+        return info;
+
+        static string CapturedName(System.Text.RegularExpressions.Match m) => m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
+    }
+}

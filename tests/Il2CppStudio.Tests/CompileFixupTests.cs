@@ -5632,6 +5632,7 @@ public sealed class CompileFixupTests
             Store("__4__this", new IdentifierExpression("owner")),
             Store("__1__state", new PrimitiveExpression(0)),
             Store("format", new PrimitiveExpression("detail")),
+            Store("format", Invoke("Format")),
             new ExpressionStatement(new InvocationExpression(consume, new IdentifierExpression("obj"))));
 
         CompileFixups.ApplyLateCleanups(tree, compilation, isHiddenIterator: type => hidden && type.Equals(definition));
@@ -5653,11 +5654,17 @@ public sealed class CompileFixupTests
         Assert.Contains("Stmt(\"obj.__1__state = 0\")", output);
         Assert.Contains("Stmt(\"obj.format = \\\"detail\\\"\")", output);
         Assert.Contains("owner.Consume(Il2CppStudio.Native.NativeIntrinsics.Reinterpret<", output);
+        Assert.Single(tree.Descendants.OfType<InvocationExpression>(), call =>
+            call.Target is MemberReferenceExpression { MemberName: "Format" });
+        Assert.Contains("Helper.Format();", output);
+        Assert.Contains("Stmt(\"obj.format = #1\")", output);
+        Assert.True(output.IndexOf("Helper.Format();", StringComparison.Ordinal) < output.IndexOf("obj.format = #1", StringComparison.Ordinal));
         var gate = CompileGate.Check(new Dictionary<string, string>
         {
             ["Recovered.cs"] = output,
             ["Native.cs"] = ProjectFileWriter.NativeShim,
-            ["Support.cs"] = "class RoutineHolder { public void Consume(System.Collections.IEnumerator value) { } }",
+            ["Support.cs"] = "class RoutineHolder { public void Consume(System.Collections.IEnumerator value) { } } " +
+                "static class Helper { public static string Format() => string.Empty; }",
         });
         Assert.True(gate.Passed, string.Join("\n", gate.Diagnostics.Prepend(output)));
     }

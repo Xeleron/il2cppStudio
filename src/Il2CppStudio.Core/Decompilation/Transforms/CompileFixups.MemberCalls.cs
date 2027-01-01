@@ -100,15 +100,9 @@ public static partial class CompileFixups
         foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
         {
             if (call.Parent is null) continue;
-            var rawMemberName = (call.Target as MemberReferenceExpression)?.MemberName
-                ?? (call.Target as PointerReferenceExpression)?.MemberName;
-            if (rawMemberName is not null && rawMemberName.Contains("IStructuralEquatable", StringComparison.Ordinal))
-            {
-                if (call.Parent is ExpressionStatement es) es.Remove();
-                else if (rawMemberName.EndsWith("Equals", StringComparison.Ordinal)) call.ReplaceWith(new PrimitiveExpression(false));
-                else call.ReplaceWith(new PrimitiveExpression(0));
-                continue;
-            }
+            // A member-name substring cannot justify deleting a call or
+            // inventing its result. Unspellable statement targets are handled
+            // with their operands by PurgeDiscardsAndDeadStatements.
             if (TryRewriteIntrinsicCall(call)) continue;
             if (call.Target is not MemberReferenceExpression target) continue;
             var args = call.Arguments.ToList();

@@ -31,7 +31,7 @@ public static class CoroutineTransform
         foreach (var type in AstWalk.Collect<TypeDeclaration>(tree))
         {
             if (StateMachineInfo.TryCreate(type) is not { } info || type.Parent is not TypeDeclaration outer) continue;
-            var factory = SelectFactory(outer, info, type);
+            var factory = SelectFactory(outer, info.MethodName, type, StateMachineInfo.IsPlumbing);
             if (factory is null) { report?.Invoke(type.Name, "factory method not found"); continue; }
 
             if (info.MoveNext.Body is not { } moveNextBody) { report?.Invoke(type.Name, "MoveNext body not found"); continue; }
@@ -131,7 +131,7 @@ public static class CoroutineTransform
 
     /// <summary>First ref/unsafe shape in the iterator's own scope, or null. Nested
     /// lambda/local-function bodies are excluded: unsafe/ref is legal there below C# 13.</summary>
-    private static string? IteratorRefUnsafeShape(MethodDeclaration factory, BlockStatement body)
+    internal static string? IteratorRefUnsafeShape(MethodDeclaration factory, BlockStatement body)
     {
         if (factory.Modifiers.HasFlag(Modifiers.Unsafe)
             || factory.Parameters.Any(p => p.Type is ComposedType { PointerRank: > 0 } or ComposedType { HasRefSpecifier: true }))
@@ -597,22 +597,23 @@ public static class CoroutineTransform
     /// fields (every parameter the machine stored then reads as an undefined name). Candidates are scored by how many
     /// of the machine's parameter copies the candidate actually receives; ties keep the earlier candidate.
     /// </summary>
-    private static MethodDeclaration? SelectFactory(TypeDeclaration outer, StateMachineInfo info, TypeDeclaration machine)
+    internal static MethodDeclaration? SelectFactory(TypeDeclaration outer, string methodName, TypeDeclaration machine,
+        Func<string, bool> isPlumbing, Func<Expression, bool>? allocation = null)
     {
         // Explicit interface implementations name the machine after the full interface method
         // (dashes) while the factory's name is the dotted short form: compare trailing
         // segments, scoring disambiguates overloads.
         static string LastSegment(string s) => s.Split('.', ':', '-').LastOrDefault(x => x.Length > 0) ?? s;
-        var shortName = LastSegment(info.MethodName);
+        var shortName = LastSegment(methodName);
         var candidates = outer.Members.OfType<MethodDeclaration>()
-            .Where(m => (m.Name == info.MethodName || LastSegment(m.Name) == shortName) && m.Body is not null
-                        && m.Body.Descendants.OfType<Expression>().Any(e =>
+            .Where(m => (m.Name == methodName || LastSegment(m.Name) == shortName) && m.Body is not null
+                        && m.Body.Descendants.OfType<Expression>().Any(allocation ?? (e =>
                             (e is ObjectCreateExpression o && o.Type.ToString().Contains(machine.Name, StringComparison.Ordinal))
-                            || FactoryCallSites.TryMatchStateMachineAlloc(e, machine.Name, 0, out _, out _)))
+                            || FactoryCallSites.TryMatchStateMachineAlloc(e, machine.Name, 0, out _, out _))))
             .ToList();
         if (candidates.Count <= 1) return candidates.FirstOrDefault();
 
-        var copies = ParameterCopyFields(machine);
+        var copies = ParameterCopyFields(machine, isPlumbing);
         var best = candidates[0];
         var bestScore = int.MinValue;
         foreach (var candidate in candidates)
@@ -630,12 +631,12 @@ public static class CoroutineTransform
     /// <c>&lt;&gt;3__x</c> / <c>__3__x</c> form. Hoisted user locals (<c>&lt;x&gt;5__N</c>), display classes
     /// (<c>&lt;&gt;8__N</c>, <c>&lt;&gt;7__wrapN</c>) and the plumbing fields are not parameter copies.
     /// </summary>
-    private static List<string> ParameterCopyFields(TypeDeclaration machine)
+    internal static List<string> ParameterCopyFields(TypeDeclaration machine, Func<string, bool> isPlumbing)
     {
         var names = new List<string>();
         foreach (var name in machine.Members.OfType<FieldDeclaration>().SelectMany(f => f.Variables.Select(v => v.Name)))
         {
-            if (StateMachineInfo.IsPlumbing(name) || name.StartsWith("<>", StringComparison.Ordinal) && !IsParameterCopyPrefix(name))
+            if (isPlumbing(name) || name.StartsWith("<>", StringComparison.Ordinal) && !IsParameterCopyPrefix(name))
                 continue;
             if (name.StartsWith("__", StringComparison.Ordinal) && !IsParameterCopyPrefix(name)) continue;
             names.Add(IsParameterCopyPrefix(name) ? name[(name.IndexOf("3__", StringComparison.Ordinal) + 3)..] : name);
@@ -662,14 +663,14 @@ public static class CoroutineTransform
     }
 
     /// <summary>True when any type in the tree still names this machine (qualified references are MemberTypes).</summary>
-    private static bool StillReferenced(AstNode root, TypeDeclaration machine) =>
+    internal static bool StillReferenced(AstNode root, TypeDeclaration machine) =>
         root.Descendants.Any(n => !n.Ancestors.Contains(machine) && n != machine
             && (n is SimpleType { Identifier: var id } && id == machine.Name
                 || n is MemberType { MemberName: var memberName } && memberName == machine.Name
                 || n is IdentifierExpression { Identifier: var ident } && ident == machine.Name
                 || n is MemberReferenceExpression { MemberName: var memberRef } && memberRef == machine.Name));
 
-    private static void RemoveWithComments(AstNode node)
+    internal static void RemoveWithComments(AstNode node)
     {
         while (node.PrevSibling is Comment c) c.Remove();
         node.Remove();

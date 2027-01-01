@@ -69,8 +69,14 @@ public static partial class CompileFixups
             local.Initializer = new ObjectCreateExpression(new PrimitiveType("object"));
             block.Statements.InsertAfter(decl, new ExpressionStatement(new InvocationExpression(
                 NativeIntrinsicsAst.Member("Stmt"), new PrimitiveExpression($"unresolved allocation of {definition.FullName} as {local.Name}"))));
+            Diagnostics.ShapeCounters.Hit("silent:hidden-allocation:allocation");
             foreach (var store in stores)
-                store.ReplaceWith(new InvocationExpression(NativeIntrinsicsAst.Member("Stmt"), new PrimitiveExpression(store.ToString())));
+            {
+                var residue = new StatementResidue((ExpressionStatement)store.Parent!);
+                var target = store.Left.ToString();
+                var op = store.Operator == AssignmentOperatorType.Assign ? "=" : store.Operator.ToString();
+                residue.Emit($"{target} {op} {residue.Operand(store.Right)}", "silent:hidden-allocation:store");
+            }
             foreach (var (use, type) in arguments)
                 use.ReplaceWith(NativeIntrinsicsAst.Reinterpret(type, use.Clone()));
         }

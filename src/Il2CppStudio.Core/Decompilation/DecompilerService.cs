@@ -492,6 +492,11 @@ public sealed class DecompilerService : IDisposable
             if (recordErrorLog)
                 ErrorLog.Add(_stubs.ImageName(image), "CoroutineNotReconstructed", type, null, reason, "State machine class kept as decompiled.");
         }, referencedStateMachines, LanguageVersion);
+        Coroutines.AsyncTransform.Apply(tree, in flags, (type, reason) =>
+        {
+            if (recordErrorLog)
+                ErrorLog.Add(_stubs.ImageName(image), "AsyncNotReconstructed", type, null, reason, "State machine kept as decompiled.");
+        }, referencedStateMachines, allowAsyncSyntax: CSharpLanguageVersions.Normalize(LanguageVersion) >= LanguageVersion.CSharp5);
         if (Transforms.PassSwitch.IsEnabled("LiteralComparisonFolder.Apply")) Transforms.LiteralComparisonFolder.Apply(tree);
         if (Transforms.PassSwitch.IsEnabled("EmptyIfRemover.Apply")) Transforms.EmptyIfRemover.Apply(tree);
         if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.Apply")) Transforms.NullGuardCleaner.Apply(tree);

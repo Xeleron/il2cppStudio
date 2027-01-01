@@ -259,12 +259,6 @@ public static partial class CompileFixups
         return new PrimitiveType("object");
     }
 
-    private static bool IsDelegateCreation(Expression? e) => e is ObjectCreateExpression oce && (
-        oce.Annotation<ResolveResult>()?.Type.Kind == TypeKind.Delegate
-        || oce.Type.Annotation<TypeResolveResult>()?.Type.Kind == TypeKind.Delegate
-        || (oce.Arguments.Count == 1 && (oce.Arguments.Single() is AnonymousMethodExpression or LambdaExpression
-            || oce.Arguments.Single().Annotation<ResolveResult>()?.GetType().Name == "MethodGroupResolveResult")));
-
     private static bool IsAbstractTypeInTree(SyntaxTree tree, AstType type)
     {
         var name = type switch { SimpleType s => s.Identifier, MemberType m => m.MemberName, _ => "" };
