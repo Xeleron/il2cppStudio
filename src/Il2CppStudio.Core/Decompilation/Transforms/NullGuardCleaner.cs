@@ -244,17 +244,18 @@ public static class NullGuardCleaner
         {
             var printed = body.Descendants.OfType<VariableDeclarationStatement>()
                 .Where(d => d.Variables.Any(v => v.Name == local.Identifier)).ToList();
-            if (binding.Type.Equals(proof.Value)
-                && printed.LastOrDefault() is { Type: PrimitiveType pt }
-                && pt.Keyword == proof.Value.Name.ToLowerInvariant()) return;
+            var printedType = printed.LastOrDefault()?.Type;
+            var printedMismatch = printedType is PrimitiveType pt
+                && pt.Keyword != proof.Value.Name.ToLowerInvariant();
+            if (!printedMismatch && binding.Type.Equals(proof.Value)) return;
             var declType = printed.LastOrDefault()?.Type.Clone()
                 ?? new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(binding.Type);
             var fresh = "_dictionaryValue";
             var n = 1;
             while (body.Descendants.OfType<IdentifierExpression>().Any(id => id.Identifier == fresh + n)) n++;
             fresh += n;
-            call.Arguments.Last().ReplaceWith(new DirectionExpression(FieldDirection.Out,
-                new OutVarDeclarationExpression(new SimpleType("var"), fresh)));
+            call.Arguments.Last().ReplaceWith(
+                new OutVarDeclarationExpression(new SimpleType("var"), fresh));
             var assign = new ExpressionStatement(new AssignmentExpression(
                 new IdentifierExpression(local.Identifier),
                 new CastExpression(declType, new IdentifierExpression(fresh))));
