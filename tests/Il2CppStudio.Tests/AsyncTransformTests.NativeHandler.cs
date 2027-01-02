@@ -23,6 +23,10 @@ public sealed partial class AsyncTransformTests
 {
     [Theory]
     [InlineData("isinst", null)]
+    [InlineData("padding", null)]
+    [InlineData("padding-truncated", "decode")]
+    [InlineData("padding-gap", "decode")]
+    [InlineData("unverified-tail", "decode")]
     [InlineData("assignable", null)]
     [InlineData("generic", null)]
     [InlineData("custom", null)]
@@ -113,10 +117,12 @@ public sealed partial class AsyncTransformTests
             MethodSignature.CreateInstance(trying && mutation != "custom-try-void" ? f.Boolean : f.Void,
                 [mutation == "custom-wrong-argument" ? f.Object : exception]));
 
-        static DisassembledFunction Decode(Assembler asm, ulong va)
+        DisassembledFunction Decode(Assembler asm, ulong va)
         {
             using var stream = new MemoryStream();
             asm.Assemble(new StreamCodeWriter(stream), va);
+            if (mutation.StartsWith("padding", StringComparison.Ordinal))
+                stream.Write([0xCC, 0x90, 0x66, 0x90]);
             return X64Disassembler.DisassembleBytes(stream.ToArray(), va, imageBase, 64);
         }
         var main = new Assembler(64);
@@ -218,6 +224,9 @@ public sealed partial class AsyncTransformTests
         asm.pop(rbp);
         asm.ret();
         var funclet = Decode(asm, imageBase + 0x2000);
+        if (mutation == "padding-truncated") funclet = funclet with { Truncated = true };
+        if (mutation == "padding-gap") parent = parent with { EndVa = parent.EndVa + 1 };
+        if (mutation == "unverified-tail") funclet = funclet with { EndVa = funclet.EndVa + 4 };
         MetadataUsage? Usage(ulong va) => va == typeVa ? new(va, MetadataUsageKind.TypeInfo, 1)
             : va == markerVa ? new(va, MetadataUsageKind.MethodRef, 2) : null;
         RuntimeHelperKind Helper(ulong va) => va == testVa && !assignable ? RuntimeHelperKind.IsInst
@@ -231,7 +240,7 @@ public sealed partial class AsyncTransformTests
             instructions[index].Immediate32 = 1;
             return decoded with { Instructions = instructions };
         }
-        var variant = regions ? "adjacent-regions" : byRef ? "reference-catch" : mutation == "const" ? "const-catch"
+        var variant = mutation == "padding" ? "return-padding" : regions ? "adjacent-regions" : byRef ? "reference-catch" : mutation == "const" ? "const-catch"
             : trying ? "try-setexception" : custom ? "custom-builder" : null;
         var variantKey = "async:eh:variant:" + variant;
         var beforeProof = Hits(variantKey);

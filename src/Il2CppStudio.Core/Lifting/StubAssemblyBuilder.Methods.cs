@@ -24,7 +24,7 @@ public sealed partial class StubAssemblyBuilder
         // IL2CPP metadata can encode an override's access differently from its base slot
         // method (observed with older toolchains), which prints as CS0507. The base slot
         // method's access is the one the source declaration matched, so align to it.
-        if ((attrs & MethodAttributes.Virtual) != 0 && md.Slot != 0xFFFF
+        if ((attrs & (MethodAttributes.Virtual | MethodAttributes.NewSlot)) == MethodAttributes.Virtual && md.Slot != 0xFFFF
             && BaseSlotMethodAccess(md, module) is { } baseAccess)
             attrs = (attrs & ~MethodAttributes.MemberAccessMask) | baseAccess;
         var isStatic = (attrs & MethodAttributes.Static) != 0;
@@ -88,7 +88,9 @@ public sealed partial class StubAssemblyBuilder
         // Lambdas/locals lifted onto the outer type are public in metadata but take their private display class
         // by reference; C# rejects such a signature as more accessible than its parameter (CS0051). They are only
         // ever called from the same type (or its nested display class), so private is the accessible equivalent.
-        if ((method.Attributes & MethodAttributes.MemberAccessMask)
+        // A virtual method can be a public interface slot even with a generated
+        // signature type. Its access is part of the dispatch contract.
+        if (!method.IsVirtual && (method.Attributes & MethodAttributes.MemberAccessMask)
                 is MethodAttributes.Public or MethodAttributes.Family or MethodAttributes.Assembly or MethodAttributes.FamilyOrAssembly
             && (ReferencesPrivateGeneratedType(sig.ReturnType) || sig.ParameterTypes.Any(ReferencesPrivateGeneratedType)))
             method.Attributes = (method.Attributes & ~MethodAttributes.MemberAccessMask) | MethodAttributes.Private;

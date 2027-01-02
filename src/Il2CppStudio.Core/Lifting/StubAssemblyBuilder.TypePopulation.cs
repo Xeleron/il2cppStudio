@@ -30,7 +30,11 @@ public sealed partial class StubAssemblyBuilder
             for (var i = 0; i < def.InterfacesCount; i++)
             {
                 var ti = _md.Interfaces[def.InterfacesStart + i];
-                if (ToTypeDefOrRef(module, ti) is { } iface) td.Interfaces.Add(new InterfaceImplementation(iface));
+                var iface = ToTypeDefOrRef(module, ti);
+                if (_reg is null && TypeDefOfTypeIndex(ti) is >= 0 and var ii
+                    && _md.TypeDefinitions[ii] is { IsInterface: true, GenericContainerIndex: < 0 })
+                    iface = TypeRefFor(module, ii);
+                if (iface is not null) td.Interfaces.Add(new InterfaceImplementation(iface));
             }
             if (_reg is null)
             {
@@ -142,7 +146,7 @@ public sealed partial class StubAssemblyBuilder
                 td.Methods.Add(partner);
             }
         }
-        if (_reg is null) RestoreInterfaceOverrides(module, def, td);
+
 
         var addedDefaultMember = false;
         for (var p = 0; p < def.PropertyCount; p++)
@@ -245,6 +249,9 @@ public sealed partial class StubAssemblyBuilder
                 if (ed.Token != 0) attrTargets.Add((ed.Token, ev));
             }
         }
+        RestoreInterfaceOverrides(module, t, td);
+        DisambiguateReturnOverloads(td, (name, original) =>
+            _returnOverloads[(ImageOfType(t), _model.Types[t].FullName, name)] = original);
     }
 
     private int TypeDefOfTypeIndex(int typeIndex)

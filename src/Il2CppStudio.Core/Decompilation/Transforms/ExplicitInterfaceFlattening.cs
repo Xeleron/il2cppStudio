@@ -1,22 +1,14 @@
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
 /// <summary>
-/// Prints an explicit interface implementation as the plain member it backs when nothing can collide with it:
-/// <c>Action global::A.B.IWidget.ClickAction { get; set; }</c> → <c>public Action ClickAction { … }</c>.
-///
-/// IL2CPP keeps the metadata name <c>IWidget.get_ClickAction</c> for the methods that implement a property, so ILSpy
-/// prints them as explicit implementations. The type then has no member called <c>ClickAction</c>, and any code that
-/// reaches it through the concrete type — a compiler-generated display class holding <c>__4__this</c>, most often —
-/// does not compile. Naming the member after the interface member makes it an implicit implementation instead: the
-/// same methods, the same interface wiring, and one name that both spellings can read.
-///
-/// Only a name this type declares exactly once, and only through one explicit implementation of an interface the type
-/// lists as a base, is flattened; anything the type already declares implicitly keeps its explicit form, so no member
-/// is ever emitted twice and no interface member can lose its implementation.
+/// Flattens a dotted metadata name when the type lists that interface and the name is unique.
+/// A MethodImpl identifies a specific dispatch and must stay explicit. Concrete reads of such
+/// a property can use its interface when the mapped getter and receiver are unambiguous.
 /// </summary>
 public static class ExplicitInterfaceFlattening
 {
@@ -30,9 +22,8 @@ public static class ExplicitInterfaceFlattening
             var implicitNames = new HashSet<string>(StringComparer.Ordinal);
             foreach (var member in type.Members)
             {
-                // A field's name lives on its variables, and `Name` is empty for one; `MenuButton` really does have a
-                // `ButtonAction` field beside the interface property, and flattening that property onto the field's
-                // name would both duplicate it and make the getter return itself.
+                // A field's name lives on its variables. Flattening onto that name
+                // would duplicate the field and could make the getter call itself.
                 if (member is FieldDeclaration field)
                     foreach (var variable in field.Variables) implicitNames.Add(variable.Name);
                 if (ExplicitImplementation(member) is null && member is not ConstructorDeclaration)
@@ -47,10 +38,21 @@ public static class ExplicitInterfaceFlattening
                     list.Add(member);
                 }
 
+            Dictionary<string, IProperty>? explicitReads = null;
             foreach (var (name, implementations) in byName)
             {
                 if (implementations.Count != 1 || implicitNames.Contains(name)) continue;
                 var member = implementations[0];
+                // A MethodImpl identifies a specific interface dispatch. Flattening
+                // can silently make another interface bind to the same body.
+                if (member.GetSymbol() is IMember { IsExplicitInterfaceImplementation: true } symbol)
+                {
+                    Diagnostics.ShapeCounters.Hit("explicit-interface:kept-methodimpl");
+                    if (member is PropertyDeclaration && symbol is IProperty
+                        { Getter.Accessibility: Accessibility.Private, IsStatic: false, IsIndexer: false } property)
+                        (explicitReads ??= new(StringComparer.Ordinal)).Add(name, property);
+                    continue;
+                }
                 var declared = type.BaseTypes.Any(b => SameType(b, ExplicitImplementation(member)!));
                 if (!declared) continue;    // an interface this type does not list: leave the qualified form alone
                 if (member is IndexerDeclaration indexer && HidesInheritedIndexer(indexer)) continue;
@@ -58,6 +60,46 @@ public static class ExplicitInterfaceFlattening
                 member.Modifiers |= Modifiers.Public;
                 implicitNames.Add(name);
             }
+            if (explicitReads is not null) QualifyExplicitReads(type, explicitReads);
+        }
+    }
+
+    // A reconstructed getter read can lose the interface cast, including on a
+    // captured receiver. Keep the private dispatch and cast only the receiver.
+    private static void QualifyExplicitReads(TypeDeclaration type, Dictionary<string, IProperty> properties)
+    {
+        foreach (var access in AstWalk.Collect<MemberReferenceExpression>(type))
+        {
+            if (!properties.TryGetValue(access.MemberName, out var property)) continue;
+            var receiver = access.Target;
+            var receiverType = receiver switch
+            {
+                ThisReferenceExpression => access.GetParent<TypeDeclaration>()?.GetSymbol() as IType,
+                IdentifierExpression or MemberReferenceExpression => receiver.Annotation<ResolveResult>()?.Type,
+                _ => null,
+            };
+            if (receiverType is not { Kind: TypeKind.Class } || !receiverType.Equals(property.DeclaringType)
+                || access.Parent is AssignmentExpression assignment && assignment.Left == access
+                || access.Parent is DirectionExpression or UnaryOperatorExpression
+                    { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement
+                        or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement }
+                || access.Parent is InvocationExpression call && call.Target == access
+                    && call.Annotation<InvocationResolveResult>()?.Member is IMethod { IsExtensionMethod: true })
+            {
+                Diagnostics.ShapeCounters.Hit("explicit-interface:declined:receiver");
+                continue;
+            }
+            if (property.Getter!.ExplicitlyImplementedInterfaceMembers.ToArray() is not
+                    [IMethod { DeclaringType.Kind: TypeKind.Interface, AccessorOwner: IProperty target } getter]
+                || target.Name != access.MemberName || !getter.ReturnType.Equals(property.ReturnType)
+                || receiverType.GetMembers(m => m.Name == target.Name && !m.IsExplicitInterfaceImplementation).Any())
+            {
+                Diagnostics.ShapeCounters.Hit("explicit-interface:declined:getter");
+                continue;
+            }
+            var iface = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(getter.DeclaringType);
+            access.Target = new ParenthesizedExpression(new CastExpression(iface, receiver.Detach()));
+            Diagnostics.ShapeCounters.Hit("explicit-interface:qualified-read");
         }
     }
 

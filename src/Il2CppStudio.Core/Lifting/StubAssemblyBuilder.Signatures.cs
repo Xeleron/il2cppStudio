@@ -29,59 +29,6 @@ public sealed partial class StubAssemblyBuilder
     private Dictionary<int, int>? _byvalToTypeDef;
 
     /// <summary>
-    /// Metadata-only: IL2CPP drops .override MethodImpls, so private interface implementations (a state machine's
-    /// <c>private bool MoveNext()</c>) would no longer implement anything (CS0737). For each private virtual method,
-    /// the non-generic interface of the type declaring a method with the same name and arity is the override target.
-    /// </summary>
-    private void RestoreInterfaceOverrides(ModuleDefinition module, Il2CppTypeDefinition def, TypeDefinition td)
-    {
-        _byvalToTypeDef ??= _md.TypeDefinitions.Select((x, i) => (x.ByvalTypeIndex, i)).Where(x => x.ByvalTypeIndex >= 0)
-            .GroupBy(x => x.ByvalTypeIndex).ToDictionary(g => g.Key, g => g.First().i);
-        var ifaces = Enumerable.Range(0, def.InterfacesCount)
-            .Select(i => TypeDefOfTypeIndex(_md.Interfaces[def.InterfacesStart + i]))
-            .Where(i => i >= 0).Distinct().ToList();
-        // v24 interface entries may use duplicate Il2CppType indices; explicit sibling members name the interface instead.
-        _typeByFullName ??= _model.Types.GroupBy(x => x.FullName).ToDictionary(g => g.Key, g => g.First().Index, StringComparer.Ordinal);
-        for (var m = 0; m < def.MethodCount; m++)
-        {
-            var n = _md.GetString(_md.Methods[def.MethodStart + m].NameIndex);
-            var dot = n.LastIndexOf('.');
-            if (dot > 0 && !n.Contains('<') && _typeByFullName.TryGetValue(n[..dot], out var named) && !ifaces.Contains(named)) ifaces.Add(named);
-        }
-        for (var m = 0; m < def.MethodCount; m++)
-        {
-            var md = _md.Methods[def.MethodStart + m];
-            if ((md.Flags & 0x0047) != 0x0041 || _methodDefs[def.MethodStart + m] is not { } body) continue;   // private (1) + virtual (0x40)
-            var name = _md.GetString(md.NameIndex);
-            if (name.Contains('.')) continue;
-            foreach (var ii in ifaces)
-            {
-                var it = _md.TypeDefinitions[ii];
-                // Slot identity first: an obfuscated explicit implementation
-                // carries a different name from the interface declaration,
-                // but occupies its vtable slot. Name+arity is the fallback
-                // when slots do not line up.
-                string? targetName = null;
-                for (var k = it.MethodStart; k < it.MethodStart + it.MethodCount && k < _md.Methods.Length; k++)
-                {
-                    var candidate = _md.Methods[k];
-                    if (candidate.ParameterCount != md.ParameterCount) continue;
-                    if (md.Slot != 0xFFFF && candidate.Slot == md.Slot)
-                    {
-                        targetName = _md.GetString(candidate.NameIndex);
-                        break;
-                    }
-                    if (_md.GetString(candidate.NameIndex) == name)
-                        targetName ??= name;
-                }
-                if (targetName is null || TypeRefFor(module, ii) is not { } ifaceRef) continue;
-                td.MethodImplementations.Add(new MethodImplementation(new MemberReference(ifaceRef, targetName, body.Signature), body));
-                break;
-            }
-        }
-    }
-
-    /// <summary>
     /// No binary (WebGL, iOS project, 32-bit image): Il2CppType records live in the binary, but every type definition
     /// stores its own byval type index, so references to non-generic classes, structs and primitives resolve from
     /// metadata alone. Generic instances, arrays, pointers and byref types still need the binary and stay object.

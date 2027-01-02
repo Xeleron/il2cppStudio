@@ -568,6 +568,14 @@ public sealed partial class StubAssemblyBuilder
     /// </summary>
     internal static void WidenExposedSignatureTypes(ModuleDefinition module)
     {
+        WidenExposedSignatureTypes(module, assemblyOnly: false);
+        // An internal field (or a public field on an internal owner) can
+        // still expose a private nested type to the rest of the assembly.
+        WidenExposedSignatureTypes(module, assemblyOnly: true);
+    }
+
+    private static void WidenExposedSignatureTypes(ModuleDefinition module, bool assemblyOnly)
+    {
         var pending = new Queue<TypeDefinition>();
         var exposed = new HashSet<TypeDefinition>(ReferenceEqualityComparer.Instance);
         void Enqueue(TypeDefinition td)
@@ -580,10 +588,28 @@ public sealed partial class StubAssemblyBuilder
 
         void EnsureVisible(TypeDefinition definition)
         {
-            if (definition.DeclaringModule != module) return;
-            if (definition.DeclaringType is { } parent && !exposed.Contains(parent)) EnsureVisible(parent);
-            definition.Attributes = (definition.Attributes & ~TypeAttributes.VisibilityMask)
-                | (definition.DeclaringType is null ? TypeAttributes.Public : TypeAttributes.NestedPublic);
+            if (definition.DeclaringModule != module)
+            {
+                Diagnostics.ShapeCounters.Hit("stub:visibility:declined:external");
+                return;
+            }
+            var before = definition.Attributes & TypeAttributes.VisibilityMask;
+            var target = definition.DeclaringType is null ? TypeAttributes.Public : TypeAttributes.NestedPublic;
+            if (assemblyOnly)
+                target = before switch
+                {
+                    TypeAttributes.NestedPrivate or TypeAttributes.NestedFamilyAndAssembly => TypeAttributes.NestedAssembly,
+                    TypeAttributes.NestedFamily => TypeAttributes.NestedFamilyOrAssembly,
+                    _ => before,
+                };
+            if (definition.DeclaringType is { } parent
+                && (!exposed.Contains(parent) || !assemblyOnly && !parent.IsNestedPublic && parent.DeclaringType is not null))
+                EnsureVisible(parent);
+            if (before != target)
+            {
+                definition.Attributes = (definition.Attributes & ~TypeAttributes.VisibilityMask) | target;
+                Diagnostics.ShapeCounters.Hit(assemblyOnly ? "stub:visibility:internal" : "stub:visibility:public");
+            }
             Enqueue(definition);
         }
 
@@ -600,6 +626,9 @@ public sealed partial class StubAssemblyBuilder
                     && ((ITypeDescriptor)reference).Resolve(module.RuntimeContext, out var resolved) == ResolutionStatus.Success
                     && resolved is not null:
                     EnsureVisible(resolved);
+                    return;
+                case TypeReference reference when IsModuleScoped(reference):
+                    Diagnostics.ShapeCounters.Hit("stub:visibility:declined:unresolved");
                     return;
                 case TypeSpecification spec:
                     AddSig(spec.Signature);
@@ -648,9 +677,10 @@ public sealed partial class StubAssemblyBuilder
             is MethodAttributes.Public or MethodAttributes.Family or MethodAttributes.FamilyOrAssembly;
         static bool ExposedField(FieldAttributes attrs) => (attrs & FieldAttributes.FieldAccessMask)
             is FieldAttributes.Public or FieldAttributes.Family or FieldAttributes.FamilyOrAssembly;
-        static bool ExposedType(TypeAttributes attrs)
+        bool ExposedType(TypeAttributes attrs)
         {
             var vis = attrs & TypeAttributes.VisibilityMask;
+            if (assemblyOnly && vis is TypeAttributes.NotPublic or TypeAttributes.NestedAssembly) return true;
             if (vis == TypeAttributes.Public) return true;
             if (vis == TypeAttributes.NestedPublic) return true;
             if (vis == TypeAttributes.NestedFamily) return true;
@@ -659,13 +689,14 @@ public sealed partial class StubAssemblyBuilder
         }
 
         foreach (var td in module.TopLevelTypes)
-            if (ExposedType(td.Attributes)) Enqueue(td);
+            if (!td.IsModuleType && ExposedType(td.Attributes)) Enqueue(td);
         while (pending.TryDequeue(out var td))
         {
             if (td.BaseType is not null) AddRef(td.BaseType);
             foreach (var iface in td.Interfaces) AddRef(iface.Interface);
             foreach (var field in td.Fields)
-                if (ExposedField(field.Attributes)) AddSig(field.Signature?.FieldType);
+                if (ExposedField(field.Attributes) || assemblyOnly && field.IsAssembly)
+                    AddSig(field.Signature?.FieldType);
             foreach (var method in td.Methods)
             {
                 if (!ExposedMethod(method.Attributes)) continue;

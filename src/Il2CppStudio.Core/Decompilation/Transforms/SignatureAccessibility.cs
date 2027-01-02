@@ -33,39 +33,43 @@ public static class SignatureAccessibility
         }
         if (nested.Count == 0) return;
 
+        // A public member of a private or internal nested type cannot expose
+        // that type to callers outside the assembly. In particular, a field of
+        // its own type must not promote the owner and all its other fields.
+        var pending = new Queue<TypeDeclaration>(types.Where(t => t.Parent is not TypeDeclaration));
+        var visited = new HashSet<TypeDeclaration>();
         var used = new HashSet<string>(StringComparer.Ordinal);
-        AstWalk.Visit<EntityDeclaration>(tree, decl =>
+        while (pending.Count != 0)
         {
-            if (!IsExposed(decl.Modifiers & Access)) return;
-            var typeNodes = decl switch
+            while (pending.TryDequeue(out var owner))
             {
-                MethodDeclaration m => new[] { m.ReturnType }.Concat(m.Parameters.Select(p => p.Type)),
-                ConstructorDeclaration c => c.Parameters.Select(p => p.Type),
-                PropertyDeclaration p => new[] { p.ReturnType },
-                IndexerDeclaration i => new[] { i.ReturnType },
-                FieldDeclaration f => new[] { f.ReturnType },
-                EventDeclaration e => new[] { e.ReturnType },
-                _ => Enumerable.Empty<AstType>(),
-            };
-            foreach (var typeNode in typeNodes)
-                if (typeNode is not null)
-                    AddSimpleTypes(typeNode, used);
-        });
-
-        var changed = true;
-        while (changed)
-        {
-            changed = false;
-
-            // A public type cannot derive from a less accessible one (CS0060); that base may itself become public here.
-            foreach (var td in types)
-            {
-                if (td.Parent is TypeDeclaration && !IsExposed(td.Modifiers & Access)) continue;
-                foreach (var bt in td.BaseTypes)
-                    changed |= AddSimpleTypes(bt, used);
+                if (!visited.Add(owner)) continue;
+                foreach (var bt in owner.BaseTypes) AddSimpleTypes(bt, used);
+                foreach (var decl in owner.Members)
+                {
+                    if (decl is TypeDeclaration child)
+                    {
+                        if (IsExposed(child.Modifiers & Access)) pending.Enqueue(child);
+                        else Diagnostics.ShapeCounters.Hit("signature-accessibility:deferred-owner");
+                        continue;
+                    }
+                    if (!IsExposed(decl.Modifiers & Access)) continue;
+                    var typeNodes = decl switch
+                    {
+                        MethodDeclaration m => new[] { m.ReturnType }.Concat(m.Parameters.Select(p => p.Type)),
+                        ConstructorDeclaration c => c.Parameters.Select(p => p.Type),
+                        PropertyDeclaration p => new[] { p.ReturnType },
+                        IndexerDeclaration i => new[] { i.ReturnType },
+                        FieldDeclaration f => new[] { f.ReturnType },
+                        EventDeclaration e => new[] { e.ReturnType },
+                        _ => Enumerable.Empty<AstType>(),
+                    };
+                    foreach (var typeNode in typeNodes)
+                        if (typeNode is not null) AddSimpleTypes(typeNode, used);
+                }
             }
 
-            foreach (var name in used.ToList())
+            foreach (var name in used)
             {
                 if (!nested.TryGetValue(name, out var candidates)) continue;
                 foreach (var td in candidates)
@@ -75,25 +79,26 @@ public static class SignatureAccessibility
                     // would expose the internal anonymous/closure types its members mention, which is CS0052 again.
                     if (td.Name.StartsWith('_') || td.Name.StartsWith('<')) continue;
                     td.Modifiers = (td.Modifiers & ~Access) | Modifiers.Public;
-                    changed = true;
+                    if (td is TypeDeclaration promoted) pending.Enqueue(promoted);
+                    Diagnostics.ShapeCounters.Hit("signature-accessibility:promoted");
                     // A public nested type inside an invisible enclosing type is still invisible.
                     for (var parent = td.Parent as TypeDeclaration; parent is not null && parent.Parent is TypeDeclaration; parent = parent.Parent as TypeDeclaration)
                         if ((parent.Modifiers & Access) is not Modifiers.Public)
                         {
                             parent.Modifiers = (parent.Modifiers & ~Access) | Modifiers.Public;
-                            used.Add(parent.Name);
+                            pending.Enqueue(parent);
+                            Diagnostics.ShapeCounters.Hit("signature-accessibility:promoted");
                         }
                 }
             }
+            used.Clear();
         }
     }
 
-    /// <summary>Adds every simple type name under (and including) <paramref name="node"/>; true when a name was new.</summary>
-    private static bool AddSimpleTypes(AstNode node, HashSet<string> dest)
+    private static void AddSimpleTypes(AstNode node, HashSet<string> dest)
     {
-        var changed = node is SimpleType { Identifier: { } rootName } && dest.Add(rootName);
-        AstWalk.Visit<SimpleType>(node, st => changed |= st.Identifier is { } name && dest.Add(name));
-        return changed;
+        if (node is SimpleType { Identifier: { } rootName }) dest.Add(rootName);
+        AstWalk.Visit<SimpleType>(node, st => { if (st.Identifier is { } name) dest.Add(name); });
     }
 
     private static bool IsExposed(Modifiers access) =>

@@ -21,7 +21,11 @@ public sealed class MemoryCodeReader(ReadOnlyMemory<byte> code) : CodeReader
     public override int ReadByte() => _pos < _code.Length ? _code.Span[_pos++] : -1;
 }
 
-public sealed record DisassembledFunction(ulong StartVa, ulong EndVa, IReadOnlyList<Instruction> Instructions, bool Truncated, string? DecodeWarning = null, ulong FailedVa = 0, string? FailedBytesHex = null);
+public sealed record DisassembledFunction(ulong StartVa, ulong EndVa, IReadOnlyList<Instruction> Instructions, bool Truncated, string? DecodeWarning = null, ulong FailedVa = 0, string? FailedBytesHex = null)
+{
+    // Only filled when the decoder verified the entire suffix after a return.
+    internal int ReturnPaddingBytes { get; init; }
+}
 
 /// <summary>x86-64 disassembly of method bodies with IL2CPP-aware symbolization (Intel syntax).</summary>
 public sealed class X64Disassembler(NativeSymbolizer symbols)
@@ -87,6 +91,7 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
         string? decodeWarning = truncated ? $"truncated at 0x{maxBytes:X} byte limit" : null;
         ulong failedVa = 0;
         string? failedBytesHex = null;
+        var returnPadding = 0;
         var maxBranchTarget = start;
         var maxBtPrefix = t_maxBtPrefix ??= new List<ulong>(256);
         maxBtPrefix.Clear();
@@ -151,13 +156,22 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
                         break;
                     if (IsTerminator(instr))
                     {
-                        if (tail.Length > 0 && (AllPadding(tail) || IsInlineJumpTableTail(tail, decoder.IP, imageBase, start, stop, bitness)
+                        if (tail.Length > 0 && AllPadding(tail))
+                        {
+                            if (instr.Code == Code.Retnq && decoder.IP > maxBranchTarget)
+                                returnPadding = tail.Length;
+                            break;
+                        }
+                        if (tail.Length > 0 && (IsInlineJumpTableTail(tail, decoder.IP, imageBase, start, stop, bitness)
                             || (bitness == 32 && (tail[0] == 0xCC || StartsWin32PrologueAfterPad(tail)))))
                             break;
                     }
                 }
             }
-            return new DisassembledFunction(start, stop, list, truncated, decodeWarning, failedVa, failedBytesHex);
+            return new DisassembledFunction(start, stop, list, truncated, decodeWarning, failedVa, failedBytesHex)
+            {
+                ReturnPaddingBytes = returnPadding,
+            };
         }
         finally
         {

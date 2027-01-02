@@ -61,7 +61,11 @@ public static class SyntheticWorkspaceFixture
     /// <paramref name="extraTypes"/> Game.WidgetNN types with one method each in
     /// Assembly-CSharp, and one dummy type in mscorlib.
     /// </summary>
-    public static byte[] MetadataBytes(MetadataVersion v, int extraTypes = 0)
+    public static byte[] MetadataBytes(MetadataVersion v, int extraTypes = 0) =>
+        MetadataBytes(v, extraTypes, null);
+
+    internal static byte[] MetadataBytes(MetadataVersion v, int extraTypes,
+        Action<Dictionary<string, byte[]>, Func<string, int>>? customize)
     {
         var strStream = new MemoryStream();
         int AddStr(string s)
@@ -88,7 +92,6 @@ public static class SyntheticWorkspaceFixture
         var sDummy = AddStr("Dummy");
         var sTick = AddStr("Tick");
         var widgetNames = Enumerable.Range(0, extraTypes).Select(i => AddStr($"Widget{i:D2}")).ToArray();
-        var stringTable = strStream.ToArray();
         var litData = Encoding.UTF8.GetBytes(Literal);
 
         var methodCount = 2 + extraTypes;
@@ -99,7 +102,6 @@ public static class SyntheticWorkspaceFixture
         BinaryPrimitives.WriteUInt32LittleEndian(stringLitTable.AsSpan(0, 4), (uint)litData.Length);
         sections["stringLiteral"] = stringLitTable;
         sections["stringLiteralData"] = litData;
-        sections["string"] = stringTable;
 
         sections["events"] = Record(Il2CppEventDefinition.SizeOf(v), w =>
         {
@@ -211,6 +213,8 @@ public static class SyntheticWorkspaceFixture
             sections["attributeTypes"] = new byte[4];
         }
 
+        customize?.Invoke(sections, AddStr);
+        sections["string"] = strStream.ToArray();
         var sectionDefs = MetadataHeader.SectionNames(v);
         var headerSize = MetadataHeader.SizeFor(v);
         using var file = new MemoryStream();

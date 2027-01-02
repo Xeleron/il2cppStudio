@@ -89,7 +89,13 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
         if (clause.CatchObjectDisplacement <= 0) return "catch-object:slot";
         var byRef = (clause.Adjectives & isReference) != 0;
         if (parent.Truncated || funclet.Truncated || funclet.StartVa != imageBase + clause.HandlerRva
-            || !Contiguous(parent) || !Contiguous(funclet)) return "decode";
+            || !Contiguous(parent) || !Contiguous(funclet))
+        {
+            ShapeCounters.Hit(parent.Truncated || funclet.Truncated ? "async:eh:decode:truncated"
+                : funclet.StartVa != imageBase + clause.HandlerRva ? "async:eh:decode:entry"
+                : !Contiguous(parent) ? "async:eh:decode:parent-gap" : "async:eh:decode:funclet-gap");
+            return "decode";
+        }
         if (clause.ContinuationRvas is not [var continuation]) return "continuation-count";
         var ranges = eh.ProtectedRanges(block);
         if (ranges is not [var range] || range.StartRva >= range.EndRva || range.EndRva > continuation
@@ -225,6 +231,8 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
             || Next() is not { Code: Code.Pop_r64, Op0Register: Register.RBP } || Next().Code != Code.Retnq
             || code.Skip(at).Any(i => i.Mnemonic is not (Mnemonic.Nop or Mnemonic.Int3))) return "epilogue";
 
+        if (parent.ReturnPaddingBytes > 0 || funclet.ReturnPaddingBytes > 0)
+            ShapeCounters.Hit("async:eh:variant:return-padding");
         if (byRef) ShapeCounters.Hit("async:eh:variant:reference-catch");
         if ((clause.Adjectives & isConst) != 0) ShapeCounters.Hit("async:eh:variant:const-catch");
         if (custom) ShapeCounters.Hit("async:eh:variant:custom-builder");
@@ -245,7 +253,9 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
     };
 
     private static bool Contiguous(DisassembledFunction fn) => fn.Instructions.Count > 0
-        && fn.Instructions[0].IP == fn.StartVa && fn.Instructions[^1].NextIP == fn.EndVa
+        && fn.Instructions[0].IP == fn.StartVa && fn.Instructions[^1].NextIP <= fn.EndVa
+        && fn.EndVa - fn.Instructions[^1].NextIP == (ulong)fn.ReturnPaddingBytes
+        && (fn.ReturnPaddingBytes == 0 || fn.Instructions[^1].Code == Code.Retnq)
         && !fn.Instructions.Zip(fn.Instructions.Skip(1)).Any(p => p.First.NextIP != p.Second.IP);
 
     private static bool Memory(Instruction ins, Register destination, Register source, long displacement) =>

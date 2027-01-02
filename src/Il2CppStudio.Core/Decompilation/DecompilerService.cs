@@ -216,6 +216,7 @@ public sealed class DecompilerService : IDisposable
             try { memberName0 = mt0.MemberName; } catch (NullReferenceException) { /* unset token */ }
             if (memberName0 is null) mt0.MemberName = "";
         }
+        Transforms.CompileFixups.MarkReturnOverloads(tree, _stubs, image);
         var tAnn = ExportProfiler.Start();
         if (annotate && Annotations is { } a && Mapper() is { } mapper) new AstAnnotator(a, mapper).Annotate(tree);
         ExportProfiler.RecordFinishAnnotate(tAnn);

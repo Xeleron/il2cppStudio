@@ -16,6 +16,19 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 
 public static partial class CompileFixups
 {
+    internal static void MarkReturnOverloads(SyntaxTree tree, Lifting.StubAssemblyBuilder stubs, int image)
+    {
+        AstWalk.Visit<MethodDeclaration>(tree, method =>
+        {
+            if (!method.Name.StartsWith("__il2cpp_return_", StringComparison.Ordinal)
+                || method.GetSymbol() is not IMethod { DeclaringTypeDefinition: { } owner } symbol
+                || stubs.ReturnOverloadOriginal(image, owner.ReflectionName, symbol.Name) is not { } original) return;
+            method.AddLeadingTrivia(new Comment(
+                $" Il2CppStudio: renamed return-only overload of {System.Text.Json.JsonEncodedText.Encode(original)}. Original semantics unresolved.",
+                CommentType.SingleLine));
+        });
+    }
+
     internal static void ApplyLateCleanups(SyntaxTree tree, ICompilation? compilation = null,
         Il2CppStudio.Core.Metadata.MetadataModel? model = null, Func<ITypeDefinition, bool>? isHiddenIterator = null)
     {
@@ -55,6 +68,7 @@ public static partial class CompileFixups
         DeclineHiddenIteratorAllocations(candidates, isHiddenIterator);
         RemoveUnbindableStructLayoutAttributes(tree, compilation);
         StripSpecialNameAttributes(tree);
+        QualifyDeclarationTypes(tree);
         // The base initializer is restored on the printed tree after the main
         // pass list, so routed base stores only become foldable here; likewise
         // late passes can mint a bare null against an ambiguous overload.
@@ -293,25 +307,56 @@ public static partial class CompileFixups
         }
     }
 
-    /// <summary>
-    /// A specialname method whose name is not a recognized operator/accessor
-    /// spelling prints with a <c>[SpecialName]</c> attribute, which is not a
-    /// real attribute type in C# (CS0246). The flag carries no source
-    /// semantics beyond the name itself, so the attribute goes.
-    /// </summary>
-    private static void StripSpecialNameAttributes(SyntaxTree tree)
+    // ILSpy materializes metadata flags as attributes even in stripped
+    // reference sets. An unrelated attribute can have the same short name.
+    internal static void StripSpecialNameAttributes(SyntaxTree tree)
     {
+        const string ns = "System.Runtime.CompilerServices.";
         foreach (var section in AstWalk.Collect<AttributeSection>(tree))
         {
             foreach (var attr in section.Attributes.ToList())
             {
                 var name = attr.Type?.ToString() ?? "";
-                if (name is "SpecialName" or "SpecialNameAttribute" or "IndexerName" or "IndexerNameAttribute"
-                    || name.EndsWith(".SpecialName", StringComparison.Ordinal)
-                    || name.EndsWith(".SpecialNameAttribute", StringComparison.Ordinal)
-                    || name.EndsWith(".IndexerName", StringComparison.Ordinal)
-                    || name.EndsWith(".IndexerNameAttribute", StringComparison.Ordinal))
-                    attr.Remove();
+                if (name.StartsWith("global::", StringComparison.Ordinal)) name = name[8..];
+                var leaf = name[(name.LastIndexOf('.') + 1)..];
+                if (leaf.EndsWith("Attribute", StringComparison.Ordinal)) leaf = leaf[..^9];
+                if (leaf is not ("SpecialName" or "IndexerName")) continue;
+                var resolved = attr.Type?.Annotation<TypeResolveResult>()?.Type.GetDefinition()
+                    ?? (attr.GetSymbol() as IMethod)?.DeclaringTypeDefinition;
+                if ((resolved is not null && resolved.FullName != ns + leaf + "Attribute")
+                    || (name.Contains('.') && !name.StartsWith(ns, StringComparison.Ordinal)))
+                {
+                    Diagnostics.ShapeCounters.Hit("declaration-attribute:declined:other-type");
+                    continue;
+                }
+                if (leaf == "SpecialName")
+                {
+                    if (attr.Arguments.Count != 0 || section.Parent?.GetSymbol() is not IMethod method
+                        || method.ParentModule?.MetadataFile is not { } file
+                        || method.MetadataToken.Kind != System.Reflection.Metadata.HandleKind.MethodDefinition
+                        || method.MetadataToken.IsNil
+                        || (file.Metadata.GetMethodDefinition((System.Reflection.Metadata.MethodDefinitionHandle)method.MetadataToken)
+                            .Attributes & System.Reflection.MethodAttributes.SpecialName) == 0)
+                    {
+                        Diagnostics.ShapeCounters.Hit("declaration-attribute:declined:flag");
+                        continue;
+                    }
+                    Diagnostics.ShapeCounters.Hit("declaration-attribute:special-name");
+                }
+                else
+                {
+                    if (section.Parent is not IndexerDeclaration indexer
+                        || attr.Arguments.Count != 1 || attr.Arguments.First() is not PrimitiveExpression { Value: string original }
+                        || indexer.GetSymbol() is not IProperty property || property.Name != original)
+                    {
+                        Diagnostics.ShapeCounters.Hit("declaration-attribute:declined:indexer");
+                        continue;
+                    }
+                    indexer.AddLeadingTrivia(new Comment(" Il2CppStudio: metadata indexer name "
+                        + System.Text.Json.JsonEncodedText.Encode(original), CommentType.SingleLine));
+                    Diagnostics.ShapeCounters.Hit("declaration-attribute:indexer-name");
+                }
+                attr.Remove();
             }
             if (section.Attributes.Count == 0 && section.Parent is not null)
                 section.Remove();
