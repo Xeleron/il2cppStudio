@@ -196,4 +196,112 @@ public sealed class DeclarationIdentityTests
         Assert.Equal(["global::System.ObsoleteAttribute", "SpecialName", "Other.IndexerName"],
             owner.Attributes.SelectMany(a => a.Attributes).Select(a => a.Type!.ToString()));
     }
+
+    [Theory]
+    [InlineData("type")]
+    [InlineData("method")]
+    [InlineData("private")]
+    public void OnlyExposedConstraintsPromoteTheirExactNestedTypes(string mode)
+    {
+        var owner = new TypeDeclaration { Name = "Owner", Modifiers = Modifiers.Public };
+        var bound = new TypeDeclaration { Name = "IBound", ClassType = ClassType.Interface, Modifiers = Modifiers.Private };
+        owner.Members.Add(bound);
+        var constraint = new Constraint { TypeParameter = new SimpleType("T"), BaseTypes = { new SimpleType("IBound") } };
+        var parameter = new TypeParameterDeclaration { Name = "T" };
+        if (mode == "type")
+            owner.Members.Add(new TypeDeclaration
+            {
+                Name = "Box", Modifiers = Modifiers.Public, TypeParameters = { parameter }, Constraints = { constraint },
+            });
+        else
+            owner.Members.Add(new MethodDeclaration
+            {
+                Name = "Run", ReturnType = new PrimitiveType("void"), Body = new BlockStatement(),
+                Modifiers = mode == "private" ? Modifiers.Private : Modifiers.Public,
+                TypeParameters = { parameter }, Constraints = { constraint },
+            });
+        var tree = new SyntaxTree { Members = { owner } };
+        var files = new Dictionary<string, string> { ["Owner.cs"] = tree.ToString() };
+        if (mode != "private") Assert.Contains("CS0703", string.Join("\n", CompileGate.Check(files, langVersion: "9.0").Diagnostics));
+        SignatureAccessibility.Apply(tree);
+        Assert.Equal(mode == "private" ? Modifiers.Private : Modifiers.Public, bound.Modifiers);
+        files["Owner.cs"] = tree.ToString();
+        var after = CompileGate.Check(files, langVersion: "9.0");
+        Assert.True(after.Passed, string.Join("\n", after.Diagnostics.Append(tree.ToString())));
+    }
+
+    [Theory]
+    [InlineData("method")]
+    [InlineData("type")]
+    [InlineData("conflict")]
+    [InlineData("concrete")]
+    public void OnlyDirectOpenArgumentsPropagateRequiredBoundsAcrossSignatures(string mode)
+    {
+        var module = new ModuleDefinition("Synthetic", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var owner = new TypeDefinition("Synthetic", "Owner`1", TypeAttributes.Public);
+        var forward = new TypeDefinition("Synthetic", "Forward`1", TypeAttributes.Public);
+        var required = new TypeDefinition("Synthetic", "Required`1", TypeAttributes.Public);
+        var bound = new TypeDefinition("Synthetic", "Bound", TypeAttributes.NotPublic);
+        var other = new TypeDefinition("Synthetic", "Other", TypeAttributes.Public);
+        foreach (var type in new[] { owner, forward, required, bound, other })
+        {
+            module.TopLevelTypes.Add(type);
+            type.BaseType = module.CorLibTypeFactory.Object.Type;
+            if (type != bound && type != other) type.GenericParameters.Add(new GenericParameter("T"));
+        }
+        required.GenericParameters[0].Constraints.Add(new GenericParameterConstraint(bound));
+        var open = new GenericParameterSignature(GenericParameterType.Type, 0);
+        forward.BaseType = new GenericInstanceTypeSignature(required, false, [open]).ToTypeDefOrRef();
+        var arg = mode == "method" ? new GenericParameterSignature(GenericParameterType.Method, 0) : open;
+        var signature = new GenericInstanceTypeSignature(forward, false, [mode == "concrete" ? bound.ToTypeSignature(false) : arg]);
+        var target = owner.GenericParameters[0];
+        if (mode == "method")
+        {
+            var method = new MethodDefinition("Run", MethodAttributes.Public | MethodAttributes.Abstract | MethodAttributes.Virtual
+                | MethodAttributes.NewSlot, MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, 1, [signature]));
+            owner.Attributes |= TypeAttributes.Abstract;
+            method.Attributes &= ~(MethodAttributes.Virtual | MethodAttributes.Abstract);
+            method.GenericParameters.Add(new GenericParameter("U"));
+            owner.Methods.Add(method);
+            target = method.GenericParameters[0];
+        }
+        else owner.Fields.Add(new FieldDefinition("Data", FieldAttributes.Public, signature));
+        if (mode == "conflict") target.Constraints.Add(new GenericParameterConstraint(other));
+        StubAssemblyBuilder.PropagateSignatureConstraints(module);
+        StubAssemblyBuilder.PropagateSignatureConstraints(module);
+        StubAssemblyBuilder.WidenExposedSignatureTypes(module);
+        Assert.Same(bound, Assert.Single(forward.GenericParameters[0].Constraints).Constraint);
+        Assert.True(bound.IsPublic);
+        if (mode == "method") Assert.Empty(owner.GenericParameters[0].Constraints);
+        if (mode == "concrete") Assert.Empty(target.Constraints);
+        else Assert.Same(mode == "conflict" ? other : bound, Assert.Single(target.Constraints).Constraint);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void IndexerValueNameReservesTheImplicitSetterInputOnly(bool hasSetter)
+    {
+        var module = new ModuleDefinition("Synthetic");
+        var type = new TypeDefinition("Synthetic", "Indexed", TypeAttributes.Public);
+        module.TopLevelTypes.Add(type);
+        var integer = module.CorLibTypeFactory.Int32;
+        var getter = new MethodDefinition("get_Item", MethodAttributes.Public, MethodSignature.CreateInstance(integer, [integer, integer]));
+        var setter = new MethodDefinition("set_Item", MethodAttributes.Public, MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, [integer, integer, integer]));
+        foreach (var accessor in new[] { getter, setter })
+        {
+            type.Methods.Add(accessor);
+            accessor.ParameterDefinitions.Add(new ParameterDefinition(1, "value", 0));
+            accessor.ParameterDefinitions.Add(new ParameterDefinition(2, "index", 0));
+        }
+        setter.ParameterDefinitions.Add(new ParameterDefinition(3, "value", 0));
+        var property = new PropertyDefinition("Item", 0, PropertySignature.CreateInstance(integer, [integer, integer]));
+        type.Properties.Add(property);
+        property.Semantics.Add(new MethodSemantics(getter, MethodSemanticsAttributes.Getter));
+        if (hasSetter) property.Semantics.Add(new MethodSemantics(setter, MethodSemanticsAttributes.Setter));
+        StubAssemblyBuilder.RepairIndexerParameterNames(type);
+        Assert.Equal(hasSetter ? "index2" : "value", getter.ParameterDefinitions[0].Name!.Value);
+        Assert.Equal(getter.ParameterDefinitions[0].Name, setter.ParameterDefinitions[0].Name);
+        Assert.Equal("value", setter.ParameterDefinitions[2].Name!.Value);
+    }
 }

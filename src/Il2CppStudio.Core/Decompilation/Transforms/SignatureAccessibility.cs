@@ -28,6 +28,7 @@ public static class SignatureAccessibility
         {
             if (!visited.Add(owner)) continue;
             foreach (var bt in owner.BaseTypes) Expose(bt, owner);
+            foreach (var bound in owner.Constraints.SelectMany(c => c.BaseTypes)) Expose(bound, owner);
             foreach (var decl in owner.Members)
             {
                 var access = decl.Modifiers & Access;
@@ -40,6 +41,10 @@ public static class SignatureAccessibility
                     continue;
                 }
                 if (!exposed) continue;
+                if (decl is MethodDeclaration method)
+                    foreach (var bound in method.Constraints.SelectMany(c => c.BaseTypes)) Expose(bound, owner);
+                if (decl is DelegateDeclaration callback)
+                    foreach (var bound in callback.Constraints.SelectMany(c => c.BaseTypes)) Expose(bound, owner);
                 if (decl is MethodDeclaration or PropertyDeclaration or IndexerDeclaration or FieldDeclaration
                     or EventDeclaration or OperatorDeclaration or DelegateDeclaration)
                     Expose(decl.ReturnType, owner);

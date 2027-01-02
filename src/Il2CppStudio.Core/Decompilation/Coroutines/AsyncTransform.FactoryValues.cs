@@ -191,7 +191,7 @@ public static partial class AsyncTransform
                     && !unassigned.Contains(id.Identifier) && SameType(known, type) && Local(id, known);
         }
 
-        private static Expression? Initializer(Expression value, AstType type)
+        internal static Expression? Initializer(Expression value, AstType type)
         {
             // Re-emit default(T) even for a target-typed default in the lift.
             if (Default(value, type)) return new DefaultValueExpression(type.Clone());

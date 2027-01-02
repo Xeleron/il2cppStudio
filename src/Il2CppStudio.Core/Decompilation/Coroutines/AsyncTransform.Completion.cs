@@ -13,30 +13,33 @@ namespace Il2CppStudio.Core.Decompilation.Coroutines;
 
 public static partial class AsyncTransform
 {
+    private static bool StorageIdentity(AsyncStateMachineInfo info, Expression expression, string name)
+    {
+        var type = info.Fields[name];
+        if (expression.Annotation<ILVariableResolveResult>() is not null
+            || type.Parent is not FieldDeclaration declaration
+            || (declaration.Modifiers & (Modifiers.Readonly | Modifiers.Volatile)) != 0
+            || !MatchesResolved(expression, type)) return false;
+        if (expression.GetSymbol() is not { } symbol) return true;
+        var declared = declaration.Variables.Single(v => v.Name == name).GetSymbol();
+        var owner = info.Type.GetSymbol() as ITypeDefinition;
+        return symbol is IField { IsStatic: false, IsVolatile: false, IsReadOnly: false } field
+            && field.Name == name
+            && (owner is null || owner.Equals(field.DeclaringTypeDefinition))
+            && (type.Annotation<TypeResolveResult>() is not { } resolved || resolved.Type.Equals(field.ReturnType))
+            && (declared is null ? owner is not null : declared.Equals(field));
+    }
+
     private sealed partial class AwaitPairing
     {
         private readonly HashSet<string> completionVariants = [];
         private string? cleanupLocal;
 
-        private bool MachineField(Expression expression, string name)
-        {
-            var type = info.Fields[name];
-            if (!Field(expression, name) || expression.Annotation<ILVariableResolveResult>() is not null
-                || type.Parent is not FieldDeclaration declaration
-                || (declaration.Modifiers & (Modifiers.Readonly | Modifiers.Volatile)) != 0
-                || !MatchesResolved(expression, type)) return false;
-            if (expression.GetSymbol() is not { } symbol) return true;
-            var declared = declaration.Variables.Single(v => v.Name == name).GetSymbol();
-            var owner = info.Type.GetSymbol() as ITypeDefinition;
-            return symbol is IField { IsStatic: false, IsVolatile: false, IsReadOnly: false } field
-                && field.Name == name
-                && (owner is null || owner.Equals(field.DeclaringTypeDefinition))
-                && (type.Annotation<TypeResolveResult>() is not { } resolved || resolved.Type.Equals(field.ReturnType))
-                && (declared is null ? owner is not null : declared.Equals(field));
-        }
+        private bool MachineField(Expression expression, string name) =>
+            Field(expression, name) && StorageIdentity(info, expression, name);
 
         private bool StateStore(Statement s, int value) =>
-            Store(s) is { } a && MachineField(a.Left, info.State) && Literal(a.Right, value);
+            Store(s) is { } a && MachineField(a.Left, info.State) && info.StateNumber(a.Right) == value;
 
         private readonly HashSet<AstNode> nativePlumbing = [];
         private string? completionFailure;
@@ -202,27 +205,25 @@ public static partial class AsyncTransform
             completionVariants.Add("shared-return");
         }
 
+        private string MissingFailure()
+        {
+            if (info.Kind == BuilderKind.Custom)
+                return "completion:custom:" + MissingHandler(body, info.Builder, info.BuilderType, info.State,
+                    (state, success) => !StateStore(state, -2) ? "contradictory-leg:state-binding"
+                        : BuilderCall(success, "SetResult", out _) ? null
+                        : "contradictory-leg:" + (completionFailure?["completion:".Length..] ?? "result-call"));
+            return body.Descendants.OfType<InvocationExpression>().Any(c => c.Target is MemberReferenceExpression
+                { MemberName: "SetException" or "TrySetException" }) ? "completion:unprotected-setexception" : "completion:no-catch";
+        }
+
         // Only peel a final lexical scope. Its declarations cannot shadow or
         // escape into a following sibling. Every preceding statement must be
         // accounted for by ReadDeclarations.
-        private string? Completion(out List<Statement> core, out Expression[] result)
+        private string? Completion(bool unprotected, out List<Statement> core, out Expression[] result)
         {
             core = [];
             result = [];
             var all = body.Statements.ToList();
-            if (!body.Descendants.OfType<TryCatchStatement>().Any())
-            {
-                // Missing EH metadata cannot establish the behavior of a
-                // throwing GetResult. Require a protected, proven handler.
-                if (info.Kind == BuilderKind.Custom)
-                    return "completion:custom:" + MissingHandler(body, info.Builder, info.BuilderType, info.State,
-                        (state, success) => !StateStore(state, -2) ? "contradictory-leg:state-binding"
-                            : BuilderCall(success, "SetResult", out _) ? null
-                            : "contradictory-leg:" + (completionFailure?["completion:".Length..] ?? "result-call"));
-                if (body.Descendants.OfType<InvocationExpression>().Any(c => c.Target is MemberReferenceExpression
-                    { MemberName: "SetException" or "TrySetException" })) return "completion:unprotected-setexception";
-                return "completion:no-catch";
-            }
             InlineExit(all);
             TrimReturn(all);
             while (all.LastOrDefault() is BlockStatement or TryCatchStatement { CatchClauses.Count: 0, FinallyBlock: not null })
@@ -243,46 +244,27 @@ public static partial class AsyncTransform
                 TrimReturn(all);
             }
 
-            var guards = all.OfType<TryCatchStatement>().ToArray();
-            if (guards.Length == 0)
-                return body.Descendants.OfType<CatchClause>().Any() ? "completion:nested-catch" : "completion:no-catch";
-            if (guards.Length != 1 || guards[0].CatchClauses.Count > 1) return "completion:multiple-handlers";
-            var guard = guards[0];
-            if (guard.CatchClauses.Count == 0) return "completion:no-setexception";
-            if (!ReadDeclarations(all.TakeWhile(s => s != guard))) return "dispatch";
-            var success = all.Skip(all.IndexOf(guard) + 1).ToList();
-            var outsideTry = success.Count != 0;
-            if (guard.FinallyBlock is { } cleanup && !Cleanup(cleanup))
-                return "completion:finally";
-            if (Handler(guard.CatchClauses.Single(), outsideTry) is { } error) return error;
-
-            core = guard.TryBlock.Statements.ToList();
-            if (!outsideTry)
+            var outsideTry = false;
+            List<Statement> success = [];
+            if (unprotected) core = all;
+            else
             {
-                TrimReturn(core);
-                if (core.Count < 2) return "completion:no-setresult";
-                success = core.GetRange(core.Count - 2, 2);
-                core.RemoveRange(core.Count - 2, 2);
+                var guards = all.OfType<TryCatchStatement>().ToArray();
+                if (guards.Length == 0)
+                    return body.Descendants.OfType<CatchClause>().Any() ? "completion:nested-catch" : "completion:no-catch";
+                if (guards.Length != 1 || guards[0].CatchClauses.Count > 1) return "completion:multiple-handlers";
+                var guard = guards[0];
+                if (guard.CatchClauses.Count == 0) return "completion:no-setexception";
+                if (!ReadDeclarations(all.TakeWhile(s => s != guard))) return "dispatch";
+                success = all.Skip(all.IndexOf(guard) + 1).ToList();
+                outsideTry = success.Count != 0;
+                if (guard.FinallyBlock is { } cleanup && !Cleanup(cleanup)) return "completion:finally";
+                if (Handler(guard.CatchClauses.Single(), outsideTry) is { } error) return error;
+                core = guard.TryBlock.Statements.ToList();
             }
-            if (success.Count != 2 || !StateStore(success[0], -2)
-                || !BuilderCall(success[1], "SetResult", out result)
-                || info.Kind == BuilderKind.TaskGeneric && result.Length != 1
-                || info.Kind != BuilderKind.TaskGeneric && info.Kind != BuilderKind.Custom && result.Length != 0
-                || result.Length > 1) return completionFailure ?? "completion:no-setresult";
-            // Outside the protected region an exception in the return operand
-            // would escape the builder. Moving such an expression is unsafe.
-            if (result is [var returned])
-            {
-                var types = Arguments(info.BuilderType);
-                if (info.Kind == BuilderKind.Custom && types.Length == 0) types = Arguments(factory.ReturnType);
-                if (types.Length > 1) return "completion:partial";
-                var expected = types.SingleOrDefault();
-                var declared = DeclaredType(returned);
-                if (expected is not null && !MatchesResolved(returned, expected)
-                    || expected is not null && declared is not null && !IsVar(declared) && !SameType(declared, expected)
-                    || outsideTry && declared is null && returned is not (PrimitiveExpression or NullReferenceExpression or DefaultValueExpression))
-                    return "completion:partial";
-            }
+            if (!outsideTry) TrimReturn(core);
+            if (ReadSuccess(outsideTry ? success : core, core, outsideTry, unprotected, out result) is { } failure)
+                return failure;
             completionVariants.Add(outsideTry ? "result-after-try" : "result-in-try");
             return null;
         }

@@ -418,6 +418,20 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
             + $":size{Math.Max(1, ins.MemorySize.GetSize())}"
             + $":value={(value is ConstExpr { Value: 0 } ? "zero" : value is ConstExpr ? "const" : value.GetType().Name)}"
             + $":iprel{(ins.IsIPRelativeMemoryOperand ? "yes" : "no")}");
+        if (Diagnostics.ShapeCounters.Enabled)
+        {
+            var kind = value is PackedLanesExpr lanes && !lanes.CoversWholeValue() ? "partial-lanes"
+                : ins.IsIPRelativeMemoryOperand ? "ip-relative"
+                : ins.MemoryIndex != Register.None ? "indexed"
+                : ins.MemoryBase == Register.None ? "absolute"
+                : baseExpr is StackAddrPlaceholder ? "stack-address"
+                : baseExpr is AddressExpr ? "managed-address"
+                : baseExpr is null or NativeExpr ? "unknown-base"
+                : baseExpr.Type is { } type && CallEmitter.HasOpenGenericParam(type) ? "open-generic"
+                : baseExpr.Kind == ValueKind.Ref ? "reference"
+                : baseExpr.Kind == ValueKind.Struct ? "struct" : "scalar";
+            Diagnostics.ShapeCounters.Hit("unresolved-store:marker:" + kind);
+        }
         Fallbacks++;
         FallbackSites.Add(ins.IP);
         ctx.IL.Add(CilOpCodes.Ldstr, $"{ins} ; value = {value.Describe()}");

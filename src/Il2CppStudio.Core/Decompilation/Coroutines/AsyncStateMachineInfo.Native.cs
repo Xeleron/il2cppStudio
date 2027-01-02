@@ -48,7 +48,7 @@ internal sealed partial class AsyncStateMachineInfo
     // success path cannot exclude an exception or cancellation in a lost
     // funclet, even if the builder has no visible cancellation method.
     internal static string MissingHandler(BlockStatement body, string builder, AstType type, string state,
-        Func<Statement, Statement, string?>? checkSuccess = null)
+        Func<Statement, Statement, string?>? checkSuccess = null, string? observation = null)
     {
         var results = new List<(InvocationExpression Call, Expression Receiver)>();
         var nativeUnknown = false;
@@ -89,14 +89,54 @@ internal sealed partial class AsyncStateMachineInfo
         if (cancellation) return "contradictory-leg:unprotected-cancellation";
         if (exception) return "contradictory-leg:unprotected-exception";
         if (results.Count == 0) return nativeUnknown ? "missing-leg:result-identity" : "missing-leg:result";
-        if (results.Count > 1) return "contradictory-leg:multiple-results";
+        if (results.Count > 1)
+        {
+            if (observation is not null)
+            {
+                var layout = results.Any(r => r.Call.Parent is not ExpressionStatement) ? "value-use"
+                    : results.Any(r => !r.Receiver.DescendantsAndSelf.OfType<Expression>().Any(e => AsyncTransform.Field(e, builder)))
+                        ? "other-receiver"
+                    : results.Select(r => r.Call.Parent?.Parent).Distinct().Count() == 1 ? "same-block"
+                    : body.Descendants.OfType<SwitchStatement>().Any() ? "switch"
+                    : body.Descendants.OfType<IfElseStatement>().Any() ? "conditional" : "other";
+                ShapeCounters.Hit(observation + "multiple-results:" + layout);
+            }
+            // Repeated spelling is not a path. Only an unconditional pair
+            // on the same machine is already contradictory before dispatch.
+            var previousResult = false;
+            var direct = results.Where(r => AsyncTransform.Field(r.Receiver, builder)
+                && r.Receiver.Annotation<ILVariableResolveResult>() is null).Select(r => r.Call).ToHashSet();
+            foreach (var s in body.Statements)
+            {
+                var hit = s is ExpressionStatement { Expression: InvocationExpression c } && direct.Contains(c);
+                if (hit && previousResult) return "contradictory-leg:multiple-results";
+                previousResult = hit;
+            }
+            return "unproven-leg:multiple-results";
+        }
         var (result, target) = results[0];
         if (result.Parent is not ExpressionStatement statement || statement.Parent is not BlockStatement block)
             return "contradictory-leg:result-use";
         var previous = block.Statements.TakeWhile(s => s != statement).LastOrDefault();
         if (previous is not ExpressionStatement { Expression: AssignmentExpression
                 { Operator: AssignmentOperatorType.Assign } store } || !AsyncTransform.Field(store.Left, state))
+        {
+            if (observation is not null)
+            {
+                var writes = body.Descendants.OfType<AssignmentExpression>().Where(a => AsyncTransform.Field(a.Left, state)).ToList();
+                var shape = writes.Count == 0 ? "no-write"
+                    : !writes.Any(a => AsyncTransform.Literal(a.Right, -2)) ? "no-literal-terminal"
+                    : !block.Statements.TakeWhile(s => s != statement).OfType<ExpressionStatement>()
+                        .Any(s => s.Expression is AssignmentExpression a && writes.Contains(a) && AsyncTransform.Literal(a.Right, -2))
+                        ? "other-path"
+                    : previous is VariableDeclarationStatement ? "local"
+                    : previous is ExpressionStatement { Expression: AssignmentExpression } ? "store"
+                    : previous is LabelStatement ? "label"
+                    : previous is ExpressionStatement { Expression: InvocationExpression } ? "call" : "other";
+                ShapeCounters.Hit(observation + "result-state:" + shape);
+            }
             return "missing-leg:result-state";
+        }
         if (!AsyncTransform.Literal(store.Right, -2)) return "contradictory-leg:result-state";
         if (checkSuccess is not null)
         {

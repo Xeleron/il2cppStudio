@@ -250,8 +250,30 @@ public sealed partial class StubAssemblyBuilder
             }
         }
         RestoreInterfaceOverrides(module, t, td);
+        RepairIndexerParameterNames(td);
         DisambiguateReturnOverloads(td, (name, original) =>
             _returnOverloads[(ImageOfType(t), _model.Types[t].FullName, name)] = original);
+    }
+
+    // C# reserves value for the final setter parameter. Rename index
+    // parameters by position on both accessors before arguments become text.
+    internal static void RepairIndexerParameterNames(TypeDefinition type)
+    {
+        foreach (var property in type.Properties)
+        {
+            if (property.SetMethod is not { } setter || property.Signature is not { ParameterTypes.Count: > 0 } signature)
+                continue;
+            var parameters = setter.ParameterDefinitions.Concat(property.GetMethod?.ParameterDefinitions ?? []).ToList();
+            var names = parameters.Select(p => p.Name?.Value).ToHashSet(StringComparer.Ordinal);
+            for (var index = 1; index <= signature.ParameterTypes.Count; index++)
+            {
+                if (!parameters.Any(p => p.Sequence == index && p.Name == "value")) continue;
+                var name = "index";
+                for (var suffix = 2; !names.Add(name); suffix++) name = "index" + suffix;
+                foreach (var parameter in parameters.Where(p => p.Sequence == index)) parameter.Name = name;
+                ShapeCounters.Hit("stub:indexer:value-parameter");
+            }
+        }
     }
 
     private int TypeDefOfTypeIndex(int typeIndex)

@@ -1,3 +1,4 @@
+using ICSharpCode.Decompiler.CSharp;
 using System.Text.RegularExpressions;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.CSharp.Syntax.PatternMatching;
@@ -65,6 +66,41 @@ internal sealed partial class AsyncStateMachineInfo
             ? a.Kind != TypeKind.Unknown && a.Equals(b)
             : left.IsMatch(right);
 
+    // State names have no meaning. Only the signed 32-bit protocol values
+    // from the declared slot (including a resolved enum) participate.
+    internal static bool StateType(AstType type) =>
+        type.Annotation<TypeResolveResult>() is { Type: var resolved }
+            ? resolved.IsKnownType(KnownTypeCode.Int32) || resolved.Kind == TypeKind.Enum
+                && resolved.GetDefinition()?.EnumUnderlyingType?.IsKnownType(KnownTypeCode.Int32) == true
+            : type is PrimitiveType { Keyword: "int" } || IsBcl(type, "System.Int32");
+
+    internal int? StateNumber(Expression? value)
+    {
+        var type = Fields[State];
+        var expected = type.Annotation<TypeResolveResult>()?.Type;
+        if (value is CastExpression cast && StateType(cast.Type) && SameType(type, cast.Type))
+        {
+            value = cast.Expression;
+            if (value is IdentifierExpression or MemberReferenceExpression { Target: TypeReferenceExpression }
+                && value.GetSymbol() is IField { IsConst: true } constant
+                && constant.ReturnType.Kind == TypeKind.Enum
+                && constant.ReturnType.GetDefinition()?.EnumUnderlyingType?.IsKnownType(KnownTypeCode.Int32) == true
+                && constant.GetConstantValue() is int number) return number;
+        }
+        else if (expected?.Kind == TypeKind.Enum && value is PrimitiveExpression or UnaryOperatorExpression)
+            return null;
+        return value switch
+        {
+            PrimitiveExpression { Value: int i } => i,
+            UnaryOperatorExpression { Operator: UnaryOperatorType.Minus, Expression: PrimitiveExpression { Value: int i and > 0 } } => -i,
+            IdentifierExpression or MemberReferenceExpression { Target: TypeReferenceExpression }
+                when value.GetSymbol() is IField { IsConst: true } field
+                && (expected?.Equals(field.ReturnType) ?? field.ReturnType.IsKnownType(KnownTypeCode.Int32))
+                && field.GetConstantValue() is int i => i,
+            _ => null,
+        };
+    }
+
     internal bool Returns(AstType type) => Kind switch
     {
         BuilderKind.Void => type is PrimitiveType { Keyword: "void" },
@@ -131,7 +167,7 @@ internal sealed partial class AsyncStateMachineInfo
             return null;
         var fields = declarations.SelectMany(f => f.Variables.Select(v => (v.Name, f.ReturnType)))
             .ToDictionary(f => f.Name, f => f.ReturnType, StringComparer.Ordinal);
-        if (fields[state] is not PrimitiveType { Keyword: "int" } && !IsBcl(fields[state], "System.Int32")) return null;
+        if (!StateType(fields[state])) return null;
         var b = fields[builder];
         BuilderKind kind;
         if (IsBcl(b, Services + "AsyncVoidMethodBuilder")) kind = BuilderKind.Void;
@@ -155,11 +191,11 @@ internal sealed partial class AsyncStateMachineInfo
                 : nodes.OfType<InvocationExpression>().Any(c => c.Target is MemberReferenceExpression { MemberName: "SetResult" })
                     ? "result-only" : "neither";
             ShapeCounters.Hit($"async:no-catch:{(kind == BuilderKind.Custom ? "custom" : "bcl")}:{shape}");
-            if (kind == BuilderKind.Custom)
+            if (kind == BuilderKind.Custom) CountCompletionCalls(moveNext.Body, builder, b);
+            if (!nodes.OfType<TryCatchStatement>().Any())
             {
-                CountCompletionCalls(moveNext.Body, builder, b);
-                if (!nodes.OfType<TryCatchStatement>().Any())
-                    ShapeCounters.Hit($"async:no-catch:custom:{shape}:" + MissingHandler(moveNext.Body, builder, b, state));
+                var prefix = $"async:no-catch:{(kind == BuilderKind.Custom ? "custom" : "bcl")}:{shape}:";
+                ShapeCounters.Hit(prefix + MissingHandler(moveNext.Body, builder, b, state, observation: prefix));
             }
         }
 

@@ -295,12 +295,8 @@ public static partial class AsyncTransform
         {
             name = "";
             if (e is not MemberReferenceExpression { TypeArguments.Count: 0 } member
-                || !Known(member.Target, machine) || !info.Fields.TryGetValue(member.MemberName, out var type)
-                || type.Parent is not FieldDeclaration declaration
-                || (declaration.Modifiers & (Modifiers.Readonly | Modifiers.Volatile)) != 0
-                || member.GetSymbol() is not (null or IField { IsStatic: false, IsVolatile: false, IsReadOnly: false })
-                || member.GetSymbol() is IField symbol && (symbol.Name != member.MemberName
-                    || info.Type.GetSymbol() is ITypeDefinition owner && !owner.Equals(symbol.DeclaringTypeDefinition))) return false;
+                || !Known(member.Target, machine) || !info.Fields.ContainsKey(member.MemberName)
+                || !StorageIdentity(info, member, member.MemberName)) return false;
             name = member.MemberName;
             return true;
         }
@@ -440,7 +436,7 @@ public static partial class AsyncTransform
             }
             // The machine is fresh. A default is redundant only before the first real write.
             else if (!written.Contains(field) && (Default(right, info.Fields[field])
-                || field == info.State && Literal(right, 0)))
+                || field == info.State && info.StateNumber(right) == 0))
             {
                 inert = true;
                 return null;
@@ -460,7 +456,7 @@ public static partial class AsyncTransform
             }
             else if (field == info.State)
             {
-                if (!Literal(right, -1)) return "factory-state-store";
+                if (info.StateNumber(right) != -1) return "factory-state-store";
                 if (written.Contains(field)) variants.Add("duplicate-state");
             }
             else if (field == info.OuterThis)
@@ -606,26 +602,49 @@ public static partial class AsyncTransform
 
         internal string? Rewrite()
         {
+            var unprotected = !body.Descendants.OfType<TryCatchStatement>().Any();
+            var missing = unprotected ? MissingFailure() : null;
+            var failure = Recover(unprotected);
+            // A successful dry run proves the result path, never the missing
+            // exception path. Only a protected body can publish Output.
+            if (ShapeCounters.Enabled)
+            {
+                var category = info.Kind == BuilderKind.Custom ? "custom" : "bcl";
+                var scope = unprotected ? "no-catch" : "protected";
+                ShapeCounters.Hit($"async:result:{category}:{scope}:" + (failure is null
+                    ? "proven:" + resultShape : "declined:" + failure));
+            }
+            if (missing is null) return failure;
+            if (missing == "completion:custom:unproven-leg:multiple-results" && failure is not null)
+                return "completion:custom:" + failure;
+            if (failure is null && info.Kind == BuilderKind.Custom)
+                return "completion:custom:unproven-absence:await";
+            return missing;
+        }
+
+        private string? Recover(bool unprotected)
+        {
+            if (NormalizeReentry() is { } conflict) return conflict;
             var nodes = body.Descendants.ToArray();
             foreach (var d in nodes.OfType<VariableDeclarationStatement>())
                 foreach (var v in d.Variables)
-                    if (info.Fields.ContainsKey(v.Name) || !localTypes.TryAdd(v.Name, d.Type)) return "machine-shape";
+                    if (info.Fields.ContainsKey(v.Name) || !localTypes.TryAdd(v.Name, d.Type)
+                        || !localBindings.TryAdd(v.Name, v)) return "machine-shape";
             if (nodes.Any(n => n is LambdaExpression or AnonymousMethodExpression or LocalFunctionDeclarationStatement
                 or UnaryOperatorExpression { Operator: UnaryOperatorType.Await })) return "machine-shape";
+            FoldTerminalConstant();
             var stateWrites = nodes.OfType<AssignmentExpression>().Where(a => Field(a.Left, info.State)).ToArray();
-            if (stateWrites.Any(a => a.Operator != AssignmentOperatorType.Assign
-                || !(a.Right is PrimitiveExpression { Value: int and >= 0 } || Literal(a.Right, -1) || Literal(a.Right, -2))))
+            if (stateWrites.Any(a => a.Operator != AssignmentOperatorType.Assign || info.StateNumber(a.Right) is not >= -2))
                 return "dispatch";
 
-            if (Completion(out var core, out var result) is { } completionError) return completionError;
+            if (Completion(unprotected, out var core, out var result) is { } completionError) return completionError;
             var leading = core.TakeWhile(s => s is VariableDeclarationStatement).ToArray();
             if (!ReadDeclarations(leading)) return "dispatch";
             core.RemoveRange(0, leading.Length);
-            var dispatch = new AsyncDispatch(info.State, alias);
+            var dispatch = new AsyncDispatch(IsStateRead, info.StateNumber);
             if (dispatch.Read(core) is { } dispatchError) return dispatchError;
             var count = dispatch.Resumes.Count;
-            if (count > 1 && info.Kind == BuilderKind.Custom) return "await-pairing:custom-builder";
-            if (stateWrites.Length != 2 * count + 2) return "dispatch";
+            if (stateWrites.Length != 2 * count + (unprotected ? 1 : 2)) return "dispatch";
             var calls = nodes.OfType<InvocationExpression>().ToArray();
             int Calls(string name) => calls.Count(c => c.Target is MemberReferenceExpression m && m.MemberName == name);
             if (Calls("GetAwaiter") != count) return "await-pairing:getawaiter";
@@ -658,7 +677,7 @@ public static partial class AsyncTransform
                     MemberReferenceExpression { Target: ThisReferenceExpression } m => info.Awaiters.Contains(m.MemberName),
                     _ => false,
                 }) != 3 * count) return "await-pairing:awaiter-escapes";
-            if (expressions.Count(e => Field(e, info.Builder)) != count + 2) return "completion:extra-builder-call";
+            if (expressions.Count(e => Field(e, info.Builder)) != count + (unprotected ? 1 : 2)) return "completion:extra-builder-call";
             if (nodes.Any(n => IsResidue(n) && !nativePlumbing.Contains(n))) return "plumbing-residue";
 
             // Keep the original receiver attached until every site and the
@@ -670,6 +689,7 @@ public static partial class AsyncTransform
             foreach (var statement in recovered) Output.Add(statement.Detach());
             Output.Add(result.Length == 0 ? new ReturnStatement() : new ReturnStatement(result[0].Detach()));
             if (RewriteLocals() is { } localError) return localError;
+            if (unprotected) return null;
             if (ShapeCounters.Enabled)
                 foreach (var variant in completionVariants) ShapeCounters.Hit("async:completion:variant:" + variant);
             if (count > 1) ShapeCounters.Hit(count == 2 ? "async:multi-await:two" : "async:multi-await:three-or-more");
@@ -707,7 +727,7 @@ public static partial class AsyncTransform
                 MemberReferenceExpression { Target: ThisReferenceExpression, TypeArguments.Count: 0 } m => m.MemberName,
                 _ => null,
             };
-            if (field is null || !info.Awaiters.Contains(field)) return "await-pairing:slow-path";
+            if (field is null || !info.Awaiters.Contains(field) || !MachineField(spill.Left, field)) return "await-pairing:slow-path";
             var type = info.Fields[field];
             var arguments = Arguments(type);
             if (arguments.Length > 1 || info.Kind != BuilderKind.Custom && !IsBcl(type, Services + "TaskAwaiter", arguments.Length)
@@ -717,8 +737,8 @@ public static partial class AsyncTransform
                 || !SameType(schedule.TypeArguments.First(), type) || !info.MachineType(schedule.TypeArguments.Last())))
                 return "await-pairing:slow-path";
             if (resume.Steps is not [var load, var clear, var reset]
-                || Store(load) is not { } restore || !Id(restore.Left, awaiter) || !Field(restore.Right, field)
-                || Store(clear) is not { Right: DefaultValueExpression value } zero || !Field(zero.Left, field)
+                || Store(load) is not { } restore || !Id(restore.Left, awaiter) || !MachineField(restore.Right, field)
+                || Store(clear) is not { Right: DefaultValueExpression value } zero || !MachineField(zero.Left, field)
                 || value.Type is not null && !SameType(value.Type, type)
                 || !StateStore(reset, -1)) return "await-pairing:resume";
 
@@ -747,13 +767,18 @@ public static partial class AsyncTransform
             return null;
         }
 
+        private bool IsStateRead(Expression? value) => alias is null
+            ? value is not null && MachineField(value, info.State)
+            : value is IdentifierExpression id && Id(id, alias) && LocalIdentity(id);
+
         private bool ReadDeclarations(IEnumerable<Statement> statements)
         {
             foreach (var s in statements)
             {
                 if (s is not VariableDeclarationStatement { Variables.Count: 1 } d) return false;
                 var v = d.Variables.Single();
-                if (Field(v.Initializer, info.State) && alias is null && (d.Type is PrimitiveType { Keyword: "int" } || IsVar(d.Type)))
+                if (v.Initializer is { } init && MachineField(init, info.State) && alias is null
+                    && (SameType(d.Type, info.Fields[info.State]) || IsVar(d.Type)))
                     alias = v.Name;
                 else if (!IsVar(d.Type) && (v.Initializer is null || v.Initializer is DefaultValueExpression def
                     && (def.Type is null || SameType(def.Type, d.Type))))

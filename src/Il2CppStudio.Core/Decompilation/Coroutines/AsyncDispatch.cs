@@ -5,7 +5,7 @@ namespace Il2CppStudio.Core.Decompilation.Coroutines;
 // Follow the fresh (-1) invocation and each resume invocation separately. The
 // fast path is the source order. A resume must join that exact path at its
 // GetResult, without executing an earlier await or any intervening user code.
-internal sealed class AsyncDispatch(string stateField, string? alias)
+internal sealed class AsyncDispatch(Func<Expression?, bool> isState, Func<Expression?, int?> number)
 {
     internal sealed record Resume(List<Statement> Steps, Statement Join);
     internal List<Statement> Fresh { get; } = [];
@@ -71,15 +71,12 @@ internal sealed class AsyncDispatch(string stateField, string? alias)
         return null;
     }
 
-    private bool State(Expression? e) => alias is null ? AsyncTransform.Field(e, stateField)
-        : e is IdentifierExpression { TypeArguments.Count: 0 } id && id.Identifier == alias;
-
     private bool Test(BinaryOperatorExpression condition, out int index)
     {
         index = -1;
         if (condition.Operator is not (BinaryOperatorType.Equality or BinaryOperatorType.InEquality)) return false;
-        var constant = State(condition.Left) ? condition.Right : State(condition.Right) ? condition.Left : null;
-        if (constant is not PrimitiveExpression { Value: int value } || value < 0) return false;
+        var constant = isState(condition.Left) ? condition.Right : isState(condition.Right) ? condition.Left : null;
+        if (number(constant) is not int value || value < 0) return false;
         index = value;
         return true;
     }
@@ -116,7 +113,7 @@ internal sealed class AsyncDispatch(string stateField, string? alias)
                     next[s] = no;
                     break;
                 case SwitchStatement sw:
-                    if (!State(sw.Expression)) return "dispatch";
+                    if (!isState(sw.Expression)) return "dispatch";
                     var arms = branches[s] = [];
                     var hasDefault = false;
                     foreach (var part in sw.SwitchSections)
@@ -131,7 +128,7 @@ internal sealed class AsyncDispatch(string stateField, string? alias)
                             next[s] = target;
                             hasDefault = true;
                         }
-                        else if (label.Expression is PrimitiveExpression { Value: int key } && key >= 0 && states.Add(key))
+                        else if (number(label.Expression) is int key && key >= 0 && states.Add(key))
                             arms.Add(key, target);
                         else return "dispatch:nonsequential";
                     }

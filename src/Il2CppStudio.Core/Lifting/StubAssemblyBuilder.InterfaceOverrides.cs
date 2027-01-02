@@ -106,14 +106,16 @@ public sealed partial class StubAssemblyBuilder
                     ShapeCounters.Hit("stub:interface:declined:signature");
                     continue;
                 }
+                var (property, getter, otherAccessor) = InterfaceProperty(contract, k);
                 if (publicMatch)
                 {
                     ShapeCounters.Hit("stub:interface:kept-implicit");
-                    continue;
+                    // Even an exactly named public method needs a Property
+                    // association. Keep its slot as evidence for its partner.
+                    if (property is null) continue;
                 }
                 var qualifier = _reg is not null && _reg.TryGetType(typeIndex, out var record)
                     ? _names.QualifiedCSharpName(record) : _names.TypeDefName(ii, true);
-                var (property, getter, otherAccessor) = InterfaceProperty(contract, k);
                 var binding = new InterfaceSlot(iface, qualifier, k, name, signature, property, getter, otherAccessor);
                 if (bindings.TryGetValue(body, out var prior))
                 {
@@ -126,7 +128,7 @@ public sealed partial class StubAssemblyBuilder
         }
         foreach (var (body, slot) in bindings)
         {
-            if (slot is null || implicitBodies.Contains(body))
+            if (slot is null || implicitBodies.Contains(body) && body.Name != slot.Name)
             {
                 ShapeCounters.Hit("stub:interface:declined:ambiguous");
                 continue;
@@ -223,16 +225,15 @@ public sealed partial class StubAssemblyBuilder
         }
 
         var property = td.Properties.FirstOrDefault(p => p.GetMethod == body || p.SetMethod == body);
-        // Explicit implementations must supply every accessor on the
-        // contract. A stripped property row may leave one or both methods
+        // A stripped property row may leave one or both methods
         // unassociated. Require reciprocal slots on the same closed interface
         // before attaching either body. Never synthesize a getter or setter.
-        if (explicitImpl && slot.OtherAccessor >= 0 && (property?.GetMethod is null || property.SetMethod is null))
+        if (slot.OtherAccessor >= 0 && (property?.GetMethod is null || property.SetMethod is null))
         {
             if (bindings.Where(p => p.Value?.Declaration == slot.OtherAccessor
                     && SignatureComparer.Default.Equals(p.Value.Interface, slot.Interface)).Take(2).ToArray()
                     is not [{ Key: var partner, Value: { } mate }]
-                || partner == body || !partner.IsPrivate || !Eligible(partner) || Collision(partner, prefix + mate.Name)
+                || partner == body || partner.IsPrivate != explicitImpl || !Eligible(partner) || Collision(partner, prefix + mate.Name)
                 || mate.OtherAccessor != slot.Declaration || mate.Getter == slot.Getter
                 || mate.Property != slot.Property || mate.Qualifier != slot.Qualifier)
             {
@@ -244,13 +245,16 @@ public sealed partial class StubAssemblyBuilder
             var rows = td.Properties.Where(p => p.GetMethod == body || p.SetMethod == body
                 || p.GetMethod == partner || p.SetMethod == partner || p.Name == prefix + slot.Property).Take(2).ToArray();
             property = rows.FirstOrDefault();
-            if (rows.Length > 1 || getter.Signature is not { ParameterTypes.Count: 0, GenericParameterCount: 0 } get
-                || setter.Signature is not { ParameterTypes: [var value], GenericParameterCount: 0, ReturnType.FullName: "System.Void" }
-                || !SignatureComparer.Default.Equals(get.ReturnType, value)
+            if (rows.Length > 1 || getter.Signature is not { GenericParameterCount: 0 } get
+                || setter.Signature is not { GenericParameterCount: 0, ReturnType.FullName: "System.Void" } set
+                || set.ParameterTypes.Count != get.ParameterTypes.Count + 1
+                || !SignatureComparer.Default.Equals(get.ReturnType, set.ParameterTypes[^1])
+                || !get.ParameterTypes.SequenceEqual(set.ParameterTypes.SkipLast(1), SignatureComparer.Default)
                 || property is not null && (property.GetMethod != getter && property.SetMethod != setter
                     || property.GetMethod is not null && property.GetMethod != getter
                     || property.SetMethod is not null && property.SetMethod != setter
-                    || property.Signature is not { HasThis: true, ParameterTypes.Count: 0 } sig
+                    || property.Signature is not { HasThis: true } sig
+                    || !get.ParameterTypes.SequenceEqual(sig.ParameterTypes, SignatureComparer.Default)
                     || !SignatureComparer.Default.Equals(get.ReturnType, sig.ReturnType)))
             {
                 ShapeCounters.Hit("stub:interface:declined:accessor-conflict");
@@ -259,7 +263,7 @@ public sealed partial class StubAssemblyBuilder
             if (property is null)
             {
                 property = new PropertyDefinition(prefix + slot.Property, PropertyAttributes.None,
-                    PropertySignature.CreateInstance(get.ReturnType, []));
+                    PropertySignature.CreateInstance(get.ReturnType, get.ParameterTypes.ToList()));
                 td.Properties.Add(property);
             }
             if (property.GetMethod is null) property.Semantics.Add(new MethodSemantics(getter, MethodSemanticsAttributes.Getter));

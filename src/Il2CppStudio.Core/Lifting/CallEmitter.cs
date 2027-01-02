@@ -75,7 +75,10 @@ public sealed class CallEmitter(
             var candidate = MethodShape.Create(md, reg, stubs, mem, module, methodIndex, specIndex,
                 classArgsOverride: closed.Class, methodArgsOverride: closed.Method);
             var owner = closed.Class.Length > 0 ? stubs.TypeRefFor(module, md.Methods[methodIndex].DeclaringType) : null;
-            if ((closed.Class.Length == 0 || owner is not null) && SameWin64CallLayout(shape, candidate))
+            var difference = Win64LayoutDifference(shape, candidate, mem);
+            if (ShapeCounters.Enabled)
+                ShapeCounters.Hit("generic-abi:context:" + (closed.Class.Length != 0 && owner is null ? "missing-owner" : difference ?? "same"));
+            if ((closed.Class.Length == 0 || owner is not null) && difference is null)
             {
                 var rebound = owner is null ? declaration
                     : new MemberReference(new TypeSpecification(new GenericInstanceTypeSignature(owner,
@@ -178,12 +181,16 @@ public sealed class CallEmitter(
         return true;
     }
 
-    private bool SameWin64CallLayout(MethodShape original, MethodShape candidate) =>
-        original.HasReturnBuffer == candidate.HasReturnBuffer
-        && (original.HasReturnBuffer || MethodShape.IsFloat(original.ReturnType) == MethodShape.IsFloat(candidate.ReturnType))
-        && original.FloatLayout(mem).SequenceEqual(candidate.FloatLayout(mem))
-        && original.Parameters.Zip(candidate.Parameters).All(pair =>
-            MethodShape.PassedByPointer(pair.First, mem) == MethodShape.PassedByPointer(pair.Second, mem));
+    internal static string? Win64LayoutDifference(MethodShape original, MethodShape candidate, MemoryResolver memory)
+    {
+        if (original.HasReturnBuffer != candidate.HasReturnBuffer) return "return-buffer";
+        if (!original.HasReturnBuffer && MethodShape.IsFloat(original.ReturnType) != MethodShape.IsFloat(candidate.ReturnType))
+            return "return-class";
+        if (!original.FloatLayout(memory).SequenceEqual(candidate.FloatLayout(memory))) return "argument-class";
+        return original.Parameters.Zip(candidate.Parameters).Any(pair =>
+            MethodShape.PassedByPointer(pair.First, memory) != MethodShape.PassedByPointer(pair.Second, memory))
+            ? "indirect-argument" : null;
+    }
 
     internal static bool IsDelegateConstructor(MethodDefinition? method) =>
         method is { IsConstructor: true, IsStatic: false,
@@ -522,13 +529,21 @@ public sealed class CallEmitter(
         GlobalMetadata md, Il2CppRegistration reg, StubAssemblyBuilder stubs, MemoryResolver mem,
         ModuleDefinition module, int methodIndex, int specIndex, TypeSignature? stackOwner = null)
     {
-        if (shape.IsStatic || thisValue is null) return false;
+        if (shape.IsStatic) return false;
+        var declTd = md.Methods[methodIndex].DeclaringType;
+        var container = md.TypeDefinitions[declTd].GenericContainerIndex;
+        bool Decline(string reason)
+        {
+            if (container >= 0 && ShapeCounters.Enabled) ShapeCounters.Hit("generic-receiver:declined:" + reason);
+            return false;
+        }
+
+        if (thisValue is null) return Decline("missing");
         var baseMethod = target is MethodSpecification methodSpec ? methodSpec.Method : target;
-        if (baseMethod?.Signature is not MethodSignature signature) return false;
+        if (baseMethod?.Signature is not MethodSignature signature) return Decline("signature");
         var targetGen = baseMethod.DeclaringType is TypeSpecification { Signature: GenericInstanceTypeSignature instantiation }
             ? instantiation
             : null;
-        var declTd = md.Methods[methodIndex].DeclaringType;
         var recvType = stackOwner ?? thisValue switch
         {
             NewObjExpr n => n.Type,
@@ -536,29 +551,40 @@ public sealed class CallEmitter(
             _ => thisValue.Type,
         };
         if (recvType is PointerTypeSignature pointer && shape.DeclaringIsValueType) recvType = pointer.BaseType;
-        if (recvType is null) return false;
-
-        if (mem.InstantiateAgainstBase(recvType, declTd) is not { } matchingRecvGen) return false;
+        if (recvType is null) return Decline("untyped");
+        if (mem.InstantiateAgainstBase(recvType, declTd) is not { } matchingRecvGen) return Decline("owner");
         if (targetGen is null)
         {
-            // A bare generic owner carries no class arguments. A receiver of that exact closed type
-            // provides the arguments without importing its definition's parameters into the caller.
-            var container = md.TypeDefinitions[declTd].GenericContainerIndex;
-            if ((uint)container >= (uint)md.GenericContainers.Length
-                || matchingRecvGen.TypeArguments.Count != md.GenericContainers[container].TypeArgc
-                || HasOpenGenericParam(matchingRecvGen))
-                return false;
+            if ((uint)container >= (uint)md.GenericContainers.Length) return Decline("container");
+            if (matchingRecvGen.TypeArguments.Count != md.GenericContainers[container].TypeArgc) return Decline("arity");
+            if (HasOpenGenericParam(matchingRecvGen)) return Decline("open-owner");
         }
-        else if ((HasOpenGenericParam(matchingRecvGen) && thisValue is not (ArgExpr { Parameter.Index: -1 } or NewObjExpr))
-            || matchingRecvGen.TypeArguments.Count != targetGen.TypeArguments.Count
-            || SignatureComparer.Default.Equals(targetGen, matchingRecvGen))
-            return false;
+        else
+        {
+            if (HasOpenGenericParam(matchingRecvGen) && thisValue is not (ArgExpr { Parameter.Index: -1 } or NewObjExpr))
+                return Decline("open-receiver");
+            if (matchingRecvGen.TypeArguments.Count != targetGen.TypeArguments.Count) return Decline("arity");
+            if (SignatureComparer.Default.Equals(targetGen, matchingRecvGen))
+            {
+                ShapeCounters.Hit("generic-receiver:unchanged");
+                return false;
+            }
+        }
 
         var rebound = new MemberReference(new TypeSpecification(matchingRecvGen), baseMethod.Name, signature);
         target = target is MethodSpecification ms
             ? new MethodSpecification(rebound, ms.Signature)
             : rebound;
-        shape = MethodShape.Create(md, reg, stubs, mem, module, methodIndex, specIndex, classArgsOverride: [.. matchingRecvGen.TypeArguments]);
+        var reboundShape = MethodShape.Create(md, reg, stubs, mem, module, methodIndex, specIndex, classArgsOverride: [.. matchingRecvGen.TypeArguments]);
+        // Observe existing receiver rebinding decisions without treating a
+        // matching register layout as evidence of method identity.
+        if (ShapeCounters.Enabled)
+        {
+            ShapeCounters.Hit("generic-receiver:rebound:" + (stackOwner is not null ? "stack" : targetGen is null ? "open" : "shared"));
+            if (ArgumentLocations.Abi == NativeAbi.Win64)
+                ShapeCounters.Hit("generic-abi:receiver:" + (Win64LayoutDifference(shape, reboundShape, mem) ?? "same"));
+        }
+        shape = reboundShape;
         return true;
     }
 

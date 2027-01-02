@@ -3,6 +3,7 @@ using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using AsmResolver.PE.DotNet.Metadata.Tables;
+using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Provenance;
 
@@ -89,6 +90,26 @@ public sealed class StructFieldAddressStoreTests
         Assert.Null(NewResolver(module).ResolveFieldAddress(thisAddress, 8));
     }
 
+    [Theory]
+    [InlineData("same", null)]
+    [InlineData("sret", "return-buffer")]
+    [InlineData("float", "return-class")]
+    [InlineData("parameter", "argument-class")]
+    public void RebindingClassifiesTheFirstLayoutDifference(string mutation, string? expected)
+    {
+        using var abi = ArgumentLocations.Push(NativeAbi.Win64);
+        var (_, _, module) = NewEmitContext();
+        var types = module.CorLibTypeFactory;
+        var original = new MethodShape(0, false, false, false, types.Int32, [types.Int32]);
+        var candidate = original with
+        {
+            HasReturnBuffer = mutation == "sret",
+            ReturnType = mutation == "float" ? types.Single : types.Int32,
+            Parameters = [mutation == "parameter" ? types.Double : types.Int32],
+        };
+        Assert.Equal(expected, CallEmitter.Win64LayoutDifference(original, candidate, NewResolver(module)));
+    }
+
     [Fact]
     public void UnprovenStore_RecordsFallbackSiteForLedgerNaming()
     {
@@ -106,8 +127,11 @@ public sealed class StructFieldAddressStoreTests
             Iced.Intel.Register.RDX);
         mov.IP = 0x1000;
 
+        static long Unknown() => ShapeCounters.Snapshot().FirstOrDefault(p => p.Key == "unresolved-store:marker:unknown-base").Value;
+        var before = Unknown();
         writer.Write(ctx, mov, new ConstExpr(1, ValueKind.I8));
 
+        Assert.True(Unknown() >= before + (ShapeCounters.Enabled ? 1 : 0));
         Assert.Equal(1, writer.Fallbacks);
         Assert.Equal([0x1000UL], writer.FallbackSites);
         Assert.Contains(il, i => i.OpCode.Code == CilCode.Call);

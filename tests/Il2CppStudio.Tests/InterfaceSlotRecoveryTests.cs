@@ -314,6 +314,34 @@ public sealed class InterfaceSlotRecoveryTests
     }, missing);
 
     [Theory]
+    [InlineData("setter")]
+    [InlineData("getter")]
+    [InlineData("both")]
+    [InlineData("wrong-signature")]
+    public void ImplicitAccessorsNeedReciprocalVerifiedSlots(string missing) => WithCallback(true, (builder, td) =>
+    {
+        var property = Assert.Single(td.Properties);
+        Assert.Empty(td.MethodImplementations);
+        Assert.Same(td.Methods[0], property.GetMethod);
+        if (missing == "wrong-signature")
+        {
+            Assert.Null(property.SetMethod);
+            return;
+        }
+        Assert.Same(td.Methods[1], property.SetMethod);
+        var tree = Render(builder);
+        var declaration = Assert.Single(tree.Descendants.OfType<PropertyDeclaration>());
+        Assert.Null(declaration.PrivateImplementationType);
+        Assert.NotNull(declaration.Setter);
+        var result = CompileGate.Check(new Dictionary<string, string>
+        {
+            ["Holder.cs"] = tree.ToString(),
+            ["Contract.cs"] = "namespace Synthetic { public interface IChannel { System.Action Notify { get; set; } } }",
+        }, langVersion: "9.0");
+        Assert.True(result.Passed, string.Join("\n", result.Diagnostics.Append(tree.ToString())));
+    }, missing);
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void CallbackPropertyPreservesDispatchAndConcreteReadsCompile(bool isPublic) => WithCallback(isPublic, (builder, td) =>

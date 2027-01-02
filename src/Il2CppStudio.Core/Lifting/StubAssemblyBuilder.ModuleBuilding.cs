@@ -86,6 +86,7 @@ public sealed partial class StubAssemblyBuilder
         // Accessibility is a declaration property of the stub itself: a public/protected member whose
         // signature names a private nested type would be CS0050/CS0052 after ILSpy prints it. Widen
         // here so the decompilation tree never has to recover it from printed C# type names.
+        PropagateSignatureConstraints(module);
         WidenExposedSignatureTypes(module);
         // Pass 2b: a struct that hosts another byref-like struct may be populated before its inner type is marked.
         for (var changed = true; changed; )
@@ -703,6 +704,8 @@ public sealed partial class StubAssemblyBuilder
             if (!td.IsModuleType && ExposedType(td.Attributes)) Enqueue(td);
         while (pending.TryDequeue(out var td))
         {
+            foreach (var parameter in td.GenericParameters)
+                foreach (var constraint in parameter.Constraints) AddRef(constraint.Constraint);
             if (td.BaseType is not null) AddRef(td.BaseType);
             foreach (var iface in td.Interfaces) AddRef(iface.Interface);
             foreach (var field in td.Fields)
@@ -711,6 +714,8 @@ public sealed partial class StubAssemblyBuilder
             foreach (var method in td.Methods)
             {
                 if (!ExposedMethod(method.Attributes)) continue;
+                foreach (var parameter in method.GenericParameters)
+                    foreach (var constraint in parameter.Constraints) AddRef(constraint.Constraint);
                 AddSig(method.Signature?.ReturnType);
                 if (method.Signature is not null)
                     foreach (var pt in method.Signature.ParameterTypes) AddSig(pt);
