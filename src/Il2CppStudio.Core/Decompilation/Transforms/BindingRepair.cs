@@ -20,6 +20,7 @@ internal static class BindingRepair
         RepairExplicitInterfaceAccesses(tree, compilation);
         RepairTypeParameterPointerCasts(tree);
         RepairDowncastAssignments(tree);
+        StripWrongDirectionArgumentCasts(tree);
     }
 
     /// <summary>
@@ -131,6 +132,71 @@ internal static class BindingRepair
                 assign.Right.Detach());
         }
     }
+
+    /// <summary>
+    /// An argument whose innermost expression already has exactly the
+    /// parameter type, wrapped in a cast chain to an unrelated type
+    /// (<c>Fire((Widget)(object)MakeArgs())</c> where the parameter and
+    /// <c>MakeArgs()</c> are both the args type): the erased-slot machinery
+    /// cast through <c>object</c> to the wrong slot type, and the result
+    /// cannot bind to the parameter (CS1503). Strip the chain only when
+    /// the outer cast type is disjoint from the parameter type — neither
+    /// derives from the other — so no real runtime check is removed: a
+    /// cast to a type derived from the parameter could be a genuine
+    /// downcast check and stays.
+    /// </summary>
+    private static void StripWrongDirectionArgumentCasts(SyntaxTree tree)
+    {
+        foreach (var invocation in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            var method = invocation.Annotation<InvocationResolveResult>()?.Member as IMethod
+                ?? invocation.Target.GetSymbol() as IMethod;
+            if (method is null) continue;
+            foreach (var (argument, index) in invocation.Arguments.Select((a, i) => (a, i)))
+            {
+                var value = argument is NamedArgumentExpression named ? named.Expression : argument;
+                var parameter = argument is NamedArgumentExpression namedArg
+                    ? method.Parameters.FirstOrDefault(p => p.Name == namedArg.Name)
+                    : index < method.Parameters.Count ? method.Parameters[index] : null;
+                if (parameter is null || parameter.ReferenceKind != ReferenceKind.None) continue;
+                var outer = value;
+                while (outer is ParenthesizedExpression paren) outer = paren.Expression;
+                if (outer is not CastExpression cast) continue;
+                var outerType = cast.Type.Annotation<TypeResolveResult>()?.Type
+                    ?? cast.Annotation<ResolveResult>()?.Type;
+                var inner = cast.Expression;
+                while (inner is CastExpression innerCast) inner = innerCast.Expression;
+                while (inner is ParenthesizedExpression innerParen) inner = innerParen.Expression;
+                var innerType = ExpressionType(inner);
+                if (outerType is null || innerType is null) continue;
+                if (!IsWrongDirectionCast(innerType, outerType, parameter.Type)) continue;
+                value.ReplaceWith(inner.Detach());
+            }
+        }
+    }
+
+    internal static bool IsWrongDirectionCast(IType inner, IType outer, IType parameter)
+    {
+        if (!inner.Equals(parameter)) return false;
+        if (outer.Equals(parameter)) return false;
+        if (inner.IsReferenceType != true || outer.IsReferenceType != true
+            || parameter.IsReferenceType != true)
+            return false;
+        // Disjoint: neither direction is an implicit reference conversion,
+        // so the cast cannot be a genuine check on the value.
+        return !outer.GetAllBaseTypes().Any(b => b.Equals(parameter))
+            && !parameter.GetAllBaseTypes().Any(b => b.Equals(outer));
+    }
+
+    private static IType? ExpressionType(Expression expression) =>
+        expression.Annotation<ResolveResult>()?.Type
+        ?? expression.Annotation<LocalResolveResult>()?.Type
+        ?? (expression.Annotation<MemberResolveResult>()?.Member as IField)?.ReturnType
+        ?? (expression.Annotation<MemberResolveResult>()?.Member as IProperty)?.ReturnType
+        ?? (expression is InvocationExpression inner
+            ? (inner.Annotation<InvocationResolveResult>()?.Member as IMethod)?.ReturnType
+                ?? (inner.Target.GetSymbol() as IMethod)?.ReturnType
+            : null);
 
     internal static bool NeedsDowncast(Expression source, IType target)
     {

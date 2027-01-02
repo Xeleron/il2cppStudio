@@ -57,6 +57,34 @@ public sealed class BindingRepairTests
     }
 
     [Fact]
+    public void WrongDirectionCast_OnlyWhenOuterDisjointFromParameter()
+    {
+        using var pe = new PEFile(typeof(BindingRepairTests).Assembly.Location);
+        var compilation = new DecompilerTypeSystem(pe,
+            new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        IType Find(string ns, string name) => compilation.Modules
+            .Select(m => m.GetTypeDefinition(new TopLevelTypeName(ns, name)))
+            .First(t => t is not null)!;
+        var exception = Find("System", "Exception");
+        var obj = Find("System", "Object");
+        var stream = Find("System.IO", "Stream");
+        var disposable = Find("System", "IDisposable");
+
+        // Innermost already exact parameter type, outer unrelated: strip.
+        Assert.True(BindingRepair.IsWrongDirectionCast(exception, stream, exception));
+        // Outer derived from parameter could be a real check: keep.
+        Assert.False(BindingRepair.IsWrongDirectionCast(obj, exception, obj));
+        // Outer is a base of the parameter: keep.
+        Assert.False(BindingRepair.IsWrongDirectionCast(exception, obj, exception));
+        // Outer implements/is implemented: related, keep.
+        Assert.False(BindingRepair.IsWrongDirectionCast(stream, disposable, stream));
+        // Innermost not the parameter type: not this shape.
+        Assert.False(BindingRepair.IsWrongDirectionCast(stream, exception, obj));
+        // Identity cast: keep.
+        Assert.False(BindingRepair.IsWrongDirectionCast(exception, exception, exception));
+    }
+
+    [Fact]
     public void ObsoleteErrorUseInSameFile_DowngradesAttributeWithComment()
     {
         var code = """
