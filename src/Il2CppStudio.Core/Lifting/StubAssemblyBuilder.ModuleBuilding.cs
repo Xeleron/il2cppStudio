@@ -670,17 +670,28 @@ public sealed partial class StubAssemblyBuilder
                 case PinnedTypeSignature p:
                     AddSig(p.BaseType);
                     return;
+                case CustomModifierTypeSignature modified:
+                    AddSig(modified.BaseType);
+                    return;
             }
         }
 
-        static bool ExposedMethod(MethodAttributes attrs) => (attrs & MethodAttributes.MemberAccessMask)
-            is MethodAttributes.Public or MethodAttributes.Family or MethodAttributes.FamilyOrAssembly;
-        static bool ExposedField(FieldAttributes attrs) => (attrs & FieldAttributes.FieldAccessMask)
-            is FieldAttributes.Public or FieldAttributes.Family or FieldAttributes.FamilyOrAssembly;
+        bool ExposedMethod(MethodAttributes attrs)
+        {
+            var access = attrs & MethodAttributes.MemberAccessMask;
+            return access is MethodAttributes.Public or MethodAttributes.Family or MethodAttributes.FamilyOrAssembly
+                || assemblyOnly && access is MethodAttributes.Assembly or MethodAttributes.FamilyAndAssembly;
+        }
+        bool ExposedField(FieldAttributes attrs)
+        {
+            var access = attrs & FieldAttributes.FieldAccessMask;
+            return access is FieldAttributes.Public or FieldAttributes.Family or FieldAttributes.FamilyOrAssembly
+                || assemblyOnly && access is FieldAttributes.Assembly or FieldAttributes.FamilyAndAssembly;
+        }
         bool ExposedType(TypeAttributes attrs)
         {
             var vis = attrs & TypeAttributes.VisibilityMask;
-            if (assemblyOnly && vis is TypeAttributes.NotPublic or TypeAttributes.NestedAssembly) return true;
+            if (assemblyOnly && vis is TypeAttributes.NotPublic or TypeAttributes.NestedAssembly or TypeAttributes.NestedFamilyAndAssembly) return true;
             if (vis == TypeAttributes.Public) return true;
             if (vis == TypeAttributes.NestedPublic) return true;
             if (vis == TypeAttributes.NestedFamily) return true;
@@ -695,7 +706,7 @@ public sealed partial class StubAssemblyBuilder
             if (td.BaseType is not null) AddRef(td.BaseType);
             foreach (var iface in td.Interfaces) AddRef(iface.Interface);
             foreach (var field in td.Fields)
-                if (ExposedField(field.Attributes) || assemblyOnly && field.IsAssembly)
+                if (ExposedField(field.Attributes))
                     AddSig(field.Signature?.FieldType);
             foreach (var method in td.Methods)
             {
@@ -704,6 +715,13 @@ public sealed partial class StubAssemblyBuilder
                 if (method.Signature is not null)
                     foreach (var pt in method.Signature.ParameterTypes) AddSig(pt);
             }
+            foreach (var property in td.Properties)
+                if (property.Signature is { } signature
+                    && property.Semantics.Any(s => s.Method is { } accessor && ExposedMethod(accessor.Attributes)))
+                {
+                    AddSig(signature.ReturnType);
+                    foreach (var parameter in signature.ParameterTypes) AddSig(parameter);
+                }
             foreach (var ev in td.Events)
                 if (ev.Semantics.Any(s => s.Method is { } em && ExposedMethod(em.Attributes))) AddRef(ev.EventType);
         }

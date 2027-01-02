@@ -15,6 +15,71 @@ namespace Il2CppStudio.Tests;
 public sealed class DeclarationIdentityTests
 {
     [Theory]
+    [InlineData("field", "CS0052")]
+    [InlineData("property", "CS0053")]
+    [InlineData("conversion-parameter", "CS0057")]
+    [InlineData("conversion-result", "CS0056")]
+    public void QualifiedExposureFollowsTheExactOwnerAndCompiles(string kind, string diagnostic)
+    {
+        var owner = new TypeDeclaration { Name = "Owner", Modifiers = Modifiers.Public };
+        var group = new TypeDeclaration { Name = "Group", Modifiers = Modifiers.Internal };
+        var item = new TypeDeclaration { Name = "Item", Modifiers = Modifiers.Public };
+        var unrelated = new TypeDeclaration { Name = "Item", Modifiers = Modifiers.Private };
+        group.Members.Add(item);
+        owner.Members.Add(group);
+        owner.Members.Add(unrelated);
+        var type = new MemberType(new SimpleType("Group"), "Item");
+        if (kind == "field")
+            owner.Members.Add(new FieldDeclaration
+            {
+                Modifiers = Modifiers.Public, ReturnType = type.MakeArrayType(),
+                Variables = { new VariableInitializer("Data") },
+            });
+        else if (kind == "property")
+            owner.Members.Add(new PropertyDeclaration
+            {
+                Name = "Data", Modifiers = Modifiers.Public, ReturnType = type, Getter = new Accessor(),
+            });
+        else
+            owner.Members.Add(new OperatorDeclaration
+            {
+                OperatorType = OperatorType.Implicit, Modifiers = Modifiers.Public | Modifiers.Static,
+                ReturnType = kind == "conversion-result" ? type : new SimpleType("Owner"),
+                Parameters = { new ParameterDeclaration { Name = "x", Type = kind == "conversion-result" ? new SimpleType("Owner") : type } },
+                Body = new BlockStatement { new ReturnStatement(new NullReferenceExpression()) },
+            });
+        var tree = new SyntaxTree { Members = { owner } };
+        var files = new Dictionary<string, string> { ["Owner.cs"] = tree.ToString() };
+        Assert.Contains(diagnostic, string.Join("\n", CompileGate.Check(files, langVersion: "9.0").Diagnostics));
+        SignatureAccessibility.Apply(tree);
+        Assert.Equal(Modifiers.Public, group.Modifiers);
+        Assert.Equal(Modifiers.Private, unrelated.Modifiers);
+        files["Owner.cs"] = tree.ToString();
+        var after = CompileGate.Check(files, langVersion: "9.0");
+        Assert.True(after.Passed, string.Join("\n", after.Diagnostics.Append(files["Owner.cs"])));
+    }
+
+    [Theory]
+    [InlineData(FieldAttributes.Public, TypeAttributes.NestedPublic)]
+    [InlineData(FieldAttributes.FamilyAndAssembly, TypeAttributes.NestedAssembly)]
+    [InlineData(FieldAttributes.Private, TypeAttributes.NestedPrivate)]
+    public void ModifiedFieldExposesOnlyTheUnderlyingType(FieldAttributes access, TypeAttributes expected)
+    {
+        var module = new ModuleDefinition("Synthetic");
+        var owner = new TypeDefinition("Synthetic", "Owner", TypeAttributes.Public);
+        module.TopLevelTypes.Add(owner);
+        var modifier = new TypeDefinition(null, "Modifier", TypeAttributes.NestedPrivate);
+        var storage = new TypeDefinition(null, "Storage", TypeAttributes.NestedPrivate);
+        owner.NestedTypes.Add(modifier);
+        owner.NestedTypes.Add(storage);
+        owner.Fields.Add(new FieldDefinition("Value", access,
+            new CustomModifierTypeSignature(modifier, true, storage.ToTypeSignature(false))));
+        StubAssemblyBuilder.WidenExposedSignatureTypes(module);
+        Assert.Equal(expected, storage.Attributes & TypeAttributes.VisibilityMask);
+        Assert.True(modifier.IsNestedPrivate);
+    }
+
+    [Theory]
     [InlineData(Modifiers.Private)]
     [InlineData(Modifiers.Internal)]
     public void NestedHelperDoesNotExposeItselfThroughItsOwnPublicFields(Modifiers access)

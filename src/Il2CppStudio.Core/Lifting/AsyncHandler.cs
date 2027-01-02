@@ -11,8 +11,9 @@ namespace Il2CppStudio.Core.Lifting;
 
 // A Windows catch funclet is a separate function. There is no SetException
 // in the parent instruction stream to rediscover after CIL emission.
-internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Builder, IMethodDefOrRef SetException)
+internal sealed partial record AsyncHandler(FieldDefinition State, FieldDefinition Builder, IMethodDefOrRef SetException)
 {
+    internal IReadOnlyList<Region> Regions { get; init; } = [];
     internal static bool IsCandidate(MethodDefinition method) =>
         method.Name == "MoveNext" && !method.IsStatic && method.Parameters.Count == 0
         && method.Signature?.ReturnType.FullName == "System.Void"
@@ -29,14 +30,13 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
         Func<uint, DisassembledFunction>? decode = null)
     {
         plan = null;
+        if (RequiresTree(eh))
+            return PlanTree(method, offset, eh, wrapper, parent, funclet, imageBase, usage, typeOf,
+                resolve, assignableFrom, helper, out plan, decode);
         if (eh.TryBlocks.Count > 1)
         {
-            // Only disjoint sibling states can be combined. Every handler
-            // must independently prove the same effect and bare continuation.
+            // Disjoint siblings may coalesce only after proving identical effects.
             if (eh.TryBlocks.Any(b => b.Catches is not [{ HandlerRva: > 0 }])) return "regions:clauses";
-            var ordered = eh.TryBlocks.OrderBy(b => b.TryLow).ToArray();
-            if (ordered.Zip(ordered.Skip(1)).Any(p => p.First.CatchHigh >= p.Second.TryLow))
-                return "regions:nested";
             var first = eh.TryBlocks[0].Catches[0];
             HandlerEmissionPlan? common = null;
             var parts = new List<(uint StartRva, uint EndRva)>();
@@ -61,6 +61,17 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
             ShapeCounters.Hit("async:eh:variant:adjacent-regions");
             return null;
         }
+        return PlanCatch(method, offset, eh, wrapper, parent, funclet, imageBase, usage, typeOf, resolve,
+            assignableFrom, helper, out plan);
+    }
+
+    private static string? PlanCatch(MethodDefinition method, Func<FieldDefinition, int> offset,
+        X64ExceptionInfo eh, string? wrapper, DisassembledFunction parent, DisassembledFunction funclet, ulong imageBase,
+        Func<ulong, MetadataUsage?> usage, Func<int, TypeSignature> typeOf,
+        Func<ulong, MetadataUsage?, IMethodDefOrRef?> resolve, Func<ulong, bool> assignableFrom,
+        Func<ulong, RuntimeHelperKind> helper, out HandlerEmissionPlan? plan, ulong? cleanupLoad = null)
+    {
+        plan = null;
         if (!IsCandidate(method) || method.DeclaringType is not { IsExplicitLayout: false } owner
             || owner.Fields.Where(f => f.Name?.Value is "<>1__state" or "__1__state").ToArray() is not [var state]
             || owner.Fields.Where(f => f.Name?.Value is "<>t__builder" or "__t__builder").ToArray() is not [var builder]
@@ -80,8 +91,7 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
         if (stateOffset < 0 || builderOffset < 0 || Math.Abs((long)stateOffset - builderOffset) < 4
             || owner.Fields.Any(f => !f.IsStatic && f != state && f != builder
                 && (offset(f) < 0 || offset(f) == stateOffset || offset(f) == builderOffset))) return "field-layout";
-        if (eh.TryBlocks is not [{ Catches: [var clause] } block]
-            || eh.UnwindActions.Any(a => a.ActionRva != 0)) return "additional-eh";
+        if (eh.TryBlocks is not [{ Catches: [var clause] } block]) return "additional-eh";
         if (clause.TypeDescriptorRva == 0 || wrapper is not (".?AUIl2CppExceptionWrapper@@" or ".?AVIl2CppExceptionWrapper@@"))
             return "catch-object";
         const uint isConst = 1, isReference = 8;
@@ -105,7 +115,7 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
             || eh.IpStates.Zip(eh.IpStates.Skip(1)).Any(p => p.First.IpRva >= p.Second.IpRva))
             return "protected-range";
         if (!ParentFrame(parent.Instructions, imageBase + range.StartRva, imageBase + continuation,
-            clause.CatchObjectDisplacement, out var home)) return "parent-frame";
+            clause.CatchObjectDisplacement, out var home, cleanupLoad)) return "parent-frame";
 
         var code = funclet.Instructions;
         var at = 0;
@@ -282,7 +292,8 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
     // Win64 MoveNext has no explicit parameters or return buffer. Require
     // the entry RCX spill into its caller-provided home, one fixed frame,
     // no overlap or address-taking of the home, and a shared bare exit.
-    private static bool ParentFrame(IReadOnlyList<Instruction> code, ulong start, ulong exit, int slot, out int home)
+    private static bool ParentFrame(IReadOnlyList<Instruction> code, ulong start, ulong exit, int slot, out int home,
+        ulong? cleanupLoad = null)
     {
         home = 0;
         var at = 0;
@@ -314,6 +325,11 @@ internal sealed record AsyncHandler(FieldDefinition State, FieldDefinition Build
         for (; at < code.Count && code[at].IP < exit; at++)
         {
             var ins = code[at];
+            if (ins.IP == cleanupLoad)
+            {
+                if (!Memory(ins, Register.RAX, Register.RSP, home)) return false;
+                continue;
+            }
             if (ins.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch)
             {
                 if (ins.Op0Kind != OpKind.NearBranch64 || ins.NearBranchTarget < first || ins.NearBranchTarget > exit

@@ -205,7 +205,7 @@ public sealed class InterfaceSlotRecoveryTests
         Assert.Contains($"public {returnType} Clear", Render(builder).ToString());
     });
 
-    private static void WithCallback(bool isPublic, Action<StubAssemblyBuilder, TypeDefinition> verify)
+    private static void WithCallback(bool isPublic, Action<StubAssemblyBuilder, TypeDefinition> verify, string? missing = null)
     {
         var version = new MetadataVersion(31);
         var sink = NullDiagnosticSink.Instance;
@@ -232,6 +232,7 @@ public sealed class InterfaceSlotRecoveryTests
         {
             NameIndex = owner, NamespaceIndex = ns, FieldCount = 0, EventCount = 0,
             InterfacesCount = 1, InterfaceOffsetsCount = 1, VtableCount = 2,
+            PropertyCount = (ushort)(missing == "both" ? 0 : 1),
         };
         md.TypeDefinitions[1] = md.TypeDefinitions[1] with
         {
@@ -256,6 +257,9 @@ public sealed class InterfaceSlotRecoveryTests
             md.Parameters[i] = md.Parameters[i] with { TypeIndex = 4, Token = (uint)(0x08000001 + i) };
             md.Properties[i] = md.Properties[i] with { NameIndex = property, Get = 0, Set = 1, Token = (uint)(0x17000001 + i) };
         }
+        if (missing is "setter" or "wrong-signature") md.Properties[0] = md.Properties[0] with { Set = -1 };
+        if (missing == "getter") md.Properties[0] = md.Properties[0] with { Get = -1 };
+        if (missing == "wrong-signature") md.Parameters[0] = md.Parameters[0] with { TypeIndex = 1 };
         const SyntheticWorkspaceFixture.BinaryKind kind = SyntheticWorkspaceFixture.BinaryKind.PeX64;
         var image = SyntheticWorkspaceFixture.BinaryBytes(kind, version, 1);
         for (var i = 3; i <= 4; i++)
@@ -269,13 +273,45 @@ public sealed class InterfaceSlotRecoveryTests
         var reg = Il2CppRegistration.Load(pe, md, sink);
         var model = MetadataModel.Build(md, sink);
         var builder = new StubAssemblyBuilder(md, model, reg, new TypeNameService(md, model, reg), sink);
-        var counter = isPublic ? "stub:interface:kept-implicit" : "stub:interface:explicit";
+        var counter = missing == "wrong-signature" ? "stub:interface:declined:missing-accessor"
+            : missing is not null ? "stub:interface:paired-accessors"
+            : isPublic ? "stub:interface:kept-implicit" : "stub:interface:explicit";
         long Hits() => ShapeCounters.Snapshot().FirstOrDefault(p => p.Key == counter).Value;
         var before = Hits();
         var module = builder.GetModule(0).Module;
-        if (ShapeCounters.Enabled) Assert.True(Hits() >= before + 2, counter);
+        if (ShapeCounters.Enabled) Assert.True(Hits() >= before + (missing is null ? 2 : 1), counter);
         verify(builder, module.TopLevelTypes.Single(t => t.Name == "Holder"));
     }
+
+    [Theory]
+    [InlineData("getter")]
+    [InlineData("setter")]
+    [InlineData("both")]
+    [InlineData("wrong-signature")]
+    public void PartialExplicitPropertyNeedsBothDispatchSlots(string missing) => WithCallback(false, (builder, td) =>
+    {
+        var property = Assert.Single(td.Properties);
+        Assert.Same(td.Methods[0], property.GetMethod);
+        if (missing == "wrong-signature")
+        {
+            Assert.Null(property.SetMethod);
+            Assert.Empty(td.MethodImplementations);
+            return;
+        }
+        Assert.Same(td.Methods[1], property.SetMethod);
+        Assert.Equal([property.GetMethod, property.SetMethod], td.MethodImplementations.Select(m => m.Body));
+        var tree = Render(builder);
+        var declaration = Assert.Single(tree.Descendants.OfType<PropertyDeclaration>());
+        Assert.NotNull(declaration.PrivateImplementationType);
+        Assert.NotNull(declaration.Getter);
+        Assert.NotNull(declaration.Setter);
+        var result = CompileGate.Check(new Dictionary<string, string>
+        {
+            ["Holder.cs"] = tree.ToString(),
+            ["Contract.cs"] = "namespace Synthetic { public interface IChannel { System.Action Notify { get; set; } } }",
+        }, langVersion: "9.0");
+        Assert.True(result.Passed, string.Join("\n", result.Diagnostics.Append(tree.ToString())));
+    }, missing);
 
     [Theory]
     [InlineData(true)]

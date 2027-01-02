@@ -509,7 +509,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 if (eh is { TryBlocks.Count: > 0 })
                 {
                     var proven = new List<(HandlerEmissionPlan Plan, Binary.X64CatchClause Clause)>();
-                    var single = eh.TryBlocks is [{ Catches: [{ HandlerRva: > 0 }] }];
+                    var treeRequired = asyncCandidate && AsyncHandler.RequiresTree(eh);
+                    var single = !treeRequired && eh.TryBlocks is [{ Catches: [{ HandlerRva: > 0 }] }];
                     void AsyncDecline(string reason)
                     {
                         if (ShapeCounters.Enabled) ShapeCounters.Hit("async:eh:declined:" + reason);
@@ -517,7 +518,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     }
                     if (asyncCandidate && !single)
                     {
-                        if (eh.TryBlocks.Count == 1 || eh.TryBlocks[0].Catches is not [{ HandlerRva: > 0 } first])
+                        if (eh.TryBlocks[0].Catches is not [{ HandlerRva: > 0 } first])
                             AsyncDecline("regions:clauses");
                         else
                         {
@@ -531,8 +532,9 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                             }
                         }
                     }
-                    // A combined async plan already accounts for every clause.
-                    if (proven.Count == 0)
+                    // A nested tree is atomic. Falling back to a slot-only
+                    // subset could catch through a missing child or cleanup.
+                    if (proven.Count == 0 && !treeRequired)
                     foreach (var tryBlock in eh.TryBlocks)
                         foreach (var clause in tryBlock.Catches)
                         {
@@ -582,6 +584,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             ulong[] LeaderVas(IEnumerable<HandlerRegionInput> inputs) => inputs
                 .SelectMany(input => input.Plan.ProtectedRanges
                         .SelectMany(r => new[] { r.StartRva, r.EndRva })
+                        .Concat(input.Plan.Async?.Regions.SelectMany(r => r.Finally is { } f
+                            ? new[] { r.Start, r.End, f.Resume } : [r.Start, r.End]) ?? [])
                         .Append(input.Plan.ContinuationRva))
                 .Select(rva => sym.Registration.Reader.ImageBase + rva)
                 .ToArray();

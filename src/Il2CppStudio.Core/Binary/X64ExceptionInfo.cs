@@ -10,7 +10,12 @@ public sealed record X64CatchClause(uint HandlerRva, int CatchObjectDisplacement
 public sealed record X64TryBlock(int TryLow, int TryHigh, int CatchHigh, IReadOnlyList<X64CatchClause> Catches);
 
 /// <summary>One unwind action: cleanup funclet entered when unwinding to a state.</summary>
-public sealed record X64UnwindAction(int ToState, uint ActionRva);
+public sealed record X64UnwindAction(int ToState, uint ActionRva)
+{
+    // Only FH4 kind 3 establishes the parent frame ABI. Destructor
+    // entries pass an object, even when their target looks identical.
+    public bool IsFrameHandler { get; init; }
+}
 
 /// <summary>One instruction-pointer to exception-state mapping entry.</summary>
 public sealed record X64IpState(uint IpRva, int State);
@@ -274,7 +279,7 @@ public static class X64ExceptionInfoParser
                         if (!map.TryRva(out actionRva)) return Fail("unwind-action");
                         break;
                 }
-                unwindActions.Add(new X64UnwindAction(toState, actionRva));
+                unwindActions.Add(new X64UnwindAction(toState, actionRva) { IsFrameHandler = (type & 3) == 3 });
                 entryOffsets.Add(entryOffset);
             }
         }

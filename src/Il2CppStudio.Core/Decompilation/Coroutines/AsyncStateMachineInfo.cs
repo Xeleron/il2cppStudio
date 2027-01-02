@@ -155,7 +155,12 @@ internal sealed partial class AsyncStateMachineInfo
                 : nodes.OfType<InvocationExpression>().Any(c => c.Target is MemberReferenceExpression { MemberName: "SetResult" })
                     ? "result-only" : "neither";
             ShapeCounters.Hit($"async:no-catch:{(kind == BuilderKind.Custom ? "custom" : "bcl")}:{shape}");
-            if (kind == BuilderKind.Custom) CountCompletionCalls(moveNext.Body, builder, b);
+            if (kind == BuilderKind.Custom)
+            {
+                CountCompletionCalls(moveNext.Body, builder, b);
+                if (!nodes.OfType<TryCatchStatement>().Any())
+                    ShapeCounters.Hit($"async:no-catch:custom:{shape}:" + MissingHandler(moveNext.Body, builder, b, state));
+            }
         }
 
         var awaiters = names.Where(n => n.StartsWith("<>u__", StringComparison.Ordinal)

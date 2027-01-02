@@ -10,7 +10,7 @@ namespace Il2CppStudio.Core.Lifting;
 public sealed partial class StubAssemblyBuilder
 {
     private sealed record InterfaceSlot(ITypeDefOrRef Interface, string Qualifier, int Declaration, string Name,
-        MethodSignature Signature, string? Property, bool Getter);
+        MethodSignature Signature, string? Property, bool Getter, int OtherAccessor);
 
     // Interface slot numbers start at zero independently for each contract.
     // The offset selects the dispatch table for this particular instantiation.
@@ -113,8 +113,8 @@ public sealed partial class StubAssemblyBuilder
                 }
                 var qualifier = _reg is not null && _reg.TryGetType(typeIndex, out var record)
                     ? _names.QualifiedCSharpName(record) : _names.TypeDefName(ii, true);
-                var (property, getter) = InterfaceProperty(contract, k);
-                var binding = new InterfaceSlot(iface, qualifier, k, name, signature, property, getter);
+                var (property, getter, otherAccessor) = InterfaceProperty(contract, k);
+                var binding = new InterfaceSlot(iface, qualifier, k, name, signature, property, getter, otherAccessor);
                 if (bindings.TryGetValue(body, out var prior))
                 {
                     if (prior?.Declaration != k || !SignatureComparer.Default.Equals(prior.Interface, iface))
@@ -183,16 +183,20 @@ public sealed partial class StubAssemblyBuilder
         return signature.HasThis && body.HasThis && SignatureComparer.Default.Equals(signature, body);
     }
 
-    private (string? Name, bool Getter) InterfaceProperty(Il2CppTypeDefinition contract, int method)
+    private (string? Name, bool Getter, int OtherAccessor) InterfaceProperty(Il2CppTypeDefinition contract, int method)
     {
         var relative = method - contract.MethodStart;
         for (var i = 0; i < contract.PropertyCount; i++)
         {
             var property = _md.Properties[contract.PropertyStart + i];
             if (property.Get == relative || property.Set == relative)
-                return (_md.GetString(property.NameIndex), property.Get == relative);
+            {
+                var getter = property.Get == relative;
+                var other = getter ? property.Set : property.Get;
+                return (_md.GetString(property.NameIndex), getter, other < 0 ? -1 : contract.MethodStart + other);
+            }
         }
-        return (null, false);
+        return (null, false, -1);
     }
 
     private static void ApplyInterfaceSlot(TypeDefinition td, MethodDefinition body, InterfaceSlot slot,
@@ -200,22 +204,68 @@ public sealed partial class StubAssemblyBuilder
     {
         var explicitImpl = body.IsPrivate;
         var prefix = explicitImpl ? slot.Qualifier + "." : "";
-        if (!body.IsNewSlot || (!explicitImpl && !body.IsPublic) || body.IsAddMethod || body.IsRemoveMethod
-            || body.IsAbstract || slot.Qualifier.Contains('?') || slot.Qualifier.Contains("/*", StringComparison.Ordinal))
+        static bool Eligible(MethodDefinition method) => method.IsNewSlot && (method.IsPrivate || method.IsPublic)
+            && !method.IsAddMethod && !method.IsRemoveMethod && !method.IsAbstract;
+        if (!Eligible(body) || slot.Qualifier.Contains('?') || slot.Qualifier.Contains("/*", StringComparison.Ordinal))
         {
             ShapeCounters.Hit("stub:interface:declined:dispatch");
             return;
         }
         var name = prefix + slot.Name;
-        if (td.Methods.Any(m => m != body && m.Name == name && m.Signature is { } sig
-                && sig.GenericParameterCount == body.Signature!.GenericParameterCount
-                && sig.ParameterTypes.SequenceEqual(body.Signature.ParameterTypes, SignatureComparer.Default)))
+        bool Collision(MethodDefinition method, string proposed) =>
+            td.Methods.Any(m => m != method && m.Name == proposed && m.Signature is { } sig
+                && sig.GenericParameterCount == method.Signature!.GenericParameterCount
+                && sig.ParameterTypes.SequenceEqual(method.Signature.ParameterTypes, SignatureComparer.Default));
+        if (Collision(body, name))
         {
             ShapeCounters.Hit("stub:interface:declined:collision");
             return;
         }
 
         var property = td.Properties.FirstOrDefault(p => p.GetMethod == body || p.SetMethod == body);
+        // Explicit implementations must supply every accessor on the
+        // contract. A stripped property row may leave one or both methods
+        // unassociated. Require reciprocal slots on the same closed interface
+        // before attaching either body. Never synthesize a getter or setter.
+        if (explicitImpl && slot.OtherAccessor >= 0 && (property?.GetMethod is null || property.SetMethod is null))
+        {
+            if (bindings.Where(p => p.Value?.Declaration == slot.OtherAccessor
+                    && SignatureComparer.Default.Equals(p.Value.Interface, slot.Interface)).Take(2).ToArray()
+                    is not [{ Key: var partner, Value: { } mate }]
+                || partner == body || !partner.IsPrivate || !Eligible(partner) || Collision(partner, prefix + mate.Name)
+                || mate.OtherAccessor != slot.Declaration || mate.Getter == slot.Getter
+                || mate.Property != slot.Property || mate.Qualifier != slot.Qualifier)
+            {
+                ShapeCounters.Hit("stub:interface:declined:missing-accessor");
+                return;
+            }
+            var getter = slot.Getter ? body : partner;
+            var setter = slot.Getter ? partner : body;
+            var rows = td.Properties.Where(p => p.GetMethod == body || p.SetMethod == body
+                || p.GetMethod == partner || p.SetMethod == partner || p.Name == prefix + slot.Property).Take(2).ToArray();
+            property = rows.FirstOrDefault();
+            if (rows.Length > 1 || getter.Signature is not { ParameterTypes.Count: 0, GenericParameterCount: 0 } get
+                || setter.Signature is not { ParameterTypes: [var value], GenericParameterCount: 0, ReturnType.FullName: "System.Void" }
+                || !SignatureComparer.Default.Equals(get.ReturnType, value)
+                || property is not null && (property.GetMethod != getter && property.SetMethod != setter
+                    || property.GetMethod is not null && property.GetMethod != getter
+                    || property.SetMethod is not null && property.SetMethod != setter
+                    || property.Signature is not { HasThis: true, ParameterTypes.Count: 0 } sig
+                    || !SignatureComparer.Default.Equals(get.ReturnType, sig.ReturnType)))
+            {
+                ShapeCounters.Hit("stub:interface:declined:accessor-conflict");
+                return;
+            }
+            if (property is null)
+            {
+                property = new PropertyDefinition(prefix + slot.Property, PropertyAttributes.None,
+                    PropertySignature.CreateInstance(get.ReturnType, []));
+                td.Properties.Add(property);
+            }
+            if (property.GetMethod is null) property.Semantics.Add(new MethodSemantics(getter, MethodSemanticsAttributes.Getter));
+            if (property.SetMethod is null) property.Semantics.Add(new MethodSemantics(setter, MethodSemanticsAttributes.Setter));
+            ShapeCounters.Hit("stub:interface:paired-accessors");
+        }
         if (property is not null)
         {
             var other = slot.Getter ? property.SetMethod : property.GetMethod;

@@ -1,13 +1,14 @@
+using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.Semantics;
+using ICSharpCode.Decompiler.TypeSystem;
+using Il2CppStudio.Core.Diagnostics;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
 /// <summary>
-/// A <c>public</c>/<c>protected</c> member whose signature names a nested type that is only <c>private</c> or
-/// <c>internal</c> is CS0050/CS0052 — the type is not visible where the member is. The same holds for the base type of
-/// a public nested type (CS0060). IL2CPP bodies reach such types through their declaring type, so the metadata often
-/// keeps them private even though a protected member exposes them; the declaration is widened to <c>public</c> (and
-/// its enclosing chain, which must be visible too).
+/// Exposing a nested type in a public signature also exposes its enclosing
+/// chain. Revisit the signatures of newly exposed owners until stable.
 /// </summary>
 public static class SignatureAccessibility
 {
@@ -16,91 +17,102 @@ public static class SignatureAccessibility
     public static void Apply(SyntaxTree tree)
     {
         var types = AstWalk.Collect<TypeDeclaration>(tree);
-        var nested = new Dictionary<string, List<EntityDeclaration>>(StringComparer.Ordinal);
-        foreach (var td in types)
-        {
-            if (td.Parent is not TypeDeclaration) continue;
-            if (!nested.TryGetValue(td.Name, out var list)) nested[td.Name] = list = [];
-            list.Add(td);
-        }
-        // Delegate declarations are EntityDeclarations, not TypeDeclarations, but a wider
-        // member exposing one has the same accessibility requirement (CS0052).
-        foreach (var dd in AstWalk.Collect<DelegateDeclaration>(tree))
-        {
-            if (dd.Parent is not TypeDeclaration) continue;
-            if (!nested.TryGetValue(dd.Name, out var list)) nested[dd.Name] = list = [];
-            list.Add(dd);
-        }
+        var nested = types.Cast<EntityDeclaration>().Concat(AstWalk.Collect<DelegateDeclaration>(tree))
+            .Where(t => t.Parent is TypeDeclaration).ToLookup(t => t.Name, StringComparer.Ordinal);
         if (nested.Count == 0) return;
 
-        // A public member of a private or internal nested type cannot expose
-        // that type to callers outside the assembly. In particular, a field of
-        // its own type must not promote the owner and all its other fields.
+        // A public field on a private helper cannot promote its own owner.
         var pending = new Queue<TypeDeclaration>(types.Where(t => t.Parent is not TypeDeclaration));
         var visited = new HashSet<TypeDeclaration>();
-        var used = new HashSet<string>(StringComparer.Ordinal);
-        while (pending.Count != 0)
+        while (pending.TryDequeue(out var owner))
         {
-            while (pending.TryDequeue(out var owner))
+            if (!visited.Add(owner)) continue;
+            foreach (var bt in owner.BaseTypes) Expose(bt, owner);
+            foreach (var decl in owner.Members)
             {
-                if (!visited.Add(owner)) continue;
-                foreach (var bt in owner.BaseTypes) AddSimpleTypes(bt, used);
-                foreach (var decl in owner.Members)
+                var access = decl.Modifiers & Access;
+                var exposed = access is Modifiers.Public or Modifiers.Protected or (Modifiers.Protected | Modifiers.Internal)
+                    || access == Modifiers.None && owner.ClassType == ClassType.Interface;
+                if (decl is TypeDeclaration child)
                 {
-                    if (decl is TypeDeclaration child)
-                    {
-                        if (IsExposed(child.Modifiers & Access)) pending.Enqueue(child);
-                        else Diagnostics.ShapeCounters.Hit("signature-accessibility:deferred-owner");
-                        continue;
-                    }
-                    if (!IsExposed(decl.Modifiers & Access)) continue;
-                    var typeNodes = decl switch
-                    {
-                        MethodDeclaration m => new[] { m.ReturnType }.Concat(m.Parameters.Select(p => p.Type)),
-                        ConstructorDeclaration c => c.Parameters.Select(p => p.Type),
-                        PropertyDeclaration p => new[] { p.ReturnType },
-                        IndexerDeclaration i => new[] { i.ReturnType },
-                        FieldDeclaration f => new[] { f.ReturnType },
-                        EventDeclaration e => new[] { e.ReturnType },
-                        _ => Enumerable.Empty<AstType>(),
-                    };
-                    foreach (var typeNode in typeNodes)
-                        if (typeNode is not null) AddSimpleTypes(typeNode, used);
+                    if (exposed) pending.Enqueue(child);
+                    else ShapeCounters.Hit("signature-accessibility:deferred-owner");
+                    continue;
                 }
+                if (!exposed) continue;
+                if (decl is MethodDeclaration or PropertyDeclaration or IndexerDeclaration or FieldDeclaration
+                    or EventDeclaration or OperatorDeclaration or DelegateDeclaration)
+                    Expose(decl.ReturnType, owner);
+                var parameters = decl switch
+                {
+                    MethodDeclaration m => m.Parameters,
+                    ConstructorDeclaration c => c.Parameters,
+                    OperatorDeclaration op => op.Parameters,
+                    IndexerDeclaration i => i.Parameters,
+                    DelegateDeclaration d => d.Parameters,
+                    _ => null,
+                };
+                if (parameters is not null)
+                    foreach (var parameter in parameters) Expose(parameter.Type, owner);
             }
+        }
 
-            foreach (var name in used)
+        void Expose(AstType? type, TypeDeclaration owner)
+        {
+            if (type is null) return;
+            foreach (var part in type.DescendantsAndSelf.OfType<AstType>())
             {
-                if (!nested.TryGetValue(name, out var candidates)) continue;
-                foreach (var td in candidates)
+                // A qualification is resolved as a whole. Its generic
+                // arguments are still independent parts of the signature.
+                if (part.Parent is MemberType parent && parent.Target == part) continue;
+                var name = part switch { SimpleType s => s.Identifier, MemberType m => m.MemberName, _ => null };
+                if (name is null || !nested.Contains(name)) continue;
+                var candidates = nested[name];
+                if (part.Annotation<TypeResolveResult>() is { } binding)
                 {
-                    if ((td.Modifiers & Access) is Modifiers.Public) continue;
-                    // Compiler-generated helpers (__c, <...>c, _...d__) are not part of the API: promoting one to public
-                    // would expose the internal anonymous/closure types its members mention, which is CS0052 again.
-                    if (td.Name.StartsWith('_') || td.Name.StartsWith('<')) continue;
-                    td.Modifiers = (td.Modifiers & ~Access) | Modifiers.Public;
-                    if (td is TypeDeclaration promoted) pending.Enqueue(promoted);
-                    Diagnostics.ShapeCounters.Hit("signature-accessibility:promoted");
-                    // A public nested type inside an invisible enclosing type is still invisible.
-                    for (var parent = td.Parent as TypeDeclaration; parent is not null && parent.Parent is TypeDeclaration; parent = parent.Parent as TypeDeclaration)
-                        if ((parent.Modifiers & Access) is not Modifiers.Public)
-                        {
-                            parent.Modifiers = (parent.Modifiers & ~Access) | Modifiers.Public;
-                            pending.Enqueue(parent);
-                            Diagnostics.ShapeCounters.Hit("signature-accessibility:promoted");
-                        }
+                    if (binding.Type.GetDefinition() is not { } definition) continue;
+                    candidates = candidates.Where(t => definition.Equals(t.GetSymbol()));
+                }
+                else
+                {
+                    if (name.StartsWith('_') || name.StartsWith('<')) continue;
+                    if (part is MemberType qualified)
+                        candidates = candidates.Where(t => Matches(qualified, t));
+                    else
+                    {
+                        // Prefer lexical scope. A same-named type inside an
+                        // unrelated sibling cannot bind this unqualified use.
+                        var scope = owner.AncestorsAndSelf.OfType<TypeDeclaration>()
+                            .FirstOrDefault(o => candidates.Any(t => t.Parent == o));
+                        if (scope is null) continue;
+                        candidates = candidates.Where(t => t.Parent == scope && Matches(part, t));
+                    }
+                }
+                if (candidates.Take(2).ToArray() is not [var target])
+                {
+                    ShapeCounters.Hit("signature-accessibility:declined:identity");
+                    continue;
+                }
+                for (EntityDeclaration? t = target; t?.Parent is TypeDeclaration container; t = container)
+                {
+                    if ((t.Modifiers & Access) == Modifiers.Public) continue;
+                    t.Modifiers = (t.Modifiers & ~Access) | Modifiers.Public;
+                    if (t is TypeDeclaration promoted) pending.Enqueue(promoted);
+                    ShapeCounters.Hit("signature-accessibility:promoted");
                 }
             }
-            used.Clear();
         }
     }
 
-    private static void AddSimpleTypes(AstNode node, HashSet<string> dest)
+    private static bool Matches(AstType type, EntityDeclaration declaration)
     {
-        if (node is SimpleType { Identifier: { } rootName }) dest.Add(rootName);
-        AstWalk.Visit<SimpleType>(node, st => { if (st.Identifier is { } name) dest.Add(name); });
+        var arity = declaration is TypeDeclaration td ? td.TypeParameters.Count : ((DelegateDeclaration)declaration).TypeParameters.Count;
+        return type switch
+        {
+            SimpleType s => s.Identifier == declaration.Name && s.TypeArguments.Count == arity,
+            MemberType m => m.MemberName == declaration.Name && m.TypeArguments.Count == arity
+                && declaration.Parent is TypeDeclaration parent && Matches(m.Target, parent),
+            _ => false,
+        };
     }
-
-    private static bool IsExposed(Modifiers access) =>
-        access is Modifiers.Public or Modifiers.Protected or (Modifiers.Protected | Modifiers.Internal);
 }

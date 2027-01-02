@@ -107,6 +107,17 @@ public sealed class X64ExceptionInfoTests
     }
 
     [Fact]
+    public void CleanupAbiDistinguishesFrameHandlersFromDestructors()
+    {
+        var image = FuncInfo4Image();
+        Assert.False(X64ExceptionInfoParser.TryParse(Reader(image), 0x100, 0x1000)!.UnwindActions[0].IsFrameHandler);
+        image[0x201] = 0x0E; // frame handler, previous offset 0
+        image[0x206] = 0x28; // no object offset, previous distance 5
+        image[0x207] = 0x30;
+        Assert.True(X64ExceptionInfoParser.TryParse(Reader(image), 0x100, 0x1000)!.UnwindActions[0].IsFrameHandler);
+    }
+
+    [Fact]
     public void ParsesCompressedFuncInfo4ThroughLanguageData()
     {
         var info = X64ExceptionInfoParser.TryParseLanguageData(

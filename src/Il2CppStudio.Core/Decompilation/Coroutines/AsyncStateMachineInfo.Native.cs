@@ -43,6 +43,80 @@ internal sealed partial class AsyncStateMachineInfo
             && target.AsSpan(4).IndexOfAnyExcept("0123456789abcdefABCDEF") < 0;
     }
 
+    // One observation per unprotected body, even if the factory later
+    // fails. No branch of this classifier authorizes a rewrite. A visible
+    // success path cannot exclude an exception or cancellation in a lost
+    // funclet, even if the builder has no visible cancellation method.
+    internal static string MissingHandler(BlockStatement body, string builder, AstType type, string state,
+        Func<Statement, Statement, string?>? checkSuccess = null)
+    {
+        var results = new List<(InvocationExpression Call, Expression Receiver)>();
+        var nativeUnknown = false;
+        var exception = false;
+        var cancellation = false;
+        var unknownReceiver = false;
+        var awaits = false;
+        var otherCall = false;
+        foreach (var call in body.Descendants.OfType<InvocationExpression>())
+        {
+            if (call.Target is not MemberReferenceExpression member) { otherCall = true; continue; }
+            var receiver = member.Target;
+            var name = member.MemberName;
+            if (name == "CallNative")
+            {
+                if (!NativeSlots(call, out var slots) || !NativeOperand(slots[1], out receiver)
+                    || (MethodToken(slots[2], type) ?? MethodToken(slots[3], type)) is not { } token)
+                {
+                    nativeUnknown = true;
+                    continue;
+                }
+                name = token;
+            }
+            switch (name)
+            {
+                case "SetResult" or "TrySetResult": results.Add((call, receiver)); break;
+                case "SetException" or "TrySetException":
+                case "SetCanceled" or "TrySetCanceled" or "SetCancelled" or "TrySetCancelled":
+                    if (!AsyncTransform.Field(receiver, builder) || receiver.Annotation<ILVariableResolveResult>() is not null)
+                        unknownReceiver = true;
+                    else if (name.EndsWith("Exception", StringComparison.Ordinal)) exception = true;
+                    else cancellation = true;
+                    break;
+                case "GetResult" or "GetAwaiter" or "AwaitOnCompleted" or "AwaitUnsafeOnCompleted": awaits = true; break;
+                default: otherCall = true; break;
+            }
+        }
+        if (cancellation) return "contradictory-leg:unprotected-cancellation";
+        if (exception) return "contradictory-leg:unprotected-exception";
+        if (results.Count == 0) return nativeUnknown ? "missing-leg:result-identity" : "missing-leg:result";
+        if (results.Count > 1) return "contradictory-leg:multiple-results";
+        var (result, target) = results[0];
+        if (result.Parent is not ExpressionStatement statement || statement.Parent is not BlockStatement block)
+            return "contradictory-leg:result-use";
+        var previous = block.Statements.TakeWhile(s => s != statement).LastOrDefault();
+        if (previous is not ExpressionStatement { Expression: AssignmentExpression
+                { Operator: AssignmentOperatorType.Assign } store } || !AsyncTransform.Field(store.Left, state))
+            return "missing-leg:result-state";
+        if (!AsyncTransform.Literal(store.Right, -2)) return "contradictory-leg:result-state";
+        if (checkSuccess is not null)
+        {
+            if (checkSuccess(previous, statement) is { } failure) return failure;
+        }
+        else
+        {
+            if (!target.DescendantsAndSelf.OfType<Expression>().Any(e => AsyncTransform.Field(e, builder)))
+                return "missing-leg:result-receiver";
+            if (result.Target is MemberReferenceExpression { MemberName: "SetResult" or "TrySetResult" }
+                && Arguments(type).Length == 1 && result.Arguments.Count != 1)
+                return "contradictory-leg:result-arity";
+        }
+        if (unknownReceiver) return "unproven-absence:failure-receiver";
+        if (body.Descendants.Any(n => n is ThrowStatement or ThrowExpression)) return "unproven-absence:throw";
+        if (nativeUnknown) return "unproven-absence:native";
+        if (awaits) return "unproven-absence:await";
+        return otherCall ? "unproven-absence:call" : "missing-leg:exception";
+    }
+
     // Record observations before SetStateMachine and factory checks. They
     // are not evidence that a handler existed, or that a call can be removed.
     private static void CountCompletionCalls(BlockStatement body, string builder, AstType type)

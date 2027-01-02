@@ -214,9 +214,14 @@ public static partial class AsyncTransform
             {
                 // Missing EH metadata cannot establish the behavior of a
                 // throwing GetResult. Require a protected, proven handler.
+                if (info.Kind == BuilderKind.Custom)
+                    return "completion:custom:" + MissingHandler(body, info.Builder, info.BuilderType, info.State,
+                        (state, success) => !StateStore(state, -2) ? "contradictory-leg:state-binding"
+                            : BuilderCall(success, "SetResult", out _) ? null
+                            : "contradictory-leg:" + (completionFailure?["completion:".Length..] ?? "result-call"));
                 if (body.Descendants.OfType<InvocationExpression>().Any(c => c.Target is MemberReferenceExpression
                     { MemberName: "SetException" or "TrySetException" })) return "completion:unprotected-setexception";
-                return info.Kind == BuilderKind.Custom ? "completion:custom-handler-unproven" : "completion:no-catch";
+                return "completion:no-catch";
             }
             InlineExit(all);
             TrimReturn(all);

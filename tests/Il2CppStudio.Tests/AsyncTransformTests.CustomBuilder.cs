@@ -160,8 +160,8 @@ public sealed partial class AsyncTransformTests
     [InlineData("try-unbound", "completion:builder-method")]
     [InlineData("wrong-method", "completion:builder-method")]
     [InlineData("wrong-arity", "completion:result-arity")]
-    [InlineData("missing-catch", "completion:custom-handler-unproven")]
-    [InlineData("missing-both", "completion:custom-handler-unproven")]
+    [InlineData("missing-catch", "completion:custom:unproven-absence:await")]
+    [InlineData("missing-both", "completion:custom:missing-leg:result")]
     public void CustomCompletionRequiresProtectedBuilderCalls(string shape, string expected)
     {
         using var pe = new PEFile(typeof(AsyncTransformTests).Assembly.Location);
@@ -224,6 +224,52 @@ public sealed partial class AsyncTransformTests
         }
         if (expected.Contains(':') || expected == "plumbing-residue") CheckDecline(f, expected);
         else Counted("async:completion:variant:" + expected, () => CheckFactory(f, "field"));
+    }
+
+    [Theory]
+    [InlineData("await", "unproven-absence:await")]
+    [InlineData("bare", "missing-leg:exception")]
+    [InlineData("throw", "unproven-absence:throw")]
+    [InlineData("native", "unproven-absence:native")]
+    [InlineData("cancel", "contradictory-leg:unprotected-cancellation")]
+    [InlineData("foreign-cancel", "unproven-absence:failure-receiver")]
+    [InlineData("native-cancel", "contradictory-leg:unprotected-cancellation")]
+    [InlineData("exception", "contradictory-leg:unprotected-exception")]
+    [InlineData("duplicate", "contradictory-leg:multiple-results")]
+    [InlineData("no-state", "missing-leg:result-state")]
+    [InlineData("state", "contradictory-leg:result-state")]
+    [InlineData("wrong-field", "missing-leg:result-receiver")]
+    [InlineData("arity", "contradictory-leg:result-arity")]
+    public void UnprotectedCustomCompletionIsPartitionedBeforeFactoryProof(string mutation, string observation)
+    {
+        var f = new Fixture("custom");
+        var success = (Statement)f.Complete.Parent!;
+        var state = f.Move.Statements.SkipLast(1).Last();
+        if (mutation != "bare")
+            foreach (var s in f.Guard.TryBlock.Statements.ToArray()) f.Move.Statements.InsertBefore(f.Guard, s.Detach());
+        f.Guard.Remove();
+        switch (mutation)
+        {
+            case "cancel": f.Move.Add(new ExpressionStatement(Call(Id("<>t__builder"), "TrySetCanceled"))); break;
+            case "foreign-cancel": f.Move.Add(new ExpressionStatement(Call(Id("other"), "TrySetCanceled"))); break;
+            case "exception": f.Move.Add(new ExpressionStatement(Call(Id("<>t__builder"), "TrySetException", Id("ex")))); break;
+            case "throw": f.Move.Add(new ThrowStatement { Expression = Id("ex") }); break;
+            case "native":
+            case "native-cancel":
+                var call = NativeSet(Id("<>t__builder"), "Other.CustomBuilder<int>::SetCanceled_MethodInfo", Id("token"));
+                if (mutation == "native") call.Arguments.ElementAt(3).ReplaceWith(new PrimitiveExpression(0L));
+                f.Move.Add(new ExpressionStatement(call));
+                break;
+            case "duplicate": f.Move.Add((Statement)success.Clone()); break;
+            case "no-state": state.Remove(); break;
+            case "state": state.ReplaceWith(Store(Id("<>1__state"), new PrimitiveExpression(-1))); break;
+            case "wrong-field": ((MemberReferenceExpression)f.Complete.Target).Target = Id("other"); break;
+            case "arity": f.Complete.Arguments.Clear(); break;
+        }
+        var final = mutation == "wrong-field" ? "contradictory-leg:builder-receiver" : observation;
+        Counted("async:no-catch:custom:result-only:" + observation, () => CheckDecline(f, "completion:custom:" + final));
+        f.Factory.Name = "Missing";
+        Counted("async:no-catch:custom:result-only:" + observation, () => CheckDecline(f, "factory-not-found"));
     }
 
     [Theory]

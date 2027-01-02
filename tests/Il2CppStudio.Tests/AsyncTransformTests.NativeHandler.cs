@@ -47,7 +47,31 @@ public sealed partial class AsyncTransformTests
     [InlineData("slot", "catch-object:slot")]
     [InlineData("regions", null)]
     [InlineData("regions-distinct", null)]
-    [InlineData("regions-nested", "regions:nested")]
+    [InlineData("regions-nested", "regions:nested:catch-state")]
+    [InlineData("tree", null)]
+    [InlineData("tree-custom", null)]
+    [InlineData("tree-shared-end", null)]
+    [InlineData("tree-reversed", null)]
+    [InlineData("tree-branch", null)]
+    [InlineData("tree-crossing", "regions:nested:crossing-state")]
+    [InlineData("tree-duplicate", "regions:nested:ambiguous-state")]
+    [InlineData("tree-handler-state", "regions:nested:handler-in-parent")]
+    [InlineData("tree-split", "regions:nested:split-range")]
+    [InlineData("tree-inner", "regions:nested:inner:state")]
+    [InlineData("tree-identity", "regions:nested:handler-identity")]
+    [InlineData("tree-target", "regions:nested:leave-target")]
+    [InlineData("tree-descriptor", "regions:nested:descriptor")]
+    [InlineData("tree-emit-stack", null)]
+    [InlineData("tree-emit-exit", null)]
+    [InlineData("tree-emit-leave", null)]
+    [InlineData("finally", null)]
+    [InlineData("finally-deep", null)]
+    [InlineData("finally-parent", "regions:nested:unwind-parent")]
+    [InlineData("finally-body", "regions:nested:finally-body")]
+    [InlineData("finally-value", "regions:nested:finally-normal")]
+    [InlineData("finally-skip", "regions:nested:finally-bypass")]
+    [InlineData("finally-chain", "regions:nested:unwind-chain")]
+    [InlineData("finally-emit-copy", null)]
     [InlineData("regions-clauses", "regions:clauses")]
     [InlineData("regions-gap", "regions:gap")]
     [InlineData("regions-descriptor", "regions:descriptor")]
@@ -63,7 +87,7 @@ public sealed partial class AsyncTransformTests
     [InlineData("alias", "parent-frame")]
     [InlineData("overlap", "parent-frame")]
     [InlineData("layout", "field-layout")]
-    [InlineData("cleanup", "additional-eh")]
+    [InlineData("cleanup", "regions:nested:finally-abi")]
     [InlineData("descriptor", "catch-object")]
     [InlineData("second", "continuation-count")]
     [InlineData("open", "protected-range")]
@@ -85,7 +109,10 @@ public sealed partial class AsyncTransformTests
         const ulong imageBase = 0x180000000, typeVa = imageBase + 0x4000, testVa = imageBase + 0x5000,
             raiseVa = imageBase + 0x6000, setVa = imageBase + 0x7000, markerVa = imageBase + 0x8000;
         var generic = mutation is "generic" or "custom-generic";
-        var custom = mutation.StartsWith("custom", StringComparison.Ordinal);
+        var custom = mutation.StartsWith("custom", StringComparison.Ordinal) || mutation is "tree-custom" or "tree-identity";
+        var treeCatch = mutation.StartsWith("tree", StringComparison.Ordinal);
+        var cleanup = mutation.StartsWith("finally", StringComparison.Ordinal);
+        var deep = mutation is "finally-deep" or "finally-parent";
         var trying = mutation.StartsWith("custom-try", StringComparison.Ordinal);
         var byRef = mutation.Contains("reference", StringComparison.Ordinal);
         var regions = mutation.StartsWith("regions", StringComparison.Ordinal);
@@ -131,8 +158,22 @@ public sealed partial class AsyncTransformTests
         if (mutation == "stack-alias") main.lea(rax, __[rsp + 32]);
         if (mutation == "overlap") main.mov(__dword_ptr[rsp + 0x54], eax);
         main.call(imageBase + 0x9000);
+        var finish = main.CreateLabel();
+        if (treeCatch || cleanup)
+        {
+            main.call(imageBase + 0x9100);
+            if (mutation is "tree-branch" or "finally-skip") main.je(finish);
+            if (cleanup)
+            {
+                main.mov(rax, __qword_ptr[rsp + 0x50]);
+                main.mov(__dword_ptr[rax], -1);
+            }
+            if (mutation != "tree-shared-end") main.call(imageBase + 0x9200);
+            if (mutation == "tree-split") main.call(imageBase + 0x9300);
+        }
         if (mutation == "regions-gap") main.call(imageBase + 0x9200);
         if (regions) main.call(imageBase + 0x9100);
+        main.Label(ref finish);
         main.add(rsp, 0x48);
         main.ret();
         var parent = Decode(main, imageBase + 0x1000);
@@ -158,6 +199,30 @@ public sealed partial class AsyncTransformTests
             map.Add(new((uint)(parent.Instructions[^3].IP - imageBase), 2));
             map.Add(new(exit, -1));
             eh = new X64ExceptionInfo(3, [eh.TryBlocks.Single(), second], [], map);
+        }
+        uint Rva(int n) => (uint)(parent.Instructions[n].IP - imageBase);
+        if (treeCatch)
+        {
+            var outer = new X64TryBlock(0, 2, 3, [clause]);
+            var inner = new X64TryBlock(mutation == "tree-duplicate" ? 0 : 1, 1, mutation == "tree-crossing" ? 3 : 2,
+                [clause with { HandlerRva = 0x2400, ContinuationRvas = [mutation == "tree-target" ? Rva(4) : exit],
+                    TypeDescriptorRva = mutation == "tree-descriptor" ? 0x3300u : clause.TypeDescriptorRva }]);
+            var map = new List<X64IpState> { new(start, 0), new(Rva(3), mutation == "tree-handler-state" ? 2 : 1) };
+            if (mutation != "tree-shared-end") map.Add(new(Rva(mutation == "tree-branch" ? 5 : 4), 0));
+            if (mutation == "tree-split") map.Add(new(Rva(5), 1));
+            map.Add(new(exit, -1));
+            eh = new X64ExceptionInfo(3, mutation == "tree-reversed" ? [inner, outer] : [outer, inner], [], map);
+        }
+        if (cleanup)
+        {
+            eh = new X64ExceptionInfo(2, [new X64TryBlock(0, 1, 2, [clause])],
+                [new(-1, 0), new(mutation == "finally-chain" ? 1 : 0, 0x2800) { IsFrameHandler = true }, new(-1, 0)],
+                [new(start, 0), new(Rva(3), 1), new(Rva(mutation == "finally-skip" ? 5 : 4), 0), new(exit, -1)]);
+            if (deep)
+                eh = new X64ExceptionInfo(4, [new(0, 3, 4, [clause]), new(1, 2, 3, [clause with { HandlerRva = 0x2400 }])],
+                    [new(-1, 0), new(0, 0), new(1, 0x2800) { IsFrameHandler = true },
+                        new(mutation == "finally-parent" ? -1 : 0, 0), new(-1, 0)],
+                    [new(start, 0), new(Rva(3), 2), new(Rva(4), 1), new(exit, -1)]);
         }
 
         var asm = new Assembler(64);
@@ -223,7 +288,7 @@ public sealed partial class AsyncTransformTests
         asm.add(rsp, 0x20);
         asm.pop(rbp);
         asm.ret();
-        var funclet = Decode(asm, imageBase + 0x2000);
+        var funclet = Decode(asm, imageBase + eh.TryBlocks[0].Catches[0].HandlerRva);
         if (mutation == "padding-truncated") funclet = funclet with { Truncated = true };
         if (mutation == "padding-gap") parent = parent with { EndVa = parent.EndVa + 1 };
         if (mutation == "unverified-tail") funclet = funclet with { EndVa = funclet.EndVa + 4 };
@@ -233,21 +298,39 @@ public sealed partial class AsyncTransformTests
             : va == raiseVa && mutation != "no-raise" ? RuntimeHelperKind.Raise : RuntimeHelperKind.Unknown;
         DisassembledFunction Sibling(uint rva)
         {
+            if (rva == 0x2800)
+            {
+                var action = new Assembler(64);
+                action.mov(rax, __qword_ptr[rdx + 0x50]);
+                action.mov(__dword_ptr[rax], mutation == "finally-value" ? 1 : -1);
+                if (mutation == "finally-body") action.call(setVa);
+                action.ret();
+                return Decode(action, imageBase + rva);
+            }
             var decoded = Decode(asm, imageBase + rva);
-            if (mutation != "regions-unproven") return decoded;
+            if (mutation == "tree-identity")
+            {
+                var altered = decoded.Instructions.ToArray();
+                altered[Array.FindIndex(altered, i => i.NearBranchTarget == setVa)].NearBranch64 = setVa + 8;
+                return decoded with { Instructions = altered };
+            }
+            if (mutation is not ("regions-unproven" or "tree-inner")) return decoded;
             var instructions = decoded.Instructions.ToArray();
             var index = Array.FindIndex(instructions, ins => ins.Code == Code.Mov_rm32_imm32);
             instructions[index].Immediate32 = 1;
             return decoded with { Instructions = instructions };
         }
-        var variant = mutation == "padding" ? "return-padding" : regions ? "adjacent-regions" : byRef ? "reference-catch" : mutation == "const" ? "const-catch"
+        var variant = treeCatch ? "nested-catch" : cleanup ? "nested-finally"
+            : mutation == "padding" ? "return-padding" : regions ? "adjacent-regions" : byRef ? "reference-catch" : mutation == "const" ? "const-catch"
             : trying ? "try-setexception" : custom ? "custom-builder" : null;
         var variantKey = "async:eh:variant:" + variant;
         var beforeProof = Hits(variantKey);
         var reason = AsyncHandler.Plan(method, field => field == state ? 0 : mutation == "layout" ? -1 : 8,
             eh, mutation == "descriptor" ? null : ".?AUIl2CppExceptionWrapper@@", parent, funclet, imageBase,
             Usage, i => i == 1 && mutation != "subtype" ? exception : f.Object,
-            (va, token) => va == setVa && mutation != "unresolved" && (generic ? token?.Index == 2 : token is null) ? set : null,
+            (va, token) => va == setVa + 8 ? new MemberReference(builderType.ToTypeDefOrRef(), "TrySetException",
+                    MethodSignature.CreateInstance(f.Boolean, [exception]))
+                : va == setVa && mutation != "unresolved" && (generic ? token?.Index == 2 : token is null) ? set : null,
             va => va == testVa && mutation is "assignable" or "reference-assignable", Helper, out var plan, mutation == "regions-missing" ? null : Sibling);
         Assert.Equal(decline, reason);
         if (decline is not null)
@@ -264,7 +347,8 @@ public sealed partial class AsyncTransformTests
         using var image = RawDumpBinaryImage.Load("synthetic.bin", new byte[256], NullDiagnosticSink.Instance,
             new BinaryLoadOptions(ImageBaseOverride: imageBase, ArchitectureOverride: CpuArchitecture.X64));
         var graph = new BlockGraph(parent.Instructions, Il2CppRegistration.CreateEmptyForTest(new VirtualReader(image)),
-            extraLeaderVas: [imageBase + start, imageBase + exit]);
+            extraLeaderVas: [imageBase + start, imageBase + exit,
+                .. plan.Async!.Regions.SelectMany(r => new[] { imageBase + r.Start, imageBase + r.End, imageBase + (r.Finally?.Resume ?? r.End) })]);
         var body = new CilMethodBody();
         var ctx = new EmitContext(body.Instructions, module, StubAssemblyBuilder.CreateIntrinsics(module));
         var ranges = new Dictionary<NativeBlock, (int, int)>();
@@ -273,6 +357,20 @@ public sealed partial class AsyncTransformTests
         {
             var pos = body.Instructions.Count;
             b.Label.Instruction = body.Instructions.Add(CilOpCodes.Nop);
+            if (mutation == "tree-emit-stack" && b.Va == imageBase + Rva(3)) body.Instructions.Add(CilOpCodes.Ldc_I4_1);
+            if (mutation == "tree-emit-leave" && b.Va == imageBase + Rva(3))
+                body.Instructions.Add(CilOpCodes.Br, graph.BlockAt(imageBase + exit)!.Label);
+            if (mutation == "tree-branch" && b.Va == imageBase + Rva(3))
+            {
+                body.Instructions.Add(CilOpCodes.Ldc_I4_1);
+                body.Instructions.Add(CilOpCodes.Brtrue, graph.BlockAt(imageBase + exit)!.Label);
+            }
+            if (cleanup && b.Va == imageBase + Rva(4))
+            {
+                body.Instructions.Add(CilOpCodes.Ldarg_0);
+                body.Instructions.Add(CilOpCodes.Ldc_I4, mutation == "finally-emit-copy" ? 0 : -1);
+                body.Instructions.Add(CilOpCodes.Stfld, state);
+            }
             if (mutation == "isinst" && b.Va == imageBase + start)
             {
                 body.Instructions.Add(CilOpCodes.Ldarg_0);
@@ -282,19 +380,28 @@ public sealed partial class AsyncTransformTests
             }
             if (b.Va == imageBase + exit)
             {
-                if (mutation == "bad-exit") body.Instructions.Add(CilOpCodes.Ldc_I4, 1);
+                if (mutation is "bad-exit" or "tree-emit-exit") body.Instructions.Add(CilOpCodes.Ldc_I4, 1);
                 body.Instructions.Add(CilOpCodes.Ret);
             }
             ranges[b] = (pos, body.Instructions.Count);
             snapshots[b] = new(0x48, new Dictionary<long, Expr>(), new Dictionary<Register, Expr?>());
         }
         var before = body.Instructions.ToArray();
-        var key = mutation == "bad-exit" ? "async:eh:declined:emit:async-exit" : "async:eh:emitted:setexception";
+        var emitDecline = mutation switch
+        {
+            "bad-exit" => "async-exit",
+            "tree-emit-exit" => "nested-exit",
+            "tree-emit-stack" => "nested-stack-nonempty-leave",
+            "tree-emit-leave" => "nested-leave-target",
+            "finally-emit-copy" => "nested-finally-copy",
+            _ => null,
+        };
+        var key = emitDecline is not null ? "async:eh:declined:emit:" + emitDecline : "async:eh:emitted:setexception";
         var prior = Hits(key);
         var emitted = HandlerRegionEmitter.TryEmit(ctx, body, graph, plan, clause, exception, imageBase,
             graph.Blocks, ranges, snapshots, new HashSet<NativeBlock>(), t => new CilLocalVariable(t), f.Void);
         Assert.Equal(prior + (ShapeCounters.Enabled ? 1 : 0), Hits(key));
-        if (mutation == "bad-exit")
+        if (emitDecline is not null)
         {
             Assert.False(emitted);
             Assert.Equal(before, body.Instructions.ToArray());
@@ -303,6 +410,30 @@ public sealed partial class AsyncTransformTests
             return;
         }
         Assert.True(emitted);
+        if (treeCatch || cleanup)
+        {
+            Assert.Equal(deep ? 3 : 2, body.ExceptionHandlers.Count);
+            var inner = body.ExceptionHandlers[0];
+            var outer = body.ExceptionHandlers[1];
+            Assert.Equal(cleanup ? CilExceptionHandlerType.Finally : CilExceptionHandlerType.Exception, inner.HandlerType);
+            Assert.Equal(CilExceptionHandlerType.Exception, outer.HandlerType);
+            Assert.Equal(cleanup && !deep ? 1 : 2, body.LocalVariables.Count);
+            Assert.Equal(cleanup && !deep ? 1 : 2, body.Instructions.Count(i => ReferenceEquals(i.Operand, set)));
+            Assert.Equal(cleanup ? 1 : 0, body.Instructions.Count(i => i.OpCode.Code == CilCode.Endfinally));
+            Assert.Equal(deep ? 3 : 2, body.Instructions.Count(i => ReferenceEquals(i.Operand, state)));
+            var leaves = body.Instructions.Where(i => i.OpCode.Code == CilCode.Leave).ToArray();
+            Assert.Equal((cleanup && !deep || mutation == "tree-shared-end" ? 3 : 4) + (mutation == "tree-branch" ? 1 : 0), leaves.Length);
+            Assert.Same(graph.BlockAt(imageBase + exit)!.Label, leaves[^1].Operand);
+            if (mutation != "tree-shared-end")
+                Assert.Contains(leaves, i => ReferenceEquals(i.Operand, graph.BlockAt(imageBase + plan.Async.Regions[^1].End)!.Label));
+            new AssemblyDefinition("Synthetic", new Version(1, 0)).Modules.Add(module);
+            method.CilMethodBody = body;
+            using var output = new MemoryStream();
+            module.Write(output);
+            Assert.True(outer.TryStart!.Offset < inner.TryStart!.Offset);
+            Assert.True(inner.HandlerEnd!.Offset <= outer.TryEnd!.Offset);
+            return;
+        }
         var region = Assert.Single(body.ExceptionHandlers);
         var local = Assert.Single(body.LocalVariables);
         var handler = body.Instructions.SkipWhile(i => i != ((CilInstructionLabel)region.HandlerStart!).Instruction)

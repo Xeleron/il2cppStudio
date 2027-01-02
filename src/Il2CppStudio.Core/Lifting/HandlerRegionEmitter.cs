@@ -43,7 +43,7 @@ public sealed record HandlerRegionInput(
 /// branching into the middle of a region still declines unless the
 /// predecessor is proven non-throwing and included in the try.
 /// </summary>
-public static class HandlerRegionEmitter
+public static partial class HandlerRegionEmitter
 {
     private sealed class PreparedRegion
     {
@@ -326,6 +326,13 @@ public static class HandlerRegionEmitter
             covered = end;
         }
         if (covered != body.Instructions.Count) return Decline("cil-range-tail");
+        if (inputs.Any(i => i.Plan.Async is { Regions.Count: > 0 }))
+        {
+            if (inputs.Count != 1) return Decline("nested-mixed-inputs");
+            var failure = EmitTree(body, graph, inputs[0], imageBase, emittedOrder, segments,
+                snapshots, inlineJoinBlocks, returnType);
+            return failure is null || Decline("nested-" + failure);
+        }
         var emittedIndex = emittedOrder
             .Select((block, index) => (block, index))
             .ToDictionary(pair => pair.block, pair => pair.index);
@@ -806,17 +813,7 @@ public static class HandlerRegionEmitter
                         || segments[continuation].Where(i => i.OpCode.Code != CilCode.Nop).ToArray()
                             is not [{ OpCode.Code: CilCode.Ret }]) return Fail("async-exit");
                     exceptionLocal = new CilLocalVariable(catchType);
-                    handler.Add(new CilInstruction(CilOpCodes.Stloc, exceptionLocal));
-                    handler.Add(new CilInstruction(CilOpCodes.Ldarg_0));
-                    handler.Add(new CilInstruction(CilOpCodes.Ldc_I4, -2));
-                    handler.Add(new CilInstruction(CilOpCodes.Stfld, completion.State));
-                    handler.Add(new CilInstruction(CilOpCodes.Ldarg_0));
-                    handler.Add(new CilInstruction(CilOpCodes.Ldflda, completion.Builder));
-                    handler.Add(new CilInstruction(CilOpCodes.Ldloc, exceptionLocal));
-                    handler.Add(new CilInstruction(CilOpCodes.Call, completion.SetException));
-                    // The continuation proof requires EAX to be overwritten.
-                    if (completion.SetException.Name == "TrySetException")
-                        handler.Add(new CilInstruction(CilOpCodes.Pop));
+                    EmitCompletion(handler, completion, exceptionLocal);
                 }
                 else if (usesException)
                 {
@@ -1300,7 +1297,8 @@ public static class HandlerRegionEmitter
 
     private static StackAnalysis AnalyzeStack(
         List<CilInstruction> rebuilt, IReadOnlyList<CilInstruction> handlerFirsts,
-        IReadOnlyList<CilInstruction>? tryFirsts = null, TypeSignature? returnType = null)
+        IReadOnlyList<CilInstruction>? tryFirsts = null, TypeSignature? returnType = null,
+        IReadOnlyList<CilInstruction>? finallyFirsts = null)
     {
         var indexOf = new Dictionary<CilInstruction, int>(ReferenceEqualityComparer.Instance);
         for (var i = 0; i < rebuilt.Count; i++) indexOf[rebuilt[i]] = i;
@@ -1315,6 +1313,8 @@ public static class HandlerRegionEmitter
         foreach (var handlerFirst in handlerFirsts)
             if (indexOf.TryGetValue(handlerFirst, out var handlerIndex))
                 work.Enqueue((handlerIndex, 1));
+        if (finallyFirsts is not null)
+            foreach (var first in finallyFirsts) work.Enqueue((indexOf[first], 0));
         var tryFirstSet = tryFirsts is null
             ? null
             : tryFirsts.ToHashSet(ReferenceEqualityComparer.Instance);
@@ -1346,6 +1346,11 @@ public static class HandlerRegionEmitter
                 return Done($"throw-depth{d}");
             if (ins.OpCode.Code == CilCode.Rethrow && d != 0)
                 return Done($"rethrow-depth{d}");
+            if (ins.OpCode.Code == CilCode.Endfinally)
+            {
+                if (d != 0) return Done($"endfinally-depth{d}");
+                continue;
+            }
             var pops = PopCount(ins);
             var pushes = PushCount(ins);
             if (pops < 0 || pushes < 0)

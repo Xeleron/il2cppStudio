@@ -67,7 +67,7 @@ public static partial class AsyncTransform
         || expression is MemberReferenceExpression { Target: ThisReferenceExpression, TypeArguments.Count: 0 } member
             && member.MemberName == name;
 
-    private static bool Literal(Expression? expression, int value) =>
+    internal static bool Literal(Expression? expression, int value) =>
         expression is PrimitiveExpression { Value: int i } && i == value
         || value < 0 && expression is UnaryOperatorExpression { Operator: UnaryOperatorType.Minus,
             Expression: PrimitiveExpression { Value: int n } } && n == -value;
