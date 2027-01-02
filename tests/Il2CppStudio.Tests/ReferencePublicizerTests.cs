@@ -221,13 +221,23 @@ public sealed class ReferencePublicizerTests
             attrType.Methods.Add(ctor);
             type.CustomAttributes.Add(new CustomAttribute(ctor,
                 new CustomAttributeSignature(new CustomAttributeArgument(missingEnum.ToTypeSignature(true), 1))));
+            // Compiler-significant attributes in an external corlib scope must survive:
+            // stripping DefaultMember breaks every indexer use against the reference.
+            var defaultMember = new TypeReference(module, f.CorLibScope,
+                "System.Reflection", "DefaultMemberAttribute");
+            var defaultMemberCtor = new MemberReference(defaultMember, ".ctor",
+                MethodSignature.CreateInstance(f.Void, [f.String]));
+            type.CustomAttributes.Add(new CustomAttribute(defaultMemberCtor,
+                new CustomAttributeSignature(new CustomAttributeArgument(f.String, "Item"))));
             type.Fields.Add(new FieldDefinition("_value", FieldAttributes.Private, new FieldSignature(f.Int32)));
         });
 
         var published = ModuleDefinition.FromBytes(ReferencePublicizer.Publicize(bytes));
 
         var widget = published.TopLevelTypes.Single(t => t.Name?.Value == "Widget");
-        Assert.Empty(widget.CustomAttributes);
+        Assert.Single(widget.CustomAttributes);
+        Assert.Equal("DefaultMemberAttribute",
+            widget.CustomAttributes[0].Constructor?.DeclaringType?.Name?.Value);
         Assert.Equal(FieldAttributes.Public,
             widget.Fields.Single().Attributes & FieldAttributes.FieldAccessMask);
     }

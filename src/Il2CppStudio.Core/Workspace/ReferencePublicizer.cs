@@ -241,14 +241,16 @@ public static class ReferencePublicizer
 
         bool IsResolvable(CustomAttribute attribute)
         {
+            // Only an unresolved non-primitive argument type (typically an enum in a facade
+            // this copy cannot resolve) breaks the writer. Compiler-significant attributes
+            // whose declaring type merely lives in an external corlib scope (DefaultMember,
+            // InternalsVisibleTo, ...) serialize fine and must survive.
             try
             {
-                if (attribute.Constructor?.DeclaringType is not { } declaring
-                    || declaring.Resolve(module.RuntimeContext, out _) != ResolutionStatus.Success)
-                    return false;
                 if (attribute.Signature is not { } signature) return true;
                 foreach (var argument in signature.FixedArguments.Concat(signature.NamedArguments.Select(a => a.Argument)))
                     if (argument.ArgumentType?.GetUnderlyingTypeDefOrRef() is { } type
+                        && !IsPrimitiveArgumentType(type)
                         && type.Resolve(module.RuntimeContext, out _) != ResolutionStatus.Success)
                         return false;
                 return true;
@@ -258,6 +260,11 @@ public static class ReferencePublicizer
                 return false;
             }
         }
+
+        static bool IsPrimitiveArgumentType(ITypeDefOrRef type) =>
+            type.Namespace?.Value == "System" && type.Name?.Value is
+                "Boolean" or "Byte" or "SByte" or "Char" or "Int16" or "UInt16" or "Int32" or "UInt32"
+                or "Int64" or "UInt64" or "Single" or "Double" or "String" or "Object" or "Type";
     }
 
     private static string NormalizeFieldName(string name) =>
