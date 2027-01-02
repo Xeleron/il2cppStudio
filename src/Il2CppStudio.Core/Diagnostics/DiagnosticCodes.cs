@@ -103,6 +103,7 @@ public static class DiagnosticCodes
 
     // Lifting / disassembly (8xxx)
     public const string DisassemblyFailed = "IS8000";
+    public const string DisassemblyTruncated = "IS8010";
     public const string UnresolvedCall = "IS8001";
     public const string UnresolvedVTableCall = "IS8002";
     public const string InlinedFunctionSkipped = "IS8003";

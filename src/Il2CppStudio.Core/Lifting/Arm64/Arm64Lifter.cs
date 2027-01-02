@@ -217,16 +217,37 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
         try
         {
             var (start, end) = sym.Map.GetFunctionBounds(va, 0x10000);
+            var (_, fullEnd) = sym.Map.GetFunctionBoundsUncapped(va);
             var reader = sym.Registration.Reader;
-            var code = reader.Slice(start, (int)Math.Min(end - start, 0x10000UL));
+            if (reader.TryGetRangeEnd(start, out var rangeEnd) && rangeEnd < fullEnd) fullEnd = rangeEnd;
+            var totalBytes = fullEnd > start ? fullEnd - start : 0;
+            var sliceLength = (int)Math.Min(Math.Min(end - start, 0x10000UL), (ulong)int.MaxValue);
+            var code = reader.Slice(start, sliceLength);
+            var capped = totalBytes > (ulong)sliceLength;
+            var capUnread = capped ? (int)Math.Min(int.MaxValue, totalBytes - (ulong)sliceLength) : 0;
             var insns = DecodeFunction(reader, code, start, out var failedVa, out var failedBytesHex);
+            var failedUnread = failedVa != 0
+                ? (int)Math.Min(int.MaxValue, start + (ulong)sliceLength - failedVa)
+                : 0;
+            var unreadBytes = (int)Math.Min(int.MaxValue, (long)capUnread + failedUnread);
             if (failedVa != 0)
             {
                 sink.Warn(DiagnosticCategory.Lifting, DiagnosticCodes.DisassemblyFailed,
                     $"ARM64 decode failed at RVA 0x{failedVa - reader.ImageBase:X} (offset +0x{failedVa - start:X}): raw bytes [{failedBytesHex}]",
                     loc(failedVa));
             }
-            if (insns.Count == 0) return new(methodIndex, false, 0, 0, 0, 0, 0, "empty function");
+            if (capped)
+            {
+                sink.Warn(DiagnosticCategory.Lifting, DiagnosticCodes.DisassemblyTruncated,
+                    $"ARM64 disassembly truncated at 0x10000 byte limit: {capUnread} byte(s) unread",
+                    loc(start));
+            }
+            if (insns.Count == 0)
+                return new(methodIndex, false, 0, 0, 0, 0, 0, "empty function")
+                {
+                    Ledger = Provenance.LedgerBuilder.Unlifted(null, 0, Provenance.LedgerReasonCodes.LiftFailed,
+                        "ARM64 disassembly produced no instructions", unreadBytes),
+                };
 
             var blocks = BuildBlocks(insns, start, sym, _helperCache, symbolNames);
             ComputeLiveness(insns, blocks, start, end);
@@ -274,7 +295,8 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             {
                 Notes = notes,
                 AliasNotes = ctx.AliasNotes,
-                Ledger = Provenance.LedgerBuilder.FromCounts(null, insns.Count, tr.Unsupported, tr.Unresolved, tr.Elided),
+                Ledger = Provenance.LedgerBuilder.FromCounts(null, insns.Count, tr.Unsupported, tr.Unresolved, tr.Elided,
+                    unreadBytes: unreadBytes),
             };
         }
         catch (Exception ex)

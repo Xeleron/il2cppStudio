@@ -50,6 +50,17 @@ public sealed class VirtualReader
 
     public bool IsMapped(ulong va) => TryToOffset(va, out _);
 
+    /// <summary>End VA of the mapped range containing <paramref name="va"/>, when mapped.
+    /// Bounds heuristic function extents so an unbounded leaf body is not
+    /// reported as truncated by an effectively infinite amount.</summary>
+    public bool TryGetRangeEnd(ulong va, out ulong end)
+    {
+        foreach (var r in _ranges)
+            if (va >= r.VaStart && va < r.VaEnd) { end = r.VaEnd; return true; }
+        end = 0;
+        return false;
+    }
+
     internal bool IsReadOnlyMappedRange(ulong va, int size)
     {
         foreach (var range in _ranges)

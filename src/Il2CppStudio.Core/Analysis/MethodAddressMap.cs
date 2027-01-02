@@ -273,8 +273,19 @@ public sealed class MethodAddressMap
 
     public int FoldedAddressCount => _folded.Count;
 
-    /// <summary>Returns the [start, end) VA range of the function starting at <paramref name="va"/>.</summary>
-    public (ulong Start, ulong End) GetFunctionBounds(ulong va, int maxSize = 0x10000)
+    /// <summary>Returns the [start, end) VA range of the function starting at <paramref name="va"/>.
+    /// Leaf functions without unwind data are bounded by <paramref name="maxSize"/>.</summary>
+    public (ulong Start, ulong End) GetFunctionBounds(ulong va, int maxSize = 0x10000) =>
+        GetFunctionBoundsCore(va, maxSize, clampLeaf: true);
+
+    /// <summary>Returns the [start, end) VA range of the function starting at <paramref name="va"/> without
+    /// applying <paramref name="maxSize"/> to a leaf function's heuristic bound. Disassemblers use this to
+    /// tell a capped leaf body from a body that really ends before the cap; the end can be
+    /// <see cref="ulong.MaxValue"/> when no following function or symbol bounds the leaf.</summary>
+    public (ulong Start, ulong End) GetFunctionBoundsUncapped(ulong va) =>
+        GetFunctionBoundsCore(va, 0, clampLeaf: false);
+
+    private (ulong Start, ulong End) GetFunctionBoundsCore(ulong va, int maxSize, bool clampLeaf)
     {
         var rva = (uint)(va - _imageBase);
         var lo = 0; var hi = _functions.Length - 1;
@@ -288,7 +299,12 @@ public sealed class MethodAddressMap
         var nextFunc = lo < _functions.Length ? _imageBase + _functions[lo].Begin : ulong.MaxValue;
         var idx = Array.BinarySearch(_sortedStarts, va);
         var nextSym = idx >= 0 && idx + 1 < _sortedStarts.Length ? _sortedStarts[idx + 1] : ulong.MaxValue;
-        var end = Math.Min(Math.Min(nextFunc, nextSym), va + (ulong)maxSize);
+        var end = Math.Min(nextFunc, nextSym);
+        if (clampLeaf)
+        {
+            var limit = maxSize <= 0 ? va : va > ulong.MaxValue - (ulong)maxSize ? ulong.MaxValue : va + (ulong)maxSize;
+            end = Math.Min(end, limit);
+        }
         return (va, end);
     }
 

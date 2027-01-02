@@ -130,4 +130,18 @@ public sealed class ProvenanceLedgerTests
         Assert.Equal(10, totals.Reconstructed);
         Assert.Equal(1, totals.Unaccounted);
     }
+
+    [Fact]
+    public void UnreadBytesAreRecordedAndSummed()
+    {
+        var build = LedgerBuilder.Build(WidgetCompute, 4,
+            [new LedgerEntry(LedgerDisposition.Reconstructed, 4)], unreadBytes: 12);
+        var counts = LedgerBuilder.FromCounts(WidgetCompute, 4, 0, 0, 0, unreadBytes: 5);
+        var unlifted = LedgerBuilder.Unlifted(WidgetCompute, 2, LedgerReasonCodes.LiftFailed, "boom", unreadBytes: 7);
+        Assert.Equal(12, build.UnreadBytes);
+        Assert.Equal(5, counts.UnreadBytes);
+        Assert.Equal(7, unlifted.UnreadBytes);
+        Assert.Equal(24, LedgerTotals.Sum([build, counts, unlifted]).UnreadBytes);
+        Assert.True(build.IsBalanced);
+    }
 }

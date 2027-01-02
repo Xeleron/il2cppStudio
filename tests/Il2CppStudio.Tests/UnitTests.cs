@@ -92,6 +92,7 @@ public sealed class UnitTests
         Assert.Equal(0x180001001UL, fnBad.FailedVa);
         Assert.Equal("06FE38", fnBad.FailedBytesHex);
         Assert.True(fnBad.Truncated);
+        Assert.Equal(3, fnBad.UnreadBytes);
 
         // Trailing 0x00 / 0xCC padding after `ret` (0xC3) must not emit spurious decode failures.
         var pad = new byte[] { 0xC3, 0xCC, 0xCC, 0x00 };
@@ -99,6 +100,19 @@ public sealed class UnitTests
         Assert.Equal(0UL, fnPad.FailedVa);
         Assert.Null(fnPad.FailedBytesHex);
         Assert.Null(fnPad.DecodeWarning);
+        Assert.Equal(0, fnPad.UnreadBytes);
+    }
+
+    [Fact]
+    public void X64Disassembler_TruncatedAtCap_RecordsUnreadTailBytes()
+    {
+        var nops = new byte[] { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
+        var fn = X64Disassembler.DisassembleBytes(nops, start: 0x180004000, imageBase: 0x180000000,
+            bitness: 64, preTruncated: true, maxBytes: 8, capUnreadBytes: 0x1000);
+        Assert.True(fn.Truncated);
+        Assert.NotNull(fn.DecodeWarning);
+        Assert.Equal(0x1000, fn.UnreadBytes);
+        Assert.Equal(8, fn.Instructions.Count);
     }
 
     [Fact]

@@ -120,7 +120,16 @@ public sealed partial class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilde
         try
         {
             var (start, end) = sym.Map.GetFunctionBounds(va, 0x10000);
-            var code = sym.Registration.Reader.Slice(start, (int)Math.Min(end - start, 0x10000UL));
+            var (_, fullEnd) = sym.Map.GetFunctionBoundsUncapped(va);
+            if (sym.Registration.Reader.TryGetRangeEnd(start, out var rangeEnd) && rangeEnd < fullEnd) fullEnd = rangeEnd;
+            var sliceLength = (int)Math.Min(end - start, 0x10000UL);
+            var capUnread = fullEnd > start + (ulong)sliceLength
+                ? (int)Math.Min(int.MaxValue, fullEnd - start - (ulong)sliceLength)
+                : 0;
+            if (capUnread > 0)
+                sink.Warn(DiagnosticCategory.Lifting, DiagnosticCodes.DisassemblyTruncated,
+                    $"ARMv7 disassembly truncated at 0x10000 byte limit: {capUnread} byte(s) unread", loc(start));
+            var code = sym.Registration.Reader.Slice(start, sliceLength);
             var insns = disasm.DisassembleInstructions(code, start, out var isThumb, out var decodedBytes);
             if (isThumb)
                 insns = TrimLiteralPoolAfterReturn(insns, start, end);
@@ -196,7 +205,7 @@ public sealed partial class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilde
             method.CilMethodBody = body;
             stub.MarkLifted(methodIndex);
             return new LiftResult(methodIndex, true, insns.Count, body.Instructions.Count, tr.Unsupported, tr.Unresolved, tr.Elided, null)
-            { Notes = notes, AliasNotes = ctx.AliasNotes, Ledger = Provenance.LedgerBuilder.FromCounts(null, insns.Count, tr.Unsupported, tr.Unresolved, tr.Elided) };
+            { Notes = notes, AliasNotes = ctx.AliasNotes, Ledger = Provenance.LedgerBuilder.FromCounts(null, insns.Count, tr.Unsupported, tr.Unresolved, tr.Elided, unreadBytes: capUnread) };
         }
         catch (Exception ex)
         {

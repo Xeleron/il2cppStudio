@@ -27,9 +27,10 @@ public sealed class CensusTests
         int nonMarker = 12,
         IReadOnlyDictionary<string, int>? intrinsics = null,
         bool declarationOnly = false,
-        bool substituted = false) =>
+        bool substituted = false,
+        int unreadBytes = 0) =>
         new(Id(method),
-            LedgerBuilder.FromCounts(null, native, unsupported, unresolved, elided),
+            LedgerBuilder.FromCounts(null, native, unsupported, unresolved, elided, unreadBytes: unreadBytes),
             attempted, succeeded, error, hasBody, placeholder, trivial, cil, nonMarker,
             intrinsics ?? new Dictionary<string, int>(), declarationOnly, substituted);
 
@@ -39,6 +40,15 @@ public sealed class CensusTests
         var method = CensusClassifier.Classify(Input(elided: 9));
         Assert.Equal(CensusCategory.Restored, method.Category);
         Assert.Empty(method.ReasonCodes);
+    }
+
+    [Fact]
+    public void PartialAndNamedWhenDisassemblyWasTruncated()
+    {
+        var method = CensusClassifier.Classify(Input(native: 10, unreadBytes: 64));
+        Assert.Equal(CensusCategory.Partial, method.Category);
+        Assert.Contains(CensusReasonCodes.DisassemblyTruncated, method.ReasonCodes);
+        Assert.Equal(64, method.Ledger.UnreadBytes);
     }
 
     [Fact]

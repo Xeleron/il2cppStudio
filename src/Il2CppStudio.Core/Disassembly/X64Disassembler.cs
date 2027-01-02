@@ -25,6 +25,13 @@ public sealed record DisassembledFunction(ulong StartVa, ulong EndVa, IReadOnlyL
 {
     // Only filled when the decoder verified the entire suffix after a return.
     internal int ReturnPaddingBytes { get; init; }
+
+    /// <summary>
+    /// Bytes in the native body that were not decoded: the part cut off by the size cap
+    /// plus any undecoded suffix after an invalid opcode. Zero means the decoder read the
+    /// whole bounded body or stopped only on verified padding/jump-table tails.
+    /// </summary>
+    public int UnreadBytes { get; init; }
 }
 
 /// <summary>x86-64 disassembly of method bodies with IL2CPP-aware symbolization (Intel syntax).</summary>
@@ -42,11 +49,16 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
     public DisassembledFunction Disassemble(ulong va, int maxBytes = 0x10000)
     {
         var (start, end) = symbols.Map.GetFunctionBounds(va, maxBytes);
+        var (_, fullEnd) = symbols.Map.GetFunctionBoundsUncapped(va);
         var reader = symbols.Registration.Reader;
-        var length = (int)Math.Min(end - start, (ulong)maxBytes);
+        if (reader.TryGetRangeEnd(start, out var rangeEnd) && rangeEnd < fullEnd) fullEnd = rangeEnd;
+        var totalBytes = fullEnd > start ? fullEnd - start : 0;
+        var length = (int)Math.Min(Math.Min(end - start, (ulong)maxBytes), (ulong)int.MaxValue);
         var mem = reader.SliceMemory(start, length);
         var bitness = reader.PointerSize == 8 ? 64 : 32;
-        return DisassembleBytes(mem, start, reader.ImageBase, bitness, end - start > (ulong)maxBytes, maxBytes);
+        var capped = totalBytes > (ulong)length;
+        var capUnread = capped ? (int)Math.Min(int.MaxValue, totalBytes - (ulong)length) : 0;
+        return DisassembleBytes(mem, start, reader.ImageBase, bitness, capped, maxBytes, capUnread);
     }
 
     /// <summary>
@@ -58,17 +70,22 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
     internal DisassembledFunction DisassembleInto(ulong va, int maxBytes, List<Instruction> dest)
     {
         var (start, end) = symbols.Map.GetFunctionBounds(va, maxBytes);
+        var (_, fullEnd) = symbols.Map.GetFunctionBoundsUncapped(va);
         var reader = symbols.Registration.Reader;
-        var length = (int)Math.Min(end - start, (ulong)maxBytes);
+        if (reader.TryGetRangeEnd(start, out var rangeEnd) && rangeEnd < fullEnd) fullEnd = rangeEnd;
+        var totalBytes = fullEnd > start ? fullEnd - start : 0;
+        var length = (int)Math.Min(Math.Min(end - start, (ulong)maxBytes), (ulong)int.MaxValue);
         var mem = reader.SliceMemory(start, length);
         var bitness = reader.PointerSize == 8 ? 64 : 32;
-        return DisassembleBytesInto(mem, start, reader.ImageBase, bitness, dest, end - start > (ulong)maxBytes, maxBytes);
+        var capped = totalBytes > (ulong)length;
+        var capUnread = capped ? (int)Math.Min(int.MaxValue, totalBytes - (ulong)length) : 0;
+        return DisassembleBytesInto(mem, start, reader.ImageBase, bitness, dest, capped, maxBytes, capUnread);
     }
 
-    internal static DisassembledFunction DisassembleBytes(ReadOnlyMemory<byte> mem, ulong start, ulong imageBase, int bitness, bool preTruncated = false, int maxBytes = 0x10000)
+    internal static DisassembledFunction DisassembleBytes(ReadOnlyMemory<byte> mem, ulong start, ulong imageBase, int bitness, bool preTruncated = false, int maxBytes = 0x10000, int capUnreadBytes = 0)
     {
         var scratch = t_instrScratch ??= new List<Instruction>(256);
-        var fn = DisassembleBytesInto(mem, start, imageBase, bitness, scratch, preTruncated, maxBytes);
+        var fn = DisassembleBytesInto(mem, start, imageBase, bitness, scratch, preTruncated, maxBytes, capUnreadBytes);
         var exact = scratch.Count == 0 ? [] : scratch.ToArray();
         scratch.Clear();
         if (scratch.Capacity > MaxRetainedScratchCapacity)
@@ -76,7 +93,7 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
         return fn with { Instructions = exact };
     }
 
-    internal static DisassembledFunction DisassembleBytesInto(ReadOnlyMemory<byte> mem, ulong start, ulong imageBase, int bitness, List<Instruction> list, bool preTruncated = false, int maxBytes = 0x10000)
+    internal static DisassembledFunction DisassembleBytesInto(ReadOnlyMemory<byte> mem, ulong start, ulong imageBase, int bitness, List<Instruction> list, bool preTruncated = false, int maxBytes = 0x10000, int capUnreadBytes = 0)
     {
         list.Clear();
         var codeReader = t_codeReader;
@@ -89,9 +106,12 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
         var stop = start + (ulong)mem.Length;
         var truncated = preTruncated;
         string? decodeWarning = truncated ? $"truncated at 0x{maxBytes:X} byte limit" : null;
+        var unreadBytes = Math.Max(0, capUnreadBytes);
         ulong failedVa = 0;
         string? failedBytesHex = null;
         var returnPadding = 0;
+        var endProven = false;
+        var branchBeyondSlice = false;
         var maxBranchTarget = start;
         var maxBtPrefix = t_maxBtPrefix ??= new List<ulong>(256);
         maxBtPrefix.Clear();
@@ -107,7 +127,10 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
             {
                 var insVa = decoder.IP;
                 if (win32JumpTables is not null && win32JumpTables.Contains(insVa) && insVa >= maxBranchTarget)
+                {
+                    endProven = true;
                     break;
+                }
                 decoder.Decode(out var instr);
                 if (instr.IsInvalid)
                 {
@@ -115,14 +138,21 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
                     var tail = mem.Span[off..];
                     if (list.Count > 0 && IsTerminator(list[^1])
                         && (tail[0] is 0x00 or 0xCC || AllPadding(tail) || IsInlineJumpTableTail(tail, insVa, imageBase, start, stop, bitness)))
+                    {
+                        endProven = true;
                         break;
+                    }
 
                     if (TryTrimPostTerminatorJumpTable(list, maxBtPrefix, mem.Span, start, stop, imageBase, bitness))
+                    {
+                        endProven = true;
                         break;
+                    }
 
                     truncated = true;
                     failedVa = insVa;
                     failedBytesHex = Convert.ToHexString(tail[..Math.Min(16, tail.Length)]);
+                    unreadBytes = (int)Math.Min(int.MaxValue, (long)unreadBytes + (long)(stop - insVa));
                     decodeWarning = $"decoding stopped at RVA 0x{insVa - imageBase:X} after {list.Count} instruction(s) (invalid opcode or inline data)";
                     break;
                 }
@@ -137,6 +167,8 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
                     && instr.OpCount >= 1 && instr.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
                 {
                     var bt = instr.NearBranchTarget;
+                    if (bt >= stop && bt >= start)
+                        branchBeyondSlice = true;
                     if (bt >= start && bt < stop && bt > maxBranchTarget)
                         maxBranchTarget = bt;
                 }
@@ -150,27 +182,47 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
                     {
                         var padLen = SkipX64Pad(tail);
                         if (win32JumpTables.Contains(decoder.IP + (ulong)padLen))
+                        {
+                            endProven = true;
                             break;
+                        }
                     }
                     if (bitness == 32 && instr.Mnemonic == Mnemonic.Int3)
+                    {
+                        endProven = true;
                         break;
+                    }
                     if (IsTerminator(instr))
                     {
                         if (tail.Length > 0 && AllPadding(tail))
                         {
                             if (instr.Code == Code.Retnq && decoder.IP > maxBranchTarget)
                                 returnPadding = tail.Length;
+                            endProven = true;
                             break;
                         }
                         if (tail.Length > 0 && (IsInlineJumpTableTail(tail, decoder.IP, imageBase, start, stop, bitness)
                             || (bitness == 32 && (tail[0] == 0xCC || StartsWin32PrologueAfterPad(tail)))))
+                        {
+                            endProven = true;
                             break;
+                        }
                     }
                 }
+            }
+            // A verified padding/jump-table tail after a terminator, with
+            // no branch into the unread region, proves the cap cut only
+            // non-code: the body is complete, not truncated.
+            if (endProven && !branchBeyondSlice && failedVa == 0)
+            {
+                truncated = false;
+                decodeWarning = null;
+                unreadBytes = 0;
             }
             return new DisassembledFunction(start, stop, list, truncated, decodeWarning, failedVa, failedBytesHex)
             {
                 ReturnPaddingBytes = returnPadding,
+                UnreadBytes = unreadBytes,
             };
         }
         finally

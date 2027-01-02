@@ -35,6 +35,8 @@ public static class LedgerReasonCodes
     public const string LiftFailed = "LiftFailed";
     /// <summary>Native body exceeded the per-method lift budget; declined as visible residue instead of exhausting memory.</summary>
     public const string LiftBudgetExceeded = "LiftBudgetExceeded";
+    /// <summary>Disassembly stopped before the end of the native body (size cap or invalid opcode); the unread bytes are recorded on the ledger.</summary>
+    public const string DisassemblyTruncated = "DisassemblyTruncated";
     public const string NoNativeCode = "NoNativeCode";
     public const string NotLifted = "NotLifted";
     public const string UnaccountedInstructions = "UnaccountedInstructions";
@@ -113,6 +115,9 @@ public sealed record MethodLedger(
     int TotalNativeInstructions,
     IReadOnlyList<LedgerEntry> Entries)
 {
+    /// <summary>Bytes of the native body that were not decoded; non-zero when disassembly hit the size cap or an invalid opcode.</summary>
+    public int UnreadBytes { get; init; }
+
     public int Accounted => Entries.Sum(e => e.Instructions);
 
     /// <summary>Instructions booked as unaccounted (0 when every instruction is classified).</summary>
@@ -136,17 +141,22 @@ public sealed record LedgerTotals(
     int Unresolved,
     int Unaccounted)
 {
+    /// <summary>Native bytes across all methods that were not decoded because disassembly was truncated.</summary>
+    public long UnreadBytes { get; init; }
+
     public int Accounted => Reconstructed + BoilerplateElided + InlinedCallee + Unresolved + Unaccounted;
 
     public static LedgerTotals Sum(IEnumerable<MethodLedger> ledgers)
     {
         var methods = 0;
         var total = 0;
+        long unreadBytes = 0;
         var byDisposition = new int[Enum.GetValues<LedgerDisposition>().Length];
         foreach (var ledger in ledgers)
         {
             methods++;
             total += ledger.TotalNativeInstructions;
+            unreadBytes += ledger.UnreadBytes;
             foreach (var entry in ledger.Entries)
                 byDisposition[(int)entry.Disposition] += entry.Instructions;
         }
@@ -155,7 +165,10 @@ public sealed record LedgerTotals(
             byDisposition[(int)LedgerDisposition.BoilerplateElided],
             byDisposition[(int)LedgerDisposition.InlinedCallee],
             byDisposition[(int)LedgerDisposition.Unresolved],
-            byDisposition[(int)LedgerDisposition.Unaccounted]);
+            byDisposition[(int)LedgerDisposition.Unaccounted])
+        {
+            UnreadBytes = unreadBytes,
+        };
     }
 }
 
@@ -174,10 +187,12 @@ public static class LedgerBuilder
     /// throw; under-accounting is booked as an explicit unaccounted entry so residue is
     /// visible in every summary instead of vanishing.
     /// </summary>
-    public static MethodLedger Build(MethodIdentity? identity, int totalNativeInstructions, IEnumerable<LedgerEntry> entries)
+    public static MethodLedger Build(MethodIdentity? identity, int totalNativeInstructions, IEnumerable<LedgerEntry> entries, int unreadBytes = 0)
     {
         if (totalNativeInstructions < 0)
             throw new ArgumentOutOfRangeException(nameof(totalNativeInstructions));
+        if (unreadBytes < 0)
+            throw new ArgumentOutOfRangeException(nameof(unreadBytes));
         var list = new List<LedgerEntry>();
         foreach (var entry in entries)
         {
@@ -201,7 +216,7 @@ public static class LedgerBuilder
                 LedgerReasonCodes.UnaccountedInstructions,
                 Evidence: new LedgerEvidence(MissingProof:
                     "the lifter produced no disposition for these instructions")));
-        return new MethodLedger(identity, totalNativeInstructions, list);
+        return new MethodLedger(identity, totalNativeInstructions, list) { UnreadBytes = unreadBytes };
     }
 
     /// <summary>
@@ -212,7 +227,8 @@ public static class LedgerBuilder
     /// against the total is still booked explicitly by <see cref="Build"/>.
     /// </summary>
     public static MethodLedger FromCounts(MethodIdentity? identity, int totalNativeInstructions,
-        int unsupported, int unresolvedCalls, int elidedInstructions, string elidedProofRuleId = LedgerProofRules.RuntimeGuard)
+        int unsupported, int unresolvedCalls, int elidedInstructions, string elidedProofRuleId = LedgerProofRules.RuntimeGuard,
+        int unreadBytes = 0)
     {
         var remaining = Math.Max(0, totalNativeInstructions);
         int Take(int count)
@@ -232,16 +248,16 @@ public static class LedgerBuilder
                     "no translation rule covers this instruction shape")),
             new(LedgerDisposition.Reconstructed, remaining),
         };
-        return Build(identity, totalNativeInstructions, entries);
+        return Build(identity, totalNativeInstructions, entries, unreadBytes);
     }
 
     /// <summary>Ledger for a method with no lifted body: every native instruction is unresolved, with the reason named.</summary>
-    public static MethodLedger Unlifted(MethodIdentity? identity, int totalNativeInstructions, string reasonCode, string missingProof) =>
+    public static MethodLedger Unlifted(MethodIdentity? identity, int totalNativeInstructions, string reasonCode, string missingProof, int unreadBytes = 0) =>
         Build(identity, totalNativeInstructions,
             totalNativeInstructions > 0
                 ? [new LedgerEntry(LedgerDisposition.Unresolved, totalNativeInstructions, reasonCode,
                     Evidence: new LedgerEvidence(MissingProof: missingProof))]
-                : []);
+                : [], unreadBytes);
 
     private static LedgerEvidence? Bound(LedgerEvidence? evidence)
     {

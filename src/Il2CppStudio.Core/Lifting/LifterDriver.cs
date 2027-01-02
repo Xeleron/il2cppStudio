@@ -73,11 +73,15 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     // metadata method, its implementation does. Resolve the chain before deciding a call is
     // native plumbing — otherwise cold-guard elision mistakes managed calls (e.g. a base
     // constructor call in the cold block) for init plumbing and deletes them.
-    /// <summary>Native instruction count for declaration bodies that are accounted but not lifted; 0 when unreadable.</summary>
-    private int NativeInstructionCount(ulong va)
+    /// <summary>Native instruction count and unread bytes for declaration bodies that are accounted but not lifted; zero when unreadable.</summary>
+    private (int Count, int UnreadBytes) NativeInstructionCount(ulong va)
     {
-        try { return disasm.Disassemble(va).Instructions.Count; }
-        catch { return 0; }
+        try
+        {
+            var fn = disasm.Disassemble(va);
+            return (fn.Instructions.Count, fn.UnreadBytes);
+        }
+        catch { return (0, 0); }
     }
 
     private bool IsManagedCallTarget(ulong targetVa)
@@ -167,13 +171,14 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             stub.MarkLifted(methodIndex);
             sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.LiftCompleted,
                 "Internal call declaration", loc(va));
-            var nativeCount = NativeInstructionCount(va);
+            var (nativeCount, nativeUnread) = NativeInstructionCount(va);
             return new(methodIndex, true, nativeCount, 0, 0, 0, 0, null)
             {
                 Ledger = LedgerBuilder.Build(null, nativeCount,
                     [new LedgerEntry(LedgerDisposition.BoilerplateElided, nativeCount,
                         ProofRuleId: LedgerProofRules.RuntimeHelperCall,
-                        Evidence: new LedgerEvidence(Target: "internal-call resolver wrapper"))]),
+                        Evidence: new LedgerEvidence(Target: "internal-call resolver wrapper"))],
+                    nativeUnread),
             };
         }
         // A delegate type's constructor/Invoke/BeginInvoke/EndInvoke are runtime-implemented
@@ -186,13 +191,14 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         {
             stub.MarkLifted(methodIndex);
             Diagnostics.ShapeCounters.Hit($"delegate-runtime-declaration:{method.Name}");
-            var nativeCount = NativeInstructionCount(va);
+            var (nativeCount, nativeUnread) = NativeInstructionCount(va);
             return new(methodIndex, true, nativeCount, 0, 0, 0, 0, null)
             {
                 Ledger = LedgerBuilder.Build(null, nativeCount,
                     [new LedgerEntry(LedgerDisposition.BoilerplateElided, nativeCount,
                         ProofRuleId: LedgerProofRules.RuntimeHelperCall,
-                        Evidence: new LedgerEvidence(Target: "delegate runtime-implemented member"))]),
+                        Evidence: new LedgerEvidence(Target: "delegate runtime-implemented member"))],
+                    nativeUnread),
             };
         }
         // A [DllImport] method has no managed body: IL2CPP compiles it to a marshalling stub that caches the resolved
@@ -210,19 +216,22 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             stub.MarkLifted(methodIndex);
             sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.LiftCompleted,
                 $"P/Invoke declaration recovered: [DllImport(\"{import.Module}\", EntryPoint = \"{import.EntryPoint}\")]", loc(va));
-            var stubCount = NativeInstructionCount(va);
+            var (stubCount, stubUnread) = NativeInstructionCount(va);
             return new(methodIndex, true, stubCount, 0, 0, 0, 0, null)
             {
                 Ledger = LedgerBuilder.Build(null, stubCount,
                     [new LedgerEntry(LedgerDisposition.InlinedCallee, stubCount,
-                        Evidence: new LedgerEvidence(Target: $"{import.Module}!{import.EntryPoint}"))]),
+                        Evidence: new LedgerEvidence(Target: $"{import.Module}!{import.EntryPoint}"))],
+                    stubUnread),
             };
         }
         var nativeTotal = 0;
+        var unreadTotal = 0;
         try
         {
             var fn = disasm.Disassemble(va);
             nativeTotal = fn.Instructions.Count;
+            unreadTotal = fn.UnreadBytes;
             if (LiftBudgetInstructions > 0 && nativeTotal > LiftBudgetInstructions)
             {
                 ShapeCounters.Hit("lift-budget-decline");
@@ -234,7 +243,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                         [new LedgerEntry(LedgerDisposition.Unresolved, nativeTotal,
                             ReasonCode: LedgerReasonCodes.LiftBudgetExceeded,
                             Evidence: new LedgerEvidence(MissingProof:
-                                $"native body of {nativeTotal} instructions exceeds the per-method lift budget of {LiftBudgetInstructions}"))]),
+                                $"native body of {nativeTotal} instructions exceeds the per-method lift budget of {LiftBudgetInstructions}"))],
+                        fn.UnreadBytes),
                 };
             }
             var icallScan = helpers is null ? null : InternalCallScan.Scan(fn.Instructions, sym, helpers, _internalCallSignatures.Value);
@@ -244,6 +254,12 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             {
                 var warnMsg = $"x86/x64 decode failed at RVA 0x{fn.FailedVa - sym.Registration.Reader.ImageBase:X} (offset +0x{fn.FailedVa - fn.StartVa:X}): raw bytes [{fn.FailedBytesHex}]";
                 sink.Warn(DiagnosticCategory.Lifting, DiagnosticCodes.DisassemblyFailed, warnMsg, loc(fn.FailedVa));
+                notes.Add(warnMsg);
+            }
+            else if (fn.DecodeWarning is not null)
+            {
+                var warnMsg = $"x86/x64 disassembly truncated: {fn.DecodeWarning} ({fn.UnreadBytes} byte(s) unread)";
+                sink.Warn(DiagnosticCategory.Lifting, DiagnosticCodes.DisassemblyTruncated, warnMsg, loc(va));
                 notes.Add(warnMsg);
             }
             var ctx = new EmitContext(body.Instructions, stub.Module, stub.Intrinsics)
@@ -791,7 +807,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                         "unbound generic parameter in donor body")
                     {
                         Ledger = LedgerBuilder.Unlifted(null, fn.Instructions.Count, LedgerReasonCodes.LiftFailed,
-                            "generic donor body does not generalize to this definition (unbound generic parameter)"),
+                            "generic donor body does not generalize to this definition (unbound generic parameter)", fn.UnreadBytes),
                     };
                 }
             }
@@ -842,7 +858,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             return new(methodIndex, false, nativeTotal, 0, 0, 0, 0, ex.Message)
             {
                 Ledger = LedgerBuilder.Unlifted(null, nativeTotal, LedgerReasonCodes.LiftBudgetExceeded,
-                    $"allocated-bytes budget exceeded after {ex.Allocated / (1024 * 1024)} MiB in one method"),
+                    $"allocated-bytes budget exceeded after {ex.Allocated / (1024 * 1024)} MiB in one method", unreadTotal),
             };
         }
         catch (Exception ex)
@@ -852,7 +868,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             return new(methodIndex, false, nativeTotal, 0, 0, 0, 0, ex.Message)
             {
                 Ledger = LedgerBuilder.Unlifted(null, nativeTotal, LedgerReasonCodes.LiftFailed,
-                    $"lifting threw {ex.GetType().Name}: {ex.Message}"),
+                    $"lifting threw {ex.GetType().Name}: {ex.Message}", unreadTotal),
             };
         }
     }
@@ -1090,7 +1106,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         if (reconstructed > 0)
             entries.Insert(0, new LedgerEntry(LedgerDisposition.Reconstructed, reconstructed));
         // LedgerBuilder books any shortfall (never-visited instructions) as explicit unaccounted.
-        return LedgerBuilder.Build(null, fn.Instructions.Count, entries);
+        return LedgerBuilder.Build(null, fn.Instructions.Count, entries, fn.UnreadBytes);
     }
 
     /// <summary>

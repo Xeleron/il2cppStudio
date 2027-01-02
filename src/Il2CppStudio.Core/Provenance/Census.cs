@@ -41,6 +41,7 @@ public static class CensusReasonCodes
     public const string UnaccountedInstructions = LedgerReasonCodes.UnaccountedInstructions;
     public const string LiftFailed = LedgerReasonCodes.LiftFailed;
     public const string LiftBudgetExceeded = LedgerReasonCodes.LiftBudgetExceeded;
+    public const string DisassemblyTruncated = LedgerReasonCodes.DisassemblyTruncated;
     public const string NoNativeCode = LedgerReasonCodes.NoNativeCode;
     public const string NotLifted = LedgerReasonCodes.NotLifted;
     public const string PlaceholderBody = "PlaceholderBody";
@@ -225,6 +226,9 @@ public sealed record CensusReport(
             (intrinsics > 0 ? $" ({string.Join(", ", IntrinsicCounts.Select(kv => $"{kv.Key} {kv.Value:N0}"))})" : ""));
         sb.AppendLine(FormattableString.Invariant(
             $"  ledger: {Ledger.TotalNativeInstructions:N0} native instructions = {Ledger.Reconstructed:N0} reconstructed + {Ledger.BoilerplateElided:N0} boilerplate-elided + {Ledger.InlinedCallee:N0} inlined-callee + {Ledger.Unresolved:N0} unresolved + {Ledger.Unaccounted:N0} unaccounted"));
+        if (Ledger.UnreadBytes > 0)
+            sb.AppendLine(FormattableString.Invariant(
+                $"  ledger unread bytes: {Ledger.UnreadBytes:N0} (disassembly truncated)"));
         var nearFlipBuckets = string.Join(", ", PartialByIntrinsicCount.Select(kv => $"{kv.Key}:{kv.Value:N0}"));
         sb.AppendLine(FormattableString.Invariant(
             $"  partial near-flip: exactly-one-intrinsic {PartialExactlyOneIntrinsic:N0}; by intrinsic count {nearFlipBuckets}"));
@@ -279,6 +283,7 @@ public static class CensusClassifier
             if (entry.Disposition == LedgerDisposition.Unresolved && entry.ReasonCode is { } code)
                 reasons.Add(code);
         if (input.Ledger.Unaccounted > 0) reasons.Add(CensusReasonCodes.UnaccountedInstructions);
+        if (input.Ledger.UnreadBytes > 0) reasons.Add(CensusReasonCodes.DisassemblyTruncated);
 
         var trivialNative = input.Ledger.TotalNativeInstructions <= 2;
         CensusCategory category;
@@ -322,6 +327,7 @@ public static class CensusClassifier
                 && intrinsicTotal == 0
                 && input.Ledger.CountOf(LedgerDisposition.Unresolved) == 0
                 && input.Ledger.Unaccounted == 0
+                && input.Ledger.UnreadBytes == 0
                 && input.Ledger.CountOf(LedgerDisposition.Reconstructed)
                     <= input.CilInstructions + 2;
             if (trivialNative || accountedTrivial)
@@ -335,7 +341,8 @@ public static class CensusClassifier
                 var fullyAccounted = input.HasBody && input.LiftSucceeded
                     && intrinsicTotal == 0
                     && input.Ledger.CountOf(LedgerDisposition.Unresolved) == 0
-                    && input.Ledger.Unaccounted == 0;
+                    && input.Ledger.Unaccounted == 0
+                    && input.Ledger.UnreadBytes == 0;
                 reasons.Add(fullyAccounted
                     ? CensusReasonCodes.EmptyBodyReconstructedOverBound
                     : CensusReasonCodes.EmptyBodyWithoutReason);
@@ -348,7 +355,8 @@ public static class CensusClassifier
         }
         else if (intrinsicTotal > 0
                  || input.Ledger.CountOf(LedgerDisposition.Unresolved) > 0
-                 || input.Ledger.Unaccounted > 0)
+                 || input.Ledger.Unaccounted > 0
+                 || input.Ledger.UnreadBytes > 0)
         {
             category = CensusCategory.Partial;
         }
