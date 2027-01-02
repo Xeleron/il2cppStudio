@@ -456,6 +456,57 @@ public sealed class InterfaceSlotRecoveryTests
         });
     }
 
+    [Fact]
+    public void ExplicitMethodOnStructFlattensSoConcreteLocalBindsWithoutBoxing()
+    {
+        // Casting a struct local to the interface would box a copy and lose
+        // mutations, so the declaration flattens to an implicit
+        // implementation instead: exactly one implemented interface
+        // declares this signature, so dispatch is unchanged.
+        WithStub("explicit", (builder, _) =>
+        {
+            long Flattened() => ShapeCounters.Snapshot()
+                .FirstOrDefault(p => p.Key == "explicit-interface:flattened-struct").Value;
+            var before = Flattened();
+            var tree = Render(builder, (syntax, owner) =>
+            {
+                var holder = syntax.Descendants.OfType<TypeDeclaration>().Single(t => t.Name == "Holder");
+                // The fixture has no ValueType base for ILSpy to derive
+                // struct-ness from; a real struct export hands the
+                // transform exactly this declaration shape.
+                holder.ClassType = ClassType.Struct;
+                var local = new IdentifierExpression("machine");
+                local.AddAnnotation(new ResolveResult(owner));
+                holder.Members.Add(new MethodDeclaration
+                {
+                    Name = "Drive", ReturnType = new PrimitiveType("void"),
+                    Body = new BlockStatement
+                    {
+                        Statements =
+                        {
+                            new VariableDeclarationStatement(new SimpleType("Holder"), "machine",
+                                new ObjectCreateExpression(new SimpleType("Holder"))),
+                            new ExpressionStatement(new InvocationExpression(
+                                new MemberReferenceExpression(local, "Clear"))),
+                        },
+                    },
+                });
+            });
+            if (ShapeCounters.Enabled) Assert.True(Flattened() >= before + 1);
+            var output = tree.ToString();
+            Assert.True(output.Contains("public void Clear", StringComparison.Ordinal), output);
+            Assert.DoesNotContain("IReset.Clear", output);
+            Assert.Contains("machine.Clear", output);
+            Assert.DoesNotContain("(global::Synthetic.IReset)machine", output);
+            var result = CompileGate.Check(new Dictionary<string, string>
+            {
+                ["Holder.cs"] = output,
+                ["Contract.cs"] = "namespace Synthetic { public interface IReset { void Clear(); } }",
+            }, langVersion: "9.0");
+            Assert.True(result.Passed, string.Join("\n", result.Diagnostics.Append(output)));
+        });
+    }
+
     [Theory]
     [InlineData("unresolved")]
     [InlineData("different-type")]

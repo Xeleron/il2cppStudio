@@ -48,6 +48,18 @@ public static class ExplicitInterfaceFlattening
                 // can silently make another interface bind to the same body.
                 if (member.GetSymbol() is IMember { IsExplicitInterfaceImplementation: true } symbol)
                 {
+                    // A struct receiver cannot be cast to the interface without
+                    // boxing a copy, so a concrete-local call has no sound
+                    // call-site repair. When exactly one implemented interface
+                    // declares this exact signature, flattening the declaration
+                    // to an implicit implementation keeps dispatch identical
+                    // and lets the concrete local bind directly.
+                    if (TryFlattenStructExplicit(type, member, symbol))
+                    {
+                        Diagnostics.ShapeCounters.Hit("explicit-interface:flattened-struct");
+                        implicitNames.Add(name);
+                        continue;
+                    }
                     Diagnostics.ShapeCounters.Hit("explicit-interface:kept-methodimpl");
                     if (member is PropertyDeclaration && symbol is IProperty
                         { Getter.Accessibility: Accessibility.Private, IsStatic: false, IsIndexer: false } property)
@@ -68,6 +80,69 @@ public static class ExplicitInterfaceFlattening
             if (explicitReads is not null) QualifyExplicitReads(type, explicitReads);
         }
         if (explicitMethods is not null) QualifyExplicitCalls(root, explicitMethods);
+    }
+
+    private static bool TryFlattenStructExplicit(TypeDeclaration type, EntityDeclaration member, IMember symbol)
+    {
+        if (type.ClassType != ClassType.Struct
+            || member is not MethodDeclaration declaration
+            || symbol is not IMethod { IsStatic: false, Accessibility: Accessibility.Private } method
+            || declaration.Modifiers.HasFlag(Modifiers.Virtual)
+            || declaration.Modifiers.HasFlag(Modifiers.Abstract)
+            || declaration.Modifiers.HasFlag(Modifiers.Override)
+            || declaration.Modifiers.HasFlag(Modifiers.Static)
+            // A generic explicit implementation carries no constraints in
+            // source; an implicit one must repeat them exactly. Decline
+            // rather than reconstruct constraint clauses here.
+            || declaration.TypeParameters.Any()
+            || method.ExplicitlyImplementedInterfaceMembers.ToArray() is not
+                [IMethod { DeclaringType.Kind: TypeKind.Interface } target]
+            || target.Name != declaration.Name
+            || !SameSignature(method, target)
+            || !type.BaseTypes.Any(b => SameType(b, ExplicitImplementation(member)!))
+            || type.GetSymbol() is not ITypeDefinition owner)
+            return false;
+        // Flattening must not make a second implemented interface bind to
+        // this body: exactly one interface member in the whole implemented
+        // set may carry this name and signature, and it must be the target.
+        var matches = AllInterfaces(owner)
+            .SelectMany(iface => iface.GetMembers(m => m is IMethod candidate
+                && candidate.Name == target.Name && SameSignature(candidate, target)))
+            .Cast<IMethod>()
+            .ToList();
+        // Inherited interface members surface once per deriving interface;
+        // collapse exact duplicates, keep distinct declarations distinct.
+        matches = matches.Where((m, i) => matches.FindIndex(x => x.Equals(m)) == i).ToList();
+        if (matches.Count != 1 || !matches[0].Equals(target))
+        {
+            Diagnostics.ShapeCounters.Hit("explicit-interface:declined:struct-flatten-ambiguous");
+            return false;
+        }
+        SetExplicitImplementation(member, null);
+        declaration.Modifiers = (declaration.Modifiers & ~Modifiers.Private) | Modifiers.Public;
+        return true;
+    }
+
+    private static bool SameSignature(IMethod a, IMethod b) =>
+        a.TypeParameters.Count == b.TypeParameters.Count
+        && a.Parameters.Count == b.Parameters.Count
+        && a.Parameters.Zip(b.Parameters).All(pair =>
+            pair.First.ReferenceKind == pair.Second.ReferenceKind
+            && pair.First.Type.Equals(pair.Second.Type))
+        && a.ReturnType.Equals(b.ReturnType);
+
+    private static IEnumerable<IType> AllInterfaces(IType type)
+    {
+        var seen = new HashSet<IType>();
+        var stack = new Stack<IType>(type.DirectBaseTypes.Where(t => t.Kind == TypeKind.Interface));
+        while (stack.Count > 0)
+        {
+            var iface = stack.Pop();
+            if (!seen.Add(iface)) continue;
+            yield return iface;
+            foreach (var parent in iface.DirectBaseTypes.Where(t => t.Kind == TypeKind.Interface))
+                stack.Push(parent);
+        }
     }
 
     // A call through a concrete local to a MethodImpl-backed explicit method
