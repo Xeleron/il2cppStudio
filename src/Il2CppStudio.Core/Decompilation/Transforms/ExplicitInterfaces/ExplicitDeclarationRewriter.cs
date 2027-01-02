@@ -30,9 +30,14 @@ internal static class ExplicitDeclarationRewriter
                 // Indexer accessors carry their index parameters (a setter's trailing parameter is the value); the
                 // synthesized member must keep them, otherwise it names a non-indexer member the interface does not
                 // have (CS0539). Non-indexer accessors have no parameters at all.
-                ParameterDeclaration[] indexParams = isGetter || m.Parameters.Count < 2
+                // A setter's trailing parameter is always the value, so a
+                // plain property setter has no index parameters at all;
+                // treating its value as an index invents a setter-only
+                // indexer and leaves the interface property without a setter.
+                ParameterDeclaration[] indexParams = isGetter
                     ? m.Parameters.Select(p => (ParameterDeclaration)p.Clone()).ToArray()
-                    : m.Parameters.Take(m.Parameters.Count - 1).Select(p => (ParameterDeclaration)p.Clone()).ToArray();
+                    : m.Parameters.Take(Math.Max(0, m.Parameters.Count - 1))
+                        .Select(p => (ParameterDeclaration)p.Clone()).ToArray();
                 var acc = new Accessor { Body = m.Body?.Detach() };
                 if (indexParams.Length == 0 && ((isGetter && m.Parameters.Count != 0) || (!isGetter && m.Parameters.Count != 1)))
                 {

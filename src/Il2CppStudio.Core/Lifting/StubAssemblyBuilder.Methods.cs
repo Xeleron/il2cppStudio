@@ -47,7 +47,15 @@ public sealed partial class StubAssemblyBuilder
         // on the reconstruction is CS0460, so only non-override methods keep metadata constraints.
         var overrideLike = (md.Flags & 0x0040) != 0
             && ((md.Flags & 0x0100) == 0 || _md.GetString(md.NameIndex).Contains('.'));
-        AddGenericParameters(module, method.GenericParameters, md.GenericContainerIndex, skipConstraints: overrideLike);
+        // A renamed method parameter must not shadow a renamed parameter
+        // of an enclosing generic type: the printed names would collapse
+        // two distinct parameters into one.
+        var inGenericType = false;
+        for (var owner = (uint)md.DeclaringType < (uint)_model.Types.Count ? _model.Types[md.DeclaringType] : null;
+             owner is not null; owner = owner.DeclaringType)
+            inGenericType |= owner.GenericParameters.Count > 0;
+        AddGenericParameters(module, method.GenericParameters, md.GenericContainerIndex,
+            skipConstraints: overrideLike, renamePrefix: inGenericType ? 'M' : 'T');
         // Metadata may name two parameters alike (compiler-generated bodies often name both "_"), which is CS0100 in
         // a method declaration. The name is what ILSpy prints for the matching ldarg, so deduplicating it here keeps
         // the body consistent instead of renaming one side only.
@@ -307,14 +315,38 @@ public sealed partial class StubAssemblyBuilder
         }
     }
 
-    private void AddGenericParameters(ModuleDefinition module, IList<GenericParameter> target, int containerIndex, bool skipConstraints = false)
+    private void AddGenericParameters(ModuleDefinition module, IList<GenericParameter> target, int containerIndex,
+        bool skipConstraints = false, char renamePrefix = 'T')
     {
         if ((uint)containerIndex >= (uint)_md.GenericContainers.Length) return;
         var c = _md.GenericContainers[containerIndex];
+        // Metadata may name a parameter "_" (a discard pattern in C# uses),
+        // repeat one name for two parameters, or use a name that is not a
+        // C# identifier at all. Renaming here, where identity is the
+        // parameter index, keeps the declaration, its constraint clause and
+        // every use consistent; renaming printed text cannot tell two
+        // same-named parameters apart.
+        static bool UsableName(string name) =>
+            name.Length > 0 && name != "_"
+            && (char.IsLetter(name[0]) || name[0] == '_')
+            && name.All(ch => char.IsLetterOrDigit(ch) || ch == '_');
+        var taken = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < c.TypeArgc; i++)
+        {
+            var name = _md.GetString(_md.GenericParameters[c.GenericParameterStart + i].NameIndex);
+            if (UsableName(name)) taken.Add(name);
+        }
         for (var i = 0; i < c.TypeArgc; i++)
         {
             var gp = _md.GenericParameters[c.GenericParameterStart + i];
-            var gparam = new GenericParameter(_md.GetString(gp.NameIndex), (GenericParameterAttributes)gp.Flags);
+            var name = _md.GetString(gp.NameIndex);
+            if (!UsableName(name) || target.Any(p => p.Name == name))
+            {
+                name = $"_{renamePrefix}";
+                for (var n = 2; !taken.Add(name); n++) name = $"_{renamePrefix}{n}";
+                Diagnostics.ShapeCounters.Hit("stub:generic-parameter:renamed");
+            }
+            var gparam = new GenericParameter(name, (GenericParameterAttributes)gp.Flags);
             for (var ci = 0; ci < gp.ConstraintsCount && !skipConstraints; ci++)
             {
                 var idx = gp.ConstraintsStart + ci;
@@ -322,6 +354,13 @@ public sealed partial class StubAssemblyBuilder
                     && ToTypeDefOrRef(module, _md.GenericParameterConstraints[idx]) is { } constraintType)
                     gparam.Constraints.Add(new GenericParameterConstraint(constraintType));
             }
+            // C# requires a class constraint before interface constraints
+            // (CS0406); metadata order is not guaranteed to spell it that way.
+            var ordered = gparam.Constraints
+                .OrderBy(constraint => constraint.Constraint is TypeDefinition { IsInterface: false } ? 0 : 1)
+                .ToList();
+            gparam.Constraints.Clear();
+            foreach (var constraint in ordered) gparam.Constraints.Add(constraint);
             target.Add(gparam);
         }
     }

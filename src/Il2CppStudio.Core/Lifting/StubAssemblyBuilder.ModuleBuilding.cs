@@ -63,7 +63,13 @@ public sealed partial class StubAssemblyBuilder
             var td = new TypeDefinition(tm.DeclaringType is null && !string.IsNullOrEmpty(tm.Namespace) ? tm.Namespace : null, tm.Name, (TypeAttributes)def.Flags);
             _typeDefs[t] = td;
             _typeIndexByReference.Add(td, t);
-            AddGenericParameters(module, td.GenericParameters, def.GenericContainerIndex);
+            // Renamed parameters of a nested generic type must not shadow
+            // renamed parameters of a generic enclosing type.
+            var genericAncestors = 0;
+            for (var owner = tm.DeclaringType; owner is not null; owner = owner.DeclaringType)
+                if (owner.GenericParameters.Count > 0) genericAncestors++;
+            AddGenericParameters(module, td.GenericParameters, def.GenericContainerIndex,
+                renamePrefix: (char)('T' + Math.Min(genericAncestors, 5)));
             if (def.Token != 0) attrTargets.Add((def.Token, td));
         }
         for (var t = start; t < end; t++)
@@ -713,7 +719,11 @@ public sealed partial class StubAssemblyBuilder
                     AddSig(field.Signature?.FieldType);
             foreach (var method in td.Methods)
             {
-                if (!ExposedMethod(method.Attributes)) continue;
+                // An interface member prints without an access modifier, so
+                // it is public in the reconstruction whatever access the
+                // metadata recorded; its signature and constraint types
+                // must be at least as accessible (CS0703).
+                if (!td.IsInterface && !ExposedMethod(method.Attributes)) continue;
                 foreach (var parameter in method.GenericParameters)
                     foreach (var constraint in parameter.Constraints) AddRef(constraint.Constraint);
                 AddSig(method.Signature?.ReturnType);
@@ -722,13 +732,15 @@ public sealed partial class StubAssemblyBuilder
             }
             foreach (var property in td.Properties)
                 if (property.Signature is { } signature
-                    && property.Semantics.Any(s => s.Method is { } accessor && ExposedMethod(accessor.Attributes)))
+                    && (td.IsInterface
+                        || property.Semantics.Any(s => s.Method is { } accessor && ExposedMethod(accessor.Attributes))))
                 {
                     AddSig(signature.ReturnType);
                     foreach (var parameter in signature.ParameterTypes) AddSig(parameter);
                 }
             foreach (var ev in td.Events)
-                if (ev.Semantics.Any(s => s.Method is { } em && ExposedMethod(em.Attributes))) AddRef(ev.EventType);
+                if (td.IsInterface
+                    || ev.Semantics.Any(s => s.Method is { } em && ExposedMethod(em.Attributes))) AddRef(ev.EventType);
         }
 
     }

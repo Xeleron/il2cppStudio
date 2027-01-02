@@ -278,6 +278,31 @@ public sealed class DeclarationIdentityTests
     }
 
     [Theory]
+    [InlineData(MethodAttributes.Public)]
+    [InlineData(MethodAttributes.Private)]
+    [InlineData(MethodAttributes.Assembly)]
+    public void InterfaceMethodConstraintTypeIsExposedWithTheInterface(MethodAttributes access)
+    {
+        // An interface member prints without an access modifier, so it is
+        // public in the reconstruction whatever access metadata recorded;
+        // its constraint type must be at least as accessible (CS0703).
+        var module = new ModuleDefinition("Synthetic", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var contract = new TypeDefinition("Synthetic", "IChannel",
+            TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract);
+        var bound = new TypeDefinition("Synthetic", "Bound", TypeAttributes.NotPublic);
+        module.TopLevelTypes.Add(contract);
+        module.TopLevelTypes.Add(bound);
+        var method = new MethodDefinition("Run",
+            access | MethodAttributes.Abstract | MethodAttributes.Virtual | MethodAttributes.NewSlot,
+            MethodSignature.CreateInstance(new GenericParameterSignature(GenericParameterType.Method, 0), 1, []));
+        method.GenericParameters.Add(new GenericParameter("T"));
+        method.GenericParameters[0].Constraints.Add(new GenericParameterConstraint(bound));
+        contract.Methods.Add(method);
+        StubAssemblyBuilder.WidenExposedSignatureTypes(module);
+        Assert.True(bound.IsPublic);
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void IndexerValueNameReservesTheImplicitSetterInputOnly(bool hasSetter)

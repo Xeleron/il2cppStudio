@@ -490,6 +490,41 @@ public sealed class TransformHelperTests
     }
 
     [Fact]
+    public void ExplicitDeclarationRewriter_MergesPlainPropertyAccessors()
+    {
+        // A plain setter's only parameter is the value; it must merge with
+        // the getter into one explicit property, not become a setter-only
+        // indexer whose index parameter is named "value".
+        var getter = new MethodDeclaration
+        {
+            Name = "Proto.IFoo.get_Enabled",
+            ReturnType = new PrimitiveType("bool"),
+            Body = new BlockStatement { new ReturnStatement(new PrimitiveExpression(true)) },
+        };
+        var setter = new MethodDeclaration
+        {
+            Name = "Proto.IFoo.set_Enabled",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement(),
+        };
+        setter.Parameters.Add(new ParameterDeclaration { Name = "value", Type = new PrimitiveType("bool") });
+        var type = new TypeDeclaration { Name = "Widget", ClassType = ClassType.Class };
+        type.Members.Add(getter);
+        type.Members.Add(setter);
+        var tree = new SyntaxTree { Members = { new NamespaceDeclaration("Proto") { Members = { type } } } };
+
+        ExplicitDeclarationRewriter.Apply(
+            [(getter, "Proto.IFoo", "get_Enabled"), (setter, "Proto.IFoo", "set_Enabled")], compilation: null);
+
+        var property = Assert.IsType<PropertyDeclaration>(Assert.Single(type.Members));
+        Assert.NotNull(property.Getter);
+        Assert.NotNull(property.Setter);
+        var output = Render(tree);
+        Assert.Contains("IFoo.Enabled", output);
+        Assert.DoesNotContain("this[", output);
+    }
+
+    [Fact]
     public void BoolLocalPromoter_PromotesBoolInBoolContextsOnly()
     {
         var boolFlag = new IdentifierExpression("flag");
