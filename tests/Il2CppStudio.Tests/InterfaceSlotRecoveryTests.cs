@@ -507,6 +507,29 @@ public sealed class InterfaceSlotRecoveryTests
         });
     }
 
+    [Fact]
+    public void ExplicitPropertyOnStructFlattensSoConcreteLocalBindsWithoutBoxing()
+    {
+        WithCallback(false, (builder, _) =>
+        {
+            var tree = Render(builder, (syntax, _) =>
+            {
+                var holder = syntax.Descendants.OfType<TypeDeclaration>().Single(t => t.Name == "Holder");
+                holder.ClassType = ClassType.Struct;
+            });
+            var output = tree.ToString();
+            Assert.True(output.Contains("public System.Action Notify", StringComparison.Ordinal)
+                || output.Contains("public Action Notify", StringComparison.Ordinal), output);
+            Assert.DoesNotContain("IChannel.Notify", output);
+            var result = CompileGate.Check(new Dictionary<string, string>
+            {
+                ["Holder.cs"] = output,
+                ["Contract.cs"] = "namespace Synthetic { public interface IChannel { System.Action Notify { get; set; } } }",
+            }, langVersion: "9.0");
+            Assert.True(result.Passed, string.Join("\n", result.Diagnostics.Append(output)));
+        });
+    }
+
     [Theory]
     [InlineData("unresolved")]
     [InlineData("different-type")]

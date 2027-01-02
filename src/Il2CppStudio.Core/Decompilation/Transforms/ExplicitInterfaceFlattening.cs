@@ -54,7 +54,8 @@ public static class ExplicitInterfaceFlattening
                     // declares this exact signature, flattening the declaration
                     // to an implicit implementation keeps dispatch identical
                     // and lets the concrete local bind directly.
-                    if (TryFlattenStructExplicit(type, member, symbol))
+                    if (TryFlattenStructExplicit(type, member, symbol)
+                        || TryFlattenStructExplicitProperty(type, member, symbol))
                     {
                         Diagnostics.ShapeCounters.Hit("explicit-interface:flattened-struct");
                         implicitNames.Add(name);
@@ -112,6 +113,44 @@ public static class ExplicitInterfaceFlattening
             .ToList();
         // Inherited interface members surface once per deriving interface;
         // collapse exact duplicates, keep distinct declarations distinct.
+        matches = matches.Where((m, i) => matches.FindIndex(x => x.Equals(m)) == i).ToList();
+        if (matches.Count != 1 || !matches[0].Equals(target))
+        {
+            Diagnostics.ShapeCounters.Hit("explicit-interface:declined:struct-flatten-ambiguous");
+            return false;
+        }
+        SetExplicitImplementation(member, null);
+        declaration.Modifiers = (declaration.Modifiers & ~Modifiers.Private) | Modifiers.Public;
+        return true;
+    }
+
+    // Same proof as the method case, for a property: a concrete struct
+    // local cannot read an explicit property without boxing, and exactly
+    // one implemented interface declaring this name and type makes the
+    // implicit form dispatch-identical. Indexers decline: their parameter
+    // list is part of the signature this check does not compare.
+    private static bool TryFlattenStructExplicitProperty(TypeDeclaration type, EntityDeclaration member, IMember symbol)
+    {
+        if (type.ClassType != ClassType.Struct
+            || member is not PropertyDeclaration declaration
+            || symbol is not IProperty { IsStatic: false, IsIndexer: false } property
+            || property.ExplicitlyImplementedInterfaceMembers.ToArray() is not
+                [IProperty { DeclaringType.Kind: TypeKind.Interface } target]
+            || target.Name != declaration.Name
+            || !property.ReturnType.Equals(target.ReturnType)
+            || (property.Getter is null) != (target.Getter is null)
+            || (property.Setter is null) != (target.Setter is null)
+            || property.Getter is { Accessibility: not Accessibility.Private }
+            || property.Setter is { Accessibility: not Accessibility.Private }
+            || !type.BaseTypes.Any(b => SameType(b, ExplicitImplementation(member)!))
+            || type.GetSymbol() is not ITypeDefinition owner)
+            return false;
+        var matches = AllInterfaces(owner)
+            .SelectMany(iface => iface.GetMembers(m => m is IProperty candidate
+                && candidate.Name == target.Name && !candidate.IsIndexer
+                && candidate.ReturnType.Equals(target.ReturnType)))
+            .Cast<IProperty>()
+            .ToList();
         matches = matches.Where((m, i) => matches.FindIndex(x => x.Equals(m)) == i).ToList();
         if (matches.Count != 1 || !matches[0].Equals(target))
         {
