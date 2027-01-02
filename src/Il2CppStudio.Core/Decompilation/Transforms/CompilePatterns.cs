@@ -838,7 +838,11 @@ internal static class CompilePatterns
             var matchingCtors = baseType?.GetConstructors()
                 .Where(c => !c.IsStatic && c.Accessibility != Accessibility.Private && c.Parameters.Count == ci.Arguments.Count)
                 .ToList();
-            if (matchingCtors is null || matchingCtors.Count == 0) continue;
+            if (matchingCtors is null || matchingCtors.Count == 0)
+            {
+                RestoreMissingBaseArguments(ci, cd, baseType);
+                continue;
+            }
             var argsList = ci.Arguments.ToList();
             for (var i = 0; i < argsList.Count; i++)
             {
@@ -854,6 +858,83 @@ internal static class CompilePatterns
                 if (unwrapAll) ce.ReplaceWith(ce.Expression.Detach());
             }
         }
+    }
+
+    /// <summary>
+    /// A base initializer with fewer arguments than every accessible base
+    /// constructor (CS7036): a slot was dropped in lifting. Restore it only
+    /// when exactly one alignment exists — existing arguments keep order and
+    /// bind compatibly, and each missing slot is filled by a distinct
+    /// derived-constructor parameter of exactly that type that the
+    /// initializer does not already pass. Ambiguity declines visibly.
+    /// </summary>
+    private static void RestoreMissingBaseArguments(
+        ConstructorInitializer ci, ConstructorDeclaration cd, IType? baseType)
+    {
+        if (baseType is null || cd.GetSymbol() is not IMethod derived) return;
+        var existing = ci.Arguments.ToList();
+        var existingTypes = new List<IType>();
+        var usedNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var argument in existing)
+        {
+            var value = argument is NamedArgumentExpression named ? named.Expression : argument;
+            if (value is IdentifierExpression id) usedNames.Add(id.Identifier);
+            var type = value.Annotation<ResolveResult>()?.Type
+                ?? (value is IdentifierExpression ident
+                    ? derived.Parameters.FirstOrDefault(p => p.Name == ident.Identifier)?.Type
+                    : null);
+            if (type is null) return;
+            existingTypes.Add(type);
+        }
+        var unused = derived.Parameters
+            .Where(p => p.ReferenceKind == ReferenceKind.None && !usedNames.Contains(p.Name))
+            .Select(p => (p.Name, p.Type)).ToList();
+        var solutions = new List<(IMethod Ctor, List<(int Slot, string Name)> Insertions)>();
+        foreach (var candidate in baseType.GetConstructors()
+            .Where(c => !c.IsStatic && c.Accessibility != Accessibility.Private
+                && c.Parameters.Count > existing.Count
+                && c.Parameters.All(p => p.ReferenceKind == ReferenceKind.None)))
+        {
+            if (AlignMissingBaseArguments(existingTypes,
+                    candidate.Parameters.Select(p => p.Type).ToList(), unused) is { } insertions)
+                solutions.Add((candidate, insertions));
+        }
+        if (solutions.Count != 1) return;
+        var rebuilt = existing.Select(a => a.Detach()).ToList();
+        foreach (var (slot, name) in solutions[0].Insertions)
+            rebuilt.Insert(slot, new IdentifierExpression(name));
+        foreach (var argument in rebuilt) ci.Arguments.Add(argument);
+    }
+
+    internal static List<(int Slot, string Name)>? AlignMissingBaseArguments(
+        IReadOnlyList<IType> existing, IReadOnlyList<IType> baseParameters,
+        IReadOnlyList<(string Name, IType Type)> unused)
+    {
+        var solutions = new List<List<(int, string)>>();
+        void Search(int e, int b, HashSet<string> taken, List<(int, string)> insertions)
+        {
+            if (solutions.Count > 1) return;
+            if (b == baseParameters.Count)
+            {
+                if (e == existing.Count) solutions.Add([.. insertions]);
+                return;
+            }
+            if (e < existing.Count
+                && (existing[e].Equals(baseParameters[b])
+                    || IsStrictDerivedType(existing[e], baseParameters[b])))
+                Search(e + 1, b + 1, taken, insertions);
+            foreach (var (name, type) in unused)
+            {
+                if (taken.Contains(name) || !type.Equals(baseParameters[b])) continue;
+                taken.Add(name);
+                insertions.Add((b, name));
+                Search(e, b + 1, taken, insertions);
+                insertions.RemoveAt(insertions.Count - 1);
+                taken.Remove(name);
+            }
+        }
+        Search(0, 0, new HashSet<string>(StringComparer.Ordinal), []);
+        return solutions.Count == 1 ? solutions[0] : null;
     }
 
     private static void RepairNullCasts(List<CastExpression> zeroOrNullCasts)

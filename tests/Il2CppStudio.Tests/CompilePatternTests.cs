@@ -48,6 +48,35 @@ public sealed class CompilePatternTests
     ];
 
     [Fact]
+    public void AlignMissingBaseArguments_UniqueExactAlignmentOnly()
+    {
+        using var pe = new PEFile(typeof(string).Assembly.Location);
+        var compilation = new DecompilerTypeSystem(pe,
+            new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        var str = compilation.FindType(KnownTypeCode.String);
+        var i32 = compilation.FindType(KnownTypeCode.Int32);
+        var obj = compilation.FindType(KnownTypeCode.Object);
+
+        // Missing trailing slot filled by the one unused exact-typed parameter.
+        var aligned = CompilePatterns.AlignMissingBaseArguments(
+            [str, i32], [str, i32, obj], [("items", obj), ("other", str)]);
+        Assert.NotNull(aligned);
+        Assert.Equal([(2, "items")], aligned!);
+
+        // Two unused parameters of the missing type: ambiguous, decline.
+        Assert.Null(CompilePatterns.AlignMissingBaseArguments(
+            [str], [str, obj], [("a", obj), ("b", obj)]));
+
+        // No exact-typed unused parameter: decline, never invent a value.
+        Assert.Null(CompilePatterns.AlignMissingBaseArguments(
+            [str], [str, obj], [("a", i32)]));
+
+        // Existing argument incompatible with every alignment: decline.
+        Assert.Null(CompilePatterns.AlignMissingBaseArguments(
+            [i32], [str, obj], [("a", obj)]));
+    }
+
+    [Fact]
     public void RepairAsExpressions_WrapsArraySourceInObjectCastForClassTarget()
     {
         using var pe = new PEFile(typeof(string).Assembly.Location);
