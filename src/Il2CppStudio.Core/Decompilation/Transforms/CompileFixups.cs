@@ -44,6 +44,26 @@ public static partial class CompileFixups
             ExportProfiler.RecordPass(name, tPass);
         }
         Pass("BridgeCastRecovery.Apply", () => BridgeCastRecovery.Apply(tree));
+        // A parameterized property has no C# syntax, so its setter prints
+        // as a plain method; the body still names the setter parameter
+        // `value` while the signature carries the metadata name. When
+        // `value` is otherwise undeclared and the last parameter is never
+        // referenced by its printed name, that parameter is the setter
+        // value: rename it so body and signature agree.
+        foreach (var method in tree.Descendants.OfType<MethodDeclaration>())
+        {
+            if (method.Parameters.Count == 0 || method.Body is null) continue;
+            if (method.Parameters.Any(p => p.Name == "value")) continue;
+            var identifiers = method.Body.Descendants
+                .OfType<IdentifierExpression>().Select(i => i.Identifier).ToHashSet();
+            if (!identifiers.Contains("value")) continue;
+            if (method.Body.Descendants.OfType<VariableDeclarationStatement>()
+                    .Any(v => v.Variables.Any(x => x.Name == "value")))
+                continue;
+            var last = method.Parameters.Last();
+            if (last.Name is { } lastName && identifiers.Contains(lastName)) continue;
+            last.Name = "value";
+        }
         // Note: the empty-parameter-list spelling fixup for anonymous methods (`delegate { … }` vs
         // `delegate() { … }`) is gone: the current decompiler AST has no such flag and always prints
         // the parameterless form for an empty list, so there is nothing to spell.

@@ -229,6 +229,26 @@ public sealed class BindingAndSignatureTests
     }
 
     [Fact]
+    public void UnsafeAsRestoredWhenCorlibStubLacksType()
+    {
+        // Reconstructed shared-generic bodies name Unsafe.As; a corlib
+        // stub without the type makes each one CS0234.
+        var module = new ModuleDefinition("mscorlib.dll");
+        var assembly = new AssemblyDefinition("mscorlib", new Version(4, 0, 0, 0));
+        assembly.Modules.Add(module);
+
+        StubAssemblyBuilder.EnsureCompilerBclMembers(module);
+        StubAssemblyBuilder.EnsureCompilerBclMembers(module);
+
+        var unsafeType = Assert.Single(module.TopLevelTypes,
+            t => t.FullName == "System.Runtime.CompilerServices.Unsafe");
+        var asMethod = Assert.Single(unsafeType.Methods, m => m.Name == "As");
+        Assert.Equal(2, asMethod.GenericParameters.Count);
+        Assert.Single(asMethod.Parameters);
+        Assert.IsType<ByReferenceTypeSignature>(asMethod.Signature!.ReturnType);
+    }
+
+    [Fact]
     public void StubCorlibDeclaringDefaultInterfaceImplementationsUnmasksBodyErrors()
     {
         // A default interface implementation against a corlib stub without

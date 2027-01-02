@@ -325,6 +325,7 @@ public sealed partial class StubAssemblyBuilder
         EnsureInteropLayoutTypes(module);
         EnsureAttributeUsageTypes(module);
         EnsureInternalsVisibleToAttribute(module);
+        EnsureUnsafeType(module);
         EnsureStrippedBclMethods(module);
     }
 
@@ -558,6 +559,50 @@ public sealed partial class StubAssemblyBuilder
             CustomAttributeArgumentMemberType.Property, "AllowMultiple",
             f.Boolean, new CustomAttributeArgument(f.Boolean, true)));
         attribute.CustomAttributes.Add(new CustomAttribute(usageCtor, signature));
+    }
+
+    /// <summary>
+    /// Reconstructed shared-generic bodies name
+    /// <c>System.Runtime.CompilerServices.Unsafe.As</c> for the proven
+    /// storage reinterpretation. When the corlib stub lacks the type
+    /// (stripped from metadata), every such body is CS0234 and masks
+    /// the diagnostics behind it. Restores the exact BCL shape of the
+    /// members reconstruction emits; an existing type is left untouched
+    /// except for a missing <c>As</c> member.
+    /// </summary>
+    private static void EnsureUnsafeType(ModuleDefinition module)
+    {
+        const string ns = "System.Runtime.CompilerServices";
+        var unsafeType = module.TopLevelTypes.FirstOrDefault(
+            t => t.Namespace == ns && t.Name == "Unsafe");
+        if (unsafeType is null)
+        {
+            unsafeType = new TypeDefinition(ns, "Unsafe",
+                TypeAttributes.Public | TypeAttributes.Abstract
+                | TypeAttributes.Sealed)
+            {
+                BaseType = module.CorLibTypeFactory.CorLibScope
+                    .CreateTypeReference("System", "Object"),
+            };
+            module.TopLevelTypes.Add(unsafeType);
+        }
+        if (unsafeType.Methods.Any(m => m.Name == "As"
+                && m.GenericParameters.Count == 2 && m.Parameters.Count == 1))
+            return;
+        var from = new GenericParameterSignature(GenericParameterType.Method, 0);
+        var to = new GenericParameterSignature(GenericParameterType.Method, 1);
+        var asMethod = new MethodDefinition("As",
+            MethodAttributes.Public | MethodAttributes.Static
+            | MethodAttributes.HideBySig,
+            new MethodSignature(CallingConventionAttributes.Generic,
+                new ByReferenceTypeSignature(to),
+                [new ByReferenceTypeSignature(from)])
+            { GenericParameterCount = 2 });
+        asMethod.GenericParameters.Add(new GenericParameter("TFrom"));
+        asMethod.GenericParameters.Add(new GenericParameter("TTo"));
+        asMethod.ParameterDefinitions.Add(new ParameterDefinition(1, "source", 0));
+        SetPlaceholderBody(asMethod);
+        unsafeType.Methods.Add(asMethod);
     }
 
     /// <summary>
