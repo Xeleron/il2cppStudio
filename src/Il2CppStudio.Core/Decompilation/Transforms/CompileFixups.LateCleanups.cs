@@ -68,6 +68,7 @@ public static partial class CompileFixups
         DeclineHiddenIteratorAllocations(candidates, isHiddenIterator);
         RemoveUnbindableStructLayoutAttributes(tree, compilation);
         StripSpecialNameAttributes(tree);
+        MergeDuplicateConstraintClauses(tree);
         QualifyDeclarationTypes(tree);
         // The base initializer is restored on the printed tree after the main
         // pass list, so routed base stores only become foldable here; likewise
@@ -360,6 +361,37 @@ public static partial class CompileFixups
             }
             if (section.Attributes.Count == 0 && section.Parent is not null)
                 section.Remove();
+        }
+    }
+
+    /// <summary>
+    /// Two <c>where</c> clauses for one type parameter is CS0409; the
+    /// constraints are conjunctive, so merging them into one clause is the
+    /// same declaration.
+    /// </summary>
+    private static void MergeDuplicateConstraintClauses(SyntaxTree tree)
+    {
+        foreach (var declaration in AstWalk.Collect<EntityDeclaration>(tree))
+        {
+            var clauses = declaration switch
+            {
+                TypeDeclaration t => t.Constraints,
+                MethodDeclaration m => m.Constraints,
+                _ => null,
+            };
+            if (clauses is null || clauses.Count < 2) continue;
+            var byParameter = new Dictionary<string, Constraint>(StringComparer.Ordinal);
+            foreach (var clause in clauses.ToList())
+            {
+                if (!byParameter.TryGetValue(clause.TypeParameter.Identifier, out var first))
+                {
+                    byParameter[clause.TypeParameter.Identifier] = clause;
+                    continue;
+                }
+                foreach (var constraint in clause.BaseTypes.ToList())
+                    first.BaseTypes.Add(constraint.Detach());
+                clause.Remove();
+            }
         }
     }
 
