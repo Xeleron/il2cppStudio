@@ -41,6 +41,13 @@ public static class ProjectFileWriter
         foreach (var reference in referencePaths)
         {
             var name = Path.GetFileName(reference);
+            // A project must never reference its own assembly: the source
+            // declarations and the same-named stub/BCL DLL then define the
+            // same types twice (the corlib project referencing its own
+            // mscorlib.dll is the measured shape, CS0518/CS0433 cascades).
+            if (Path.GetFileNameWithoutExtension(name)
+                    .Equals(assemblyName, StringComparison.OrdinalIgnoreCase))
+                continue;
             if (!seenNames.Add(name)) continue;
             var isCorlib = name.Equals("mscorlib.dll", StringComparison.OrdinalIgnoreCase)
                 || name.Equals("System.Private.CoreLib.dll", StringComparison.OrdinalIgnoreCase);
@@ -83,10 +90,13 @@ public static class ProjectFileWriter
                 // alongside the direct reference (duplicate assembly identity).
                 projectReferencePaths is { Count: > 0 }
                     ? new XElement("ItemGroup",
-                        projectReferencePaths.Select(p => new XElement("ProjectReference",
-                            new XAttribute("Include", EscapeValue(p)),
-                            new XElement("PrivateAssets", "all"),
-                            new XElement("Private", "false"))))
+                        projectReferencePaths
+                            .Where(p => !Path.GetFileNameWithoutExtension(p)
+                                .Equals(assemblyName, StringComparison.OrdinalIgnoreCase))
+                            .Select(p => new XElement("ProjectReference",
+                                new XAttribute("Include", EscapeValue(p)),
+                                new XElement("PrivateAssets", "all"),
+                                new XElement("Private", "false"))))
                     : null));
         var path = SafePath.ContainedPath(assemblyDir, SafePath.SanitizeSegment(assemblyName) + ".csproj");
         File.WriteAllText(path, doc.ToString());

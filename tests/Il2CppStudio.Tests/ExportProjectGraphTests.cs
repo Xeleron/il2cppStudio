@@ -109,4 +109,30 @@ public sealed class ExportProjectGraphTests
             try { Directory.Delete(tmp, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void ProjectFileWriter_NeverReferencesItsOwnAssembly()
+    {
+        // The corlib project declaring System.Object by source while also
+        // referencing its own same-named DLL defines every predefined type
+        // twice. Other references must survive untouched.
+        var tmp = Path.Combine(Path.GetTempPath(), $"il2cppstudio-selfref-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var path = ProjectFileWriter.Write(tmp, "mscorlib",
+                [Path.Combine(tmp, "_references", "mscorlib.dll"),
+                 Path.Combine(tmp, "_references", "System.dll")],
+                projectReferencePaths: ["../mscorlib/mscorlib.csproj", "../System/System.csproj"]);
+            var csproj = File.ReadAllText(path);
+            Assert.DoesNotContain("<Reference Include=\"mscorlib\">", csproj);
+            Assert.Contains("<Reference Include=\"System\">", csproj);
+            Assert.DoesNotContain("mscorlib.csproj", csproj);
+            Assert.Contains("../System/System.csproj", csproj);
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+    }
 }
