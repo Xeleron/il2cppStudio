@@ -18,8 +18,9 @@ public sealed class ProcessRunnerTests
                     // extends to end of line in cmd.exe, so the second loop
                     // would run inside the first (3000 x 3000 lines).
                     "(for /L %i in (1,1,3000) do @echo ooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo)" +
-                    // No space before 1>&2: cmd echo would emit it as text.
-                    "&(for /L %i in (1,1,3000) do @echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1>&2)",
+                    // Redirect the block, not echo: "echo text 1>&2" echoes
+                    // the space, and "echo text1>&2" echoes the 1.
+                    "&(for /L %i in (1,1,3000) do @echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee)1>&2",
                 },
             }
             : new ProcessStartInfo("/bin/sh")
