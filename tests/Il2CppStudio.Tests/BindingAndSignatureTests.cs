@@ -194,6 +194,41 @@ public sealed class BindingAndSignatureTests
     }
 
     [Fact]
+    public void InternalsVisibleToUsageRestoredAllowMultiple()
+    {
+        // Exported projects grant internals access to every referencing
+        // project. A corlib stub copy of the attribute whose usage was
+        // stripped defaults to single-use, so the second grant is a
+        // CS0579 duplicate in the dependency and masks its bodies.
+        var module = new ModuleDefinition("mscorlib.dll");
+        var assembly = new AssemblyDefinition("mscorlib", new Version(4, 0, 0, 0));
+        assembly.Modules.Add(module);
+        var f = module.CorLibTypeFactory;
+        var attribute = new TypeDefinition("System.Runtime.CompilerServices",
+            "InternalsVisibleToAttribute",
+            TypeAttributes.Public | TypeAttributes.Sealed)
+        {
+            BaseType = f.CorLibScope.CreateTypeReference("System", "Attribute"),
+        };
+        attribute.Methods.Add(new MethodDefinition(".ctor",
+            MethodAttributes.Public | MethodAttributes.HideBySig
+            | MethodAttributes.SpecialName,
+            MethodSignature.CreateInstance(f.Void, [f.String])));
+        module.TopLevelTypes.Add(attribute);
+
+        StubAssemblyBuilder.EnsureCompilerBclMembers(module);
+        StubAssemblyBuilder.EnsureCompilerBclMembers(module);
+
+        var usage = Assert.Single(attribute.CustomAttributes);
+        Assert.Equal("System.AttributeUsageAttribute",
+            usage.Constructor?.DeclaringType?.FullName);
+        Assert.Equal(1, Assert.Single(usage.Signature!.FixedArguments).Element);
+        var allowMultiple = Assert.Single(usage.Signature.NamedArguments);
+        Assert.Equal("AllowMultiple", allowMultiple.MemberName);
+        Assert.Equal(true, allowMultiple.Argument.Element);
+    }
+
+    [Fact]
     public void StubCorlibDeclaringDefaultInterfaceImplementationsUnmasksBodyErrors()
     {
         // A default interface implementation against a corlib stub without

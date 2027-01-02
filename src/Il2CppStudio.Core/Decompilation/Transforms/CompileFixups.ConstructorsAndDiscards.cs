@@ -114,8 +114,9 @@ public static partial class CompileFixups
             {
                 switch (type)
                 {
-                    case SimpleType simple when simple.Identifier.Contains('<') || simple.Identifier.Contains('>'):
-                        simple.Identifier = SanitizeGeneratedName(simple.Identifier);
+                    case SimpleType simple when simple.Identifier is { } identifier
+                        && (identifier.Contains('<') || identifier.Contains('>')):
+                        simple.Identifier = SanitizeGeneratedName(identifier);
                         break;
                     case MemberType member when member.MemberName.Contains('<') || member.MemberName.Contains('>'):
                         member.MemberName = SanitizeGeneratedName(member.MemberName);
@@ -353,8 +354,8 @@ public static partial class CompileFixups
             IdentifierExpression identifier => ctor.Parameters.Any(p => p.Name == identifier.Identifier),
             ParenthesizedExpression paren => IsInitializerArgument(paren.Expression, ctor),
             CastExpression cast => IsInitializerArgument(cast.Expression, ctor),
-            BinaryOperatorExpression binary => IsInitializerArgument(binary.Left, ctor)
-                && IsInitializerArgument(binary.Right, ctor),
+            BinaryOperatorExpression binary => binary.Left is { } left && binary.Right is { } right
+                && IsInitializerArgument(left, ctor) && IsInitializerArgument(right, ctor),
             UnaryOperatorExpression unary => unary.Operator is not (UnaryOperatorType.Increment
                     or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement
                     or UnaryOperatorType.PostDecrement or UnaryOperatorType.AddressOf

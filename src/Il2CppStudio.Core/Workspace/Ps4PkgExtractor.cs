@@ -431,24 +431,17 @@ public static class Ps4PkgExtractor
         if (tool is null) return false;
 
         Directory.CreateDirectory(cache);
-        using var proc = Process.Start(new ProcessStartInfo
+        var run = ProcessRunner.Run(new ProcessStartInfo
         {
             FileName = tool,
             ArgumentList = { "-o", cache, "-f", pkgPath },
             UseShellExecute = false,
             CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        });
-        if (proc is null) return false;
-        if (!proc.WaitForExit(120_000))
+        }, 120_000);
+        if (!run.Started || run.TimedOut) return false;
+        if (run.ExitCode != 0 || !HasMetadata(cache))
         {
-            try { proc.Kill(entireProcessTree: true); } catch { /* best effort */ }
-            return false;
-        }
-        if (proc.ExitCode != 0 || !HasMetadata(cache))
-        {
-            var err = proc.StandardError.ReadToEnd().Trim();
+            var err = (run.Stderr.Trim().Length > 0 ? run.Stderr.Trim() : run.Stdout.Trim());
             if (err.Length > 0)
                 sink.Warn(DiagnosticCategory.Workspace, DiagnosticCodes.FileAccessFailed, $"pkgextract: {err}", new() { File = pkgPath });
             return false;

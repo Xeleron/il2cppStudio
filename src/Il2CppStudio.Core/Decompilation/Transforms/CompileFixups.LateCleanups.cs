@@ -383,9 +383,11 @@ public static partial class CompileFixups
             var byParameter = new Dictionary<string, Constraint>(StringComparer.Ordinal);
             foreach (var clause in clauses.ToList())
             {
-                if (!byParameter.TryGetValue(clause.TypeParameter.Identifier, out var first))
+                var typeParameterName = clause.TypeParameter?.Identifier;
+                if (string.IsNullOrEmpty(typeParameterName)) continue;
+                if (!byParameter.TryGetValue(typeParameterName, out var first))
                 {
-                    byParameter[clause.TypeParameter.Identifier] = clause;
+                    byParameter[typeParameterName] = clause;
                     continue;
                 }
                 foreach (var constraint in clause.BaseTypes.ToList())

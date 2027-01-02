@@ -324,6 +324,7 @@ public sealed partial class StubAssemblyBuilder
 
         EnsureInteropLayoutTypes(module);
         EnsureAttributeUsageTypes(module);
+        EnsureInternalsVisibleToAttribute(module);
         EnsureStrippedBclMethods(module);
     }
 
@@ -495,6 +496,68 @@ public sealed partial class StubAssemblyBuilder
             usage.Properties.Add(property);
         }
         module.TopLevelTypes.Add(usage);
+    }
+
+    /// <summary>
+    /// Restores the exact BCL shape of <c>InternalsVisibleToAttribute</c> on
+    /// the corlib stub, including its
+    /// <c>[AttributeUsage(AttributeTargets.Assembly, AllowMultiple = true)]</c>.
+    /// Exported projects grant internals access to every referencing
+    /// project, so a stub copy whose usage was stripped (the default is
+    /// single-use) makes the second grant a CS0579 duplicate-attribute
+    /// error in the dependency, masking every body diagnostic behind it.
+    /// An existing usage recorded in metadata is left untouched.
+    /// </summary>
+    private static void EnsureInternalsVisibleToAttribute(ModuleDefinition module)
+    {
+        const string ns = "System.Runtime.CompilerServices";
+        var f = module.CorLibTypeFactory;
+        var attribute = module.TopLevelTypes.FirstOrDefault(
+            t => t.Namespace == ns && t.Name == "InternalsVisibleToAttribute");
+        if (attribute is null)
+        {
+            attribute = new TypeDefinition(ns, "InternalsVisibleToAttribute",
+                TypeAttributes.Public | TypeAttributes.Sealed)
+            {
+                BaseType = f.CorLibScope.CreateTypeReference("System", "Attribute"),
+            };
+            var ctor = new MethodDefinition(".ctor",
+                MethodAttributes.Public | MethodAttributes.HideBySig
+                | MethodAttributes.SpecialName,
+                MethodSignature.CreateInstance(f.Void, [f.String]));
+            attribute.Methods.Add(ctor);
+            SetPlaceholderBody(ctor);
+            var getter = new MethodDefinition("get_FriendAssemblyName",
+                MethodAttributes.Public | MethodAttributes.HideBySig
+                | MethodAttributes.SpecialName,
+                MethodSignature.CreateInstance(f.String));
+            attribute.Methods.Add(getter);
+            SetPlaceholderBody(getter);
+            var property = new PropertyDefinition("FriendAssemblyName",
+                PropertyAttributes.None,
+                PropertySignature.CreateInstance(f.String, []));
+            property.Semantics.Add(new MethodSemantics(getter, MethodSemanticsAttributes.Getter));
+            attribute.Properties.Add(property);
+            module.TopLevelTypes.Add(attribute);
+        }
+        if (attribute.CustomAttributes.Any(a =>
+                a.Constructor?.DeclaringType?.FullName == "System.AttributeUsageAttribute"))
+            return;
+        var usage = module.TopLevelTypes.FirstOrDefault(
+            t => t.Namespace == "System" && t.Name == "AttributeUsageAttribute");
+        var targets = module.TopLevelTypes.FirstOrDefault(
+            t => t.Namespace == "System" && t.Name == "AttributeTargets");
+        var usageCtor = usage?.Methods.FirstOrDefault(m =>
+            m.Name == ".ctor" && m.Parameters.Count == 1);
+        if (usage is null || targets is null || usageCtor is null) return;
+        var signature = new CustomAttributeSignature();
+        // AttributeTargets.Assembly == 1, the only legal target.
+        signature.FixedArguments.Add(
+            new CustomAttributeArgument(targets.ToTypeSignature(), 1));
+        signature.NamedArguments.Add(new CustomAttributeNamedArgument(
+            CustomAttributeArgumentMemberType.Property, "AllowMultiple",
+            f.Boolean, new CustomAttributeArgument(f.Boolean, true)));
+        attribute.CustomAttributes.Add(new CustomAttribute(usageCtor, signature));
     }
 
     /// <summary>

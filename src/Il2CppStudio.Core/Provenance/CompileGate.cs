@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
+using System.Text;
 using System.Text.RegularExpressions;
+using Il2CppStudio.Core.Diagnostics;
 
 namespace Il2CppStudio.Core.Provenance;
 
@@ -79,10 +81,10 @@ public static partial class CompileGate
     [GeneratedRegex(@"error (CS\d+):")]
     private static partial Regex ErrorCodeRegex();
 
-    [GeneratedRegex(@"NativeIntrinsics\.(Asm|Stmt|CallNative|Reinterpret|AsRef|AsPointer)\b")]
+    [GeneratedRegex(@"(?<![\w])NativeIntrinsics\.(Asm|Stmt|CallNative|Reinterpret|AsRef|AsPointer)\b")]
     private static partial Regex FallbackRegex();
 
-    [GeneratedRegex(@"throw\s+null\s*;")]
+    [GeneratedRegex(@"(?<![\w])throw\s+null\s*;")]
     private static partial Regex ThrowNullRegex();
 
     /// <summary>
@@ -118,18 +120,22 @@ public static partial class CompileGate
                 $"more than {maxFiles} source files; narrow the tree or raise the cap explicitly");
 
         var sources = new Dictionary<string, string>(StringComparer.Ordinal);
+        var usedSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var fallback = 0;
         var throwNull = 0;
         long sourceLines = 0;
         foreach (var file in files)
         {
             var text = File.ReadAllText(file);
-            // Relative path with separators flattened: same-named files in different
-            // namespaces must not overwrite each other in the compile staging dir.
-            sources[Path.GetRelativePath(root, file).Replace(Path.DirectorySeparatorChar, '_')
-                .Replace(Path.AltDirectorySeparatorChar, '_')] = text;
-            fallback += FallbackRegex().Count(text);
-            throwNull += ThrowNullRegex().Count(text);
+            // Relative path with separators flattened, then made collision-free:
+            // A/B.cs and A_B.cs must both reach the compiler, never overwrite each other.
+            var staged = UniqueStagedName(Path.GetRelativePath(root, file)
+                .Replace(Path.DirectorySeparatorChar, '_')
+                .Replace(Path.AltDirectorySeparatorChar, '_'), usedSources);
+            sources[staged] = text;
+            var (fileFallback, fileThrowNull) = CountMarkers(text);
+            fallback += fileFallback;
+            throwNull += fileThrowNull;
             sourceLines += text.Count(c => c == '\n') + (text.Length > 0 && !text.EndsWith('\n') ? 1 : 0);
         }
 
@@ -195,9 +201,11 @@ public static partial class CompileGate
         try
         {
             var files = new List<string>();
+            var usedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var (name, text) in sources.OrderBy(s => s.Key, StringComparer.Ordinal))
             {
-                var path = Path.Combine(dir.FullName, Path.GetFileName(name));
+                var staged = UniqueStagedName(Path.GetFileName(name), usedFiles);
+                var path = Path.Combine(dir.FullName, staged);
                 File.WriteAllText(path, text);
                 files.Add(path);
             }
@@ -227,24 +235,22 @@ public static partial class CompileGate
 
             var start = new ProcessStartInfo(compiler.Dotnet, [compiler.CscDll, $"@{rspPath}"])
             {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
                 UseShellExecute = false,
                 CreateNoWindow = true,
             };
-            using var process = Process.Start(start)
-                ?? throw new InvalidOperationException("failed to start the SDK compiler");
-            var stdout = process.StandardOutput.ReadToEnd();
-            var stderr = process.StandardError.ReadToEnd();
-            if (!process.WaitForExit(600_000))
+            var run = ProcessRunner.Run(start, 600_000);
+            if (!run.Started)
+                throw new InvalidOperationException($"failed to start the SDK compiler: {run.Error}");
+            if (run.TimedOut)
             {
-                process.Kill(entireProcessTree: true);
                 return new CompileGateResult(true, -1, -1, [], "compiler timed out after 600s")
                 {
                     ReferencesUsed = references.Count,
                     DroppedDuplicateReferences = dropped,
                 };
             }
+            var stdout = run.Stdout;
+            var stderr = run.Stderr;
 
             var syntax = 0;
             var binding = 0;
@@ -263,7 +269,7 @@ public static partial class CompileGate
                 if (diagnostics.Count < 50) diagnostics.Add(line.Trim());
             }
             return new CompileGateResult(true, syntax, binding, diagnostics,
-                process.ExitCode == 0 ? null : $"compiler exited {process.ExitCode}")
+                run.ExitCode == 0 ? null : $"compiler exited {run.ExitCode}")
             {
                 ErrorsByCode = byCode.OrderBy(kv => kv.Key, StringComparer.Ordinal)
                     .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal),
@@ -275,6 +281,248 @@ public static partial class CompileGate
         {
             try { dir.Delete(recursive: true); } catch { /* temp cleanup is best-effort */ }
         }
+    }
+
+    private static string UniqueStagedName(string name, HashSet<string> used)
+    {
+        if (used.Add(name)) return name;
+        var dot = name.LastIndexOf('.');
+        var stem = dot > 0 ? name[..dot] : name;
+        var extension = dot > 0 ? name[dot..] : "";
+        for (var n = 2; ; n++)
+        {
+            var candidate = $"{stem}__{n}{extension}";
+            if (used.Add(candidate)) return candidate;
+        }
+    }
+
+    /// <summary>
+    /// Counts residue markers in code only. Comments and string/char literals are masked
+    /// first, so a marker inside reconstructed text (for example a literal argument to
+    /// <c>NativeIntrinsics.Asm</c> or a commented-out stub) cannot inflate the count, while
+    /// markers inside interpolated-string holes remain code and are still counted.
+    /// </summary>
+    private static (int Fallback, int ThrowNull) CountMarkers(string source)
+    {
+        var code = MaskNonCode(source);
+        return (FallbackRegex().Count(code), ThrowNullRegex().Count(code));
+    }
+
+    private static string MaskNonCode(string source)
+    {
+        var masked = new StringBuilder(source.Length);
+        MaskCode(source, 0, masked, stopAtCloseBrace: false);
+        return masked.ToString();
+    }
+
+    private static int MaskCode(string source, int index, StringBuilder masked, bool stopAtCloseBrace)
+    {
+        var braceDepth = 0;
+        var i = index;
+        while (i < source.Length)
+        {
+            var c = source[i];
+            if (c == '/' && i + 1 < source.Length && source[i + 1] == '/')
+            {
+                while (i < source.Length && source[i] != '\n') { masked.Append(' '); i++; }
+                continue;
+            }
+            if (c == '/' && i + 1 < source.Length && source[i + 1] == '*')
+            {
+                masked.Append("  ");
+                i += 2;
+                while (i < source.Length)
+                {
+                    if (source[i] == '*' && i + 1 < source.Length && source[i + 1] == '/')
+                    {
+                        masked.Append("  ");
+                        i += 2;
+                        break;
+                    }
+                    masked.Append(source[i] == '\n' ? '\n' : ' ');
+                    i++;
+                }
+                continue;
+            }
+            if (c == '\'')
+            {
+                masked.Append(' ');
+                i++;
+                while (i < source.Length)
+                {
+                    var ch = source[i];
+                    if (ch == '\n') { masked.Append('\n'); i++; break; }
+                    if (ch == '\\')
+                    {
+                        var skip = Math.Min(2, source.Length - i);
+                        masked.Append(' ', skip);
+                        i += skip;
+                        continue;
+                    }
+                    masked.Append(' ');
+                    i++;
+                    if (ch == '\'') break;
+                }
+                continue;
+            }
+            if (TryStringStart(source, i, out var prefixLength, out var quoteCount,
+                out var verbatim, out var interpolated, out var dollarCount))
+            {
+                i = MaskString(source, i, prefixLength, quoteCount, verbatim, interpolated,
+                    dollarCount, masked);
+                continue;
+            }
+            if (stopAtCloseBrace)
+            {
+                if (c == '{') braceDepth++;
+                else if (c == '}')
+                {
+                    if (braceDepth == 0) return i;
+                    braceDepth--;
+                }
+            }
+            masked.Append(c);
+            i++;
+        }
+        return i;
+    }
+
+    private static bool TryStringStart(string source, int index, out int prefixLength,
+        out int quoteCount, out bool verbatim, out bool interpolated, out int dollarCount)
+    {
+        prefixLength = 0;
+        quoteCount = 0;
+        verbatim = false;
+        interpolated = false;
+        dollarCount = 0;
+        var p = index;
+        if (p < source.Length && source[p] == '@')
+        {
+            verbatim = true;
+            p++;
+        }
+        while (p < source.Length && source[p] == '$')
+        {
+            dollarCount++;
+            p++;
+        }
+        if (!verbatim && p < source.Length && source[p] == '@')
+        {
+            verbatim = true;
+            p++;
+        }
+        if (p >= source.Length || source[p] != '"') return false;
+        interpolated = dollarCount > 0;
+        var quoteStart = p;
+        while (p < source.Length && source[p] == '"') p++;
+        quoteCount = p - quoteStart;
+        // Verbatim strings use doubled quotes for escaping, never raw-string delimiters.
+        if (verbatim || quoteCount < 3) quoteCount = 1;
+        prefixLength = quoteStart - index;
+        return true;
+    }
+
+    private static int MaskString(string source, int index, int prefixLength, int quoteCount,
+        bool verbatim, bool interpolated, int dollarCount, StringBuilder masked)
+    {
+        masked.Append(' ', prefixLength + quoteCount);
+        var p = index + prefixLength + quoteCount;
+        if (quoteCount >= 3)
+            return MaskRawString(source, p, interpolated, dollarCount, quoteCount, masked);
+
+        while (p < source.Length)
+        {
+            var c = source[p];
+            if (c == '\n')
+            {
+                masked.Append('\n');
+                return p + 1;
+            }
+            if (!verbatim && c == '\\')
+            {
+                var skip = Math.Min(2, source.Length - p);
+                masked.Append(' ', skip);
+                p += skip;
+                continue;
+            }
+            if (c == '"')
+            {
+                if (verbatim && p + 1 < source.Length && source[p + 1] == '"')
+                {
+                    masked.Append("  ");
+                    p += 2;
+                    continue;
+                }
+                masked.Append(' ');
+                return p + 1;
+            }
+            if (interpolated && c == '{')
+            {
+                if (p + 1 < source.Length && source[p + 1] == '{')
+                {
+                    masked.Append("  ");
+                    p += 2;
+                    continue;
+                }
+                masked.Append(' ');
+                p++;
+                p = MaskCode(source, p, masked, stopAtCloseBrace: true);
+                if (p < source.Length && source[p] == '}')
+                {
+                    masked.Append(' ');
+                    p++;
+                }
+                continue;
+            }
+            if (interpolated && c == '}' && p + 1 < source.Length && source[p + 1] == '}')
+            {
+                masked.Append("  ");
+                p += 2;
+                continue;
+            }
+            masked.Append(' ');
+            p++;
+        }
+        return p;
+    }
+
+    private static int MaskRawString(string source, int p, bool interpolated, int dollarCount,
+        int quoteCount, StringBuilder masked)
+    {
+        while (p < source.Length)
+        {
+            if (source[p] == '"')
+            {
+                var run = 0;
+                while (p + run < source.Length && source[p + run] == '"') run++;
+                masked.Append(' ', run);
+                p += run;
+                if (run >= quoteCount) return p;
+                continue;
+            }
+            if (interpolated && source[p] == '{')
+            {
+                var run = 0;
+                while (p + run < source.Length && source[p + run] == '{') run++;
+                masked.Append(' ', run);
+                p += run;
+                if (run >= dollarCount)
+                {
+                    p = MaskCode(source, p, masked, stopAtCloseBrace: true);
+                    var close = 0;
+                    while (close < dollarCount && p < source.Length && source[p] == '}')
+                    {
+                        masked.Append(' ');
+                        p++;
+                        close++;
+                    }
+                }
+                continue;
+            }
+            masked.Append(source[p] == '\n' ? '\n' : ' ');
+            p++;
+        }
+        return p;
     }
 
     /// <summary>

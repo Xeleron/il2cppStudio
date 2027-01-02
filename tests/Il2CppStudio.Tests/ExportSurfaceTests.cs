@@ -112,6 +112,91 @@ public sealed class ExportSurfaceTests
         finally { Directory.Delete(dir, recursive: true); }
     }
 
+    [Fact]
+    public void Validate_NestedAndFlatNamesDoNotOverwriteEachOther()
+    {
+        // A nested path and a flat name that flatten to the same staging
+        // name must both reach the compiler: the syntax error lives in
+        // the nested file, and dropping it would report a false pass.
+        var dir = TempDir();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(dir, "A"));
+            File.WriteAllText(Path.Combine(dir, "A", "B.cs"),
+                "namespace Ns { public class Nested { public int ; } }\n");
+            File.WriteAllText(Path.Combine(dir, "A_B.cs"),
+                "namespace Ns { public class Flat { public int Value => 1; } }\n");
+            var result = CompileGate.ValidateDirectory(dir);
+            if (!result.CompilerAvailable)
+                SdkCompilerGate.Unavailable(result.Note);
+            Assert.Equal(2, result.Files);
+            Assert.True(result.SyntaxErrors > 0, "nested file must reach the compiler");
+            Assert.False(result.Passed);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public void Check_SameFileNameInDifferentFoldersCompilesBoth()
+    {
+        var result = CompileGate.Check(new Dictionary<string, string>
+        {
+            [Path.Combine("x", "Widget.cs")] = "namespace Ns { public class Left { public int Value => 1; } }\n",
+            [Path.Combine("y", "Widget.cs")] = "namespace Ns { public class Right { public int Value => 2; } }\n",
+        });
+        if (!result.CompilerAvailable)
+            SdkCompilerGate.Unavailable(result.Note);
+        Assert.Equal(0, result.SyntaxErrors);
+        Assert.Equal(0, result.BindingErrors);
+    }
+
+    [Fact]
+    public void Validate_MarkersInCommentsAndStrings_AreNotCounted()
+    {
+        var dir = TempDir();
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "Comments.cs"),
+                "// NativeIntrinsics.Asm(); throw null;\n" +
+                "/* NativeIntrinsics.Stmt(); throw null; */\n" +
+                "namespace Ns { public class Strings {\n" +
+                "public string A = \"NativeIntrinsics.Asm throw null;\";\n" +
+                "public string B = @\"throw null; \"\"NativeIntrinsics.Asm\"\"\";\n" +
+                "public char C = '\\'';\n" +
+                "public string E = $\"{1} NativeIntrinsics.Asm throw null;\";\n" +
+                "public string H = $@\"{1} NativeIntrinsics.Asm throw null;\";\n" +
+                "} }\n");
+            var result = CompileGate.ValidateDirectory(dir);
+            if (!result.CompilerAvailable)
+                SdkCompilerGate.Unavailable(result.Note);
+            Assert.True(result.Passed, string.Join("\n", result.Diagnostics));
+            Assert.Equal(0, result.FallbackMarkers);
+            Assert.Equal(0, result.ThrowNullBodies);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public void Validate_MarkerInsideInterpolationHole_IsStillCounted()
+    {
+        var dir = TempDir();
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "Interp.cs"), """
+                namespace Ns { public class Interp {
+                    public object M() => $"{NativeIntrinsics.Asm()}";
+                    public object N() => $@"{NativeIntrinsics.Asm()}";
+                } }
+                """);
+            var result = CompileGate.ValidateDirectory(dir);
+            if (!result.CompilerAvailable)
+                SdkCompilerGate.Unavailable(result.Note);
+            Assert.Equal(2, result.FallbackMarkers);
+            Assert.False(result.StrictPassed);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
     // ------------------------------------------------------------------ evidence cards
 
     [Fact]

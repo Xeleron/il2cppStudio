@@ -215,7 +215,7 @@ internal static class CallBindingRepair
             var slotType = assign.Left.Annotation<ResolveResult>()?.Type;
             var objectSlot = slotType?.IsKnownType(KnownTypeCode.Object) == true
                 || assign.Left is IndexerExpression indexer
-                    && indexer.Target.Annotation<ResolveResult>()?.Type is { } dictType
+                    && indexer.Target?.Annotation<ResolveResult>()?.Type is { } dictType
                     && dictType.FullName.StartsWith("System.Collections.Generic.Dictionary", StringComparison.Ordinal)
                     && dictType.TypeArguments.Count == 2
                     && dictType.TypeArguments[1].IsKnownType(KnownTypeCode.Object);
@@ -245,9 +245,9 @@ internal static class CallBindingRepair
                     .OfType<MethodDeclaration>().Where(m => m.Name == name).ToList();
                 if (candidates is not { Count: 1 }) continue;
                 var decl = candidates[0];
-                if (decl.Parameters.Any(p => p.ParameterModifier != ReferenceKind.None)) continue;
+                if (decl.Parameters.Any(p => p.Type is null || p.ParameterModifier != ReferenceKind.None)) continue;
                 isVoid = decl.ReturnType is ICSharpCode.Decompiler.CSharp.Syntax.PrimitiveType { Keyword: "void" };
-                typeArgs = decl.Parameters.Select(p => (AstType)p.Type.Clone()).ToList();
+                typeArgs = decl.Parameters.Select(p => (AstType)p.Type!.Clone()).ToList();
                 if (!isVoid) typeArgs.Add((AstType)decl.ReturnType.Clone());
             }
             var delegateName = isVoid ? "Action" : "Func";

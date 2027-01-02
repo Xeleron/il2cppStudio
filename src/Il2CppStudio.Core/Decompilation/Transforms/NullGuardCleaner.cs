@@ -113,7 +113,7 @@ public static class NullGuardCleaner
                         var parameters = assign.GetParent<MethodDeclaration>()?.Parameters
                             ?? assign.GetParent<ConstructorDeclaration>()?.Parameters;
                         matches = parameters?.Any(p => p.Name == innerId.Identifier
-                            && NormalizeTypeText(p.Type) == slotText) == true
+                            && p.Type is not null && NormalizeTypeText(p.Type) == slotText) == true
                             || innerId.Identifier == "value"
                             && assign.GetParent<PropertyDeclaration>() is { } property
                             && NormalizeTypeText(property.ReturnType) == slotText;
@@ -460,7 +460,7 @@ public static class NullGuardCleaner
         if (DeclaredTypeCache.TryGetValue(method, out var cached)) return cached;
         var map = new Dictionary<string, AstType>(StringComparer.Ordinal);
         foreach (var parameter in method.Parameters)
-            if (parameter.Name is not null) map.TryAdd(parameter.Name, parameter.Type);
+            if (parameter.Name is not null && parameter.Type is not null) map.TryAdd(parameter.Name, parameter.Type);
         if (method.Body is not null)
             foreach (var decl in AstWalk.Collect<VariableDeclarationStatement>(method.Body))
                 foreach (var variable in decl.Variables)
@@ -716,8 +716,8 @@ public static class NullGuardCleaner
             b.Operator == BinaryOperatorType.IsPattern
             && b.Right is UnaryOperatorExpression { Operator: UnaryOperatorType.PatternNot, Expression: NullReferenceExpression }))
         {
-            if (bin.Parent is null) continue;
-            var subject = bin.Left.Detach();
+            if (bin.Parent is null || bin.Left is not { } left) continue;
+            var subject = left.Detach();
             var isNull = new BinaryOperatorExpression(subject, BinaryOperatorType.IsPattern, new NullReferenceExpression());
             bin.ReplaceWith(new UnaryOperatorExpression(UnaryOperatorType.Not,
                 new ParenthesizedExpression(isNull)));

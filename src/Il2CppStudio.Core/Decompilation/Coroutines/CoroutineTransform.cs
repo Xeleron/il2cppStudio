@@ -138,7 +138,7 @@ public static class CoroutineTransform
             return "unsafe-signature";
         // A byref-like (ref struct) parameter or local cannot live across
         // a yield below C# 13 (CS4007), even with no pointer syntax.
-        if (factory.Parameters.Any(p => IsByRefLikeType(p.Type)))
+        if (factory.Parameters.Any(p => p.Type is not null && IsByRefLikeType(p.Type)))
             return "byref-like-local";
         foreach (var node in OwnScope(body))
         {
@@ -244,7 +244,8 @@ public static class CoroutineTransform
             var param = factory.Parameters.FirstOrDefault(p => p.Name == name);
             if (param is not null)
             {
-                if (param.Type is ComposedType { HasRefSpecifier: true } or ComposedType { PointerRank: > 0 })
+                if (param.Type is null
+                    || param.Type is ComposedType { HasRefSpecifier: true } or ComposedType { PointerRank: > 0 })
                     return false;
                 captures.Add((name, param.Type.Clone()));
             }
