@@ -1061,6 +1061,65 @@ public sealed class TransformHelperTests
     }
 
     [Fact]
+    public void InteropTypeRepair_KeepsInterfacesWhenDroppingBaseClass()
+    {
+        var type = new TypeDeclaration { Name = "Com", ClassType = ClassType.Class };
+        var section = new AttributeSection();
+        section.Attributes.Add(new ICSharpCode.Decompiler.CSharp.Syntax.Attribute { Type = new SimpleType("ComImport") });
+        type.Attributes.Add(section);
+        type.BaseTypes.Add(new SimpleType("ComBase"));
+        type.BaseTypes.Add(new SimpleType("IReset"));
+        var tree = new SyntaxTree { Members = { type } };
+
+        InteropTypeRepair.Apply(tree);
+
+        Assert.Equal(["IReset"], type.BaseTypes.Select(b => b.ToString()).ToArray());
+    }
+
+    [Fact]
+    public void InteropTypeRepair_DropsStrandedBaseInitializerKeepingImpureArguments()
+    {
+        var type = new TypeDeclaration { Name = "Com", ClassType = ClassType.Class };
+        var section = new AttributeSection();
+        section.Attributes.Add(new ICSharpCode.Decompiler.CSharp.Syntax.Attribute { Type = new SimpleType("ComImport") });
+        type.Attributes.Add(section);
+        type.BaseTypes.Add(new SimpleType("ComBase"));
+        var ctor = new ConstructorDeclaration { Name = "Com", Body = new BlockStatement() };
+        var init = new ConstructorInitializer { ConstructorInitializerType = ConstructorInitializerType.Base };
+        init.Arguments.Add(new InvocationExpression(new IdentifierExpression("Make")));
+        ctor.Initializer = init;
+        type.Members.Add(ctor);
+        var tree = new SyntaxTree { Members = { type } };
+
+        InteropTypeRepair.Apply(tree);
+
+        Assert.Null(ctor.Initializer);
+        var hoisted = Assert.IsType<ExpressionStatement>(Assert.Single(ctor.Body.Statements));
+        Assert.Contains("Make", hoisted.Expression.ToString());
+    }
+
+    [Fact]
+    public void InteropTypeRepair_PureBaseInitializerArgumentsVanishWithBase()
+    {
+        var type = new TypeDeclaration { Name = "Com", ClassType = ClassType.Class };
+        var section = new AttributeSection();
+        section.Attributes.Add(new ICSharpCode.Decompiler.CSharp.Syntax.Attribute { Type = new SimpleType("ComImport") });
+        type.Attributes.Add(section);
+        type.BaseTypes.Add(new SimpleType("ComBase"));
+        var ctor = new ConstructorDeclaration { Name = "Com", Body = new BlockStatement() };
+        var init = new ConstructorInitializer { ConstructorInitializerType = ConstructorInitializerType.Base };
+        init.Arguments.Add(new IdentifierExpression("value"));
+        ctor.Initializer = init;
+        type.Members.Add(ctor);
+        var tree = new SyntaxTree { Members = { type } };
+
+        InteropTypeRepair.Apply(tree);
+
+        Assert.Null(ctor.Initializer);
+        Assert.Empty(ctor.Body.Statements);
+    }
+
+    [Fact]
     public void DistanceRecognizer_FoldsInlineDiffSquaresToVector3Distance()
     {
         Expression Diff(string lane)
