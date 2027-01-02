@@ -206,6 +206,77 @@ public sealed class TransformTests
     }
 
     [Fact]
+    public void MarksFixedBufferUserUnsafeOnlyInOwningType()
+    {
+        // A fixed-size buffer element access needs an unsafe context
+        // (CS1666) but has no pointer syntax; the declaration node is not a
+        // pointer-typed field, so it must be collected explicitly. A
+        // same-named ordinary field in another type must not inherit it.
+        var bufferUser = new MethodDeclaration
+        {
+            Name = "Read",
+            ReturnType = new PrimitiveType("byte"),
+            Modifiers = Modifiers.Public,
+            Body = new BlockStatement
+            {
+                new ReturnStatement(new IndexerExpression(
+                    new IdentifierExpression("data"), new PrimitiveExpression(0))),
+            },
+        };
+        var owner = new TypeDeclaration
+        {
+            Name = "Owner",
+            ClassType = ClassType.Struct,
+            Modifiers = Modifiers.Public,
+            Members =
+            {
+                new FixedFieldDeclaration
+                {
+                    ReturnType = new PrimitiveType("byte"),
+                    Modifiers = Modifiers.Public,
+                    Variables = { new FixedVariableInitializer("data", new PrimitiveExpression(16)) },
+                },
+                bufferUser,
+            },
+        };
+        var otherUser = new MethodDeclaration
+        {
+            Name = "Read",
+            ReturnType = new PrimitiveType("byte"),
+            Modifiers = Modifiers.Public,
+            Body = new BlockStatement
+            {
+                new ReturnStatement(new IndexerExpression(
+                    new IdentifierExpression("data"), new PrimitiveExpression(0))),
+            },
+        };
+        var other = new TypeDeclaration
+        {
+            Name = "Other",
+            ClassType = ClassType.Class,
+            Modifiers = Modifiers.Public,
+            Members =
+            {
+                new FieldDeclaration
+                {
+                    ReturnType = new ComposedType { BaseType = new PrimitiveType("byte"), ArraySpecifiers = { new ArraySpecifier() } },
+                    Modifiers = Modifiers.Public,
+                    Variables = { new VariableInitializer("data") },
+                },
+                otherUser,
+            },
+        };
+        var tree = new SyntaxTree();
+        tree.Members.Add(owner);
+        tree.Members.Add(other);
+
+        CompileHygiene.RefreshUnsafe(tree);
+
+        Assert.True(bufferUser.Modifiers.HasFlag(Modifiers.Unsafe));
+        Assert.False(otherUser.Modifiers.HasFlag(Modifiers.Unsafe));
+    }
+
+    [Fact]
     public void SafeIteratorSplitsPointerUsingVariableDeclaration()
     {
         var pointer = new ComposedType { BaseType = new PrimitiveType("int"), PointerRank = 1 };

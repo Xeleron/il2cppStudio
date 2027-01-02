@@ -102,13 +102,24 @@ public static class CompileHygiene
             ptrFieldsByType = [];
             foreach (var member in members)
             {
-                if (member is FieldDeclaration f && f.ReturnType is ComposedType { PointerRank: > 0 }
-                    && member.Parent is TypeDeclaration owner)
+                // Pointer fields and fixed-size buffers both make a use of the
+                // field require an unsafe context; the buffer declaration is a
+                // distinct node whose element type is not a pointer type, so
+                // collecting only pointer fields missed every buffer use.
+                if (member.Parent is not TypeDeclaration owner)
+                    continue;
+                IEnumerable<string>? names = member switch
                 {
-                    if (!ptrFieldsByType.TryGetValue(owner, out var set))
-                        ptrFieldsByType[owner] = set = new HashSet<string>(StringComparer.Ordinal);
-                    foreach (var v in f.Variables) set.Add(v.Name);
-                }
+                    FieldDeclaration f when f.ReturnType is ComposedType { PointerRank: > 0 } =>
+                        f.Variables.Select(v => v.Name),
+                    FixedFieldDeclaration ff => ff.Variables.Select(v => v.Name),
+                    _ => null,
+                };
+                if (names is null)
+                    continue;
+                if (!ptrFieldsByType.TryGetValue(owner, out var set))
+                    ptrFieldsByType[owner] = set = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var name in names) set.Add(name);
             }
         }
 

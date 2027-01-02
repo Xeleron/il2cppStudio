@@ -68,6 +68,12 @@ internal static class AstWalk
                     hasPointerField = true;
                     hasPointerSyntax = true;
                     break;
+                case FixedFieldDeclaration:
+                    // A fixed-size buffer use needs an unsafe context (CS1666
+                    // without one) but carries no pointer syntax of its own.
+                    hasPointerField = true;
+                    hasPointerSyntax = true;
+                    break;
                 case IdentifierExpression id:
                     var idName = id.Identifier;
                     if (idName == "NativeIntrinsics") hasNativeIntrinsics = true;
