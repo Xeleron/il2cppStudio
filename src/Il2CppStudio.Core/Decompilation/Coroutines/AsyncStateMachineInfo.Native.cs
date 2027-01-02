@@ -86,6 +86,19 @@ internal sealed partial class AsyncStateMachineInfo
                 default: otherCall = true; break;
             }
         }
+        if (observation is not null)
+        {
+            // Orthogonal co-blocker flags: the primary leaf below is
+            // precedence-masked, so sole-blocker sizing needs every other
+            // present blocker counted beside it. Observation only.
+            if (body.Descendants.Any(n => n is ThrowStatement or ThrowExpression))
+                ShapeCounters.Hit(observation + "co:throw");
+            if (nativeUnknown) ShapeCounters.Hit(observation + "co:native");
+            if (awaits) ShapeCounters.Hit(observation + "co:await");
+            if (otherCall) ShapeCounters.Hit(observation + "co:call");
+            if (unknownReceiver) ShapeCounters.Hit(observation + "co:failure-receiver");
+            ShapeCounters.Hit(observation + "results:" + (results.Count >= 2 ? "2+" : results.Count.ToString()));
+        }
         if (cancellation) return "contradictory-leg:unprotected-cancellation";
         if (exception) return "contradictory-leg:unprotected-exception";
         if (results.Count == 0) return nativeUnknown ? "missing-leg:result-identity" : "missing-leg:result";
