@@ -88,4 +88,28 @@ public sealed class SyntheticWorkspaceFixtureTests
              "00001088  E8B3FFFFFF              call      Game.Player::Run"],
             asmLines);
     }
+
+    [Fact]
+    public void UnresolvedRegisterTailBranchStaysVisibleAsNativeResidue()
+    {
+        // jmp rax with no delegate/RGCTX/PInvoke proof: the transfer must
+        // not vanish from the body (a declined tail invoke otherwise
+        // leaves only its guard load behind).
+        using var build = SyntheticWorkspaceFixture.WriteFolder(
+            SyntheticWorkspaceFixture.BinaryKind.PeX64, new MetadataVersion(31));
+        var bytes = File.ReadAllBytes(build.BinaryPath);
+        bytes[SyntheticWorkspaceFixture.RunRva] = 0xFF;     // jmp rax
+        bytes[SyntheticWorkspaceFixture.RunRva + 1] = 0xE0;
+        bytes[SyntheticWorkspaceFixture.RunRva + 2] = 0xC3; // ret (unreached)
+        File.WriteAllBytes(build.BinaryPath, bytes);
+        var sink = Sink();
+        using var ws = Il2CppWorkspace.Load(build.Root, sink,
+            new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        WorkspaceSetup.Attach(ws);
+
+        var player = Assert.Single(ws.FindTypes("Game.Player"));
+        var cs = ws.Render(player, player.Methods[0], CodeView.CSharp);
+        Assert.True(cs.Contains("CallNative", StringComparison.Ordinal), cs);
+        Assert.True(cs.Contains("indirect-tail@", StringComparison.Ordinal), cs);
+    }
 }

@@ -239,6 +239,19 @@ public sealed partial class CallDispatcher
         && definition.Fields.FirstOrDefault(field => !field.IsStatic && field.Name == "value__")?.Signature?.FieldType is { } backing
         && IsSameWidthIntegral(primitive, backing);
 
+    /// <summary>
+    /// A register indirect branch whose delegate/RGCTX/PInvoke tail dispatch
+    /// all declined: the transfer itself is unresolved, so it stays visible
+    /// as native residue in tail position instead of vanishing from the
+    /// body (a declined tail invoke otherwise leaves only its guard load).
+    /// </summary>
+    internal void EmitIndirectTailResidue(EmitContext ctx, in Instruction ins, ValueKind? tailFloatKind)
+    {
+        Report(DiagnosticCodes.UnresolvedCall,
+            $"Indirect tail branch through register {ins.Op0Register} not resolved.", ins.IP);
+        EmitNative(ctx, $"indirect-tail@{ins.IP - sym.Registration.Reader.ImageBase:X}", tailFloatKind);
+    }
+
     /// <summary>Records the unresolved call and preserves its observed return class.</summary>
     private void EmitNative(EmitContext ctx, string name, ValueKind? tailFloatKind, ulong? internalCallNameAddress = null,
         AsmResolver.DotNet.Signatures.TypeSignature? typedResult = null)

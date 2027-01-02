@@ -615,6 +615,16 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
             Unsupported++;
             UnsupportedIndices.Add(i);
             ConversionLog.Record(ctx, $"unsupported instruction at 0x{ins.IP:X}: {ins}");
+            if (ins.FlowControl == FlowControl.IndirectBranch && ins.Op0Kind == OpKind.Register)
+            {
+                // Every tail dispatch declined. The transfer leaves the
+                // method, so emit it as visible native residue and return
+                // its result; falling through would silently drop the call
+                // (only its guard/spill load would remain in the body).
+                calls.EmitIndirectTailResidue(ctx, ins, returns.ScalarFloatKind);
+                returns.Emit(ctx);
+                return true;
+            }
             if (ins.Op0Kind == OpKind.Register && ins.OpCount > 0) regs.Set(ins.Op0Register, new NativeExpr(ins.ToString()) { Producer = "unhandled-instruction" });
         }
         if (!DisableInlineDuplication && next is not null && !next.IsTrap && depth < 2
