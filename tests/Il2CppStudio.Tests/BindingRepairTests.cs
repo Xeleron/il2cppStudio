@@ -85,6 +85,32 @@ public sealed class BindingRepairTests
     }
 
     [Fact]
+    public void InterfaceReceiverCast_OnlyForSiblingInterface()
+    {
+        using var pe = new PEFile(typeof(BindingRepairTests).Assembly.Location);
+        var compilation = new DecompilerTypeSystem(pe,
+            new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        IType Find(string ns, string name) => compilation.Modules
+            .Select(m => m.GetTypeDefinition(new TopLevelTypeName(ns, name)))
+            .First(t => t is not null)!;
+        var disposable = Find("System", "IDisposable");
+        var stream = Find("System.IO", "Stream");
+        var exception = Find("System", "Exception");
+        var comparable = Find("System", "IComparable");
+
+        // Sibling interface receiver: cast needed to bind.
+        Assert.True(BindingRepair.NeedsInterfaceReceiverCast(comparable, disposable));
+        // Class not implementing the declaring interface: cast is the
+        // dispatch-proven route.
+        Assert.True(BindingRepair.NeedsInterfaceReceiverCast(exception, disposable));
+        // Already inherits the declaring interface: binds as printed.
+        Assert.False(BindingRepair.NeedsInterfaceReceiverCast(stream, disposable));
+        Assert.False(BindingRepair.NeedsInterfaceReceiverCast(disposable, disposable));
+        // Declaring type is not an interface: not this shape.
+        Assert.False(BindingRepair.NeedsInterfaceReceiverCast(comparable, exception));
+    }
+
+    [Fact]
     public void ObsoleteErrorUseInSameFile_DowngradesAttributeWithComment()
     {
         var code = """

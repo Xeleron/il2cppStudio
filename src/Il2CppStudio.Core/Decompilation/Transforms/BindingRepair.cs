@@ -43,6 +43,16 @@ internal static class BindingRepair
             {
                 if (FlattenedExplicitName(member.Name, mr.MemberName) is { } parts)
                     accesses.Add((mr, parts.Interface, parts.Name));
+                else if (member.Name == mr.MemberName
+                    && member.DeclaringType is { Kind: TypeKind.Interface } declaring
+                    && ExpressionType(mr.Target) is { } receiver
+                    && NeedsInterfaceReceiverCast(receiver, declaring))
+                    // The member lives on a sibling interface the receiver's
+                    // static type does not inherit (public element interface
+                    // vs its internal companion): the call cannot bind
+                    // (CS1061) without casting the receiver to the declaring
+                    // interface, which is where dispatch resolved it.
+                    accesses.Add((mr, declaring.FullName, member.Name));
                 continue;
             }
             // No annotation: the flattened name alone is not proof. It becomes
@@ -173,6 +183,16 @@ internal static class BindingRepair
                 value.ReplaceWith(inner.Detach());
             }
         }
+    }
+
+    internal static bool NeedsInterfaceReceiverCast(IType receiver, IType declaring)
+    {
+        if (declaring.Kind != TypeKind.Interface) return false;
+        if (receiver.Equals(declaring)) return false;
+        // Struct receivers would box a copy and lose mutations; decline.
+        if (receiver.Kind is not (TypeKind.Class or TypeKind.Interface)) return false;
+        // Already binds through inheritance: no cast needed.
+        return !receiver.GetAllBaseTypes().Any(b => b.Equals(declaring));
     }
 
     internal static bool IsWrongDirectionCast(IType inner, IType outer, IType parameter)
