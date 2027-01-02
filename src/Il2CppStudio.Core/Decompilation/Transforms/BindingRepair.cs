@@ -166,7 +166,8 @@ internal static class BindingRepair
             var offset = method.IsExtensionMethod
                 && invocation.Target is MemberReferenceExpression { Target: not TypeReferenceExpression }
                 ? 1 : 0;
-            foreach (var (argument, index) in invocation.Arguments.Select((a, i) => (a, i)))
+            foreach (var (argument, index) in invocation.Arguments
+                         .Select((a, i) => (a, i)).ToList())
             {
                 var parameter = argument is NamedArgumentExpression namedArg
                     ? method.Parameters.FirstOrDefault(p => p.Name == namedArg.Name)
@@ -187,9 +188,13 @@ internal static class BindingRepair
                 {
                     if (argument is DirectionExpression) continue;
                     if (NeedsDowncast(argument, parameter.Type))
-                        argument.ReplaceWith(new CastExpression(
+                    {
+                        var cast = new CastExpression(
                             new TypeSystemAstBuilder().ConvertType(parameter.Type),
-                            argument.Detach()));
+                            new NullReferenceExpression());
+                        invocation.Arguments.InsertBefore(argument, cast);
+                        cast.Expression = argument.Detach();
+                    }
                 }
             }
         }

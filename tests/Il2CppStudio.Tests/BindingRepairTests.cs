@@ -6,7 +6,9 @@ using Il2CppStudio.Core.Decompilation;
 using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Lifting.Runtime;
 using ICSharpCode.Decompiler;
+using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Metadata;
+using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Provenance;
 using MethodAttributes = AsmResolver.PE.DotNet.Metadata.Tables.MethodAttributes;
@@ -54,6 +56,62 @@ public sealed class BindingRepairTests
         Assert.False(BindingRepair.IsDowncastPair(exception, obj));
         Assert.False(BindingRepair.IsDowncastPair(exception, exception));
         Assert.False(BindingRepair.IsDowncastPair(stream, disposable));
+    }
+
+    [Fact]
+    public void DowncastArgumentsAndReturns_RestoreCastFromResolvedTarget()
+    {
+        using var pe = new PEFile(typeof(BindingRepairTests).Assembly.Location);
+        var compilation = new DecompilerTypeSystem(pe,
+            new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        IType Find(string ns, string name) => compilation.Modules
+            .Select(m => m.GetTypeDefinition(new TopLevelTypeName(ns, name)))
+            .First(t => t is not null)!;
+        var exception = Find("System", "Exception");
+        var obj = Find("System", "Object");
+        var capture = Find("System.Runtime.ExceptionServices", "ExceptionDispatchInfo")
+            .GetMethods(m => m.Name == "Capture").Single();
+
+        var invocation = new InvocationExpression(
+            new IdentifierExpression("Capture"), new IdentifierExpression("value"));
+        var method = new MethodDeclaration
+        {
+            ReturnType = new SimpleType("Exception"),
+            Name = "Convert",
+            Parameters =
+            {
+                new ParameterDeclaration { Type = new SimpleType("object"), Name = "value" },
+            },
+            Body = new BlockStatement
+            {
+                Statements =
+                {
+                    new ExpressionStatement(invocation),
+                    new ReturnStatement(new IdentifierExpression("value")),
+                },
+            },
+        };
+        var tree = new SyntaxTree
+        {
+            Members =
+            {
+                new TypeDeclaration
+                {
+                    ClassType = ClassType.Class,
+                    Name = "Synthetic",
+                    Members = { method },
+                },
+            },
+        };
+        method.ReturnType.AddAnnotation(new TypeResolveResult(exception));
+        invocation.AddAnnotation(new InvocationResolveResult(null, capture));
+        invocation.Arguments.Single().AddAnnotation(new ResolveResult(obj));
+        tree.Descendants.OfType<ReturnStatement>().Single().Expression!
+            .AddAnnotation(new ResolveResult(obj));
+
+        BindingRepair.Apply(tree, compilation);
+
+        Assert.Equal(2, tree.Descendants.OfType<CastExpression>().Count());
     }
 
     [Fact]
