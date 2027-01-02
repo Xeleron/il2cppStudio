@@ -2106,8 +2106,16 @@ public sealed class BlockGraph
                      && live.Where(i => Instructions[i].FlowControl == FlowControl.Call).All(i => IsRuntimeExceptionCall(Instructions[i])))
             {
                 // Runtime-raised exception (failed cast, bounds, null): only exception factories/raise calls — implicit in CIL.
-                b.IsTrap = true;
-                b.Successors.Clear();
+                // An indirect call/branch in the same block is real work (e.g. a
+                // delegate invoke merged with a trailing trap stub); marking the
+                // block trap would silently drop it, so decline and count.
+                if (live.Any(i => Instructions[i].FlowControl is FlowControl.IndirectCall or FlowControl.IndirectBranch))
+                    Diagnostics.ShapeCounters.Hit("trap-mark:indirect-call-in-block");
+                else
+                {
+                    b.IsTrap = true;
+                    b.Successors.Clear();
+                }
             }
         }
     }

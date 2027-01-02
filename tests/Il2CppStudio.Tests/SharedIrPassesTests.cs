@@ -1121,6 +1121,44 @@ public sealed class SharedIrPassesTests
     }
 
     [Fact]
+    public void BlockGraph_IndirectCallMergedWithTrapStub_IsNotMarkedTrap()
+    {
+        // load callback; test; jne invoke; jmp done;
+        // invoke: setup; call [rax+18h]; mov ecx,1; call ThrowHelper; int3; done: ret
+        // The trailing trap stub merges into the invoke block; the indirect
+        // call is real work and must not be elided as trap plumbing.
+        var code = Convert.FromHexString(
+            "488B4110" + "4885C0" + "7502" + "EB12"
+            + "488B4820" + "FF5018" + "B901000000" + "E874000000" + "CC" + "C3");
+        const ulong baseVa = 0x1000UL;
+        var buf = new byte[0x200];
+        code.CopyTo(buf, 0);
+        using var img = new TestCodeBinaryImage(baseVa, buf);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), baseVa);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < baseVa + (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            instructions.Add(ins);
+        }
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg,
+                va => va == 0x1090UL ? RuntimeHelperKind.ThrowHelper : RuntimeHelperKind.Unknown);
+            var invokeBlock = graph.BlockAt(0x100BUL);
+            Assert.NotNull(invokeBlock);
+            Assert.False(invokeBlock!.IsTrap);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Fact]
     public void Win64InterfaceInvokeDataLookup_ReturnsTheRecord()
     {
         var code = Convert.FromHexString(
