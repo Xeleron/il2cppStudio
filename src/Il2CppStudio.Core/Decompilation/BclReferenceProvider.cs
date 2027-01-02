@@ -36,6 +36,9 @@ public sealed class BclReferenceProvider
 
         string[] hubRoots = [.. HubRoots()];
         var exact = unityVersion?.Split(' ')[0];
+        // Exact per-version BCL cache wins over any installed-editor fallback: a closest-version
+        // class library can rename private fields/layouts the build was compiled against.
+        if (exact is not null) AddExactVersionCacheDirs(dirs, exact);
 
         if (isCoreClr)
         {
@@ -109,8 +112,51 @@ public sealed class BclReferenceProvider
             sink.Warn(DiagnosticCategory.Decompilation, DiagnosticCodes.BclReferenceMissing,
                 "No BCL reference assemblies found; BCL types will be decompiled from generated stubs.");
         else
+        {
             sink.Info(DiagnosticCategory.Decompilation, DiagnosticCodes.BclSubstituted,
                 $"BCL reference directory: {SearchDirectories[0]}");
+            // A closest-version fallback BCL is not the class library the build was compiled against:
+            // private field names and layouts can differ between editor versions, so reconstructed
+            // accesses to BCL internals may not bind against it. Say so instead of substituting silently.
+            if (exact is not null && !SearchDirectories[0].Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                    .Any(segment => segment.Equals(exact, StringComparison.OrdinalIgnoreCase)
+                        || segment.Equals(BareVersion(exact), StringComparison.OrdinalIgnoreCase)))
+                sink.Warn(DiagnosticCategory.Decompilation, DiagnosticCodes.BclVersionFallback,
+                    $"No BCL reference assemblies for Unity {exact}; using closest installed fallback {SearchDirectories[0]}. " +
+                    "BCL private member names/layouts may differ from the original build.");
+        }
+    }
+
+    /// <summary>
+    /// Exact-version BCL cache: <c>$IL2CPPSTUDIO_BCL_CACHE_ROOT/&lt;version&gt;/</c> or
+    /// <c>~/.il2cppstudio/bcl/&lt;version&gt;/</c>, optionally with the assemblies one level down
+    /// (<c>libraries</c>, <c>corlibs</c> or <c>Managed</c>). User-supplied only; nothing is downloaded.
+    /// </summary>
+    private static void AddExactVersionCacheDirs(List<string> dirs, string exact)
+    {
+        var roots = new List<string>();
+        if (EnvSwitches.GetValue(EnvSwitches.BclCacheRoot) is { Length: > 0 } configured)
+            roots.Add(configured);
+        roots.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".il2cppstudio", "bcl"));
+        // Cache folders are often named by the bare version (2020.3.36) without the
+        // editor build suffix (2020.3.36f1); accept both spellings.
+        var bare = BareVersion(exact);
+        foreach (var root in roots)
+        foreach (var version in bare == exact ? new[] { exact } : new[] { exact, bare })
+        {
+            var versionDir = Path.Combine(root, version);
+            dirs.Add(versionDir);
+            dirs.Add(Path.Combine(versionDir, "libraries"));
+            dirs.Add(Path.Combine(versionDir, "corlibs"));
+            dirs.Add(Path.Combine(versionDir, "Managed"));
+        }
+    }
+
+    private static string BareVersion(string exact)
+    {
+        var fIndex = exact.IndexOf('f');
+        return fIndex > 0 && exact[(fIndex + 1)..].All(char.IsDigit) ? exact[..fIndex] : exact;
     }
 
     private static void AddCoreClrEditorDirs(List<string> dirs, string hub, string version)

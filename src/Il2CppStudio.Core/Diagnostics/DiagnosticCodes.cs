@@ -124,4 +124,5 @@ public static class DiagnosticCodes
     public const string ExternalToolFailed = "IS9006";
     public const string ExternalToolLaunched = "IS9007";
     public const string AccuracyMethodKeyCollision = "IS9008";
+    public const string BclVersionFallback = "IS9009";
 }

@@ -52,6 +52,7 @@ public sealed record EnvSwitchState(EnvSwitch Switch, string State, bool NonDefa
 public static class EnvSwitches
 {
     public const string AllocTrace = "IL2CPPSTUDIO_ALLOC_TRACE";
+    public const string BclCacheRoot = "IL2CPPSTUDIO_BCL_CACHE_ROOT";
     public const string BlockTrace = "IL2CPPSTUDIO_BLOCK_TRACE";
     public const string CacheDir = "IL2CPPSTUDIO_CACHE_DIR";
     public const string CacheRoot = "IL2CPPSTUDIO_CACHE_ROOT";
@@ -147,6 +148,7 @@ public static class EnvSwitches
     public static IReadOnlyList<EnvSwitch> All { get; } =
     [
         new(AllocTrace, EnvSwitchKind.Trace, "Trace allocation-shape lifting decisions to stderr.", "trace off", "Lifting", "pre-registry", "Remove once the owning subsystem is quiet for two gated slices and no workflow sets it.", false),
+        new(BclCacheRoot, EnvSwitchKind.Operational, "Root holding exact per-Unity-version BCL assemblies as <root>/<version>/ (searched before closest-editor fallback).", "unset; installed editors only", "BCL references", "bcl-version-fallback", null, true),
         new(BlockTrace, EnvSwitchKind.Trace, "Trace lifted block structure to stderr.", "trace off", "Lifting", "pre-registry", "Remove once the owning subsystem is quiet for two gated slices and no workflow sets it.", false),
         new(CacheDir, EnvSwitchKind.Cache, "Override the decompile cache directory.", "platform cache directory", "Decompilation cache", "pre-registry", null, true),
         new(CacheRoot, EnvSwitchKind.Cache, "Override the root directory for all derived-data caches.", "platform cache directory", "Workspace cache", "pre-registry", null, true),

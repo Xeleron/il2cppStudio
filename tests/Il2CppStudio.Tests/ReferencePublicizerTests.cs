@@ -135,6 +135,74 @@ public sealed class ReferencePublicizerTests
     }
 
     [Fact]
+    public void RestoresOriginalFieldNamesRenamedByFallbackBclOnlyUnderProof()
+    {
+        // A fallback BCL from another editor version renames private fields
+        // (list -> _list, Item -> _item) keeping type/order. The reference copy
+        // restores original metadata names only at the same position with a
+        // normalized-equal name; a genuinely different name stays unbound.
+        var bytes = BuildModule("mscorlib", module =>
+        {
+            var f = module.CorLibTypeFactory;
+            var outer = AddType(module, "System.Collections.Generic", "Bag`1",
+                TypeAttributes.Public | TypeAttributes.Sealed);
+            var enumerator = new TypeDefinition("", "Enumerator",
+                TypeAttributes.NestedPrivate | TypeAttributes.Sealed)
+            { BaseType = f.Object.ToTypeDefOrRef() };
+            outer.NestedTypes.Add(enumerator);
+            foreach (var name in new[] { "_list", "_index", "_version", "_current", "_other" })
+                enumerator.Fields.Add(new FieldDefinition(name,
+                    FieldAttributes.Private, new FieldSignature(f.Int32)));
+        });
+        var original = new Dictionary<string, IReadOnlyList<string>>
+        {
+            ["System.Collections.Generic.Bag`1/Enumerator"] = ["list", "index", "version", "Current", "renamed"],
+        };
+
+        var published = ModuleDefinition.FromBytes(
+            ReferencePublicizer.Publicize(bytes, null, null, isIl2CppStub: false, original));
+
+        var enumerator = published.GetAllTypes().Single(t => t.Name?.Value == "Enumerator");
+        Assert.Equal(["list", "index", "version", "Current", "_other"],
+            enumerator.Fields.Select(f => f.Name?.Value));
+        Assert.All(enumerator.Fields,
+            f => Assert.Equal(FieldAttributes.Public, f.Attributes & FieldAttributes.FieldAccessMask));
+    }
+
+    [Fact]
+    public void FieldRenameDeclinesOnCountMismatchOrCollision()
+    {
+        var bytes = BuildModule("mscorlib", module =>
+        {
+            var f = module.CorLibTypeFactory;
+            var type = AddType(module, "System", "Pair", TypeAttributes.Public | TypeAttributes.Sealed);
+            foreach (var name in new[] { "_item", "item" })
+                type.Fields.Add(new FieldDefinition(name,
+                    FieldAttributes.Private, new FieldSignature(f.Int32)));
+        });
+
+        // Collision: restoring "_item" -> "item" would duplicate the sibling.
+        var collision = new Dictionary<string, IReadOnlyList<string>>
+        {
+            ["System.Pair"] = ["item", "item2"],
+        };
+        var published = ModuleDefinition.FromBytes(
+            ReferencePublicizer.Publicize(bytes, null, null, isIl2CppStub: false, collision));
+        Assert.Equal(["_item", "item"],
+            published.TopLevelTypes.Single(t => t.Name?.Value == "Pair").Fields.Select(f => f.Name?.Value));
+
+        // Count mismatch: position identity is unproven, nothing renames.
+        var mismatch = new Dictionary<string, IReadOnlyList<string>>
+        {
+            ["System.Pair"] = ["item"],
+        };
+        published = ModuleDefinition.FromBytes(
+            ReferencePublicizer.Publicize(bytes, null, null, isIl2CppStub: false, mismatch));
+        Assert.Equal(["_item", "item"],
+            published.TopLevelTypes.Single(t => t.Name?.Value == "Pair").Fields.Select(f => f.Name?.Value));
+    }
+
+    [Fact]
     public void ComputedVisibilityMatchesPublicizerRulesWithoutReferenceDirectory()
     {
         // Interactive renders have no _references directory; visibility computed

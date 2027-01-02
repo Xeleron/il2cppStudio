@@ -86,7 +86,8 @@ public static class ProjectReferences
                 coreBcl.Add((p, GetOrCreateBclLazy(p, fullRefDir, materialized, ws.Model, bcl)));
             else
                 paths.Add(PublicizedCopyCore(p, fullRefDir, Path.GetFullPath(Path.Combine(fullRefDir, Path.GetFileName(p))),
-                    SkipPublicizingFor(ws.Model, Path.GetFileNameWithoutExtension(p), bcl)));
+                    SkipPublicizingFor(ws.Model, Path.GetFileNameWithoutExtension(p), bcl),
+                    OriginalFieldNamesFor(ws.Model, Path.GetFileNameWithoutExtension(p))));
         }
 
         var depEntries = new List<(string? PristineFallback, Lazy<string?> Lazy)>();
@@ -100,7 +101,8 @@ public static class ProjectReferences
                     depEntries.Add((pristine, GetOrCreateBclLazy(pristine, fullRefDir, materialized, ws.Model, bcl)));
                 else
                     paths.Add(PublicizedCopyCore(pristine, fullRefDir, Path.GetFullPath(Path.Combine(fullRefDir, Path.GetFileName(pristine))),
-                        SkipPublicizingFor(ws.Model, Path.GetFileNameWithoutExtension(pristine), bcl)));
+                        SkipPublicizingFor(ws.Model, Path.GetFileNameWithoutExtension(pristine), bcl),
+                        OriginalFieldNamesFor(ws.Model, Path.GetFileNameWithoutExtension(pristine))));
                 continue;
             }
             var target = SafePath.ContainedPath(fullRefDir, dep.ImageName);
@@ -518,7 +520,8 @@ public static class ProjectReferences
     {
         var target = Path.GetFullPath(Path.Combine(fullRefDir, Path.GetFileName(pristine)));
         return materialized.GetOrAdd(target, _ => new Lazy<string?>(
-            () => PublicizedCopyCore(pristine, fullRefDir, target, SkipPublicizingFor(model, Path.GetFileNameWithoutExtension(pristine), bcl)),
+            () => PublicizedCopyCore(pristine, fullRefDir, target, SkipPublicizingFor(model, Path.GetFileNameWithoutExtension(pristine), bcl),
+                OriginalFieldNamesFor(model, Path.GetFileNameWithoutExtension(pristine))),
             LazyThreadSafetyMode.ExecutionAndPublication));
     }
 
@@ -547,12 +550,13 @@ public static class ProjectReferences
         return PublicizedCopyCore(pristine, referencesDir, target);
     }
 
-    private static string PublicizedCopyCore(string pristine, string referencesDir, string target, ISet<string>? skipTypeFullNames = null)
+    private static string PublicizedCopyCore(string pristine, string referencesDir, string target, ISet<string>? skipTypeFullNames = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? originalFieldNames = null)
     {
         if (File.Exists(target)) return target;
         try
         {
-            WriteAtomic(target, referencesDir, PublicizeCached(File.ReadAllBytes(pristine), skipTypeFullNames, null, isIl2CppStub: false));
+            WriteAtomic(target, referencesDir, PublicizeCached(File.ReadAllBytes(pristine), skipTypeFullNames, null, isIl2CppStub: false, originalFieldNames));
             return target;
         }
         catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException) { return pristine; }
@@ -566,18 +570,23 @@ public static class ProjectReferences
     /// SHA-256 over all inputs plus the Core MVID; IL2CPPSTUDIO_NO_CACHE=1
     /// disables it together with the decompile cache (cold measurement).
     /// </summary>
-    private static byte[] PublicizeCached(byte[] bytes, ISet<string>? skipTypeFullNames, byte[]? publicKey, bool isIl2CppStub)
+    private static byte[] PublicizeCached(byte[] bytes, ISet<string>? skipTypeFullNames, byte[]? publicKey, bool isIl2CppStub,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? originalFieldNames = null)
     {
         if (EnvSwitches.IsOn(EnvSwitches.NoCache))
-            return ReferencePublicizer.Publicize(bytes, skipTypeFullNames, publicKey, isIl2CppStub);
+            return ReferencePublicizer.Publicize(bytes, skipTypeFullNames, publicKey, isIl2CppStub, originalFieldNames);
         try
         {
             var skipTag = skipTypeFullNames is null
                 ? ""
                 : string.Join("\n", skipTypeFullNames.OrderBy(n => n, StringComparer.Ordinal));
+            var renameTag = originalFieldNames is null
+                ? ""
+                : string.Join("\n", originalFieldNames.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+                    .Select(kv => kv.Key + "=" + string.Join(",", kv.Value)));
             var mvid = typeof(ProjectReferences).Assembly.ManifestModule.ModuleVersionId.ToByteArray();
             var key = SecureCache.ContentKey(
-                $"reference-publicize-v1\0{(isIl2CppStub ? "stub" : "bcl")}\0{skipTag}",
+                $"reference-publicize-v2\0{(isIl2CppStub ? "stub" : "bcl")}\0{skipTag}\0{renameTag}",
                 bytes, publicKey ?? [], mvid);
             var dir = Path.Combine(SecureCache.Root, "reference-cache");
             var path = Path.Combine(dir, key + ".dll");
@@ -595,7 +604,7 @@ public static class ProjectReferences
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return ReferencePublicizer.Publicize(bytes, skipTypeFullNames, publicKey, isIl2CppStub);
+            return ReferencePublicizer.Publicize(bytes, skipTypeFullNames, publicKey, isIl2CppStub, originalFieldNames);
         }
     }
 
@@ -721,6 +730,24 @@ public static class ProjectReferences
         }
         var ns = reader.GetString(td.Namespace);
         return ns.Length == 0 ? name : ns + "." + name;
+    }
+
+    /// <summary>
+    /// Original metadata field names per type (AsmResolver '/' nested separator, field order preserved)
+    /// for one assembly, so a fallback BCL reference copy can restore names another editor version
+    /// renamed. Only types with fields are included.
+    /// </summary>
+    internal static Dictionary<string, IReadOnlyList<string>> OriginalFieldNamesFor(MetadataModel model, string assemblyName)
+    {
+        var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        foreach (var asm in model.Assemblies)
+        {
+            if (!asm.Name.Equals(assemblyName, StringComparison.OrdinalIgnoreCase)) continue;
+            foreach (var type in AllTypes(asm))
+                if (type.Fields.Count > 0)
+                    result[type.FullName.Replace('+', '/')] = [.. type.Fields.Select(f => f.Name)];
+        }
+        return result;
     }
 
     internal static HashSet<string> SkipPublicizingFor(MetadataModel model, string assemblyName, BclReferenceProvider? bcl = null)

@@ -20,7 +20,8 @@ public static class ReferencePublicizer
         Publicize(image, skipTypeFullNames, null, isIl2CppStub: false);
 
     internal static byte[] Publicize(byte[] image, ISet<string>? skipTypeFullNames, byte[]? publicKey,
-        bool isIl2CppStub = false)
+        bool isIl2CppStub = false,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? originalFieldNames = null)
     {
         var module = ModuleDefinition.FromBytes(image);
         // A publicized corlib must be a usable corlib: self-scoped factory, no
@@ -87,7 +88,8 @@ public static class ReferencePublicizer
             // assembly's copy; publicizing both makes the simple name ambiguous (CS0433) for every consumer
             // referencing both. The caller computes the skip set from the metadata model. Non-home copies are demoted
             // to internal rather than merely skipped: the foreign original may already be public.
-            if (skipTypeFullNames is not null && type.FullName is { } fullName && skipTypeFullNames.Contains(fullName))
+            if (skipTypeFullNames is not null && type.FullName is { } fullName
+                && (skipTypeFullNames.Contains(fullName) || skipTypeFullNames.Contains(fullName.Replace('+', '/'))))
             {
                 type.Attributes = (type.Attributes & ~TypeAttributes.VisibilityMask) |
                                   (type.DeclaringType is null ? TypeAttributes.NotPublic : TypeAttributes.NestedPrivate);
@@ -113,9 +115,27 @@ public static class ReferencePublicizer
                 if (escaped != name && !siblings.Any(sibling => sibling != type && sibling.Name?.Value == escaped))
                     type.Name = escaped;
             }
-            foreach (var f in type.Fields)
+            // A fallback BCL from another editor version can rename private fields (list -> _list)
+            // while keeping type, order and signatures. Reconstructed code uses the original metadata
+            // names, so restore them in the reference copy only where identity is proven: same type,
+            // same field count, same position, and names equal after stripping leading underscores
+            // and case. Anything else keeps the reference name and stays visibly unbound.
+            IReadOnlyList<string>? originalNames = null;
+            if (originalFieldNames is not null && type.FullName is { } typeFullName
+                && (originalFieldNames.TryGetValue(typeFullName, out var names)
+                    || originalFieldNames.TryGetValue(typeFullName.Replace('+', '/'), out names))
+                && names.Count == type.Fields.Count
+                && names.Distinct(StringComparer.Ordinal).Count() == names.Count)
+                originalNames = names;
+            for (var i = 0; i < type.Fields.Count; i++)
             {
+                var f = type.Fields[i];
                 f.Attributes = (f.Attributes & ~(FieldAttributes.FieldAccessMask | FieldAttributes.InitOnly)) | FieldAttributes.Public;
+                if (originalNames is not null && f.Name?.Value is { } referenceName
+                    && originalNames[i] != referenceName
+                    && NormalizeFieldName(originalNames[i]) == NormalizeFieldName(referenceName)
+                    && !type.Fields.Where((_, j) => j != i).Any(x => x.Name?.Value == originalNames[i]))
+                    f.Name = originalNames[i];
                 EscapeMemberName(f.Name, type.Fields.Select(x => x.Name?.Value), n => f.Name = n);
             }
             foreach (var p in type.Properties)
@@ -185,6 +205,9 @@ public static class ReferencePublicizer
             _ => false,
         };
     }
+
+    private static string NormalizeFieldName(string name) =>
+        name.TrimStart('_').ToLowerInvariant();
 
     private static bool StaysProtected(bool isVirtual, bool isProtectedOrProtectedInternal, string? name) =>
         isVirtual && isProtectedOrProtectedInternal && name != "GetTextContainerLocalCorners";
