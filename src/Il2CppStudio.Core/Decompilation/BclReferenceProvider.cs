@@ -128,17 +128,16 @@ public sealed class BclReferenceProvider
     }
 
     /// <summary>
-    /// Exact-version BCL cache: <c>$IL2CPPSTUDIO_BCL_CACHE_ROOT/&lt;version&gt;/</c> or
-    /// <c>~/.il2cppstudio/bcl/&lt;version&gt;/</c>, optionally with the assemblies one level down
-    /// (<c>libraries</c>, <c>corlibs</c> or <c>Managed</c>). User-supplied only; nothing is downloaded.
+    /// Exact-version BCL cache: <c>$IL2CPPSTUDIO_BCL_CACHE_ROOT/&lt;version&gt;/</c>, optionally
+    /// with the assemblies one level down (<c>libraries</c>, <c>corlibs</c> or <c>Managed</c>).
+    /// Opt-in only: an exact-version Mono-profile class library can lack UnityAOT additions the
+    /// reconstruction binds against, so it must never win by mere presence. Nothing is downloaded.
     /// </summary>
     private static void AddExactVersionCacheDirs(List<string> dirs, string exact)
     {
         var roots = new List<string>();
         if (EnvSwitches.GetValue(EnvSwitches.BclCacheRoot) is { Length: > 0 } configured)
             roots.Add(configured);
-        roots.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            ".il2cppstudio", "bcl"));
         // Cache folders are often named by the bare version (2020.3.36) without the
         // editor build suffix (2020.3.36f1); accept both spellings.
         var bare = BareVersion(exact);
