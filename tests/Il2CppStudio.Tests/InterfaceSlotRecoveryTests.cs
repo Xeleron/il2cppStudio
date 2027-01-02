@@ -412,6 +412,50 @@ public sealed class InterfaceSlotRecoveryTests
         Assert.True(result.Passed, string.Join("\n", result.Diagnostics.Append(output)));
     });
 
+    [Fact]
+    public void ExplicitMethodCallThroughConcreteLocalQualifiesReceiver()
+    {
+        // The inlined builder driving a state machine calls the explicit
+        // method through a concrete-typed local; only the receiver gains the
+        // interface cast, and the declaration stays explicit.
+        WithStub("explicit", (builder, _) =>
+        {
+            long Calls() => ShapeCounters.Snapshot()
+                .FirstOrDefault(p => p.Key == "explicit-interface:qualified-call").Value;
+            var before = Calls();
+            var tree = Render(builder, (syntax, owner) =>
+            {
+                var holder = syntax.Descendants.OfType<TypeDeclaration>().Single(t => t.Name == "Holder");
+                var local = new IdentifierExpression("machine");
+                local.AddAnnotation(new ResolveResult(owner));
+                holder.Members.Add(new MethodDeclaration
+                {
+                    Name = "Drive", ReturnType = new PrimitiveType("void"),
+                    Body = new BlockStatement
+                    {
+                        Statements =
+                        {
+                            new VariableDeclarationStatement(new SimpleType("Holder"), "machine",
+                                new ThisReferenceExpression()),
+                            new ExpressionStatement(new InvocationExpression(
+                                new MemberReferenceExpression(local, "Clear"))),
+                        },
+                    },
+                });
+            });
+            if (ShapeCounters.Enabled) Assert.True(Calls() >= before + 1);
+            var output = tree.ToString();
+            Assert.Contains("IReset.Clear", output);
+            Assert.Contains("((global::Synthetic.IReset)machine).Clear", output);
+            var result = CompileGate.Check(new Dictionary<string, string>
+            {
+                ["Holder.cs"] = output,
+                ["Contract.cs"] = "namespace Synthetic { public interface IReset { void Clear(); } }",
+            }, langVersion: "9.0");
+            Assert.True(result.Passed, string.Join("\n", result.Diagnostics.Append(output)));
+        });
+    }
+
     [Theory]
     [InlineData("unresolved")]
     [InlineData("different-type")]

@@ -14,6 +14,7 @@ public static class ExplicitInterfaceFlattening
 {
     public static void Apply(AstNode root)
     {
+        List<IMethod>? explicitMethods = null;
         foreach (var type in AstWalk.Collect<TypeDeclaration>(root))
         {
             // In an interface, explicit form is how a default implementation provides a base
@@ -51,6 +52,10 @@ public static class ExplicitInterfaceFlattening
                     if (member is PropertyDeclaration && symbol is IProperty
                         { Getter.Accessibility: Accessibility.Private, IsStatic: false, IsIndexer: false } property)
                         (explicitReads ??= new(StringComparer.Ordinal)).Add(name, property);
+                    if (member is MethodDeclaration && symbol is IMethod
+                        { IsStatic: false, Accessibility: Accessibility.Private } method
+                        && !implicitNames.Contains(name))
+                        (explicitMethods ??= []).Add(method);
                     continue;
                 }
                 var declared = type.BaseTypes.Any(b => SameType(b, ExplicitImplementation(member)!));
@@ -61,6 +66,64 @@ public static class ExplicitInterfaceFlattening
                 implicitNames.Add(name);
             }
             if (explicitReads is not null) QualifyExplicitReads(type, explicitReads);
+        }
+        if (explicitMethods is not null) QualifyExplicitCalls(root, explicitMethods);
+    }
+
+    // A call through a concrete local to a MethodImpl-backed explicit method
+    // (the inlined builder driving a state machine is the common shape) has
+    // no implicit member to bind to. Cast only the receiver, and only for a
+    // class receiver: casting a struct local to the interface would box a
+    // copy and silently lose the call's mutations, which is worse than the
+    // visible compile error.
+    private static void QualifyExplicitCalls(AstNode root, List<IMethod> methods)
+    {
+        foreach (var call in AstWalk.Collect<InvocationExpression>(root))
+        {
+            if (call.Target is not MemberReferenceExpression access
+                || access.TypeArguments.Any()
+                || call.Annotation<InvocationResolveResult>()?.Member is IMethod { IsExtensionMethod: true })
+                continue;
+            var candidates = methods.Where(m => (m.Name == access.MemberName
+                    || m.Name.EndsWith("." + access.MemberName, StringComparison.Ordinal))
+                && m.Parameters.Count == call.Arguments.Count).ToList();
+            if (candidates.Count == 0) continue;
+            var receiver = access.Target;
+            var receiverType = receiver switch
+            {
+                ThisReferenceExpression => access.GetParent<TypeDeclaration>()?.GetSymbol() as IType,
+                IdentifierExpression or MemberReferenceExpression => receiver.Annotation<ResolveResult>()?.Type,
+                _ => null,
+            };
+            var matches = candidates.Where(m => receiverType is not null
+                && receiverType.Equals(m.DeclaringType)).ToList();
+            if (matches.Count != 1)
+            {
+                Diagnostics.ShapeCounters.Hit("explicit-interface:declined:call-receiver");
+                continue;
+            }
+            var method = matches[0];
+            if (receiverType!.Kind != TypeKind.Class)
+            {
+                Diagnostics.ShapeCounters.Hit("explicit-interface:declined:call-struct-receiver");
+                continue;
+            }
+            if (method.ExplicitlyImplementedInterfaceMembers.ToArray() is not
+                    [IMethod { DeclaringType.Kind: TypeKind.Interface } target]
+                || target.Name != access.MemberName
+                || target.Parameters.Count != method.Parameters.Count
+                || !target.Parameters.Select(p => p.Type)
+                    .SequenceEqual(method.Parameters.Select(p => p.Type))
+                || !target.ReturnType.Equals(method.ReturnType)
+                || receiverType.GetMembers(m => m.Name == target.Name
+                    && !m.IsExplicitInterfaceImplementation).Any())
+            {
+                Diagnostics.ShapeCounters.Hit("explicit-interface:declined:call-target");
+                continue;
+            }
+            var iface = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(target.DeclaringType);
+            access.Target = new ParenthesizedExpression(new CastExpression(iface, receiver.Detach()));
+            Diagnostics.ShapeCounters.Hit("explicit-interface:qualified-call");
         }
     }
 
