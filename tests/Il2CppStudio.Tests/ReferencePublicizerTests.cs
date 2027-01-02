@@ -203,6 +203,36 @@ public sealed class ReferencePublicizerTests
     }
 
     [Fact]
+    public void DropsCustomAttributesWithUnresolvableArgumentTypes()
+    {
+        // Pristine class libraries can carry attributes whose argument enum lives in an
+        // assembly the reference copy cannot resolve; writing must not fail wholesale.
+        var bytes = BuildModule("mscorlib", module =>
+        {
+            var f = module.CorLibTypeFactory;
+            var type = AddType(module, "System", "Widget", TypeAttributes.Public | TypeAttributes.Sealed);
+            var attrType = AddType(module, "System", "WidgetAttribute",
+                TypeAttributes.Public | TypeAttributes.Sealed);
+            var missingScope = new AsmResolver.DotNet.AssemblyReference("Missing.Facade", new Version(1, 0, 0, 0));
+            var missingEnum = new TypeReference(module, missingScope, "System.Security.Permissions", "PermissionFlag");
+            var ctor = new MethodDefinition(".ctor",
+                MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName,
+                MethodSignature.CreateInstance(f.Void, [missingEnum.ToTypeSignature(true)]));
+            attrType.Methods.Add(ctor);
+            type.CustomAttributes.Add(new CustomAttribute(ctor,
+                new CustomAttributeSignature(new CustomAttributeArgument(missingEnum.ToTypeSignature(true), 1))));
+            type.Fields.Add(new FieldDefinition("_value", FieldAttributes.Private, new FieldSignature(f.Int32)));
+        });
+
+        var published = ModuleDefinition.FromBytes(ReferencePublicizer.Publicize(bytes));
+
+        var widget = published.TopLevelTypes.Single(t => t.Name?.Value == "Widget");
+        Assert.Empty(widget.CustomAttributes);
+        Assert.Equal(FieldAttributes.Public,
+            widget.Fields.Single().Attributes & FieldAttributes.FieldAccessMask);
+    }
+
+    [Fact]
     public void ComputedVisibilityMatchesPublicizerRulesWithoutReferenceDirectory()
     {
         // Interactive renders have no _references directory; visibility computed

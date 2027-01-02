@@ -559,7 +559,9 @@ public static class ProjectReferences
             WriteAtomic(target, referencesDir, PublicizeCached(File.ReadAllBytes(pristine), skipTypeFullNames, null, isIl2CppStub: false, originalFieldNames));
             return target;
         }
-        catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException) { return pristine; }
+        // A reference copy that cannot be publicized must not kill the export: fall back to the
+        // pristine assembly, whose private members then fail visibly at compile time instead.
+        catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException or AggregateException) { return pristine; }
     }
 
     /// <summary>

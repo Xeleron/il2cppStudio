@@ -151,6 +151,7 @@ public static class ReferencePublicizer
             foreach (var m in type.Methods)
                 EscapeMemberName(m.Name, type.Methods.Select(x => x.Name?.Value), n => m.Name = n);
         }
+        StripUnresolvableCustomAttributes(module);
         using var ms = new MemoryStream();
         module.Write(ms);
         var bytes = ms.ToArray();
@@ -204,6 +205,59 @@ public static class ReferencePublicizer
                     is { } accessor && !StaysProtected(accessor),
             _ => false,
         };
+    }
+
+    /// <summary>
+    /// A pristine class library can carry custom attributes whose argument types live in an
+    /// assembly this copy cannot resolve (permission enums in a corlib whose facade set differs);
+    /// AsmResolver then fails writing the whole module. The reference copy is compile-only, so
+    /// drop exactly those attributes instead of losing the publicized reference entirely.
+    /// </summary>
+    private static void StripUnresolvableCustomAttributes(ModuleDefinition module)
+    {
+        var owners = new List<IHasCustomAttribute>();
+        if (module.Assembly is { } assembly) owners.Add(assembly);
+        owners.Add(module);
+        foreach (var type in module.GetAllTypes())
+        {
+            owners.Add(type);
+            owners.AddRange(type.Fields);
+            owners.AddRange(type.Properties);
+            owners.AddRange(type.Events);
+            owners.AddRange(type.GenericParameters);
+            foreach (var method in type.Methods)
+            {
+                owners.Add(method);
+                owners.AddRange(method.ParameterDefinitions);
+                owners.AddRange(method.GenericParameters);
+            }
+        }
+        foreach (var owner in owners)
+        {
+            for (var i = owner.CustomAttributes.Count - 1; i >= 0; i--)
+                if (!IsResolvable(owner.CustomAttributes[i]))
+                    owner.CustomAttributes.RemoveAt(i);
+        }
+
+        bool IsResolvable(CustomAttribute attribute)
+        {
+            try
+            {
+                if (attribute.Constructor?.DeclaringType is not { } declaring
+                    || declaring.Resolve(module.RuntimeContext, out _) != ResolutionStatus.Success)
+                    return false;
+                if (attribute.Signature is not { } signature) return true;
+                foreach (var argument in signature.FixedArguments.Concat(signature.NamedArguments.Select(a => a.Argument)))
+                    if (argument.ArgumentType?.GetUnderlyingTypeDefOrRef() is { } type
+                        && type.Resolve(module.RuntimeContext, out _) != ResolutionStatus.Success)
+                        return false;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
     }
 
     private static string NormalizeFieldName(string name) =>
