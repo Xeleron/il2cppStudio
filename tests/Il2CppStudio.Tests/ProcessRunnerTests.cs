@@ -14,8 +14,11 @@ public sealed class ProcessRunnerTests
                 ArgumentList =
                 {
                     "/d", "/c",
-                    "for /L %i in (1,1,3000) do @echo ooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo" +
-                    "&for /L %i in (1,1,3000) do @echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee 1>&2",
+                    // Parenthesize each loop: an unparenthesized FOR..DO body
+                    // extends to end of line in cmd.exe, so the second loop
+                    // would run inside the first (3000 x 3000 lines).
+                    "(for /L %i in (1,1,3000) do @echo ooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo)" +
+                    "&(for /L %i in (1,1,3000) do @echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee 1>&2)",
                 },
             }
             : new ProcessStartInfo("/bin/sh")
