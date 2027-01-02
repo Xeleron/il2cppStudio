@@ -20,6 +20,7 @@ internal static class BindingRepair
         RepairExplicitInterfaceAccesses(tree, compilation);
         RepairTypeParameterPointerCasts(tree);
         RepairDowncastAssignments(tree);
+        RepairDowncastArgumentsAndReturns(tree);
         StripWrongDirectionArgumentCasts(tree);
     }
 
@@ -144,6 +145,76 @@ internal static class BindingRepair
     }
 
     /// <summary>
+    /// The same dropped downcast in argument and return position:
+    /// <c>Consume(GetElement(0))</c> where the resolved parameter is the
+    /// derived type and the argument's static type is its base/interface,
+    /// or <c>return GetElement(0);</c> in a method declared to return the
+    /// derived type. The resolved parameter/return type is the cast
+    /// target the original source necessarily spelled; restore it under
+    /// exactly the assignment proof. By-reference and params parameters
+    /// decline: their element conversion is not this shape.
+    /// </summary>
+    private static void RepairDowncastArgumentsAndReturns(SyntaxTree tree)
+    {
+        foreach (var invocation in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            var method = invocation.Annotation<InvocationResolveResult>()?.Member as IMethod
+                ?? invocation.Target.GetSymbol() as IMethod;
+            if (method is null) continue;
+            // An extension call through its receiver omits the first
+            // parameter from the argument list; a static spelling includes it.
+            var offset = method.IsExtensionMethod
+                && invocation.Target is MemberReferenceExpression { Target: not TypeReferenceExpression }
+                ? 1 : 0;
+            foreach (var (argument, index) in invocation.Arguments.Select((a, i) => (a, i)))
+            {
+                var parameter = argument is NamedArgumentExpression namedArg
+                    ? method.Parameters.FirstOrDefault(p => p.Name == namedArg.Name)
+                    : index + offset < method.Parameters.Count
+                        ? method.Parameters[index + offset] : null;
+                if (parameter is null || parameter.ReferenceKind != ReferenceKind.None
+                    || parameter.IsParams)
+                    continue;
+                if (argument is NamedArgumentExpression named)
+                {
+                    if (named.Expression is DirectionExpression) continue;
+                    if (NeedsDowncast(named.Expression, parameter.Type))
+                        named.Expression = new CastExpression(
+                            new TypeSystemAstBuilder().ConvertType(parameter.Type),
+                            named.Expression.Detach());
+                }
+                else
+                {
+                    if (argument is DirectionExpression) continue;
+                    if (NeedsDowncast(argument, parameter.Type))
+                        argument.ReplaceWith(new CastExpression(
+                            new TypeSystemAstBuilder().ConvertType(parameter.Type),
+                            argument.Detach()));
+                }
+            }
+        }
+        foreach (var ret in AstWalk.Collect<ReturnStatement>(tree))
+        {
+            if (ret.Expression is null) continue;
+            // A return inside a lambda or local function targets that
+            // callable's return type, not the enclosing method's.
+            var crossedCallable = false;
+            for (var node = ret.Parent; node is not null and not MethodDeclaration; node = node.Parent)
+                if (node is LambdaExpression or AnonymousMethodExpression
+                    or LocalFunctionDeclarationStatement)
+                    crossedCallable = true;
+            if (crossedCallable) continue;
+            var target = ret.GetParent<MethodDeclaration>()?.ReturnType
+                .Annotation<TypeResolveResult>()?.Type;
+            if (target is null) continue;
+            if (!NeedsDowncast(ret.Expression, target)) continue;
+            ret.Expression = new CastExpression(
+                new TypeSystemAstBuilder().ConvertType(target),
+                ret.Expression.Detach());
+        }
+    }
+
+    /// <summary>
     /// An argument whose innermost expression already has exactly the
     /// parameter type, wrapped in a cast chain to an unrelated type
     /// (<c>Fire((Widget)(object)MakeArgs())</c> where the parameter and
@@ -226,10 +297,7 @@ internal static class BindingRepair
             or DefaultValueExpression or ObjectCreateExpression
             or ConditionalExpression or AsExpression or IsExpression)
             return false;
-        var sourceType = operand.Annotation<ResolveResult>()?.Type
-            ?? operand.Annotation<LocalResolveResult>()?.Type
-            ?? (operand.Annotation<MemberResolveResult>()?.Member as IField)?.ReturnType
-            ?? (operand.Annotation<MemberResolveResult>()?.Member as IProperty)?.ReturnType
+        var sourceType = ExpressionType(operand)
             ?? ((operand.Parent as InvocationExpression)
                 ?.Annotation<InvocationResolveResult>()?.Member is IMethod method
                 ? method.ReturnType : null);
