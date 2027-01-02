@@ -5,6 +5,9 @@ using AsmResolver.PE.DotNet.Cil;
 using Il2CppStudio.Core.Decompilation;
 using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Lifting.Runtime;
+using ICSharpCode.Decompiler;
+using ICSharpCode.Decompiler.Metadata;
+using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Provenance;
 using MethodAttributes = AsmResolver.PE.DotNet.Metadata.Tables.MethodAttributes;
 using TypeAttributes = AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes;
@@ -28,6 +31,29 @@ public sealed class BindingRepairTests
             "Synthetic.Widgets.IWidget.Current", "Other_IWidget_Current"));
         Assert.Null(BindingRepair.FlattenedExplicitName(
             "Synthetic.Widgets.IWidget.Current", "Current"));
+    }
+
+    [Fact]
+    public void DowncastPair_OnlyWhenTargetDerivesFromSource()
+    {
+        using var pe = new PEFile(typeof(BindingRepairTests).Assembly.Location);
+        var compilation = new DecompilerTypeSystem(pe,
+            new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        IType Find(string ns, string name) => compilation.Modules
+            .Select(m => m.GetTypeDefinition(new TopLevelTypeName(ns, name)))
+            .First(t => t is not null)!;
+        var exception = Find("System", "Exception");
+        var obj = Find("System", "Object");
+        var disposable = Find("System", "IDisposable");
+        var stream = Find("System.IO", "Stream");
+
+        // Interface/base source into derived target needs the explicit cast.
+        Assert.True(BindingRepair.IsDowncastPair(obj, exception));
+        Assert.True(BindingRepair.IsDowncastPair(disposable, stream));
+        // The implicit direction and the identity pair must not gain a cast.
+        Assert.False(BindingRepair.IsDowncastPair(exception, obj));
+        Assert.False(BindingRepair.IsDowncastPair(exception, exception));
+        Assert.False(BindingRepair.IsDowncastPair(stream, disposable));
     }
 
     [Fact]

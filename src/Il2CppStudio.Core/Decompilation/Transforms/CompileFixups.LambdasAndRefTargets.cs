@@ -177,14 +177,45 @@ public static partial class CompileFixups
             varType = resolved is not null ? new TypeSystemAstBuilder().ConvertType(resolved) : new PrimitiveType("object");
             dve.Type = varType.Clone();
         }
+        else if (init is NullReferenceExpression or PrimitiveExpression)
+        {
+            // A zeroed out-slot prints as a literal (`out 0`); materializing
+            // it as `var __ref1 = 0` infers int and the by-ref argument then
+            // cannot bind to the real element type. Declare the temp with
+            // the resolved element type; a literal that cannot convert to
+            // it is the zeroed slot, spelled as its default.
+            var resolved = ResolveMaterializedDefaultType(argument, null, compilation);
+            if (resolved is not null)
+            {
+                varType = new TypeSystemAstBuilder().ConvertType(resolved);
+                var literalFits = init switch
+                {
+                    NullReferenceExpression => resolved.IsReferenceType == true
+                        || NullableType.IsNullable(resolved),
+                    PrimitiveExpression { Value: string } =>
+                        resolved.IsKnownType(KnownTypeCode.String)
+                        || resolved.IsKnownType(KnownTypeCode.Object),
+                    PrimitiveExpression { Value: bool } =>
+                        resolved.IsKnownType(KnownTypeCode.Boolean)
+                        || resolved.IsKnownType(KnownTypeCode.Object),
+                    PrimitiveExpression => resolved.Kind is TypeKind.Enum
+                        || resolved.IsKnownType(KnownTypeCode.Object)
+                        || (resolved.IsReferenceType != true
+                            && resolved.GetDefinition()?.FullName?.StartsWith("System.") == true),
+                    _ => false,
+                };
+                if (!literalFits)
+                    init = new DefaultValueExpression(varType.Clone());
+            }
+        }
         block.Statements.InsertBefore(before, new VariableDeclarationStatement(varType, name, init));
         argument.Expression = new IdentifierExpression(name);
         return name;
     }
 
-    private static IType? ResolveMaterializedDefaultType(DirectionExpression argument, DefaultValueExpression dve, ICompilation? compilation)
+    private static IType? ResolveMaterializedDefaultType(DirectionExpression argument, DefaultValueExpression? dve, ICompilation? compilation)
     {
-        if (dve.Annotation<ResolveResult>()?.Type is { Kind: not TypeKind.Unknown } dt)
+        if (dve?.Annotation<ResolveResult>()?.Type is { Kind: not TypeKind.Unknown } dt)
             return dt is ByReferenceType br0 ? br0.ElementType : dt;
         var host = argument.Parent is NamedArgumentExpression nae ? nae.Parent : argument.Parent;
         if (host is InvocationExpression inv)

@@ -394,6 +394,43 @@ public static partial class CompileFixups
                     .DistinctBy(m => string.Join(",", m.Parameters.Select(p => p.Type.FullName + ":" + p.Name)))
                     .ToList()
                 : [resolved];
+            // If any same-name overload already binds the printed arguments
+            // exactly (positional in order, named by label, remaining
+            // parameters optional), nothing was dropped: realigning onto a
+            // wider overload would invent arguments and silently change
+            // which method runs. Decline regardless of other alignments.
+            bool ExactlyBinds(IMethod method)
+            {
+                if (args.Count > method.Parameters.Count) return false;
+                if (method.Parameters.Any(p => p.IsParams)) return false;
+                var assigned = new bool[method.Parameters.Count];
+                var positional = 0;
+                foreach (var arg in args)
+                {
+                    int index;
+                    if (arg is NamedArgumentExpression named)
+                    {
+                        index = method.Parameters.TakeWhile(p => p.Name != named.Name).Count();
+                        if (index >= method.Parameters.Count || assigned[index]) return false;
+                        if (!ArgumentCompatible(named.Expression, method.Parameters[index].Type))
+                            return false;
+                    }
+                    else
+                    {
+                        index = positional++;
+                        if (index >= method.Parameters.Count || assigned[index]) return false;
+                        if (!ArgumentCompatible(arg, method.Parameters[index].Type))
+                            return false;
+                    }
+                    assigned[index] = true;
+                }
+                return method.Parameters.Where((p, i) => !assigned[i]).All(p => p.IsOptional);
+            }
+            if (candidates.Any(ExactlyBinds))
+            {
+                ShapeCounters.Hit("dropped-zero-args:decline=exact-binding-overload");
+                continue;
+            }
             var solutions = new List<(IMethod Method, int[] Alignment)>();
             foreach (var method in candidates)
             {
@@ -440,8 +477,17 @@ public static partial class CompileFixups
                 ShapeCounters.Hit($"dropped-zero-args:decline=solutions-{solutions.Count}:{resolved.Name}:candidates-{candidates.Count}");
                 continue;
             }
-            ShapeCounters.Hit("dropped-zero-args:applied");
             var (chosen, alignment) = solutions[0];
+            // A void overload cannot be the target of a call whose value is
+            // used; that reading proves the alignment picked the wrong
+            // overload even when it is unique.
+            if (chosen.ReturnType.IsKnownType(KnownTypeCode.Void)
+                && call.Parent is not ExpressionStatement)
+            {
+                ShapeCounters.Hit("dropped-zero-args:decline=void-used-as-value");
+                continue;
+            }
+            ShapeCounters.Hit("dropped-zero-args:applied");
             var rebuilt = new List<Expression>();
             var nextArg = 0;
             for (var p = 0; p < chosen.Parameters.Count; p++)

@@ -19,6 +19,7 @@ internal static class BindingRepair
     {
         RepairExplicitInterfaceAccesses(tree, compilation);
         RepairTypeParameterPointerCasts(tree);
+        RepairDowncastAssignments(tree);
     }
 
     /// <summary>
@@ -87,6 +88,80 @@ internal static class BindingRepair
         if (ExplicitMemberNames.Split(memberName) is not { } parts) return null;
         var flattened = memberName.Replace('.', '_');
         return accessName == flattened || accessName == memberName ? parts : null;
+    }
+
+    /// <summary>
+    /// A local declared with a derived class type is initialized from an
+    /// expression whose static type is a base class or an interface the
+    /// derived type implements: <c>Derived x = GetElement(0);</c> where
+    /// <c>GetElement</c> returns the interface. No implicit conversion
+    /// exists (CS0266); the original source necessarily carried the
+    /// explicit cast the lift dropped, because the declared type is
+    /// already the cast target. Restore it only when both types are
+    /// resolved reference types and the target provably derives from or
+    /// implements the source type, so the explicit conversion is the one
+    /// C# defines for exactly this pair.
+    /// </summary>
+    private static void RepairDowncastAssignments(SyntaxTree tree)
+    {
+        foreach (var decl in AstWalk.Collect<VariableDeclarationStatement>(tree))
+        {
+            if (decl.Type is null) continue;
+            var target = decl.Type.Annotation<TypeResolveResult>()?.Type;
+            if (target is null) continue;
+            foreach (var variable in decl.Variables)
+            {
+                if (variable.Initializer is not { } initializer) continue;
+                if (!NeedsDowncast(initializer, target)) continue;
+                variable.Initializer = new CastExpression(
+                    (AstType)decl.Type.Clone(), initializer.Detach());
+            }
+        }
+        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree))
+        {
+            if (assign.Operator != AssignmentOperatorType.Assign) continue;
+            var target = assign.Left.Annotation<ResolveResult>()?.Type
+                ?? assign.Left.Annotation<LocalResolveResult>()?.Type
+                ?? (assign.Left.Annotation<MemberResolveResult>()?.Member as IField)?.ReturnType
+                ?? (assign.Left.Annotation<MemberResolveResult>()?.Member as IProperty)?.ReturnType;
+            if (target is null || assign.Right is null) continue;
+            if (!NeedsDowncast(assign.Right, target)) continue;
+            assign.Right = new CastExpression(
+                new TypeSystemAstBuilder().ConvertType(target),
+                assign.Right.Detach());
+        }
+    }
+
+    internal static bool NeedsDowncast(Expression source, IType target)
+    {
+        var operand = source;
+        while (operand is ParenthesizedExpression paren) operand = paren.Expression;
+        if (operand is CastExpression or NullReferenceExpression
+            or DefaultValueExpression or ObjectCreateExpression
+            or ConditionalExpression or AsExpression or IsExpression)
+            return false;
+        var sourceType = operand.Annotation<ResolveResult>()?.Type
+            ?? operand.Annotation<LocalResolveResult>()?.Type
+            ?? (operand.Annotation<MemberResolveResult>()?.Member as IField)?.ReturnType
+            ?? (operand.Annotation<MemberResolveResult>()?.Member as IProperty)?.ReturnType
+            ?? ((operand.Parent as InvocationExpression)
+                ?.Annotation<InvocationResolveResult>()?.Member is IMethod method
+                ? method.ReturnType : null);
+        return sourceType is not null && IsDowncastPair(sourceType, target);
+    }
+
+    internal static bool IsDowncastPair(IType source, IType target)
+    {
+        if (source.IsReferenceType != true || target.IsReferenceType != true)
+            return false;
+        if (source.Equals(target)) return false;
+        if (target.Kind is TypeKind.Interface or TypeKind.TypeParameter
+            or TypeKind.Array or TypeKind.Delegate)
+            return false;
+        // Implicit conversion target -> source exists exactly when source
+        // is among target's base types/interfaces; the reverse needs the
+        // explicit cast. Anything else is not this shape.
+        return target.GetAllBaseTypes().Any(b => b.Equals(source));
     }
 
     /// <summary>
