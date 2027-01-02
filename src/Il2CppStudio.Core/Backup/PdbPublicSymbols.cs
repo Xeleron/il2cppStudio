@@ -29,18 +29,30 @@ public static partial class PdbPublicSymbols
             return new Dictionary<ulong, string>();
         }
         var sw = Stopwatch.StartNew();
-        string text;
-        try
+        var run = ProcessRunner.Run(new ProcessStartInfo(tool)
         {
-            using var p = Process.Start(new ProcessStartInfo(tool) { ArgumentList = { "dump", "-publics", pdbPath }, RedirectStandardOutput = true, UseShellExecute = false })!;
-            text = p.StandardOutput.ReadToEnd();
-            p.WaitForExit();
-        }
-        catch (Exception ex)
+            ArgumentList = { "dump", "-publics", pdbPath },
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        }, 120_000);
+        if (!run.Started)
         {
-            sink.Warn(DiagnosticCategory.Pdb, DiagnosticCodes.PdbParseFailed, $"llvm-pdbutil failed: {ex.Message}", new() { File = pdbPath }, ex);
+            sink.Warn(DiagnosticCategory.Pdb, DiagnosticCodes.PdbParseFailed, $"llvm-pdbutil failed: {run.Error}", new() { File = pdbPath });
             return new Dictionary<ulong, string>();
         }
+        if (run.TimedOut)
+        {
+            sink.Warn(DiagnosticCategory.Pdb, DiagnosticCodes.PdbParseFailed, "llvm-pdbutil timed out after 120s", new() { File = pdbPath });
+            return new Dictionary<ulong, string>();
+        }
+        if (run.ExitCode != 0 && run.Stdout.Length == 0)
+        {
+            var detail = run.Stderr.Trim();
+            sink.Warn(DiagnosticCategory.Pdb, DiagnosticCodes.PdbParseFailed,
+                $"llvm-pdbutil exited {run.ExitCode}{(detail.Length > 0 ? $": {detail}" : "")}", new() { File = pdbPath });
+            return new Dictionary<ulong, string>();
+        }
+        var text = run.Stdout;
 
         var result = new Dictionary<ulong, string>();
         foreach (Match m in PublicRegex().Matches(text))

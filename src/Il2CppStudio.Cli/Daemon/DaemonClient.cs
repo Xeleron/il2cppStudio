@@ -132,21 +132,42 @@ internal static class DaemonClient
         if (!string.IsNullOrWhiteSpace(cacheRoot))
             psi.Environment[Core.EnvSwitches.CacheRoot] = cacheRoot;
 
-        using var proc = Process.Start(psi);
+        var proc = Process.Start(psi);
         if (proc is null)
             return false;
         try { proc.StandardInput.Close(); } catch { }
+        // Drain both pipes for the daemon's lifetime: if the daemon ever writes
+        // more than a pipe buffer, an unread stream would block it forever.
+        _ = DrainPipeAsync(proc.StandardOutput);
+        _ = DrainPipeAsync(proc.StandardError);
 
         var sw = Stopwatch.StartNew();
         while (sw.ElapsedMilliseconds < 5000)
         {
             status = Status(cacheRoot);
             if (status is not null) return true;
-            if (proc.HasExited) return false;
+            if (HasExited(proc))
+            {
+                proc.Dispose();
+                return false;
+            }
             Thread.Sleep(60);
         }
         status = Status(cacheRoot);
+        if (status is null) proc.Dispose();
         return status is not null;
+    }
+
+    private static bool HasExited(Process proc)
+    {
+        try { return proc.HasExited; }
+        catch (InvalidOperationException) { return true; }
+    }
+
+    private static async Task DrainPipeAsync(StreamReader reader)
+    {
+        try { await reader.BaseStream.CopyToAsync(Stream.Null).ConfigureAwait(false); }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException) { }
     }
 
     private static void CleanupStaleFiles(string? cacheRoot, string statePath)
